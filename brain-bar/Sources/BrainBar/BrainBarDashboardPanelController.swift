@@ -401,6 +401,9 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
 
     /// The pages' heights, measured again only when a fact that decides them changed.
     private let pageHeights = NDPageHeights()
+    /// Tests can hold one measurement interval open while the real observer and refit task run.
+    var pageFitTimeForTesting: TimeInterval?
+    var pageFitSleepForTesting: (@MainActor (TimeInterval) async -> Void)?
     /// The refit waiting for its turn in a stream of changes. (Read by tests.)
     private(set) var streamedPageFit: Task<Void, Never>?
 
@@ -413,7 +416,11 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
     private func refitPage(after wait: TimeInterval) {
         guard streamedPageFit == nil else { return }
         streamedPageFit = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(wait))
+            if let sleep = self?.pageFitSleepForTesting {
+                await sleep(wait)
+            } else {
+                try? await Task.sleep(for: .seconds(wait))
+            }
             guard let self else { return }
             self.streamedPageFit = nil
             self.refitPage()
@@ -466,9 +473,11 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
             return
         }
         let facts = NDPageHeights.facts(newDesignStore, pages: NDPageHeight.pages(for: page))
-        if streamed, let wait = pageHeights.wait(for: facts) { return refitPage(after: wait) }
+        if streamed, let wait = pageHeights.wait(for: facts, now: pageFitTimeForTesting ?? CACurrentMediaTime()) {
+            return refitPage(after: wait)
+        }
         let size = NSSize(width: NDGrid.windowWidth,
-                          height: NDPageHeight.fitted(pageHeights.contents(newDesignStore, facts: facts),
+                          height: NDPageHeight.fitted(pageHeights.contents(newDesignStore, facts: facts, nowForTesting: pageFitTimeForTesting),
                                                       screen: fitScreenHeight, titleBarHeight: fitTitleBarHeight))
         let frameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: size)).size
         let target = NDPageHeight.frame(size: frameSize, keeping: window.frame, visibleFrame: fitVisibleFrame)

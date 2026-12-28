@@ -440,6 +440,13 @@ jobs:
           fi
           printf '%s\n' "$output"
           grep -F "No module named 'urllib3'" <<<"$output"
+      - name: Exercise installed flat search and refresh with NumPy 2
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TEMP/brainlayer-import-venv/bin/python"
+          deps="$RUNNER_TEMP/flat-test-deps"
+          "$py" -I -m pip install --only-binary=:all: --target "$deps" "pytest>=7.3" "pytest-asyncio>=0.21"
+          "$py" -I scripts/ci/flat_numpy2.py "$deps"
 
   test-part:
     # The unit suite, split by test file into parts that run side by side (scripts/ci/suite_parts.py).

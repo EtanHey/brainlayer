@@ -393,6 +393,19 @@ final class SocketIntegrationTests: XCTestCase {
         XCTAssertEqual(recovery["recovered_persistent"] as? Int, 0)
     }
 
+    func testWaitTracksUnansweredIDsAcrossOutOfOrderReplies() {
+        let pending = BrainBarServer.PendingAnswers()
+        pending.receive("slow", at: 1)
+        pending.receive(2, at: 12)
+        pending.answered(2)
+        XCTAssertEqual(pending.longestMS(at: 32), 31000)
+        pending.answered("slow")
+        XCTAssertNil(pending.longestMS(at: 40))
+        pending.receive(3, at: 41)
+        pending.receive(3, at: 42)
+        XCTAssertNil(pending.longestMS(at: 43))
+    }
+
     func testNativeServerPublishesTransportAnswersOnScratchPath() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -429,6 +442,7 @@ final class SocketIntegrationTests: XCTestCase {
         try sendMCPRequest(on: fd, request: ["jsonrpc": "2.0", "id": 92, "method": "tools/call",
             "params": ["name": "brain_backup_vacuum_into", "arguments": ["target_path": dir.appendingPathComponent("backup.db").path]]])
         XCTAssertEqual(progressGate.entered.wait(timeout: .now() + 2), .success)
+        Thread.sleep(forTimeInterval: 0.05) // Establish a lower bound while SQLite is gated.
         close(fd) // The server has received this request, but the backup has not answered it.
         let dropDeadline = Date().addingTimeInterval(6)
         var dropped = 0
@@ -445,6 +459,10 @@ final class SocketIntegrationTests: XCTestCase {
         }
         XCTAssertEqual(dropped, 1)
         let counts = try XCTUnwrap(final["counts"] as? [String: Int])
+        let detail = try XCTUnwrap(final["drop_detail"] as? [String: Int])
+        XCTAssertEqual(detail["peer"], 1, "The answered ping closed normally and cannot add a loss")
+        XCTAssertEqual(detail["server"], 0)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(detail["longest_ms"]), 40)
         XCTAssertEqual(counts["disconnects_with_in_flight"], 1)
         XCTAssertEqual(counts["requests_received"], 2)
         XCTAssertEqual(counts["requests_answered"], 1)
@@ -568,6 +586,10 @@ final class SocketIntegrationTests: XCTestCase {
         }
         let incident = try XCTUnwrap(restarted["incident"] as? [String: Any], "Restart before the Python poll must retain the episode")
         XCTAssertEqual((incident["counts"] as? [String: Int])?["requests_dropped"], 3)
+        let detail = try XCTUnwrap(incident["drop_detail"] as? [String: Int])
+        XCTAssertEqual(detail["peer"], shutdown ? 2 : 3)
+        XCTAssertEqual(detail["server"], shutdown ? 1 : 0)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(detail["longest_ms"]), 0)
         XCTAssertEqual(restarted["observed_seconds"] as? Int, 0)
         if shutdown {
             let wire = try JSONSerialization.data(withJSONObject: restarted, options: [.sortedKeys])

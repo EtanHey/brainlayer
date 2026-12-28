@@ -645,3 +645,28 @@ def test_corrupt_new_fields_are_refused_and_preserved(relay, env, corrupt):
     before = path.read_bytes()
     assert _tick(relay, env, 2000, "mcp-transport") == 2
     assert _status(env)["error"] == "state-corrupt" and path.read_bytes() == before
+
+
+@pytest.mark.parametrize("suffix", ["", " private detail"])
+def test_transport_wait_is_forwarded_only_for_exact_sentence(relay, env, suffix):
+    sentence = "BrainBar answered too slowly. Callers gave up on 3 requests in 15 minutes (longest wait 31 s)"
+    _alerts(env, {"mcp-transport": sentence + " (historical transport episode at 2026-12-28T06:00:00Z)" + suffix})
+    _run_at(relay, env, 1000)
+    text = env["primary"].read_text()
+    assert "private detail" not in text
+    assert ("callers gave up waiting for BrainBar on 3 requests in 15 minutes (longest wait 31 s)" in text) == (
+        not suffix
+    )
+    assert sentence not in json.dumps(_state(env))
+    assert ("agents cannot reach their memory" in text) == bool(suffix)
+
+
+def test_changed_transport_wait_does_not_repeat_open_alarm(relay, env):
+    for at, wait in [(1000, 31), (1000 + TICK, 42)]:
+        sentence = f"BrainBar answered too slowly. Callers gave up on 3 requests in 15 minutes (longest wait {wait} s)"
+        _alerts(env, {"mcp-transport": sentence})
+        assert _run_at(relay, env, at) == 0
+        assert _heard(env) == ["blocked"]
+        assert _state(env)["hosts"]["studio"]["episodes"][MCP]["transport_wait"] == [3, wait * 1000]
+    assert "longest wait 31 s" in env["primary"].read_text()
+    assert "longest wait 42 s" not in env["primary"].read_text()

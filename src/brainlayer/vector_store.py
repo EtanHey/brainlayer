@@ -523,10 +523,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                             raise WriterInUseError(
                                 f"pidfile ref mismatch for {self.db_path}; refusing to clear active refs"
                             )
-                        self._PIDFILE_REFS[pidfile] += 1
-                        self._PIDFILE_REF_PIDS[pidfile] = pid
-                        self._writer_pidfile_acquired = True
-                        self._writer_pidfile_claim = [pidfile]
+                        self._claim_writer_pidfile_locked(pidfile, pid, previous_pid=ref_pid)
                         self._release_pidfile_at_exit()
                         return
 
@@ -534,24 +531,47 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             for attempt in range(max_create_attempts):
                 try:
                     fd = os.open(pidfile, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX)
-                        os.write(fd, self._writer_pidfile_payload(pid))
-                    finally:
-                        os.close(fd)
-                    with self._PIDFILE_REFS_LOCK:
-                        self._PIDFILE_REFS[pidfile] = self._PIDFILE_REFS.get(pidfile, 0) + 1
-                        self._PIDFILE_REF_PIDS[pidfile] = pid
-                    self._writer_pidfile_acquired = True
-                    self._writer_pidfile_claim = [pidfile]
-                    self._release_pidfile_at_exit()
-                    return
                 except FileExistsError:
                     if self._handle_existing_writer_pidfile(pidfile, pid):
                         return
                     if attempt == max_create_attempts - 1:
                         raise
                     _sleep(0.01 * (attempt + 1))
+                    continue
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    os.write(fd, self._writer_pidfile_payload(pid))
+                finally:
+                    os.close(fd)
+                with self._PIDFILE_REFS_LOCK:
+                    self._claim_writer_pidfile_locked(pidfile, pid)
+                self._release_pidfile_at_exit()
+                return
+
+    def _claim_writer_pidfile_locked(self, pidfile: Path, pid: int, *, previous_pid: int | None = None) -> None:
+        """Publish one claim while holding _PIDFILE_REFS_LOCK."""
+        previous = self._PIDFILE_REFS.get(pidfile, 0)
+        claim = [pidfile]
+        try:
+            self._PIDFILE_REFS[pidfile] = previous + 1
+            self._PIDFILE_REF_PIDS[pidfile] = pid
+            self._writer_pidfile_claim = claim
+            self._writer_pidfile_acquired = True
+        except BaseException:
+            # Once acquired, _guard_open owns cleanup. Until then restore the
+            # snapshot here: the increment itself may never have completed.
+            if not self._writer_pidfile_acquired:
+                claim.clear()
+                if previous:
+                    self._PIDFILE_REFS[pidfile] = previous
+                    if previous_pid is None:
+                        self._PIDFILE_REF_PIDS.pop(pidfile, None)
+                else:
+                    self._PIDFILE_REFS.pop(pidfile, None)
+                    self._PIDFILE_REF_PIDS.pop(pidfile, None)
+                    with _open_cleanup_step():
+                        self._unlink_owned_writer_pidfile(pidfile)
+            raise
 
     def _reclaim_stale_writer_pidfiles(self, pidfile: Path) -> None:
         # Legacy pidfiles do not record the database path. Sweep sibling hashes
@@ -610,10 +630,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             other_pid, other_start_time = self._read_writer_pidfile_owner_fd(fd)
             if other_pid == pid and self._pidfile_owner_matches(other_pid, other_start_time):
                 with self._PIDFILE_REFS_LOCK:
-                    self._PIDFILE_REFS[pidfile] = self._PIDFILE_REFS.get(pidfile, 0) + 1
-                    self._PIDFILE_REF_PIDS[pidfile] = pid
-                self._writer_pidfile_acquired = True
-                self._writer_pidfile_claim = [pidfile]
+                    self._claim_writer_pidfile_locked(pidfile, pid)
                 self._release_pidfile_at_exit()
                 return True
             if other_pid is not None and self._pidfile_owner_matches(other_pid, other_start_time):
@@ -761,6 +778,14 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         atexit.unregister(getattr(self, "_pidfile_exit_release", None))
 
     @classmethod
+    def _unlink_owned_writer_pidfile(cls, pidfile: Path) -> None:
+        if cls._read_writer_pidfile(pidfile) == os.getpid():
+            try:
+                pidfile.unlink()
+            except FileNotFoundError:
+                pass
+
+    @classmethod
     def _drop_pidfile_claim(cls, claim: list[Path]) -> None:
         with cls._PIDFILE_REFS_LOCK:
             if not claim:
@@ -768,11 +793,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             pidfile = claim[0]
             refs = cls._PIDFILE_REFS.get(pidfile, 0)
             if refs <= 1:
-                if cls._read_writer_pidfile(pidfile) == os.getpid():
-                    try:
-                        pidfile.unlink()
-                    except FileNotFoundError:
-                        pass
+                cls._unlink_owned_writer_pidfile(pidfile)
                 cls._PIDFILE_REFS.pop(pidfile, None)
                 cls._PIDFILE_REF_PIDS.pop(pidfile, None)
             else:

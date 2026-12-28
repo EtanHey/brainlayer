@@ -40,6 +40,19 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.44] - 2026-12-28
+
+### Added
+- `scripts/relabel_project_names.py` gives older worktree notes their repository's name. It only shows what it would change until it is run with `--apply`, and `--rollback` takes the change back. It never runs by itself.
+
+### Changed
+- The alarm for lost requests says when callers gave up waiting, how many requests that was and the longest wait. The old sentence with its full counts stays when BrainBar caused a loss, refused a connection, or had more read and write errors than callers who left, and when many connections open and close without answers.
+- An open connection alarm shows its newest cause, also after a buffer overflow or when connections do not come back after a restart. This sends no second message.
+- The command line no longer loads asyncio when it starts, unless the command needs it, so it starts a little sooner.
+
+### Fixed
+- An interrupted open of the memory store no longer leaves a writer counted that is not there. Before, the lock file could stay after the last writer in that process closed (#2063).
+
 ## [1.6.43] - 2026-12-28
 
 ### Changed

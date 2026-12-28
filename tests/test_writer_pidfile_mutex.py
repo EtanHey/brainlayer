@@ -310,6 +310,56 @@ def test_an_interrupted_open_gives_its_claim_back_and_can_be_retried(tmp_path, m
     assert not pidfile.exists()
 
 
+@pytest.mark.parametrize("opener", ["sibling", "create", "same-owner"])
+def test_interrupted_pidfile_claim_publication(tmp_path, monkeypatch, opener):
+    source = Path(sys.modules[VectorStore.__module__].__file__).resolve()
+    assert source == Path(__file__).resolve().parents[1] / "src/brainlayer/vector_store.py"
+    pidfile_dir = tmp_path / "pidfiles"
+    db_path = tmp_path / "writer.db"
+    monkeypatch.setenv("BRAINLAYER_WRITER_PIDFILE_DIR", str(pidfile_dir))
+    monkeypatch.setattr(VectorStore, "_pid_start_time", staticmethod(lambda _pid: "test-start"))
+    monkeypatch.setattr(VectorStore, "_pid_is_alive", staticmethod(lambda pid: pid == os.getpid()))
+    pidfile = _expected_pidfile(pidfile_dir, db_path).resolve()
+    if opener == "same-owner":
+        pidfile_dir.mkdir()
+        pidfile.write_text(f"{os.getpid()}\nstart_time=test-start\n", encoding="utf-8")
+
+    def assert_owners(count):
+        assert VectorStore._PIDFILE_REFS.get(pidfile) == (count or None)
+        assert VectorStore._PIDFILE_REF_PIDS.get(pidfile) == (os.getpid() if count else None)
+        assert pidfile.exists() == bool(count)
+
+    store = object.__new__(VectorStore)
+    original_setattr = VectorStore.__setattr__
+    interrupted = []
+
+    def interrupt_once(self, name, value):
+        if self is store and name == "_writer_pidfile_claim" and not interrupted:
+            interrupted.append(VectorStore._PIDFILE_REFS[pidfile])
+            raise KeyboardInterrupt("publishing claim")
+        original_setattr(self, name, value)
+
+    first = VectorStore(db_path) if opener == "sibling" else None
+    siblings = int(first is not None)
+    try:
+        monkeypatch.setattr(VectorStore, "__setattr__", interrupt_once)
+        with pytest.raises(KeyboardInterrupt, match="publishing claim"):
+            store.__init__(db_path)
+        assert interrupted == [siblings + 1]
+        assert_owners(siblings)
+        assert not store._writer_pidfile_acquired
+        store.__init__(db_path)
+        assert_owners(siblings + 1)
+        store._pidfile_exit_release()
+        store.close()
+        assert_owners(siblings)
+    finally:
+        store.close()
+        if first is not None:
+            first.close()
+    assert_owners(0)
+
+
 def test_inherited_pidfile_ref_must_match_current_pid(tmp_path, monkeypatch):
     pidfile_dir = tmp_path / "pidfiles"
     db_path = tmp_path / "writer.db"

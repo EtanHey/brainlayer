@@ -72,6 +72,16 @@
         "target": "import socket"
       }
     },
+    "017da37c2519ead11ca93c3b4350b8f681169f788f8ec259658d70aacb0f0a23": {
+      "non_cloud_purpose": "Open the local SQLite store to preview, apply or undo repository labels.",
+      "site": {
+        "call_sha256": "6d929686883f3669669f3ab7f235874a3cfabc1798f4fc8efd5b1154ed30c68b",
+        "kind": "generic_send",
+        "owner": "<module>.main",
+        "path": "scripts/relabel_project_names.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "023bc7f48ec39203f7c49485cbc91883b773b21fce8b463c84242679e345bd70": {
       "non_cloud_purpose": "Read only the local per-boot session identity for maintenance hold generations: Darwin libc sysctlbyname kern.bootsessionuuid (string buffer), or Linux boot_id file. No subprocess/network/model sender.",
       "site": {
@@ -3248,14 +3258,6 @@
         "owner": "<module>._git_head_sha",
         "path": "src/brainlayer/maintenance.py",
         "target": "subprocess.run"
-      }
-    },
-    "62219df2e48a1e96efaa847e8e826f4e445f0bf440ab8a0431459703678d0195": {
-      "non_cloud_purpose": "Local Unix-domain MCP server records completed saves after disconnect and logs a fixed failure message. No cloud endpoint or model sender.",
-      "site": {
-        "body_sha256": "f280f2ca54333bba47fc47062443b1b80c420c8b7a323ec87506ca0c61c095c5",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
       }
     },
     "6233ed921ba288ad9ef51957c6c544f1e6f56d93009e344c1d3a8bfce4be9480": {
@@ -6834,14 +6836,6 @@
         "target": "subprocess.TimeoutExpired"
       }
     },
-    "c6ffe3f4b5d539cfe6fe9908842e53630796292f2c87e5d3a4c7a6982e8d1dd8": {
-      "non_cloud_purpose": "Local Unix-domain MCP server records completed saves after disconnect and logs a fixed failure message. No cloud endpoint or model sender.",
-      "site": {
-        "body_sha256": "f280f2ca54333bba47fc47062443b1b80c420c8b7a323ec87506ca0c61c095c5",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/BrainBarServer.swift"
-      }
-    },
     "c7fdd0d8c183be0d0888c0b901685e6babaca0fec219247fe80efa9d7adc93ba": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/ci_ratchet_table.py <module>.socket_owner_binary",
       "site": {
@@ -7510,6 +7504,14 @@
         "target": "requests.Session()"
       }
     },
+    "e12b535ff09595848bf8cb9aab4db4d5a4300a18364cb34440557667f2b3c430": {
+      "non_cloud_purpose": "Local Unix-domain MCP server counts unanswered requests and reports aggregate wait times. No cloud endpoint or model sender.",
+      "site": {
+        "body_sha256": "2c0e3ac5130c44bfc1958556892cf7bcc0651f88d8398f641cb7abf2294c75a6",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
+      }
+    },
     "e166442f20795ea6079885cdcdb3fa3072d5853d6bf100f0ee6fcc3a152285ed": {
       "non_cloud_purpose": "Stdlib-only best-effort Darwin current-process thread scheduling observation: resolve symbols from the current process with ctypes.CDLL(None), read QoS, thread ID and curpri via libSystem APIs, and build ctypes structs and pointers; no library path, model, cloud or network sender.",
       "site": {
@@ -7906,6 +7908,14 @@
         "owner": "<module>._performance_cores",
         "path": "src/brainlayer/hotlane_budget.py",
         "target": "subprocess.check_output"
+      }
+    },
+    "ec6e0750f260430b3b10553203880c08f0dc6ecc4b9689f750457d1e177dc7b0": {
+      "non_cloud_purpose": "Local Unix-domain MCP server counts unanswered requests and reports aggregate wait times. No cloud endpoint or model sender.",
+      "site": {
+        "body_sha256": "2c0e3ac5130c44bfc1958556892cf7bcc0651f88d8398f641cb7abf2294c75a6",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/BrainBarServer.swift"
       }
     },
     "ed06b0fdd77c73399e8838c3b10e3249bffe2ed7c46aa4931386820000f2b7b8": {

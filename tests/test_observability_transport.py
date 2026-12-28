@@ -121,11 +121,16 @@ def test_drop_alert_survives_unknown_and_partial_restart_then_recovers(tmp_path)
     assert json.loads((tmp_path / "alerts.json").read_text()) == {}
 
 
-def test_transport_alert_reaches_the_health_badge(tmp_path, monkeypatch):
+@pytest.mark.parametrize("slow", [False, True])
+def test_transport_alert_reaches_the_health_badge(tmp_path, monkeypatch, slow):
     from brainlayer.observability_transport import report_transport_alert
     from tests.test_badge_state import _run_minimal_health_check
 
-    path, db, _ = sample(tmp_path, drops=3)
+    path, db, payload = sample(tmp_path, drops=3)
+    if slow:
+        payload["drop_detail"] = {"peer": 3, "server": 0, "longest_ms": 250}
+        path.write_text(json.dumps(payload))
+        os.utime(path, (NOW.timestamp(), NOW.timestamp()))
     alert = tmp_path / "alerts.json"
     monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(alert))
     report_transport_alert(read(path, db), env={"BRAINLAYER_DB": str(db), "BRAINLAYER_JOB_ALERT_PATH": str(alert)})
@@ -137,7 +142,7 @@ def test_transport_alert_reaches_the_health_badge(tmp_path, monkeypatch):
     assert document["verdict"]["dot"] != "red"
     issue = next(i for i in value["active"] if i["code"] == "job_alert_mcp-transport")
     assert issue["severity"] == "warning"
-    assert "3 dropped requests" in issue["message"]
+    assert ("longest wait 250 ms" if slow else "3 dropped requests") in issue["message"]
     assert {"code": issue["code"], "message": issue["message"]} in document["verdict"]["notes"]
 
 
@@ -220,3 +225,104 @@ def test_overflow_alert_requires_valid_current_producer_evidence(tmp_path, defec
         assert "buffer overflow" in json.loads(alert.read_text())["mcp-transport"]
     else:
         assert not alert.exists()
+
+
+@pytest.mark.parametrize("historical", [False, True])
+@pytest.mark.parametrize(
+    ("detail", "slow"),
+    [
+        (None, False),
+        ("bad", False),
+        ({}, False),
+        ({"peer": 2, "server": 1, "longest_ms": 31000}, False),
+        ({"peer": 3, "server": False, "longest_ms": 31000}, False),
+        ({"peer": 3, "server": 0, "longest_ms": -1}, False),
+        ({"peer": 3, "server": 0, "longest_ms": 31000}, True),
+    ],
+)
+def test_hangup_wording(tmp_path, historical, detail, slow):
+    from brainlayer.observability_transport import report_transport_alert
+
+    path, db, payload = sample(tmp_path, drops=3)
+    if historical:
+        payload["incident"] = dict(payload)
+        payload["drop_detail"] = {"peer": 3, "server": 0, "longest_ms": 99999}
+    if detail is not None:
+        (payload["incident"] if historical else payload)["drop_detail"] = detail
+    path.write_text(json.dumps(payload))
+    os.utime(path, (NOW.timestamp(), NOW.timestamp()))
+    section = read(path, db)
+    assert section["state"] == "measured" and "drop_detail" not in json.dumps(section)
+    alert = tmp_path / "alerts.json"
+    report_transport_alert(section, env={"BRAINLAYER_DB": str(db), "BRAINLAYER_JOB_ALERT_PATH": str(alert)})
+    reason = json.loads(alert.read_text())["mcp-transport"]
+    assert ("historical transport episode" in reason) == historical
+    if slow:
+        assert reason.startswith(
+            "BrainBar answered too slowly. Callers gave up on 3 requests in 15 minutes (longest wait 31 s)"
+        )
+    else:
+        assert reason.endswith("BrainBar MCP transport: 3 dropped requests, 0 I/O errors, 0 closed connections in 900s")
+
+
+def test_two_hangups_do_not_open_alarm(tmp_path):
+    from brainlayer.observability_transport import report_transport_alert
+
+    path, db, payload = sample(tmp_path, drops=2)
+    payload["drop_detail"] = {"peer": 2, "server": 0, "longest_ms": 1000}
+    path.write_text(json.dumps(payload))
+    os.utime(path, (NOW.timestamp(), NOW.timestamp()))
+    alert = tmp_path / "alerts.json"
+    report_transport_alert(read(path, db), env={"BRAINLAYER_DB": str(db), "BRAINLAYER_JOB_ALERT_PATH": str(alert)})
+    assert not alert.exists()
+
+
+def test_open_alarm_refreshes_when_losses_become_mixed(tmp_path):
+    from brainlayer.observability_transport import report_transport_alert
+
+    path, db, payload = sample(tmp_path, drops=3)
+    alert = tmp_path / "alerts.json"
+    env = {"BRAINLAYER_DB": str(db), "BRAINLAYER_JOB_ALERT_PATH": str(alert)}
+    report_transport_alert(read(path, db), env=env)
+    for server in (0, 1):
+        payload["drop_detail"] = {"peer": 3 - server, "server": server, "longest_ms": 31000}
+        path.write_text(json.dumps(payload))
+        os.utime(path, (NOW.timestamp(), NOW.timestamp()))
+        report_transport_alert(read(path, db), env=env)
+        reason = json.loads(alert.read_text())["mcp-transport"]
+        assert ("gave up" in reason) == (server == 0)
+
+
+@pytest.mark.parametrize(
+    ("extra", "historical", "slow"),
+    [
+        ({"accept_errors": 7}, False, False),
+        ({"accept_errors": 1}, True, False),
+        ({"connections_accepted": 50, "connections_closed": 50, "requests_answered": 49}, False, False),
+        ({"connections_accepted": 50, "connections_closed": 50, "requests_answered": 50}, False, True),
+        ({"read_errors": 2, "write_errors": 2}, False, False),
+        ({"read_errors": 2, "write_errors": 1}, False, True),
+    ],
+)
+def test_peer_wait_preserves_other_transport_faults(tmp_path, extra, historical, slow):
+    from brainlayer.observability_transport import report_transport_alert
+
+    path, db, payload = sample(tmp_path, drops=3)
+    payload["drop_detail"] = {"peer": 3, "server": 0, "longest_ms": 31000}
+    if historical:
+        payload["incident"] = {**payload, "counts": payload["counts"].copy()}
+    counts = (payload["incident"] if historical else payload)["counts"]
+    counts.update(extra)
+    path.write_text(json.dumps(payload))
+    os.utime(path, (NOW.timestamp(), NOW.timestamp()))
+    alert = tmp_path / "alerts.json"
+    report_transport_alert(read(path, db), env={"BRAINLAYER_DB": str(db), "BRAINLAYER_JOB_ALERT_PATH": str(alert)})
+    reason = json.loads(alert.read_text())["mcp-transport"]
+    assert ("historical transport episode" in reason) == historical
+    if slow:
+        assert "longest wait 31 s" in reason
+    else:
+        errors = counts["accept_errors"] + counts["read_errors"] + counts["write_errors"]
+        assert reason.endswith(
+            f"3 dropped requests, {errors} I/O errors, {counts['connections_closed']} closed connections in 900s"
+        )
