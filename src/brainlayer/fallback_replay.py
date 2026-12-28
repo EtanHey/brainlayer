@@ -531,6 +531,17 @@ def queue_entry(
         if not pending:
             return ReplayResult(path=entry.path, attempted=False, chunk_id=None, outcome=OUTCOME_SKIPPED)
 
+        from .ingest_guard import deliberate_refusal
+        from .pipeline.secret_scrub import scrub_for_storage
+
+        try:
+            cleaned, _ = scrub_for_storage(latest.body.strip())
+            refusal = deliberate_refusal(cleaned, {"chunk_id": chunk_id})
+        except Exception:
+            return ReplayResult(entry.path, False, None, error="could not clean fallback note", outcome=OUTCOME_ERROR)
+        if refusal:
+            return ReplayResult(entry.path, False, None, error=refusal, outcome=OUTCOME_HELD)
+
         try:
             queue_path = enqueue_func(
                 content=latest.body,
@@ -610,18 +621,21 @@ def enqueue_pending_fallbacks(
         elif not is_already_queued(entry):
             awaiting.append(entry)
     results = []
+    attempted = 0
     for entry in awaiting:
-        if len(results) >= limit:
+        # A refused file stays pending and is met again on every start. It must not use up the bound either.
+        if attempted >= limit:
             break
         if monotonic() >= deadline:
             inventory.held[str(entry.path)] = _BUDGET_REASON
             continue
         try:
-            results.append(
-                queue_entry(entry, enqueue_func=enqueue_func, replayed_by=replayed_by, wait_for_marker=False)
-            )
+            result = queue_entry(entry, enqueue_func=enqueue_func, replayed_by=replayed_by, wait_for_marker=False)
         except _MarkerBusy:
             inventory.held[str(entry.path)] = "marker busy, retry next sweep"
+            continue
+        results.append(result)
+        attempted += result.attempted
 
     counts: dict[str, int] = {}
     for result in results:
@@ -634,19 +648,21 @@ def enqueue_pending_fallbacks(
 
     return {
         **inventory.held_summary(),
+        "refused": {str(r.path): r.error for r in results if r.outcome == OUTCOME_HELD},
+        "cleaning_failures": sum(r.error == "could not clean fallback note" for r in results),
         "pending_before": len(pending),
         # Pending, but the drain already owes the commit: not this sweep's work.
         "already_queued": len(pending) - len(awaiting),
         "awaiting_queue": len(awaiting),
         "legacy_count": len(inventory.legacy),
         "limit": limit,
-        "attempted": len(results),
+        "attempted": attempted,
         "queued": queued,
         # Files that still need a queue slot after this sweep. Counts the ones the bound did not
         # reach AND the ones that errored -- an errored file is still owed and will be back next
         # start, so reporting it as progress would be the same lie this lane exists to remove.
         "remaining": max(0, len(awaiting) - queued - skipped),
-        "errors": sum(1 for result in results if result.error),
+        "errors": sum(1 for result in results if result.error and result.outcome != OUTCOME_HELD),
         "outcome_counts": dict(sorted(counts.items())),
     }
 

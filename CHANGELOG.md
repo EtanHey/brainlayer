@@ -40,6 +40,21 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.41] - 2026-12-28
+
+### Changed
+- `brainlayer pause` preserves earlier holds and reports supervisor-owned jobs. Use `resume --label` to lift just one hold.
+- BrainBar’s own search finds file mentions and exact-path edits when the helper is away, busy, too slow or finds nothing.
+
+### Fixed
+- Python saves explain skipped replacements and keep notes that quote JSON-RPC messages, including after a queue retry. Health explains how to recover refused saves, and a refused fallback stays in its original file.
+- When the store is missing, search timeouts no longer restart the helper or trigger a false repeated-repair alarm.
+- Python saves and queue retries keep both notes when replacing a personal note requires confirmation.
+- Search and entity facts now show notes that quote a JSON-RPC message; a note that is nothing but one such message stays hidden.
+- When a known store is missing at startup but its folder and marker remain, BrainBar queues new notes and resumes automatically when the store returns.
+- BrainBar updates clear queued backups when an older copy is already gone from disk and LaunchServices.
+- Supervised job logs are capped again, with a whole-file snapshot before the first cut above 50 MiB and fewer repeated T3 alarm lines.
+
 ## [1.6.40] - 2026-12-27
 
 ### Added

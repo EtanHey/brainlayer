@@ -576,8 +576,8 @@ same action applies.
    ```
 
    **It is not installed (one job each).** Stop the health check first, then BrainBar, then every
-   other job that is installed. The drain matters most: while the store is missing it would create
-   an empty one, write queued notes into it and delete their queue files.
+   other job that is installed. Stop the drain too. It can resume writing queued notes
+   as soon as the database reappears, before you have verified the restore.
 
    ```bash
    launchctl unload -w ~/Library/LaunchAgents/com.brainlayer.health-check.plist
@@ -608,19 +608,35 @@ same action applies.
 
 5. Preserve the old files. Save the first listing, including inode numbers. Use a fresh
    directory and stop on a failed move. If no files exist, skip the move.
+   Leave the empty `brainlayer.db.drain-seen` marker in place even for an older snapshot.
+   BrainBar and the drain use it to wait for this store instead of creating a new one.
+   This protection requires the folder and marker to remain accessible. If the folder
+   disappears, a new store may be created and the queue may be unavailable.
+   Each custom database path has its own `.drain-seen` suffix. BrainBar checks
+   `BRAINBAR_DB_PATH` before `BRAINLAYER_DB` in its process environment. Setting a path
+   only in `brainlayer.env` does not redirect BrainBar. Use the actual file name throughout.
 
    ```bash
    store=~/.local/share/brainlayer
    ts="$(date +%Y%m%d-%H%M%S)"
    mkdir "$store/corrupt-$ts" &&
      ls -li "$store"/brainlayer.db* &&
-     mv "$store"/brainlayer.db* "$store/corrupt-$ts/" &&
+     (for file in "$store"/brainlayer.db*; do
+        [ "$file" = "$store/brainlayer.db.drain-seen" ] && continue
+        mv "$file" "$store/corrupt-$ts/" || exit 1
+      done) &&
      ls -li "$store/corrupt-$ts/"
    ```
 
    Before copying, match every original name and inode (including `-wal` and `-shm`) to
-   the second listing and check that no `brainlayer.db*` remains in the store directory.
-   Only then install the verified snapshot:
+   the second listing and check that only the marker, if present, remains for this store.
+   **To start fresh instead of restoring**, with writers still stopped and the old files
+   safely aside, move the marker into that same saved directory. Copy nothing and skip
+   step 6: there is no file to check until BrainBar makes the new store in step 7. Run
+   step 6's command after step 7 instead; it must print `ok`, and the count starts near
+   zero and grows as waiting notes replay.
+
+   **To restore**, leave the marker where it is and install the verified snapshot:
 
    ```bash
    cp /tmp/brainlayer-restore/brainlayer.db ~/.local/share/brainlayer/brainlayer.db

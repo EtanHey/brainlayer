@@ -116,10 +116,14 @@ def test_cap_refuses_symlink_instead_of_following_it(tmp_path):
     link = logs_dir / "hotlane.err.log"
     link.symlink_to(target)
     _agent(agents_dir, "hotlane", link)
+    later = logs_dir / "watch.err.log"
+    later.write_bytes(b"w" * 120)
+    _agent(agents_dir, "watch", later)
 
-    with pytest.raises(ValueError, match="symlink"):
+    with pytest.raises(RuntimeError, match="symlink"):
         cap_job_logs(agents_dir, max_bytes=100, keep_bytes=50)
     assert target.stat().st_size == 800
+    assert later.stat().st_size == 50
 
 
 def test_cap_reports_missing_job_inventory(tmp_path):

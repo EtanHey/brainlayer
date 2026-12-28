@@ -110,6 +110,53 @@ def test_enqueue_pending_fallbacks_stops_at_the_batch_bound(tmp_path):
     assert summary["remaining"] == 3
 
 
+def test_refused_notes_do_not_use_up_the_batch_bound(tmp_path):
+    from brainlayer.fallback_replay import enqueue_pending_fallbacks
+
+    repo = _repo(tmp_path / "gits", "systems")
+    for name in ("a-refused.md", "b-refused.md"):
+        path = _pending(repo, name)
+        path.write_text(path.read_text().replace(f"body of {name}", "BrainLayer MCP is down"))
+    good = [_pending(repo, name) for name in ("c-good.md", "d-good.md")]
+    queued = []
+
+    def enqueue(**kwargs):
+        queued.append(kwargs["fallback_source_path"])
+        target = tmp_path / f"{len(queued)}.jsonl"
+        target.write_text("{}\n")
+        return target
+
+    for sweep in (1, 2):
+        summary = enqueue_pending_fallbacks(
+            gits_root=tmp_path / "gits", scope_map={}, enqueue_func=enqueue, replayed_by="test", limit=1
+        )
+        assert queued == [str(path) for path in good[:sweep]]
+        assert (summary["attempted"], summary["queued"], len(summary["refused"])) == (1, 1, 2)
+
+
+def test_a_sweep_of_refused_notes_stops_at_its_deadline(tmp_path, monkeypatch):
+    from brainlayer import fallback_replay
+
+    repo = _repo(tmp_path / "gits", "systems")
+    for index in range(6):
+        _pending(repo, f"{index}.md")
+    clock = {"now": 0.0}
+    tried = []
+
+    def refuse(entry, **_kwargs):
+        tried.append(entry.path.name)
+        clock["now"] += 8
+        return fallback_replay.ReplayResult(entry.path, False, None, error="refused", outcome="held")
+
+    monkeypatch.setattr(fallback_replay, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(fallback_replay, "queue_entry", refuse)
+    summary = fallback_replay.enqueue_pending_fallbacks(
+        gits_root=tmp_path / "gits", scope_map={}, enqueue_func=None, replayed_by="test", limit=1
+    )
+    assert tried == ["0.md", "1.md", "2.md"]
+    assert (summary["attempted"], summary["remaining"], len(summary["held"])) == (0, 6, 3)
+
+
 def test_enqueue_pending_fallbacks_rejects_a_nonpositive_bound(tmp_path):
     from brainlayer.fallback_replay import enqueue_pending_fallbacks
 

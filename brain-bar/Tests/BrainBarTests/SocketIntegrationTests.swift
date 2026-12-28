@@ -335,7 +335,7 @@ final class SocketIntegrationTests: XCTestCase {
             fixtureCleanupAllowed = false
             throw NSError(domain: "FixtureShutdownIncomplete", code: 1)
         }
-        for suffix in ["", "-wal", "-shm"] {
+        for suffix in ["", "-wal", "-shm", ".drain-seen"] {
             XCTAssertFalse(FileManager.default.fileExists(atPath: tempDBPath + suffix),
                            "Owned work must finish before fixture removal: \(suffix)")
         }
@@ -789,13 +789,15 @@ final class SocketIntegrationTests: XCTestCase {
         // Move the open database and its WAL together, keeping both generations in the fixture.
         let old = storeDirectory.appendingPathComponent("old")
         try FileManager.default.createDirectory(at: old, withIntermediateDirectories: false)
-        for suffix in ["", "-wal", "-shm"] {
+        for suffix in ["", "-wal", "-shm", ".drain-seen"] {
             let file = URL(fileURLWithPath: tempDBPath + suffix)
             if FileManager.default.fileExists(atPath: file.path) {
                 try FileManager.default.moveItem(at: file, to: old.appendingPathComponent(file.lastPathComponent))
             }
         }
-        BrainDatabase(path: tempDBPath).close()
+        let replacement = BrainDatabase(path: tempDBPath)
+        XCTAssertTrue(replacement.isOpen)
+        replacement.close()
         // Compare the bytes: a new connection to the moved store fails with an I/O error while the server still has it open.
         let oldFiles = ["", "-wal"].map { old.appendingPathComponent(URL(fileURLWithPath: tempDBPath + $0).lastPathComponent) }
         let before = try oldFiles.map { try Data(contentsOf: $0) }
@@ -2842,9 +2844,7 @@ final class SocketIntegrationTests: XCTestCase {
         let longDB = BrainDatabase(path: longDBPath)
         defer {
             longDB.close()
-            try? FileManager.default.removeItem(atPath: longDBPath)
-            try? FileManager.default.removeItem(atPath: longDBPath + "-wal")
-            try? FileManager.default.removeItem(atPath: longDBPath + "-shm")
+            removeBrainBarTestDatabase(longDBPath)
         }
         let longServer = BrainBarServer(socketPath: longPath, dbPath: longDBPath, database: longDB)
         longServer.start()

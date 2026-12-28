@@ -1,16 +1,19 @@
-"""Inspect held fallback copies without replaying them or exposing note text."""
+"""Preserve and inspect held notes without replaying them or exposing note text."""
 
 import hashlib
 import json
 import os
 import re
 import stat
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
 import apsw
+
+from .ingest_guard import deliberate_refusal, deliberate_store_event
 
 
 class UnreadableHold(Exception):
@@ -37,7 +40,8 @@ def read_hold(path: Path) -> Iterator[tuple[float, dict]]:
                     raise UnreadableHold
                 metadata = event.get("metadata")
                 if not (
-                    event.get("fallback_source_path")
+                    (deliberate_store_event(event) and isinstance(event.get("content"), str))
+                    or event.get("fallback_source_path")
                     or isinstance(metadata, dict)
                     and metadata.get("fallback_source_path")
                 ):
@@ -45,6 +49,27 @@ def read_hold(path: Path) -> Iterator[tuple[float, dict]]:
                 yield info.st_mtime, event
     except (OSError, ValueError, RecursionError):
         raise UnreadableHold from None
+
+
+def hold_pending_store(item: dict, key: str) -> Path:
+    """Called under the pending-file lock. Reuse the same hold after interrupted cleanup."""
+    from .pending_store import reservation_id
+    from .queue_io import _mkdir_durable, _sync_directory, durable_replace_queue_file, get_queue_dir, prepare_store_item
+
+    event = prepare_store_item(
+        {**item, "kind": "store_memory", "source": "pending", "queue_id": key, "chunk_id": reservation_id(item, key)}
+    )
+    line = json.dumps(event, sort_keys=True) + "\n"
+    folder = get_queue_dir()
+    _mkdir_durable(folder)
+    path = folder / f"pending-{hashlib.sha256(line.encode()).hexdigest()}.jsonl.held"
+    if path.exists():
+        if [previous for _, previous in read_hold(path)] != [event]:
+            raise UnreadableHold
+        _sync_directory(folder)
+    else:
+        durable_replace_queue_file(path, line)
+    return path
 
 
 @contextmanager
@@ -104,10 +129,21 @@ def held_queue_issue(queue: Path, db: Path, now: datetime, *, snapshot=_snapshot
         return "held_queue", "Held note count unknown. Check queue folder permissions."
     damaged = 0
     pending: dict[str, float] = {}
+    refused = {}
     for path in paths:
         try:
             # Admit a file only after the entire stream has parsed.
-            notes = {_note_key(event): stamp for stamp, event in read_hold(path)}
+            notes = {}
+            reasons = Counter()
+            for stamp, event in read_hold(path):
+                if deliberate_store_event(event) and isinstance(event.get("content"), str):
+                    reason = deliberate_refusal(event["content"], event)
+                    if reason:
+                        reasons[reason] += 1
+                        continue
+                notes[_note_key(event)] = stamp
+            if reasons:
+                refused[path.name] = reasons
         except (UnreadableHold, RecursionError):
             damaged += 1
             continue
@@ -123,7 +159,7 @@ def held_queue_issue(queue: Path, db: Path, now: datetime, *, snapshot=_snapshot
                 pending.pop(key, None)
         except (apsw.Error, OSError, RuntimeError, UnicodeError):
             uncertain = True
-    if not pending and not damaged:
+    if not pending and not damaged and not refused:
         return None
     overdue = False
     parts = []
@@ -134,6 +170,21 @@ def held_queue_issue(queue: Path, db: Path, now: datetime, *, snapshot=_snapshot
         qualifier = " (storage unverified)" if uncertain else ""
         parts.append(f"{len(pending)} held {noun} since {oldest.isoformat(timespec='seconds')}{qualifier}.")
         parts.append("Check scopes.yaml and restore missing sources.")
+    descriptions = {
+        "jsonrpc_message": "a JSON-RPC message without a note",
+        "invalid_jsonrpc_mcp_output": "a JSON-RPC error message",
+        "brain_search_output": "search output",
+        "brainlayer_mcp_output": "tool output",
+        "brainlayer_mcp_unavailable_diagnostic": "a BrainLayer connection diagnostic",
+        "rt-agent judge notes": "evaluation notes",
+    }
+    for name, reasons in sorted(refused.items()):
+        count = sum(reasons.values())
+        why = ", ".join(descriptions.get(reason.split(": ")[-1], reason) for reason in sorted(reasons))
+        noun = "note" if count == 1 else "notes"
+        parts.append(
+            f"{count} held {noun} in {name} ({why}). Save again in other words, then move {name} out of the queue folder."
+        )
     if damaged:
         parts.append(f"{damaged} unreadable *.jsonl.held excluded.")
         parts.append("Inspect, then move out of the queue by hand.")

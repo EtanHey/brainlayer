@@ -855,3 +855,77 @@ def test_nested_source_does_not_damage_hold(tmp_path, monkeypatch):
     monkeypatch.setattr(replay, "remapped_fallback_id", exhausted)
     issue = held_queue_issue(tmp_path, db, datetime.now(UTC))
     assert issue and "1 held note" in issue[1] and "unreadable" not in issue[1]
+
+
+@pytest.mark.parametrize("identity", ["brainbar-123456789abc", "fallback-0123456789abcdef", "manual-test", None])
+def test_refused_save_health(tmp_path, monkeypatch, identity):
+    from datetime import UTC, datetime, timedelta
+
+    from brainlayer.held_queue import held_queue_issue
+
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    db = tmp_path / "copy.db"
+    VectorStore(db).close()
+    path = tmp_path / "note.jsonl"
+    event = {"kind": "store_memory", "source": "mcp", "content": '{"jsonrpc":"2.0"}'}
+    if identity:
+        event["chunk_id"] = identity
+    path.write_text(json.dumps(event) + "\n")
+    drain.drain_once(queue_dir=tmp_path, db_path=db, log_path=tmp_path / "log", pause_sentinel_path=tmp_path / "pause")
+    now = datetime.now(UTC) + timedelta(days=2)
+    code, text = held_queue_issue(tmp_path, db, now)
+    assert code == "held_queue", text
+    assert "scopes.yaml" not in text and "JSON-RPC" in text and "other words" in text
+    assert "move" in text and "note.jsonl.held" in text
+    assert path.with_suffix(".jsonl.held").stat().st_mode & 0o777 == 0o600
+    (tmp_path / "source.jsonl.held").write_text(json.dumps({"fallback_source_path": "absent"}) + "\n")
+    code, text = held_queue_issue(tmp_path, db, now)
+    assert code == "held_queue_overdue" and "scopes.yaml" in text and "JSON-RPC" in text
+
+
+def test_refused_save_sweeps(checkout, tmp_path, monkeypatch):
+    path = note(checkout, "offline.md")
+    path.write_text(path.read_text().replace("A distinct decision", "BrainLayer MCP is down"))
+    before = path.read_bytes()
+    queue = tmp_path / "queue"
+    log = tmp_path / "log"
+    monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
+    monkeypatch.setenv("BRAINLAYER_FALLBACK_GITS_ROOT", str(checkout.parent))
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    monkeypatch.setattr(replay, "load_scope_map", lambda: {})
+    monkeypatch.setattr(drain, "_fallback_replay_on_start_enabled", lambda: True)
+    receipts = []
+    for _ in range(2):
+        receipts.append(drain.replay_fallbacks_on_start(log_path=log))
+        drain.drain_once(
+            queue_dir=queue, db_path=tmp_path / "copy.db", log_path=log, pause_sentinel_path=tmp_path / "pause"
+        )
+    assert not list(queue.glob("*.jsonl*"))
+    assert path.read_bytes() == before
+    assert all(r["outcome_counts"] == {"held": 1} for r in receipts)
+    assert log.read_text().count("brainlayer_mcp_unavailable_diagnostic") == 2
+    assert len(log.read_text().splitlines()) <= 2
+
+
+def test_failed_cleaning_continues_sweep(checkout, tmp_path, monkeypatch):
+    from brainlayer.pipeline import secret_scrub
+
+    bad = note(checkout, "bad.md")
+    note(checkout, "good.md")
+    scrub = secret_scrub.scrub_for_storage
+
+    def clean(content, *args, **kwargs):
+        if "bad.md" in content:
+            raise RuntimeError("sensitive fixture")
+        return scrub(content, *args, **kwargs)
+
+    monkeypatch.setattr(secret_scrub, "scrub_for_storage", clean)
+    monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(tmp_path / "queue"))
+    monkeypatch.setenv("BRAINLAYER_FALLBACK_GITS_ROOT", str(checkout.parent))
+    monkeypatch.setattr(replay, "load_scope_map", lambda: {})
+    monkeypatch.setattr(drain, "_fallback_replay_on_start_enabled", lambda: True)
+    log = tmp_path / "log"
+    result = drain.replay_fallbacks_on_start(log_path=log)
+    assert result["queued"] == result["cleaning_failures"] == 1
+    assert "queued_chunk_id" not in bad.read_text()
+    assert "sensitive fixture" not in log.read_text() and len(log.read_text().splitlines()) == 1

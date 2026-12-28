@@ -428,9 +428,7 @@ final class BrainBarProfileAndHelperErrorLogTests: XCTestCase {
             unsetenv("BRAINLAYER_SEARCH_PROFILE")
         }
         if let tempDBPath {
-            for suffix in ["", "-wal", "-shm"] {
-                try? FileManager.default.removeItem(atPath: tempDBPath + suffix)
-            }
+            removeBrainBarTestDatabase(tempDBPath)
         }
         super.tearDown()
     }

@@ -727,8 +727,8 @@ def test_store_busy_budget_refreshes_cold_init_timeout_between_statements(tmp_pa
                     raise apsw.ExecTraceAbort("exec trace aborted")
             executed.append(sql)
             seen_timeouts.append(self.conn.timeout_ms)
-            fake_clock["now"] += 0.04
-            if len(seen_timeouts) == 5:
+            fake_clock["now"] += 0.02
+            if "sqlite_schema" in sql:
                 raise StopInit
             return self
 
@@ -790,8 +790,10 @@ def test_store_busy_budget_refreshes_cold_init_timeout_between_statements(tmp_pa
         "PRAGMA journal_size_limit = 256000000",
         "PRAGMA wal_autocheckpoint = 10000",
         "PRAGMA journal_mode",
+        "PRAGMA synchronous = FULL",
+        "SELECT 1 FROM sqlite_schema WHERE name='chunks'",
     ]
-    assert len(seen_timeouts) == 5
+    assert len(seen_timeouts) == 7
     assert seen_timeouts[1] < seen_timeouts[0]
     assert all(later < earlier for earlier, later in zip(seen_timeouts, seen_timeouts[1:]))
 
@@ -949,47 +951,25 @@ async def test_store_busy_budget_disables_store_memory_internal_busy_sleep(monke
 
 
 @pytest.mark.asyncio
-async def test_store_busy_budget_bounds_supersede_update(tmp_path, monkeypatch):
-    """The same store budget must bound the post-store supersede write."""
+async def test_store_busy_budget_bounds_supersede_update(tmp_path, monkeypatch, request):
+    """A busy retirement rolls back the new row before deferring both under one budget."""
     from brainlayer.mcp.store_handler import _store
+    from brainlayer.store import store_memory
+    from brainlayer.vector_store import VectorStore
 
     pending_path = tmp_path / "pending-stores.jsonl"
     supersede_timeouts = []
+    store = VectorStore(tmp_path / "test.db")
+    request.addfinalizer(store.close)
+    store_memory(store, None, "original choice", "decision", chunk_id="manual-old")
+    store.conn.setbusytimeout(250)
 
-    class FakeCursor:
-        def __init__(self, conn):
-            self.conn = conn
-
-        def execute(self, sql):
-            assert sql == "PRAGMA busy_timeout"
-            return self
-
-        def fetchone(self):
-            return (self.conn.timeout_ms,)
-
-    class FakeConn:
-        def __init__(self):
-            self.timeout_ms = 250
-            self.timeout_history = []
-
-        def cursor(self):
-            return FakeCursor(self)
-
-        def setbusytimeout(self, timeout_ms):
-            self.timeout_ms = timeout_ms
-            self.timeout_history.append(timeout_ms)
-
-    store = MagicMock()
-    store.conn = FakeConn()
-
-    def successful_store_memory(**kwargs):
-        return {"id": kwargs["chunk_id"], "related": []}
-
-    def locked_supersede(_old_chunk_id, _new_chunk_id):
-        supersede_timeouts.append(store.conn.timeout_ms)
+    def locked_supersede(old, new):
+        assert old == "manual-old"
+        assert store.conn.txn_state("main") == apsw.SQLITE_TXN_WRITE
+        assert store.conn.execute("SELECT 1 FROM chunks WHERE id=?", (new,)).fetchone()
+        supersede_timeouts.append(store.conn.pragma("busy_timeout"))
         raise apsw.BusyError("database is locked")
-
-    store.supersede_chunk.side_effect = locked_supersede
 
     monkeypatch.setenv("BRAINLAYER_STORE_BUSY_BUDGET_MS", "80")
 
@@ -998,7 +978,7 @@ async def test_store_busy_budget_bounds_supersede_update(tmp_path, monkeypatch):
         patch("brainlayer.mcp.store_handler._normalize_project_name", return_value="test"),
         patch("brainlayer.queue_io.enqueue_store", side_effect=RuntimeError("force legacy pending queue")),
         patch("brainlayer.mcp.store_handler._get_pending_store_path", return_value=pending_path),
-        patch("brainlayer.store.store_memory", side_effect=successful_store_memory),
+        patch.object(store, "supersede_chunk", side_effect=locked_supersede),
     ):
         _texts, structured = await _store(
             content="supersede update must respect busy budget",
@@ -1007,12 +987,10 @@ async def test_store_busy_budget_bounds_supersede_update(tmp_path, monkeypatch):
             supersedes="manual-old",
         )
 
-    clamped_timeouts = [timeout_ms for timeout_ms in store.conn.timeout_history if timeout_ms != 250]
-    assert clamped_timeouts
-    assert max(clamped_timeouts) <= 80
     assert supersede_timeouts
     assert max(supersede_timeouts) <= 80
-    assert store.conn.timeout_ms == 250
+    assert store.conn.pragma("busy_timeout") == 250
+    assert list(store.conn.execute("SELECT id,superseded_by FROM chunks")) == [("manual-old", None)]
     assert structured["status"] == "DEFERRED"
     assert structured["deferred"]["action"] == "queued_for_replay"
     assert json.loads(pending_path.read_text())["supersedes"] == "manual-old"

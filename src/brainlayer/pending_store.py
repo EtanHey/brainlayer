@@ -97,16 +97,29 @@ def is_personal_content(chunk: dict) -> bool:
     )
 
 
-def retire(store, old: str, kept: str) -> None:
+def retirement_target(conn, old: str, kept: str) -> tuple[str | None, str | None]:
+    """Return the resolved id or the reason it cannot be retired in this transaction."""
     from .dedupe import active_own_chunk_exists
 
-    # Read on the transaction's writer handle. A pooled reader can be stale.
-    old = receipt_target(store.conn.cursor(), old)
-    if old == kept or not active_own_chunk_exists(store.conn, old) or not active_own_chunk_exists(store.conn, kept):
-        return
-    content, kind = store.conn.execute("SELECT content,content_type FROM chunks WHERE id=?", (old,)).fetchone()
+    old = receipt_target(conn.cursor(), old)
+    if old == kept:
+        return None, "same_note"
+    row = conn.execute("SELECT content,content_type FROM chunks WHERE id=?", (old,)).fetchone()
+    if row is None:
+        return None, "not_found"
+    if not active_own_chunk_exists(conn, old) or not active_own_chunk_exists(conn, kept):
+        return None, "not_active"
+    content, kind = row
     if is_personal_content({"content": content, "content_type": kind}):
         logging.getLogger(__name__).warning("Personal note retained old_id=%s new_id=%s", old, kept)
-        return
+        return None, "personal"
+    return old, None
+
+
+def retire(store, old: str, kept: str) -> tuple[str | None, str | None]:
+    old, reason = retirement_target(store.conn, old, kept)
+    if old is None:
+        return None, reason
     if not store.supersede_chunk(old, kept):
         raise ValueError("queued replacement could not retire the old note")
+    return old, None

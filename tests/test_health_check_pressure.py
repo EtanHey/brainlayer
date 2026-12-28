@@ -579,3 +579,172 @@ def test_missing_store_holds_restart_until_restored(tmp_path, monkeypatch):
     _make_db(db, total=3, vector_rows=3)
     check()
     assert len(_daemon_kickstarts(commands)) == 1
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_timeout_breaker_with_and_without_store(tmp_path, monkeypatch, missing):
+    db = tmp_path / "brain.db"
+    if not missing:
+        _make_db(db, total=3, vector_rows=3)
+    commands = []
+    events = []
+    monkeypatch.setattr(health, "_brainbar_answers_ping", lambda *_: True)
+    monkeypatch.setattr(health, "_emit_heal_event", events.append)
+    config = health.HealthCheckConfig(
+        db_path=db, state_path=tmp_path / "state", heal=True, heal_min_consecutive_failures=2
+    )
+
+    def tick():
+        return health.run_health_check(
+            config,
+            ps_output_fn=_ps_output_stub(""),
+            socket_request_fn=_timed_out,
+            command_runner=_gate_runner(commands, pressure=1, child=HELPER),
+            now_fn=_clock_at(25),
+        ).actions
+
+    rounds = [tick() for _ in range(5)]
+    key = health._heal_key(DAEMON, "brain_search_canary_failed")
+    saved = json.loads(config.state_path.read_text())
+    assert not _daemon_kickstarts(commands)
+    kills = commands.count(["kill", "-TERM", "456"])
+    if missing:
+        assert kills == 0
+        assert saved["heal_failures"][key] == 1
+        assert key not in saved["heal_tripped"]
+        hold = f"heal_backoff:{DAEMON}:brain_search_canary_failed:store_missing"
+        assert all(hold in actions for actions in rounds[1:])
+        assert sum(event.get("reason") == "store_missing" for event in events) == 4
+        _make_db(db, total=3, vector_rows=3)
+        assert "recycle_helper:456" in tick()
+    else:
+        assert kills == 1
+        assert "recycle_helper:456" in rounds[1]
+        assert f"heal_escalation:{DAEMON}:brain_search_canary_failed" in rounds[2]
+        assert key in saved["heal_tripped"]
+
+
+def _store_ticks(tmp_path, monkeypatch, commands):
+    db = tmp_path / "store" / "brain.db"
+    db.parent.mkdir()
+    monkeypatch.setattr(health, "_brainbar_answers_ping", lambda *_: True)
+    monkeypatch.setattr(health, "_emit_heal_event", lambda _event: None)
+    config = health.HealthCheckConfig(
+        db_path=db,
+        state_path=tmp_path / "state",
+        queue_dir=tmp_path / "queue",
+        drain_health_path=tmp_path / "drain.json",
+        heal=True,
+        heal_min_consecutive_failures=2,
+    )
+
+    def tick(request=_timed_out):
+        actions = health.run_health_check(
+            config,
+            ps_output_fn=_ps_output_stub(""),
+            socket_request_fn=request,
+            command_runner=_gate_runner(commands, pressure=1, child=HELPER),
+            now_fn=_clock_at(25),
+        ).actions
+        return actions, json.loads(config.state_path.read_text())
+
+    return db, tick
+
+
+@pytest.mark.parametrize("request_fn", [_timed_out, _retrieval_error])
+def test_an_old_trip_does_not_restart_brainbar_once_the_store_is_missing(tmp_path, monkeypatch, request_fn):
+    commands = []
+    db, tick = _store_ticks(tmp_path, monkeypatch, commands)
+    key = health._heal_key(DAEMON, "brain_search_canary_failed")
+    _make_db(db, total=3, vector_rows=3)
+    for _ in range(3):
+        _, state = tick(request_fn)
+    assert key in state["heal_tripped"]
+    _, state = tick(_ok_canary)  # Another fault is open, so the trip outlives a working search.
+    assert key in state["heal_tripped"]
+    db.unlink()
+    commands.clear()
+    rounds = [tick(request_fn) for _ in range(4)]
+    assert not _kickstarts(commands) and ["kill", "-TERM", "456"] not in commands
+    assert all(key not in state["heal_tripped"] for _, state in rounds)
+    hold = f"heal_backoff:{DAEMON}:brain_search_canary_failed:store_missing"
+    assert all(hold in actions for actions, _ in rounds[1:])
+    _make_db(db, total=3, vector_rows=3)
+    tick(request_fn)
+    assert _daemon_kickstarts(commands) or ["kill", "-TERM", "456"] in commands
+
+
+def test_a_repair_before_the_absence_does_not_spend_the_one_after_it(tmp_path, monkeypatch):
+    commands = []
+    db, tick = _store_ticks(tmp_path, monkeypatch, commands)
+    _make_db(db, total=3, vector_rows=3)
+    tick(), tick()
+    assert commands.count(["kill", "-TERM", "456"]) == 1
+    db.unlink()
+    tick(), tick(), tick()
+    _make_db(db, total=3, vector_rows=3)
+    actions, _ = tick()
+    assert "recycle_helper:456" in actions
+    assert commands.count(["kill", "-TERM", "456"]) == 2
+
+
+def test_the_drain_is_not_restarted_while_the_store_is_missing(tmp_path, monkeypatch):
+    commands = []
+    db, tick = _store_ticks(tmp_path, monkeypatch, commands)
+    (tmp_path / "queue").mkdir()
+    (tmp_path / "queue" / "a.jsonl").write_text('{"kind":"store","content":"invented"}\n')
+    (tmp_path / "drain.json").write_text(json.dumps({"drained_total": 7, "updated_at": _clock_at(25)().isoformat()}))
+    drain = "com.brainlayer.drain"
+    for _ in range(6):
+        actions, state = tick()
+    assert not [command for command in _kickstarts(commands) if command[-1].endswith(drain)]
+    assert f"heal_backoff:{drain}:drain_no_progress:store_missing" in actions
+    assert not [key for key in state["heal_tripped"] if drain in key]
+
+
+def test_missing_store_resets_only_dependent_breaker_during_update(tmp_path, monkeypatch):
+    monkeypatch.setenv("BRAINBAR_UPDATE_ROOT", str(tmp_path))
+    monkeypatch.setattr(health, "_emit_heal_event", lambda *_: None)
+    config = health.HealthCheckConfig(db_path=tmp_path / "absent", heal=True, heal_min_consecutive_failures=2)
+    canary, other = "brain_search_canary_failed", "brainbar_unloaded"
+    keys = [health._heal_key(DAEMON, code) for code in (canary, other)]
+    result = health.HealthCheckResult(
+        "now", False, [health.HealthIssue(code, "critical", code) for code in (canary, other)]
+    )
+    with (tmp_path / "update-custody.lock").open("a") as updater:
+        fcntl.flock(updater, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        counts, trips = health._apply_heals(
+            result=result,
+            issue_labels={code: (DAEMON, tmp_path / "fake") for code in (canary, other)},
+            previous_failures=dict.fromkeys(keys, 3),
+            previous_tripped=set(keys),
+            config=config,
+            command_runner=lambda *_: pytest.fail("unexpected command"),
+        )
+    assert counts == {keys[0]: 1, keys[1]: 3}
+    assert trips == {keys[1]}
+
+
+def test_missing_store_backlog_message_and_page(tmp_path, monkeypatch):
+    pages = []
+    monkeypatch.setattr(health, "_log_health_event", lambda kind, message, **kw: pages.append(message))
+    config = health.HealthCheckConfig(db_path=tmp_path / "absent", heal=True)
+    result = health.HealthCheckResult("now", False, [health.HealthIssue("queue_backed_up", "warning", "backlog")])
+    result.actions.append(f"heal_backoff:{config.drain_label}:queue_backed_up:store_missing")
+    health._report_queue_backlog(
+        config=config,
+        result=result,
+        state={},
+        queue_count=config.queue_auto_heal_count,
+        queue_bytes=10,
+        queue_should_page=True,
+        pause_explanation=None,
+        heal_blocking_reason=None,
+        previous_failures={},
+        heal_failures={},
+        heal_tripped=set(),
+        now=_clock_at(25)(),
+    )
+    for text in (result.issues[0].message, pages[0]):
+        assert "outcome=store missing; no repair until it is back" in text
+        assert "uninterruptible" not in text

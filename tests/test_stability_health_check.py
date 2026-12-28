@@ -1540,9 +1540,23 @@ def test_heal_escalation_site_emits_incident_log(tmp_path, caplog):
     )
 
 
-def test_expired_pause_sentinel_site_emits_incident_log(tmp_path, caplog):
+@pytest.mark.parametrize("renew", [False, True])
+def test_expired_pause_sentinel_site_emits_incident_log(tmp_path, caplog, monkeypatch, renew):
+    from brainlayer import maintenance
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(maintenance, "recover_fleet_watchdog_hold", lambda **kwargs: None)
     db_path = tmp_path / "brainlayer.db"
     pause_path = tmp_path / "pause.sentinel"
+    read = health_check._pause_sentinel_state
+
+    def read_then_renew(config, now):
+        snapshot = read(config, now)
+        if renew:
+            pause_path.write_text(json.dumps({"labels": ["com.test.new"]}))
+        return snapshot
+
+    monkeypatch.setattr(health_check, "_pause_sentinel_state", read_then_renew)
     _make_db(db_path, total=1, vector_rows=1)
     pause_path.write_text(
         json.dumps(
@@ -1560,6 +1574,7 @@ def test_expired_pause_sentinel_site_emits_incident_log(tmp_path, caplog):
             db_path=db_path,
             state_path=tmp_path / "health-state.json",
             pause_sentinel_path=pause_path,
+            heal=True,
             queue_dir=tmp_path / "queue",
             source_jsonl_globs=[],
         ),
@@ -1570,6 +1585,7 @@ def test_expired_pause_sentinel_site_emits_incident_log(tmp_path, caplog):
     )
 
     assert "pause_sentinel_stale" in [issue.code for issue in result.issues]
+    assert pause_path.exists() is renew
     assert any("condition=pause_expired" in message for message in caplog.messages)
 
 

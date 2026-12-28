@@ -109,10 +109,26 @@ FAILURE=""
 state() { printf '%s\n%s\n%s\n' "$OP" "$1" "${2:-}" > "$ROOT/update-state.new"; mv "$ROOT/update-state.new" "$ROOT/update-state"; }
 cleanup() { rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/formula.json" "$LOCK/cask.json" "$LOCK/verified-keg" "$LOCK/verified-keg.new"; rmdir "$LOCK"; }
 unregister_copy() {
-  "$LSREGISTER" -u "$1" || {
-    echo "Could not unregister $1 from LaunchServices (it may already be absent)" >&2
-    return 1
-  }
+  local answer
+  if answer=$(exec "$LSREGISTER" -u "$1" 2>&1); then return 0; fi
+  # -10814 can mean there was nothing to unregister. A stale bundle path
+  # still fails the one-app check, so require a readable dump without it.
+  if [ ! -e "$1" ] && [ ! -L "$1" ] && [[ "$answer" =~ (^|[^0-9])-10814([^0-9]|$) ]] &&
+     "$LSREGISTER" -dump | awk '
+       BEGIN { target = ARGV[1]; ARGC = 1 }
+       /^path:[[:space:]]/ {
+         sub(/^path:[[:space:]]+/, "")
+         sub(/[[:space:]]+\(0x[[:xdigit:]]+\)[[:space:]]*$/, "")
+         if (length) seen = 1
+         if ($0 == target) found = 1
+       }
+       END { exit (!seen || found) }
+     ' "$1"; then
+    return 0
+  fi
+  [ -z "$answer" ] || printf '%s\n' "$answer" >&2
+  echo "Could not unregister $1 from LaunchServices (still registered, or that could not be checked)" >&2
+  return 1
 }
 stage_copy() {
   local destination=$1 directory=${1%/*}
@@ -145,9 +161,10 @@ prune_bundle_copy() {
   fi
 }
 publish_copy_record() {
-  local record=$1 kind=$2 keep=$3 previous="" name
+  local record=$1 kind=$2 keep=$3 newest=$4 previous="" name
   if [ -f "$record" ]; then previous=$(cat "$record") || return 1; fi
-  if [ "$previous" != "$keep" ] && [ "${previous%/*}" = "$BACKUPS" ]; then
+  # A retried operation may already have its newest copy in the backlog.
+  if [ "$previous" != "$newest" ] && [ "$previous" != "$keep" ] && [ "${previous%/*}" = "$BACKUPS" ]; then
     name=${previous##*/}
     case "$name" in
       BrainBar."$kind"-*.app)
@@ -173,7 +190,7 @@ retain_copy() {
   } > "$record.next" && mv -f "$record.next" "$record.new" || return 1
   while IFS= read -r candidate < "$record.new"; do
     # Publish first. A retry can safely replay the same candidate if interrupted here.
-    publish_copy_record "$record" "$kind" "$candidate" || return 1
+    publish_copy_record "$record" "$kind" "$candidate" "$keep" || return 1
     sed '1d' "$record.new" > "$record.next" || return 1
     if [ ! -s "$record.next" ]; then
       rm -f "$record.next" "$record.new"
@@ -383,7 +400,8 @@ finish() {
       fi
       mv "$BACKUP" "$APP" || { state recovery-required "$BACKUP"; exit 1; }
       rmdir "${BACKUP%/*}" || echo "Could not prune ${BACKUP%/*}" >&2
-      unregister_copy "$BACKUP" || true
+      # Best effort. Asking whether the empty path is still known would keep BrainBar down for a whole dump.
+      "$LSREGISTER" -u "$BACKUP" >/dev/null 2>&1 || true
       "$LSREGISTER" -f "$APP" || echo "Could not register $APP with LaunchServices" >&2
       restore_or_recover
       if ! "$CLI" brainbar activate --verify --timeout 90; then

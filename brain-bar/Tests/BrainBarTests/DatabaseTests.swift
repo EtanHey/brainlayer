@@ -29,9 +29,7 @@ final class DatabaseTests: XCTestCase {
     override func tearDown() {
         restoreWatcherHealthEnvironment?()
         db.close()
-        try? FileManager.default.removeItem(atPath: tempDBPath)
-        try? FileManager.default.removeItem(atPath: tempDBPath + "-wal")
-        try? FileManager.default.removeItem(atPath: tempDBPath + "-shm")
+        removeBrainBarTestDatabase(tempDBPath)
         super.tearDown()
     }
 

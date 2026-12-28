@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -813,10 +814,6 @@ def _bootstrap_labels_or_exit(label_plist_pairs: list[tuple[str, Path]], *, acti
     raise typer.Exit(1)
 
 
-def _bootout_label(label: str) -> None:
-    _run_launchctl(["launchctl", "bootout", _launchd_target(label)])
-
-
 def _launchctl_returncode(result) -> int:
     if isinstance(result, int):
         return result
@@ -848,8 +845,34 @@ def sandbox_stop_command(
     typer.echo(f"stopped sandbox token={token}")
 
 
-def _default_pause_labels() -> list[str]:
-    return []
+@contextmanager
+def _edit_pause(path: Path):
+    from ..pause import pause_lock, read_holds
+
+    try:
+        mkdir_runtime_directory(path.parent)
+        with pause_lock(path):
+            yield read_holds(path)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Cannot safely update pause sentinel {path}: {exc}. Check the file before retrying.", err=True)
+        raise typer.Exit(1) from exc
+
+
+def _require_launchd(labels: list[str], action: str) -> None:
+    from ..paths import supervisor_socket_path
+    from ..supervisor_adapters import ALIASES, supervisor_owns_jobs
+
+    _reject_retired_labels(labels)
+    owned = [label for label in labels if label in ALIASES]
+    if owned and (os.environ.get("BRAINLAYER_SUPERVISOR_SOCKET") or supervisor_owns_jobs()):
+        requests = " and ".join(json.dumps({"action": action, "component": ALIASES[label]}) for label in owned)
+        no_end = " A pause sent this way has no end: it lasts until a resume." if action == "pause" else ""
+        typer.echo(
+            f"The supervisor runs {', '.join(owned)}. NOT {action}d: {', '.join(labels)}. "
+            f"Send {requests} to {supervisor_socket_path()}.{no_end}",
+            err=True,
+        )
+        raise typer.Exit(1)
 
 
 @app.command("pause")
@@ -863,29 +886,42 @@ def pause_command(
     ttl_seconds: int = typer.Option(3600, "--ttl-seconds", min=1, help="Pause expiry in seconds."),
 ) -> None:
     """Record an intentional pause and bootout BrainLayer launchd labels."""
-    selected_labels = labels or _default_pause_labels()
-    if not selected_labels:
+    from ..launchd_primitive import is_launchd_label_loaded
+    from ..pause import write_holds
+
+    selected_labels = list(dict.fromkeys(labels or []))
+    if not selected_labels or any(not label.strip() for label in selected_labels):
         typer.echo("pause requires an explicit active service --label", err=True)
         raise typer.Exit(1)
-    _reject_retired_labels(selected_labels)
-    now = datetime.now(UTC)
     resolved = pause_sentinel_path.expanduser()
-    mkdir_runtime_directory(resolved.parent)
-    resolved.write_text(
-        json.dumps(
-            {
-                "labels": selected_labels,
-                "created_at": now.isoformat(),
-                "expires_at": (now + timedelta(seconds=ttl_seconds)).isoformat(),
-            },
-            sort_keys=True,
-        )
-        + "\n",
-        encoding="utf-8",
+    with _edit_pause(resolved) as (payload, ends):
+        _require_launchd(selected_labels, "pause")
+        now = datetime.now(UTC)
+        ends = {label: end for label, end in ends.items() if end is None or now <= end}
+        if not ends:
+            payload = {"created_at": now.isoformat()}
+        held = set(ends)
+        requested = now + timedelta(seconds=ttl_seconds)
+        for label in selected_labels:
+            if label not in ends or (ends[label] is not None and ends[label] < requested):
+                ends[label] = requested
+        write_holds(resolved, payload, ends)
+        failed = []
+        for label in selected_labels:
+            if label in held and is_launchd_label_loaded(label, command_runner=_run_launchctl) is False:
+                continue
+            if _launchctl_returncode(_run_launchctl(["launchctl", "bootout", _launchd_target(label)])):
+                # A job that is already down cannot be booted out; it is paused all the same.
+                if is_launchd_label_loaded(label, command_runner=_run_launchctl) is not False:
+                    failed.append(label)
+        if failed:
+            typer.echo(f"Could not confirm bootout of {','.join(failed)}. Pause holds remain recorded.", err=True)
+            raise typer.Exit(1)
+    # An earlier, longer hold wins over a shorter request, so print the end that applies.
+    until = ",".join(
+        ends[label].isoformat(timespec="seconds") if ends[label] else "resume" for label in selected_labels
     )
-    for label in selected_labels:
-        _bootout_label(label)
-    typer.echo(f"paused labels={','.join(selected_labels)} sentinel={resolved}")
+    typer.echo(f"paused labels={','.join(selected_labels)} until={until} sentinel={resolved}")
 
 
 @app.command("resume")
@@ -911,35 +947,37 @@ def resume_command(
         Path("~/Library/LaunchAgents/com.brainlayer.hotlane-brainbar.plist"),
         "--hotlane-plist-path",
     ),
+    labels: list[str] | None = typer.Option(None, "--label", help="Resume only this recorded label. Repeatable."),
 ) -> None:
-    """Remove an intentional pause and bootstrap recorded launchd labels."""
+    """Resume recorded launchd labels, all by default."""
+    from ..pause import write_holds
+
     resolved = pause_sentinel_path.expanduser()
-    try:
-        payload = json.loads(resolved.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
-        payload = {}
-    labels = payload.get("labels") if isinstance(payload, dict) else None
-    selected_labels = [str(label) for label in labels] if isinstance(labels, list) else _default_pause_labels()
-    _bootstrap_labels_or_exit(
-        [
-            (
-                label,
-                _plist_for_launchd_label(
+    with _edit_pause(resolved) as (payload, ends):
+        selected_labels = list(dict.fromkeys(labels or ends))
+        if not selected_labels or not set(selected_labels) <= ends.keys():
+            typer.echo("No matching pause for every requested label. Check the pause sentinel.", err=True)
+            raise typer.Exit(1)
+        _require_launchd(selected_labels, "resume")
+        _bootstrap_labels_or_exit(
+            [
+                (
                     label,
-                    watch=watch_plist_path,
-                    drain=drain_plist_path,
-                    health_check=health_check_plist_path,
-                    hotlane=hotlane_plist_path,
-                ),
-            )
-            for label in selected_labels
-        ],
-        action="resume",
-    )
-    try:
-        resolved.unlink()
-    except FileNotFoundError:
-        pass
+                    _plist_for_launchd_label(
+                        label,
+                        watch=watch_plist_path,
+                        drain=drain_plist_path,
+                        health_check=health_check_plist_path,
+                        hotlane=hotlane_plist_path,
+                    ),
+                )
+                for label in selected_labels
+            ],
+            action="resume",
+        )
+        for label in selected_labels:
+            del ends[label]
+        write_holds(resolved, payload, ends)
     typer.echo(f"resumed labels={','.join(selected_labels)}")
 
 
@@ -5469,7 +5507,7 @@ def flush(
             def migrate(item, key):
                 nonlocal reader, writer
                 if item.get("supersedes") is not None:
-                    # The unified drain retires without the personal-note check.
+                    # Replay replacements directly so delivery and retirement share a transaction.
                     if pending_only:
                         return False
                     if writer is None:
@@ -5485,8 +5523,10 @@ def flush(
                 content = item["content"]
                 if not content:
                     return False
+                metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
                 enqueue_store(
                     content=content,
+                    source_file=item.get("source_file") or metadata.get("source_file"),
                     memory_type=item.get("memory_type", "note"),
                     project=item.get("project"),
                     tags=item.get("tags"),
@@ -5511,13 +5551,18 @@ def flush(
                 return True
 
             failures: list[Exception] = []
-            migrated, skipped = _consume_pending_stores(queue_path, migrate, failures=failures)
+            migrated, skipped, held = _consume_pending_stores(queue_path, migrate, failures=failures)
 
         drained = 0
         if not pending_only:
             queue_dir = get_queue_dir()
+
+            def count_holds(count):
+                nonlocal held
+                held += count
+
             while True:
-                count = drain_once(db_path=db_path, queue_dir=queue_dir)
+                count = drain_once(db_path=db_path, queue_dir=queue_dir, hold_reporter=count_holds)
                 if count == 0:
                     break
                 drained += count
@@ -5529,7 +5574,7 @@ def flush(
 
     rprint(
         f"[green]Processed {migrated} pending store(s); drained {drained} unified queue item(s); "
-        f"skipped {skipped} retained item(s).[/]"
+        f"held {held} item(s), skipped {skipped} retained item(s).[/]"
     )
 
 

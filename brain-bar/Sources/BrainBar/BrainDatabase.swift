@@ -1055,15 +1055,65 @@ final class BrainDatabase: @unchecked Sendable {
         openAndConfigure()
     }
 
+    struct MissingStore: LocalizedError {
+        let path: String
+        var errorDescription: String? {
+            var info = stat()
+            let reason = stat(path, &info) != 0 ? "is missing" :
+                (info.st_size == 0 ? "is empty" : "is not a BrainLayer store")
+            return "The file at \(path) \(reason). Nothing in the database was changed. "
+                + "See docs/backup-strategy.md to start fresh or restore a backup (move -wal and -shm aside first)."
+        }
+    }
+
+    // Share the drain's empty sentinel. Only ENOENT permits bootstrap, never
+    // an inaccessible marker or a dangling link.
+    static func hasStoreMarker(_ path: String) -> Bool {
+        guard path != ":memory:" else { return false }
+        var info = stat()
+        return lstat(path + ".drain-seen", &info) == 0 || errno != ENOENT
+    }
+
+    static func storeFileMissing(_ path: String) -> Bool {
+        var info = stat()
+        return stat(path, &info) != 0 || info.st_size == 0
+    }
+
+    private var marked = false
+
+    private func rememberExistingStore() throws {
+        do { try rememberStore() }
+        catch DBError.storeChanged { throw DBError.storeChanged }
+        catch {
+            NSLog("[BrainBar] Store at %@ is open but unmarked. Will retry on save: %@", path, String(describing: error))
+        }
+    }
+
+    private func rememberStore() throws {
+        guard !marked, !openConfiguration.readOnly, path != ":memory:" else { return }
+        guard currentFileIdentity != nil else { throw DBError.storeChanged }
+        let fd = Darwin.open(path + ".drain-seen", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        if fd >= 0 {
+            Darwin.close(fd)
+            try Self.syncQueueDirectory(URL(fileURLWithPath: path).deletingLastPathComponent())
+        } else if errno != EEXIST {
+            throw DBError.exec(SQLITE_IOERR, "Could not mark the store at \(path)")
+        }
+        marked = true
+    }
+
     private func openAndConfigure() {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         do {
             // Never label a handle with a replacement's identity. On first creation
             // reopen the new file so even that handle has two matching observations.
+            marked = false
             for attempt in 0..<3 {
                 let before = FileIdentity(path: path)
-                let create = attempt == 0 && before == nil && !openConfiguration.readOnly
+                marked = marked || Self.hasStoreMarker(path)
+                if marked && (before == nil || Self.storeFileMissing(path)) { throw MissingStore(path: path) }
+                let create = attempt == 0 && !marked && before == nil && !openConfiguration.readOnly
                 if attempt > 0 && before == nil { continue }
                 do {
                     db = try openConnection(path: path, create: create)
@@ -1084,6 +1134,12 @@ final class BrainDatabase: @unchecked Sendable {
                 db = nil
             }
             guard db != nil else { throw DBError.storeChanged }
+            // Check before journal_mode=WAL can initialize a zero-byte file.
+            if marked {
+                sqlite3_busy_timeout(db, openConfiguration.busyTimeoutMillis)
+                guard try scalarInt("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks')") == 1
+                else { throw MissingStore(path: path) }
+            }
             NSLog("[BrainBar] Connection opened, configuring...")
             try configureConnection(db)
 #if DEBUG
@@ -1100,7 +1156,7 @@ final class BrainDatabase: @unchecked Sendable {
             // can replace accurate estimates and keep optimize from collecting them.
             // AIDEV-NOTE: Skip ensureSchema if chunks table already exists (Python creates all tables).
             // CREATE TABLE IF NOT EXISTS still acquires a RESERVED lock which blocks on watch agent.
-            if (try? tableExists("chunks")) == true {
+            if try tableExists("chunks") {
                 NSLog("[BrainBar] Schema already exists — skipping ensureSchema")
                 if openConfiguration.runMigrations {
                     try ensureMigrations()
@@ -1108,8 +1164,12 @@ final class BrainDatabase: @unchecked Sendable {
                     NSLog("[BrainBar] Startup migrations disabled for this connection")
                 }
             } else {
+                guard !marked else { throw MissingStore(path: path) }
                 try ensureSchema()
                 NSLog("[BrainBar] Schema created")
+            }
+            if !marked, try scalarInt("SELECT EXISTS(SELECT 1 FROM chunks)") != 0 {
+                try rememberExistingStore()
             }
             lastOpenError = nil
             isOpen = true
@@ -1600,8 +1660,14 @@ final class BrainDatabase: @unchecked Sendable {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
-        if (try? tableExists("chunks")) != true {
+        if try !tableExists("chunks") {
+            guard !marked else { throw MissingStore(path: path) }
             try ensureSchema()
+        }
+        if !marked, try scalarInt("SELECT EXISTS(SELECT 1 FROM chunks)") != 0 {
+            try rememberExistingStore()
+        } else {
+            try rememberStore()
         }
         let createdAt = createdAt ?? Self.timestamp()
         let sql = """
@@ -1805,10 +1871,23 @@ final class BrainDatabase: @unchecked Sendable {
             outcome.incomplete = deadline?.stops() == true ? .timeLimit : .databaseError(code)
         }
 
+        var seenChunkIDs = Set<String>()
+        func addFile(_ name: String?) throws {
+            guard let name, outcome.rows.count < limit, deadline?.stops() != true else { return }
+            var found = SearchOutcome()
+            let code = try fileSearch(name, project: project, limit: limit,
+                                      includeHidden: includeHiddenSourceClasses, into: &found)
+            appendDeduped(found.rows, to: &outcome.rows, seenChunkIDs: &seenChunkIDs, limit: limit)
+            if code != SQLITE_DONE { try stopped(code) }
+        }
+        let filtered = unreadOnly || limit <= 0 || tag != nil || importanceMin != nil || created != nil
+            || normalizedSourceFilter(source) != nil
+        let files = filtered ? nil : Self.questionFiles(trimmedQuery)
+        try addFile(files?.whole)
+
         let expansion = try expandedSearchQueries(trimmedQuery, deadline: deadline)
         if let code = expansion.failure { try stopped(code) }
         let expandedQueries = expansion.variants
-        var seenChunkIDs = Set<String>()
 
         func add(_ found: (rows: [[String: Any]], maxRowID: Int64, endCode: Int32)) throws {
             outcome.maxRowID = max(outcome.maxRowID, found.maxRowID)
@@ -1835,6 +1914,8 @@ final class BrainDatabase: @unchecked Sendable {
             ))
             if outcome.rows.count >= limit { break }
         }
+        // "lantern.py crash" asks about the crash: notes with both words come first.
+        try addFile(files?.part)
 
         let trigramQueries = expandedQueries.map(sanitizeTrigramFTS5Query).filter { !$0.isEmpty }
         if outcome.rows.count < limit, !trigramQueries.isEmpty {
@@ -1860,6 +1941,124 @@ final class BrainDatabase: @unchecked Sendable {
                 if outcome.rows.count >= limit { break }
             }
         }
+    }
+
+    /// Keep the helper's extension list. `whole`: the question is only about this file, so its
+    /// newest mentions come first. `part`: the file is one of two words and only fills up after
+    /// the word search. Longer topical questions keep their normal word ranking.
+    private static func questionFiles(_ query: String) -> (whole: String?, part: String?)? {
+        let extensions = "py js ts tsx jsx rs go java c cpp h hpp rb php swift kt scala sh bash zsh yaml yml json toml ini cfg conf xml html css scss md txt sql prisma graphql dockerfile makefile gitignore env lock"
+        func isFile(_ value: String) -> Bool {
+            guard let dot = value.lastIndex(of: "."), dot != value.startIndex else { return false }
+            let suffix = value[value.index(after: dot)...].lowercased()
+            return extensions.split(separator: " ").contains(Substring(suffix))
+        }
+        let words = query.split(whereSeparator: \.isWhitespace)
+        let punctuation = CharacterSet(charactersIn: "?!.,:;")
+        let trimmed = query.trimmingCharacters(in: punctuation)
+        func unquote(_ value: String) -> String {
+            guard value.count >= 2, let first = value.first, first == value.last,
+                  "\"'`".contains(first) else { return value }
+            return String(value.dropFirst().dropLast())
+        }
+        if words.count > 2 {
+            for prefix in ["what happened in ", "history of ", "changes to ", "what changed in ", "מה קרה "] {
+                guard trimmed.lowercased().hasPrefix(prefix) else { continue }
+                let rest = String(trimmed.dropFirst(prefix.count))
+                let name = unquote(rest)
+                guard name != rest || !name.contains(where: \.isWhitespace) else { return nil }
+                return isFile(name) ? (name, nil) : nil
+            }
+            return nil
+        }
+        let quoted = unquote(trimmed)
+        if quoted != trimmed, isFile(quoted) { return (quoted, nil) }
+        for word in words {
+            var name = unquote(String(word).trimmingCharacters(in: punctuation))
+            for (left, right) in [("(", ")"), ("[", "]")] {
+                if name.hasPrefix(left), !name.contains(right) { name.removeFirst() }
+                if name.hasSuffix(right), !name.contains(left) { name.removeLast() }
+                if name.hasPrefix(left), name.hasSuffix(right) { name = String(name.dropFirst().dropLast()) }
+            }
+            if isFile(name) {
+                // "desk lamp.py" can be one name with a space, or "about lamp.py".
+                if words.count == 1 { return (name, nil) }
+                return (word == words.last && isFile(trimmed) ? trimmed : nil, name)
+            }
+        }
+        return nil
+    }
+
+    /// Match the phrase in the word index, then verify punctuation literally. The
+    /// path index can answer equality only. A suffix lookup would read every edit.
+    private func fileSearch(
+        _ name: String, project: String?, limit: Int, includeHidden: Bool, into outcome: inout SearchOutcome
+    ) throws -> Int32 {
+        guard let db else { throw DBError.notOpen }
+        let visible = try searchableChunkWhereClause(alias: "c", includeOptInHiddenSources: includeHidden)
+        let hasPaths = try scalarInt("""
+            SELECT count(*) FROM sqlite_master WHERE type='index'
+            AND tbl_name='file_interactions' AND name='idx_file_interactions_path'
+            """) > 0
+        // Git overlay writes session-level actions without a chunk. For a linked
+        // action the original note must still exist and be visible in this project.
+        let edits = hasPaths ? """
+            UNION ALL
+            SELECT * FROM (
+                SELECT id, 'file-interaction-' || id,
+                       'Stored edit (cannot be opened as a note) — ' || action || ' ' || file_path,
+                       file_path, project, 'file', 0, timestamp, NULL, '[]', session_id,
+                       'file_interactions', NULL
+                FROM (
+                    SELECT i.*, row_number() OVER (
+                        PARTITION BY i.project, i.session_id, i.action
+                        ORDER BY julianday(i.timestamp) DESC, i.id DESC
+                    ) AS occurrence
+                    FROM file_interactions i INDEXED BY idx_file_interactions_path
+                    WHERE i.file_path = ?2 AND i.action IN ('edit', 'write')
+                      AND (?3 IS NULL OR i.project = ?3)
+                      AND (i.chunk_id IS NULL OR EXISTS (
+                          SELECT 1 FROM chunks c WHERE c.id = i.chunk_id AND \(visible)
+                          AND (c.project IS NULL OR c.project = i.project)
+                      ))
+                ) WHERE occurrence = 1
+                ORDER BY julianday(timestamp) DESC, id DESC LIMIT (?4 + 1) / 2
+            )
+            """ : ""
+        // Bound literal checks to recent index hits. Older mentions can still come through word search.
+        let sql = """
+            SELECT * FROM (
+                SELECT c.rowid, c.id, c.content, c.source_file, c.project, c.content_type, c.importance,
+                       c.created_at AS event_time, c.summary, c.tags, c.conversation_id, c.source,
+                       \(try sourceClassSelectExpression(on: db))
+                FROM (
+                    SELECT chunk_id FROM chunks_fts WHERE chunks_fts MATCH ?1 ORDER BY rowid DESC LIMIT 500
+                ) f CROSS JOIN chunks c ON c.id = f.chunk_id
+                WHERE \(visible) AND (?3 IS NULL OR c.project = ?3 OR c.project IS NULL)
+                  AND (lower(' ' || c.content || ' ') GLOB lower(?5)
+                       OR lower(' ' || c.summary || ' ') GLOB lower(?5))
+                \(edits)
+            ) ORDER BY julianday(event_time) DESC, 1 DESC LIMIT ?4
+            """
+        var stmt: OpaquePointer?
+        let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard rc == SQLITE_OK else { throw sqliteFailure(.prepare(rc)) }
+        defer { sqlite3_finalize(stmt) }
+        bindText("\"" + name.replacingOccurrences(of: "\"", with: "\"\"") + "\"", to: stmt, index: 1)
+        bindText(name, to: stmt, index: 2)
+        if let project { bindText(project, to: stmt, index: 3) }
+        sqlite3_bind_int64(stmt, 4, Int64(limit))
+        // Check boundaries only on FTS hits. "index ts" and "index.tsx" may
+        // occur in the same note without that note ever naming index.ts.
+        let literal = name.replacingOccurrences(of: "[", with: "[[]")
+            .replacingOccurrences(of: "*", with: "[*]").replacingOccurrences(of: "?", with: "[?]")
+        bindText("*[^a-z0-9_-]\(literal)[^a-z0-9_-]*", to: stmt, index: 5)
+        var code = sqlite3_step(stmt)
+        while code == SQLITE_ROW {
+            outcome.rows.append(searchRow(from: stmt, score: 0, sourceClassColumn: 12))
+            code = sqlite3_step(stmt)
+        }
+        return code
     }
 
     private func runFTSSearch(
@@ -2191,6 +2390,8 @@ final class BrainDatabase: @unchecked Sendable {
 
         return try withImmediateTransaction(retries: retries) {
             guard currentFileIdentity != nil else { throw DBError.storeChanged }
+            let firstSave = try !marked && scalarInt("SELECT EXISTS(SELECT 1 FROM chunks)") == 0
+            if !marked && !firstSave { try rememberExistingStore() }
             if queueID != nil {
                 var delivered: StoredChunk?
                 try withStatement("SELECT rowid FROM chunks WHERE id = ? AND content = ?") { stmt in
@@ -2300,6 +2501,10 @@ final class BrainDatabase: @unchecked Sendable {
                 contentIntegrity = nil
             }
             try retirePendingTarget(pendingSupersedes, kept: chunkID)
+            guard currentFileIdentity != nil else { throw DBError.storeChanged }
+            // Mark a first save before COMMIT. A failed marker must never turn
+            // a committed note into an ERROR receipt.
+            if firstSave { try rememberStore() }
             guard currentFileIdentity != nil else { throw DBError.storeChanged }
             return StoredChunk(chunkID: chunkID, rowID: rowID, contentIntegrity: contentIntegrity)
         }
@@ -6761,11 +6966,31 @@ final class BrainDatabase: @unchecked Sendable {
                         OR prefix LIKE '%"content": "[precompact checkpoint]%' OR prefix LIKE '%''content'': ''[precompact checkpoint]%')
                     """)
             }
+            // Keep the candidate gate and whole-message test aligned with search_repo.py.
+            let content = "coalesce(\(alias).content, '')"
+            let blanks = "char(9,10,11,12,13,32)"
             filters.append("""
-                \(text) NOT LIKE '%mcp brainlayer memory: invalid json-rpc message%'
-                AND NOT EXISTS (SELECT 1 FROM (SELECT \(compact) AS body LIMIT 1)
-                    WHERE body GLOB '┌─brain_*:*' OR body LIKE '┌─entity:%' OR body LIKE '┌─entitysearch:%'
-                       OR body LIKE '%"jsonrpc":"2.0"%')
+                CASE
+                    WHEN instr(\(blanks) || '┌AaMm{`', substr(\(content), 1, 1)) = 0 THEN 1
+                    WHEN substr(ltrim(\(content), \(blanks)), 1, 1) = '┌' THEN
+                        NOT EXISTS (SELECT 1 FROM (SELECT \(compact) AS box LIMIT 1)
+                            WHERE box GLOB '┌─brain_*:*' OR box LIKE '┌─entity:%' OR box LIKE '┌─entitysearch:%')
+                    WHEN substr(ltrim(\(content), \(blanks)), 1, 1) IN ('A','a','M','m','{','`') THEN
+                        NOT EXISTS (SELECT 1 FROM (
+                            SELECT CASE
+                                WHEN msg GLOB '```json*```' THEN trim(substr(msg, 8, length(msg)-10), \(blanks))
+                                WHEN msg GLOB '```*```' THEN trim(substr(msg, 4, length(msg)-6), \(blanks))
+                                ELSE msg END AS body
+                            FROM (
+                                SELECT CASE WHEN raw LIKE 'assistant:%' THEN ltrim(substr(raw, 11), \(blanks))
+                                            ELSE raw END AS msg
+                                FROM (SELECT lower(trim(\(content), \(blanks))) AS raw LIMIT 1) LIMIT 1
+                            ) LIMIT 1
+                        ) WHERE body = 'mcp brainlayer memory: invalid json-rpc message'
+                             OR (body LIKE 'mcp brainlayer memory: invalid json-rpc message:%'
+                                 AND instr(body, char(10)) = 0 AND instr(body, char(13)) = 0)
+                             OR CASE WHEN json_valid(body) THEN json_extract(body, '$.jsonrpc') = '2.0' END)
+                    ELSE 1 END
                 """)
         }
         return filters.joined(separator: " AND ")

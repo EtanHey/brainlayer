@@ -263,12 +263,22 @@ case "$1" in
       kill -KILL "$PPID"
       exit 1
     fi
+    if [ "$2" = "${TEST_UNKNOWN_PATH:-}" ]; then
+      printf 'failed to unregister %s: -10814\n' "$2" >&2
+      exit 1
+    fi
     if [ "$2" = "${TEST_FAIL_UNREGISTER_PATH:-}" ]; then
       printf 'failed unregister %s\n' "$2" >> "$TEST_LOG"
       exit 1
     fi
     printf 'unregister %s %s\n' "$(sed -n '2p' "$BRAINBAR_UPDATE_ROOT/update-state")" "$2" >> "$TEST_LOG"
     if [ ! -e "$2" ]; then printf 'unregister absent %s\n' "$2" >> "$TEST_LOG"; fi
+    ;;
+  -dump)
+    printf 'dumped\n' >> "$TEST_LOG"
+    printf 'bundle id: 1\npath: %s (0x123)\nidentifier: com.brainlayer.brainbar\n' "${TEST_DUMP:-$BRAINBAR_UPDATE_APP}"
+    # A dump that breaks off after a good line must not count as "not registered".
+    [ "${TEST_DUMP:-}" != failed ] || exit 1
     ;;
   -f)
     [ "$2" = "$BRAINBAR_UPDATE_APP" ] && [ "$(cat "$2/identity")" = old ] || exit 1
@@ -570,6 +580,44 @@ def test_prunes_and_unregisters_legacy_backup(install, on_disk):
     assert not previous.exists()
 
 
+@pytest.mark.parametrize("dump", ["absent", "registered", "failed"])
+def test_retention_backlog(install, dump):
+    _, _, root, _ = install("busy")
+    backups = root / "Backups.noindex"
+    previous = backups / "BrainBar.backup-old copy.app"
+    record = root / "last-backup"
+    record.write_text(str(previous))
+    queue = root / "last-backup.new"
+    latest = backups / "BrainBar.backup-1.0.0-test-operation.zip"
+    outside = root / "BrainBar.backup-outside.zip"
+    entries = [backups / f"BrainBar.backup-old {i}.zip" for i in range(13)]
+    for path in [outside, *entries[2:]]:
+        path.write_text("sentinel")
+    # A replayed operation can already be named in the queue.
+    pending = [*entries[:6], latest, outside, *entries[6:]]
+    queue.write_text("".join(f"{path}\n" for path in pending))
+
+    result, _, _, _ = install(
+        TEST_UNKNOWN_PATH=str(previous), TEST_DUMP=str(previous) if dump == "registered" else dump
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert latest.is_file()
+    assert outside.read_text() == "sentinel"
+    if dump == "absent":
+        assert "Could not finish retention" not in result.stderr
+        assert "Could not unregister" not in result.stderr
+        assert "-10814" not in result.stderr
+        assert not queue.exists()
+        assert record.read_text().strip() == str(latest)
+        assert list(backups.glob("BrainBar.backup-*.zip")) == [latest]
+    else:
+        assert "Could not finish retention" in result.stderr
+        assert record.read_text().strip() == str(previous)
+        assert queue.read_text().splitlines() == [str(path) for path in [*pending, latest]]
+        assert all(path.is_file() for path in entries[2:])
+
+
 def test_interrupted_unregister_preserves_both_backup_records(install):
     _, _, root, _ = install("busy")
     backup_dir = root / "Backups.noindex"
@@ -587,10 +635,10 @@ def test_interrupted_unregister_preserves_both_backup_records(install):
     assert pending.is_file()
     assert (root / "last-backup.new").read_text().strip() == str(pending)
 
-    result, log, _, _ = install(operation="retry", TEST_INTERRUPT_UNREGISTER_PATH="")
+    result, _, _, _ = install(operation="retry", TEST_INTERRUPT_UNREGISTER_PATH="", TEST_UNKNOWN_PATH=str(previous))
 
     assert result.returncode == 0, result.stderr
-    assert f"unregister absent {previous}\n" in log
+    assert "Could not finish retention" not in result.stderr
     assert not pending.exists()
     assert record.read_text().strip() == str(backup_dir / "BrainBar.backup-2.0.0-retry.zip")
     assert not (root / "last-backup.new").exists()
@@ -855,6 +903,18 @@ def test_dead_owner_with_settled_state_can_retry(install):
     result, _, _, app = install()
     assert result.returncode == 0, result.stderr
     assert (app / "identity").read_text().strip() == "new"
+
+
+def test_restore_does_not_wait_for_a_launchservices_dump(install):
+    _, _, root, _ = install("busy")
+    staged = root / "Backups.noindex/.BrainBar.backup-1.0.0-test-operation.pending/bundle"
+
+    result, log, _, app = install("cask", TEST_UNKNOWN_PATH=str(staged))
+
+    assert result.returncode != 0
+    assert (app / "identity").read_text() == "old"
+    # BrainBar is stopped here, so nothing may ask for the whole registration list first.
+    assert "dumped" not in log[: log.index(f"register restored {app}\n")]
 
 
 def test_prune_failure_does_not_prevent_restore(install):

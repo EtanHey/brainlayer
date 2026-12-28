@@ -448,7 +448,8 @@ def test_drain_drops_recursive_mcp_output_events(tmp_path, monkeypatch):
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute("SELECT id, content FROM chunks").fetchall()
 
-    assert drained == 3
+    assert drained == 2
+    assert len(list(queue_dir.glob("*.jsonl.held"))) == 1
     assert rows == []
     assert not list(queue_dir.glob("*.jsonl"))
 
@@ -491,7 +492,8 @@ def test_drain_drops_rt_agent_qid_judge_note_events(tmp_path, monkeypatch):
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute("SELECT id, content FROM chunks").fetchall()
 
-    assert drained == 3
+    assert drained == 2
+    assert len(list(queue_dir.glob("*.jsonl.held"))) == 1
     assert rows == []
     assert not list(queue_dir.glob("*.jsonl"))
 
@@ -536,6 +538,7 @@ def test_drain_passes_rt_agent_context_to_judge_note_guard(tmp_path, monkeypatch
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute("SELECT id, content FROM chunks").fetchall()
 
-    assert drained == 3
+    assert drained == 2
+    assert len(list(queue_dir.glob("*.jsonl.held"))) == 1
     assert rows == []
     assert not list(queue_dir.glob("*.jsonl"))

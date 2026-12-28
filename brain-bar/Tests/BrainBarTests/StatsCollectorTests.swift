@@ -374,9 +374,7 @@ final class StatsCollectorTests: XCTestCase {
     }
 
     override func tearDown() {
-        try? FileManager.default.removeItem(atPath: tempDBPath)
-        try? FileManager.default.removeItem(atPath: tempDBPath + "-wal")
-        try? FileManager.default.removeItem(atPath: tempDBPath + "-shm")
+        removeBrainBarTestDatabase(tempDBPath)
         super.tearDown()
     }
 

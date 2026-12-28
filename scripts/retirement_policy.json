@@ -92,6 +92,14 @@
         "target": "socket.socket().connect"
       }
     },
+    "03b8257bbc8b0b507fc6d2b975e3931963a96dac7b8c3fcc0a09f2f3f353ad2c": {
+      "non_cloud_purpose": "Local Unix-domain MCP server with local search, push delivery and fixture shutdown. Reports missing local stores and queues notes locally for replay. No cloud model endpoint or model sender.",
+      "site": {
+        "body_sha256": "6308e26e2f8bcfc5a02fe25eed95995704d0254b282409de9b52b0f9a4486c34",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/BrainBarServer.swift"
+      }
+    },
     "041e3b7ae74566732035e7acf8ffc81febd89724aabf4d2417b62110aecbdbcd": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/maintenance.py <module>._git_toplevel",
       "site": {
@@ -784,6 +792,16 @@
         "owner": "<module>._run_status",
         "path": "scripts/memory_scoreboard.py",
         "target": "subprocess.run"
+      }
+    },
+    "1bad7bd6e2ed1019b7e80d59dc1a920d1f02f84b86ae019542b03e8b46781c76": {
+      "non_cloud_purpose": "Declare the local fclonefileat flags argument.",
+      "site": {
+        "call_sha256": "d2c1bdab63bd2fb4eeac61f38341f799c24b10a34e8b42981b38e38f872ff410",
+        "kind": "callable_reference",
+        "owner": "<module>._clone",
+        "path": "src/brainlayer/log_cap.py",
+        "target": "ctypes.c_uint"
       }
     },
     "1c4c4f4694589f8c906d6620e3f3f917950dc2a348bebb8fad74e82b39e13c54": {
@@ -1844,6 +1862,14 @@
         "target": "ctypes.CDLL"
       }
     },
+    "38d318917864d24fa5578a9c639e4103e5fd51ca47e3b5c0b22fd2ee6c926b42": {
+      "non_cloud_purpose": "Daemon symlink to the local Unix-domain MCP server with local search, push delivery and fixture shutdown. Reports missing local stores and queues notes locally for replay. No cloud model endpoint or model sender.",
+      "site": {
+        "body_sha256": "6308e26e2f8bcfc5a02fe25eed95995704d0254b282409de9b52b0f9a4486c34",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
+      }
+    },
     "38d8ae158442e2eca39999edc9d320a3dc009c345be55fdcf7133e15db828ec2": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/kg_judge.py <module>._read_repo_evidence subprocess.SubprocessError.",
       "site": {
@@ -2814,6 +2840,16 @@
         "target": "sock.connect"
       }
     },
+    "566deddb54eda330a9f6ecfe2f4985c23001d928e1b80f49c52ad86dd6772f42": {
+      "non_cloud_purpose": "Report the local fclonefileat failure before refusing to trim the log.",
+      "site": {
+        "call_sha256": "b037058c64dab853f827856d2585d3484b629d9cd4ba21b222a5a772db393c35",
+        "kind": "transport_call",
+        "owner": "<module>._clone",
+        "path": "src/brainlayer/log_cap.py",
+        "target": "ctypes.get_errno"
+      }
+    },
     "573819ab1b0492061b0e747764b414556610a41fe46a699d7416a15403c7cb1b": {
       "non_cloud_purpose": "Read-only local /usr/bin/git rev-parse/status/ls-files for independent BrainBar source identity; no remote/model invocation.",
       "site": {
@@ -2882,6 +2918,16 @@
         "owner": "<module>.service_loaded",
         "path": "src/brainlayer/maintenance_control.py",
         "target": "client.request"
+      }
+    },
+    "5b43bf95dc38a741756b8749e40e5695450581771b488b596a85fd8fa60d1a76": {
+      "non_cloud_purpose": "Bind the local Darwin filesystem API for APFS log preservation.",
+      "site": {
+        "call_sha256": "669c8db7bfb9b4e64a7aa5f9239cbd229a5c460f228936e83d225f5ab2176b82",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/log_cap.py",
+        "target": "import ctypes"
       }
     },
     "5b6516a52546114b66bc3a871728ca2bbd26a809fbd7a8325ee3949d16832206": {
@@ -3762,6 +3808,14 @@
         "target": "requests.Timeout"
       }
     },
+    "6fa44dc115401906c1efed6fc444c5007444a13612d539a5bdc30b7270bff4af": {
+      "non_cloud_purpose": "Homebrew release updater. Owner-only supervisor drain and inherited local custody through handoff stop BrainBar and its descendants before formula upgrade. Signature checks gate unchanged-keg recovery and replacement consolidation. Local appraisal, activation and plist recovery protect the app swap. Stages rollback and failed bundles, retains ZIPs or staged copies, queues pending prunes, unregisters copies after deletion (a read-only local LaunchServices listing confirms that a copy already gone is unknown), and re-registers the restored app. Compares local Homebrew Node startup before the formula and after verified BrainBar activation, preserving the running app when a measured Node regression fails the update receipt. Withholds acceptance if the final probe cannot verify a previously healthy Node.",
+      "site": {
+        "body_sha256": "b8fbb4cb2b70352b2f923fda3ce4080bb7a928c6f68f6fe8c33fe56d628ce936",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
+      }
+    },
     "7000b1aac5396c337df05ca3ffdf0a27e49df836f2693add674f75bbf49a09bf": {
       "non_cloud_purpose": "Operator-only live Codex App MCP probe over the existing daemon AF_UNIX WebSocket control socket. Uses local thread/start, turn/start, thread/read and own-turn interrupt; does not create a listener or connect an Internet model endpoint. The installed agent retains its own provider configuration and may invoke its model provider; no BrainLayer production model backend is restored. Site: <module>.AppSocket.__init__ self.send.",
       "site": {
@@ -4030,6 +4084,16 @@
         "owner": "<module>",
         "path": "scripts/health_relay/health_relay.py",
         "target": "import urllib.error"
+      }
+    },
+    "78e83da4a969aca47fccf5687c5838bbe3e02fb35bab0f0d40d9d411faa85346": {
+      "non_cloud_purpose": "Declare the local fclonefileat destination filename.",
+      "site": {
+        "call_sha256": "2745bec3c5c9f7f277b9d4155a6e9a12581b6eb4c42ac8751f8633b8b590b8df",
+        "kind": "callable_reference",
+        "owner": "<module>._clone",
+        "path": "src/brainlayer/log_cap.py",
+        "target": "ctypes.c_char_p"
       }
     },
     "79343417b0e866f661f3af1d34d5a944d56b914d837f420253db5afe270724b4": {
@@ -4308,14 +4372,6 @@
         "owner": "<module>.run_bridge.start_connect",
         "path": "src/brainlayer/mcp_stdio_bridge.py",
         "target": "socket.socket"
-      }
-    },
-    "84592a1dd0aaf5c8f68f25091e2dab934bf26a0e7966d4c9a7bea9bd3f4bb357": {
-      "non_cloud_purpose": "Homebrew release updater. Owner-only supervisor drain and inherited local custody through handoff stop BrainBar and its descendants before formula upgrade. Signature checks gate unchanged-keg recovery and replacement consolidation. Local appraisal, activation and plist recovery protect the app swap. Stages rollback and failed bundles, retains ZIPs or staged copies, queues pending prunes, unregisters copies after deletion, and re-registers the restored app. Compares local Homebrew Node startup before the formula and after verified BrainBar activation, preserving the running app when a measured Node regression fails the update receipt. Withholds acceptance if the final probe cannot verify a previously healthy Node.",
-      "site": {
-        "body_sha256": "7f8a248d96f2958942bcb36387ae0a53bdf445ff2491650d259e596c0ea8f196",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
       }
     },
     "84c0c675ede8b44e1bf3b8d63846088595a241f1ad698fff27b785cb0589f5a2": {
@@ -5746,14 +5802,6 @@
         "target": "socket.socket().getsockopt"
       }
     },
-    "aeeaea2b73981b4540194b8495a517a3471ce3ec413070c4192f9105c7170867": {
-      "non_cloud_purpose": "Existing local Unix-domain MCP server, including local searches run off the request queue, push-delivery marks written to the local store on their own queue, DEBUG-only bounded fixture shutdown and owned-work drains; no cloud model endpoint or model sender. Both UI source and internal daemon symlink identities are intentionally classified.",
-      "site": {
-        "body_sha256": "c1d3e67b8c5013c620e44c369b87d25436d79091ab7c85c60de95b8e3ffe37bb",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
-      }
-    },
     "aefa03a9a6bb360c1b706e1719f7e805219621724deee5c976dca6dabdc0f832": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/jsonl_backup.py <module>._icloud_inventory_is_verified subprocess.TimeoutExpired.",
       "site": {
@@ -5890,6 +5938,16 @@
         "owner": "<module>",
         "path": "scripts/embed_unload_latency.py",
         "target": "import subprocess"
+      }
+    },
+    "b126a84a436907dcc00557de4b55d2f1537b350afe997c9c39394a99832d961b": {
+      "non_cloud_purpose": "Declare local fclonefileat file descriptors and return code.",
+      "site": {
+        "call_sha256": "d693cc601e1c8cea5d852e5a74ef971b84626342f528b60bc7484c130f5132fc",
+        "kind": "callable_reference",
+        "owner": "<module>._clone",
+        "path": "src/brainlayer/log_cap.py",
+        "target": "ctypes.c_int"
       }
     },
     "b15ef19c256fb21cc55d124d50e9501f785e99df0abe31780b9723135b3e67a1": {
@@ -6938,14 +6996,6 @@
         "owner": "<module>",
         "path": "hooks/post-commit.py",
         "target": "import subprocess"
-      }
-    },
-    "cdd0dcb4d088e545fc158cbdad28749d4ee1691984a2b353985471421a84c749": {
-      "non_cloud_purpose": "Existing local Unix-domain MCP server, including local searches run off the request queue, push-delivery marks written to the local store on their own queue, DEBUG-only bounded fixture shutdown and owned-work drains; no cloud model endpoint or model sender. Both UI source and internal daemon symlink identities are intentionally classified.",
-      "site": {
-        "body_sha256": "c1d3e67b8c5013c620e44c369b87d25436d79091ab7c85c60de95b8e3ffe37bb",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/BrainBarServer.swift"
       }
     },
     "cdd332c341efb2f54350ef7de5cd908c540f04fe08ecb651b7677615ddeff322": {
@@ -8416,6 +8466,16 @@
         "owner": "<module>.boot_time",
         "path": "src/brainlayer/supervisor_guard.py",
         "target": "ctypes.get_errno"
+      }
+    },
+    "fce2c2ba8348d0ed3bcb81003cd855379976b8ca6c100971c119bffc90b51467": {
+      "non_cloud_purpose": "Resolve fclonefileat from the running process for a local APFS snapshot.",
+      "site": {
+        "call_sha256": "fd2e5768445f456ee386121be506cc6f812ec53016700424fc3cbf65351ee7d7",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>._clone",
+        "path": "src/brainlayer/log_cap.py",
+        "target": "ctypes.CDLL"
       }
     },
     "fd03d5962e54721eacf6a27bfbe88ae9f41305171fc030530609a8f42e0b4432": {
