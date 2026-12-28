@@ -49,7 +49,7 @@
 
 ### Fixed
 - A search limited by a common tag and a common day ranks the few notes that have both instead of missing them. If the match takes too long or finds too many, the search works as before and can still miss some. The answer does not say so, but it is not reused for a repeated search.
-- Queued notes stay in the queue until the database that took them is proven to be the current one, so they survive a database swap during cleanup. This needs a disk that allows hard links. Without them a half-finished queue file keeps the old risk. A replay that never finishes can hold back that session's queue. The only sign is a "drain failed" log line on each pass. Replaying a retired enrichment update can restore an older summary.
+- The queue cleanup checks that the database is still the current one before and after it removes queued notes. If the database was swapped meanwhile, the notes go back for replay. A partly finished queue file needs hard links for this. A replay that keeps failing can delay that session's later notes, and only the drain log shows it. Replaying a retired enrichment update can restore an older summary.
 - A finished turn whose answer quotes a checkpoint marker is saved. A prompt that asks for a checkpoint is still left out.
 - An enrichment replay that is interrupted during a write rolls that write back.
 - BrainBar's Last store shows whether a queued save succeeded, also when its client left before the write finished.
@@ -72,7 +72,7 @@
 - Searches that combine two lookups now say which one failed and return the first error if both fail.
 - BrainBar keeps recognizing the last complete list of names when a database refresh is interrupted.
 - Repeating a search after a failed ranking lookup now retries immediately instead of reusing a weaker result for a minute.
-- `reembed-backfill` tries each failed note once, finishes the other notes and exits with code 1 so you can retry. It stops after the batch in which 200 failures in a row are reached.
+- `reembed-backfill` skips a note whose vector cannot be written for the rest of the run, finishes the other notes and exits with code 1 so you can retry. It stops after the batch that reaches 200 failures in a row.
 - Health checks now report a folder or an access error at the store path and hold repairs until the store returns.
 - BrainBar keeps answering other clients’ pings and searches while a queued save waits for the file lock.
 
