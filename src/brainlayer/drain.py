@@ -24,7 +24,7 @@ import sqlite_vec
 
 from ._helpers import _is_sqlite_busy_error, serialize_f32
 from .agent_provenance import is_hidden_source_class, normalize_provenance_class, normalize_source_class
-from .chunk_origin import detect_chunk_origin
+from .chunk_origin import detect_chunk_origin, is_precompact_checkpoint_content
 from .chunk_write import canonical_content_hash, insert_canonical_chunk, sqlite_text
 from .content_class import classify_content_class
 from .dedupe import (
@@ -707,6 +707,8 @@ def _probe_event(conn: apsw.Connection, event: dict[str, Any]) -> _DuplicateProb
         hidden=hidden,
         exclude_sources=("t3",),
     )
+    if kind == "watcher_chunk" and event.get("alias_project") is not None:
+        arguments["alias_project"] = event["alias_project"]
     return _lookup_duplicate(conn, arguments, watcher=kind == "watcher_chunk")
 
 
@@ -770,7 +772,13 @@ def _invalidate_probes(
             probes[i] = None
 
 
-def _insert_or_merge_chunk(conn: apsw.Connection, values: dict[str, Any], probe: _DuplicateProbe | None = None) -> str:
+def _insert_or_merge_chunk(
+    conn: apsw.Connection,
+    values: dict[str, Any],
+    probe: _DuplicateProbe | None = None,
+    *,
+    alias_project: str | None = None,
+) -> str:
     if "content" in values and "content_class" not in values:
         values = {
             **values,
@@ -793,6 +801,8 @@ def _insert_or_merge_chunk(conn: apsw.Connection, values: dict[str, Any], probe:
         hidden=is_hidden_source_class(values.get("source_class")),
         exclude_sources=("t3",),
     )
+    if alias_project is not None:
+        arguments["alias_project"] = alias_project
     if probe is None or probe.arguments != arguments:
         probe = _lookup_duplicate(conn, arguments, watcher=values.get("source") == "realtime_watcher")
     duplicate, fields = probe.hit, probe.fields
@@ -1453,6 +1463,7 @@ def _apply_watcher(conn: apsw.Connection, event: dict[str, Any], probe: _Duplica
         conn,
         values,
         probe,
+        alias_project=event.get("alias_project"),
     )
     _refresh_realtime_watcher_ingested_at(conn, stored_chunk_id, ingested_at)
     _record_watcher_liveness(conn, stored_chunk_id, ingested_at)
@@ -1529,7 +1540,12 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateP
         "invalid_jsonrpc_mcp_output",
         "brainlayer_mcp_unavailable_diagnostic",
         "rt-agent judge notes",
+        "precompact_checkpoint_noise",
     )
+    # Only an answer can quote a checkpoint. A prompt that carries one asks for it.
+    if recursive_reason == "precompact_checkpoint_noise":
+        prompt, answer, _ = content.partition("Assistant: ")
+        quoted_by_stop = quoted_by_stop and bool(answer) and not is_precompact_checkpoint_content(prompt)
     if recursive_reason and not quoted_by_stop:
         logger.warning("Skipping recursive MCP hook event: %s", recursive_reason)
         return ApplyResult()
@@ -1882,6 +1898,18 @@ def _queue_file_priority(path: Path) -> tuple[int, str]:
     return (2 if _is_enrichment_queue_file(path) else 0, path.name)
 
 
+def _defer_overlapping_tails(files: list[Path]) -> list[Path]:
+    # A normal drain may consume only a prefix of each file. Sorting alone
+    # would let a newer append overtake the rest of a recovered original.
+    deferred = set()
+    for path in files:
+        if ".0-replay-" in path.name:
+            match = re.fullmatch(r"(.+)\.0-replay-[0-9a-f]{32}\.jsonl", path.name)
+            if match:
+                deferred.add(path.with_name(match[1] + ".jsonl"))
+    return [path for path in files if path not in deferred] if deferred else files
+
+
 def _select_priority_queue_files(files: list[Path], batch_size: int, *, cap_enrichment: bool = True) -> list[Path]:
     ordered = sorted(files, key=_queue_file_priority)
     high_priority = [path for path in ordered if not _is_enrichment_queue_file(path)]
@@ -1907,6 +1935,106 @@ def _preserve_remaining_events(path: Path, events: list[dict[str, Any]]) -> None
             durable_retire_queue_file(path)
             return
     _rewrite_events_file(path, events)
+
+
+def _queue_files_for_drain(queue_dir: Path, log_path: Path) -> list[Path]:
+    """Recover interrupted tail rewrites under the exclusive queue lock."""
+    names = os.listdir(queue_dir)
+    queued = dict.fromkeys(name for name in names if name.endswith(".jsonl"))
+    for name in names:
+        if name.endswith(".jsonl.drain-original"):
+            backup = queue_dir / name
+            path = backup.with_suffix("")
+            try:
+                restored = _restore_original(backup, path)
+            except OSError as exc:
+                _log(log_path, f"drain could not recover {backup}: {exc}")
+                continue
+            queued[restored.name] = None
+    return [queue_dir / name for name in queued]
+
+
+def _restore_original(backup: Path, path: Path) -> Path:
+    """The Stop hook can append without our lock. Never replace its file."""
+    if backup == path:
+        return path
+    try:
+        path.hardlink_to(backup)
+    except FileExistsError:
+        if not backup.samefile(path):
+            # Sort before the ordinary name, retaining the source priority.
+            path = path.with_suffix(f".0-replay-{uuid.uuid4().hex}.jsonl")
+            path.hardlink_to(backup)
+    backup.unlink()
+    return path
+
+
+def _republish_events(path: Path, events: list[dict[str, Any]]) -> None:
+    from .queue_io import _sync_directory, _write_synced_queue_file
+
+    # Only needed for a swap during the last unlink. Publish without replacing
+    # an append, even if it arrives after the new bytes have been synced.
+    backup = path.with_suffix(".jsonl.drain-original")
+    _write_synced_queue_file(backup, "".join(json.dumps(event, ensure_ascii=True) + "\n" for event in events))
+    _restore_original(backup, path)
+    _sync_directory(path.parent)
+
+
+def _finish_queue_file(
+    path: Path,
+    events: list[dict[str, Any]],
+    remaining: list[dict[str, Any]],
+    db_path: Path,
+    identity: os.stat_result,
+    log_path: Path,
+) -> bool | None:
+    """None stops the batch on a store change. False leaves this file for retry."""
+    if remaining:
+        backup = path.with_suffix(".jsonl.drain-original")
+        try:
+            backup.hardlink_to(path)
+        except OSError as exc:
+            _log(log_path, f"drain cannot link {path}, rewriting tail without recovery copy: {exc}")
+            _preserve_remaining_events(path, remaining)
+            return True if _can_retire_queue(db_path, identity, log_path) else None
+        try:
+            _preserve_remaining_events(path, remaining)
+        except OSError:
+            _restore_original(backup, path)
+            raise
+        if not _can_retire_queue(db_path, identity, log_path):
+            _restore_original(backup, path)
+            return None
+        backup.unlink()
+    else:
+        # A rename leaves one visible, replayable entry even on process exit.
+        # Keep the original priority, including across repeated interruptions.
+        staged = path.with_suffix(".retiring.jsonl") if not path.name.endswith(".retiring.jsonl") else path
+        if staged != path and staged.exists():
+            # Another queue entry owns that name. Never overwrite it.
+            staged = path.with_name(f"{path.stem}.{uuid.uuid4().hex}.retiring.jsonl")
+        try:
+            path.rename(staged)
+        except FileNotFoundError:
+            return True if _can_retire_queue(db_path, identity, log_path) else None
+        if not _can_retire_queue(db_path, identity, log_path):
+            _restore_original(staged, path)
+            return None
+        try:
+            deleted = _unlink_processed_file(staged, log_path)
+        except OSError:
+            _restore_original(staged, path)
+            raise
+        if not deleted:
+            _restore_original(staged, path)
+            return False
+    # A concurrent restore can even land inside the final unlink. Re-publish
+    # from this batch while we still have it. A later restore needs cooperation
+    # from the restorer: the two filesystem operations cannot be atomic.
+    if not _can_retire_queue(db_path, identity, log_path):
+        _republish_events(path, events)
+        return None
+    return True
 
 
 def _select_burn_batch(
@@ -2070,7 +2198,9 @@ def burn_drain_once(
     lock_fd = _acquire_queue_lock(queue_dir)
     try:
         _clean_stop_temporaries(queue_dir)
-        files = _select_priority_queue_files(list(queue_dir.glob("*.jsonl")), batch_size, cap_enrichment=False)
+        files = _select_priority_queue_files(
+            _queue_files_for_drain(queue_dir, log_path), batch_size, cap_enrichment=False
+        )
         if not _store_ready(db_path, log_path):
             result.failed_files += len(files)
             return result
@@ -2090,6 +2220,7 @@ def burn_drain_once(
             return result
 
         paused_events_by_path: dict[Path, list[dict[str, Any]]] = {}
+        originals = dict(batch)
         apply_batch = []
         for path, ready in batch:
             held = []
@@ -2242,25 +2373,18 @@ def burn_drain_once(
                 if len(rejected) == len(events):
                     continue  # nothing from this file committed; keep its original bytes
             held_events = paused_events_by_path.get(path, []) + rejected
-            if held_events:
-                try:
-                    _preserve_remaining_events(path, held_events)
-                    fallback_markers_to_apply.extend(fallback_markers_by_path.get(path, []))
-                except OSError as exc:
-                    _log(
-                        log_path,
-                        f"burn drain committed but could not preserve held events in {path}: {exc}",
-                    )
-                continue
             try:
-                path.unlink()
-                result.files_deleted += 1
-                fallback_markers_to_apply.extend(fallback_markers_by_path.get(path, []))
-            except FileNotFoundError:
-                result.files_deleted += 1
-                fallback_markers_to_apply.extend(fallback_markers_by_path.get(path, []))
+                cleaned = _finish_queue_file(path, originals[path], held_events, db_path, opened_store, log_path)
             except OSError as exc:
-                _log(log_path, f"burn drain committed but could not unlink {path}: {exc}")
+                _log(log_path, f"burn drain committed but could not clean up {path}: {exc}")
+                continue
+            if cleaned is None:
+                result.failed_files += len(batch) - index - int(bool(rejected))
+                return result
+            if cleaned:
+                if not held_events:
+                    result.files_deleted += 1
+                fallback_markers_to_apply.extend(fallback_markers_by_path.get(path, []))
         if fallback_markers_to_apply and not _can_retire_queue(db_path, opened_store, log_path):
             result.failed_files += 1
             return result
@@ -2306,10 +2430,10 @@ def drain_once(
         _clean_stop_temporaries(queue_dir)
         # glob can suppress a directory read error. Only a successful listing before
         # priority/batch filtering can prove that the queue was empty.
-        queued = [queue_dir / name for name in os.listdir(queue_dir) if name.endswith(".jsonl")]
+        queued = _queue_files_for_drain(queue_dir, log_path)
         if startup_reporter is not None:
             startup_reporter(queued)
-        files = _select_priority_queue_files(queued, batch_size)
+        files = _select_priority_queue_files(_defer_overlapping_tails(queued), batch_size)
         if not _store_ready(db_path, log_path):
             return 0
         if not files:
@@ -2487,19 +2611,18 @@ def drain_once(
                     if failed_events and not (attempt_drained or remaining_events):
                         # All events still need retry and none are waiting behind them.
                         queue_cleanup_succeeded = False
-                    elif remaining_events or failed_events:
-                        try:
-                            # Read the unattempted tail before retrying a data error. If the
-                            # rewrite fails, the committed events can replay idempotently.
-                            _preserve_remaining_events(path, remaining_events + failed_events)
-                        except OSError as exc:
-                            queue_cleanup_succeeded = False
-                            _log(
-                                log_path,
-                                f"drain committed but could not preserve remaining events in {path}: {exc}",
-                            )
                     else:
-                        queue_cleanup_succeeded = _unlink_processed_file(path, log_path)
+                        try:
+                            cleaned = _finish_queue_file(
+                                path, events, remaining_events + failed_events, db_path, opened_store, log_path
+                            )
+                        except OSError as exc:
+                            cleaned = False
+                            _log(log_path, f"drain committed but could not preserve remaining events in {path}: {exc}")
+                        if cleaned is None:
+                            stop_draining = True
+                            break
+                        queue_cleanup_succeeded = cleaned
                     if queue_cleanup_succeeded:
                         if fallback_markers and not _can_retire_queue(db_path, opened_store, log_path):
                             stop_draining = True

@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from .note_project import matching_scope
+
 logger = logging.getLogger(__name__)
 
 _SCOPES_PATH = Path.home() / ".config" / "brainlayer" / "scopes.yaml"
@@ -132,19 +134,8 @@ def resolve_project_scope() -> Optional[str]:
 
     cwd = canonical_workspace_path(os.getcwd())
 
-    # Check each scope prefix (longest match first)
-    matches = []
-    for prefix, project in scope_map.items():
-        expanded = str(Path(prefix).expanduser())
-        if cwd == expanded or cwd.startswith(expanded + os.sep):
-            matches.append((len(expanded), project))
-
-    if matches:
-        # Return longest (most specific) match
-        matches.sort(key=lambda x: x[0], reverse=True)
-        return matches[0][1]
-
-    return None if default == "all" else default
+    match = matching_scope(cwd, scope_map)
+    return match if match is not None else (None if default == "all" else default)
 
 
 @dataclass(frozen=True)

@@ -826,14 +826,6 @@
         "target": "subprocess.SubprocessError"
       }
     },
-    "1c587c86700a608b49708053654411084245d300c843af88a1d1b5457125156c": {
-      "non_cloud_purpose": "Daemon symlink to the local Unix-domain MCP server. Stops pending replay before finishing save receipts. No cloud endpoint or model sender.",
-      "site": {
-        "body_sha256": "80ff7726dbcc4985e02b36e66fbb21a0fdf10cc5011d02e20bd3840b6c3721a6",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
-      }
-    },
     "1c98642c6145b590cc0bf02ff5a24375311872ad48b2b76da54df5b492df4e3d": {
       "non_cloud_purpose": "Private early guard: missing lscpu returns its real unavailable-capability error without launching a child; all sends still refused",
       "site": {
@@ -1282,14 +1274,6 @@
         "owner": "<module>._check_services",
         "path": "src/brainlayer/doctor.py",
         "target": "service_runner.request"
-      }
-    },
-    "2885dd080ac6e1123c17d59d4b7a8f1093cd5f33185ce644b26528ada9b810d1": {
-      "non_cloud_purpose": "Local Unix-domain MCP server. Stops pending replay before finishing save receipts. No cloud endpoint or model sender.",
-      "site": {
-        "body_sha256": "80ff7726dbcc4985e02b36e66fbb21a0fdf10cc5011d02e20bd3840b6c3721a6",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/BrainBarServer.swift"
       }
     },
     "28aba63758cf55b045b15bee0c1e2254158de16a1a607424bf7be9bf40ce0058": {
@@ -3264,6 +3248,14 @@
         "owner": "<module>._git_head_sha",
         "path": "src/brainlayer/maintenance.py",
         "target": "subprocess.run"
+      }
+    },
+    "62219df2e48a1e96efaa847e8e826f4e445f0bf440ab8a0431459703678d0195": {
+      "non_cloud_purpose": "Local Unix-domain MCP server records completed saves after disconnect and logs a fixed failure message. No cloud endpoint or model sender.",
+      "site": {
+        "body_sha256": "f280f2ca54333bba47fc47062443b1b80c420c8b7a323ec87506ca0c61c095c5",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
       }
     },
     "6233ed921ba288ad9ef51957c6c544f1e6f56d93009e344c1d3a8bfce4be9480": {
@@ -6840,6 +6832,14 @@
         "owner": "<module>._handle_backup_timeout",
         "path": "src/brainlayer/backup_daily.py",
         "target": "subprocess.TimeoutExpired"
+      }
+    },
+    "c6ffe3f4b5d539cfe6fe9908842e53630796292f2c87e5d3a4c7a6982e8d1dd8": {
+      "non_cloud_purpose": "Local Unix-domain MCP server records completed saves after disconnect and logs a fixed failure message. No cloud endpoint or model sender.",
+      "site": {
+        "body_sha256": "f280f2ca54333bba47fc47062443b1b80c420c8b7a323ec87506ca0c61c095c5",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/BrainBarServer.swift"
       }
     },
     "c7fdd0d8c183be0d0888c0b901685e6babaca0fec219247fe80efa9d7adc93ba": {

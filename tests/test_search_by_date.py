@@ -187,6 +187,143 @@ def test_a_common_tag_with_a_narrow_range_ranks_the_range(store, monkeypatch):
     assert binary(store, 5, tag_filter="common", date_from=DAY)["ids"] == [["wanted"]]
 
 
+def test_common_tag_and_day_find_distant_intersection(store, monkeypatch):
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    with store.conn:
+        for i in range(4100):
+            add(store, f"outside-{i}", tags=["common"], created_at="2026-12-01T09:00:00Z")
+        for i in range(2):
+            add(store, f"untagged-{i}", created_at="2026-12-20T09:00:00Z")
+        add(store, "wanted", AWAY, tags=["common"], created_at="2026-12-20T09:00:00Z")
+        store.build_binary_index()
+
+    reader = store._get_read_conn()
+    assert flat_binary._tag_rows(reader, "common") is None
+    assert flat_binary._date_rows(reader, (DAY, DAY)) is None
+    with flat_tests.matches(store) as native, search_profile.collect() as stages:
+        found = binary(store, 1, tag_filter="common", date_from=DAY, date_to=DAY)
+    assert stages["flatRows"] == 4103
+    assert not native and "flatFallback" not in stages
+    assert not found.get("degraded")
+    assert found["ids"] == [["wanted"]]
+
+
+@pytest.mark.parametrize("outside,inside,shared", [(2, 5, 2), (5, 3, 0), (5, 5, 1), (1, 1, 3)])
+def test_tag_and_day_probe_limits(store, monkeypatch, outside, inside, shared):
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    with store.conn:
+        for i in range(outside):
+            add(store, f"outside-{i}", tags=["common"], created_at="2026-12-01T09:00:00Z")
+        for i in range(inside):
+            add(store, f"inside-{i}", created_at="2026-12-20T09:00:00Z")
+        for i in range(shared):
+            add(store, f"both-{i}", AWAY, tags=["common"], created_at="2026-12-19T23:30:00Z")
+        store.build_binary_index()
+
+    found = binary(store, 2, tag_filter="common", date_from=DAY, date_to=DAY)
+    if shared == 2:  # The tag fits the probe budget, the day does not. Keep vec0 tie order.
+        assert found["ids"] == [["both-1", "both-0"]]
+        assert not found.get("degraded")
+    else:
+        assert found["ids"] == [[]]
+        assert bool(found.get("degraded")) == (shared != 0)
+
+
+def test_full_global_tag_day_answer_is_cached(store, monkeypatch):
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 50)
+    filters = dict(tag_filter="common", date_from=DAY, date_to=DAY)
+    with store.conn:
+        for i in range(50):
+            add(store, f"both-{i}", tags=["common"], created_at="2026-12-20T09:00:00Z")
+        add(store, "outside", AWAY, tags=["common"], created_at="2026-12-01T09:00:00Z")
+        store.build_binary_index()
+    found = binary(store, 2, **filters)
+    assert found["ids"] == [["both-49", "both-48"]]
+    with flat_binary._scan_lock:
+        native = binary(store, 2, **filters)
+    assert native["ids"] == found["ids"] and native["degraded"]
+
+    def search():
+        return store.hybrid_search(QUERY, "absentword", n_results=2, brainbar_helper_fast_profile=True, **filters)
+
+    with search_profile.collect() as first:
+        answer = search()
+    with search_profile.collect() as second:
+        assert search() == answer
+    assert len(answer["ids"][0]) == 2 and "c" not in first
+    assert (bool(found.get("degraded")), second.get("c")) == (False, 1)
+
+
+@pytest.mark.parametrize("phase", ["probe", "join", "external"])
+def test_tag_day_deadline_keeps_reader_usable(store, monkeypatch, phase):
+    import apsw
+
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 100)
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    filters = dict(tag_filter="common", date_from=DAY, date_to=DAY)
+    with store.conn:
+        for i in range(150):
+            add(store, f"outside-{i}", tags=["common"], created_at="2026-12-01T09:00:00Z")
+            add(store, f"inside-{i}", created_at="2026-12-20T09:00:00Z")
+        add(store, "wanted", AWAY, tags=["common"], created_at="2026-12-20T09:00:00Z")
+        store.build_binary_index()
+    assert binary(store, 1, **filters)["ids"] == [["wanted"]]
+    reader = store._get_read_conn()
+    now = 0.0
+    calls = []
+    joins = []
+
+    def clock():
+        calls.append(now)
+        return now
+
+    def trace(_cursor, sql, params):
+        nonlocal now
+        if "LIMIT 1 OFFSET" in sql and params[-1] == 200:
+            now = 0.101 if phase == "probe" else 0.060
+        if "CROSS JOIN chunk_tags" in sql:
+            joins.append(sql)
+            now = 0.101
+        return True
+
+    monkeypatch.setattr(flat_binary, "monotonic", clock)
+    reader.set_exec_trace(trace)
+    reader.set_progress_handler(lambda: phase == "external" and now > 0, 100)
+    try:
+        with search_profile.collect() as stages:
+            if phase == "external":
+                with pytest.raises(apsw.InterruptError):
+                    binary(store, 1, **filters)
+                assert "tagDateTimeout" not in stages
+            else:
+                found = binary(store, 1, **filters)
+                assert found["ids"] == [[]] and found["degraded"]
+                assert stages["tagDateTimeout"] == 1 and stages["flat"] == "reuse"
+                assert "flatFallback" not in stages and calls[0] == 0 and calls[-1] == 0.101
+                # Interrupt the statement itself, before the next probe or mapping begins.
+                assert len(joins) == (1 if phase == "join" else 0)
+    finally:
+        reader.set_exec_trace(None)
+        reader.set_progress_handler(None)
+    assert reader.txn_state("main") == apsw.SQLITE_TXN_NONE
+    calls.clear()
+    assert reader.execute("SELECT count(*) FROM chunks WHERE length(id)>0").fetchone() == (301,)
+    assert not calls
+    with search_profile.collect() as again:
+        assert binary(store, 1, **filters)["ids"] == [["wanted"]]
+    assert again["flat"] == "reuse" and "tagDateTimeout" not in again
+
+
 def test_a_second_filter_loses_nothing_past_the_old_stop(store):
     """Attempt 18 ranked every note of a tag but read only the first 4,096."""
     with store.conn:

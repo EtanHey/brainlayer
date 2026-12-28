@@ -361,7 +361,7 @@ def test_burn_counts_swap_before_marking_fallback(tmp_path, monkeypatch):
 
     def remove(target, *args, **kwargs):
         unlink(target, *args, **kwargs)
-        if target == path:
+        if target == path.with_suffix(".retiring.jsonl"):
             db.rename(tmp_path / "away.db")
 
     monkeypatch.setattr(type(path), "unlink", remove)
@@ -370,5 +370,250 @@ def test_burn_counts_swap_before_marking_fallback(tmp_path, monkeypatch):
     result = drain.burn_drain_once(
         db_path=db, queue_dir=queue, log_path=tmp_path / "log", pause_sentinel_path=tmp_path / "pause"
     )
-    assert result.files_deleted == 1 and not marks
+    assert result.files_deleted == 0 and path.exists() and not marks
     assert result.failed_files == 1
+
+
+@pytest.mark.parametrize("burn", [False, True])
+@pytest.mark.parametrize("operation", ["unlink", "replace", "rename"])
+def test_store_swap_inside_queue_cleanup(tmp_path, monkeypatch, burn, operation):
+    live = tmp_path / "live"
+    fresh = tmp_path / "fresh"
+    queue = tmp_path / "queue"
+    for directory in (live, fresh, queue):
+        directory.mkdir()
+    db = live / "test.db"
+    VectorStore(db).close()
+    VectorStore(fresh / db.name).close()
+    path = queue / "batch.jsonl"
+    notes = [event(0)]
+    if operation == "replace":
+        if burn:
+            (tmp_path / "pause").write_text(json.dumps({"labels": ["com.brainlayer.enrichment"]}))
+            notes.append(dict(kind="enrichment_update", chunk_id="id-0", enrichment={"summary": "later"}))
+        else:
+            notes.append(event(1))
+    path.write_text("".join(json.dumps(note) + "\n" for note in notes))
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    monkeypatch.setenv("BRAINLAYER_DRAIN_MAX_EVENTS_PER_TRANSACTION", "1")
+    run = drain.burn_drain_once if burn else drain.drain_once
+    args = dict(db_path=db, queue_dir=queue, log_path=tmp_path / "log", pause_sentinel_path=tmp_path / "pause")
+    original = getattr(type(path), operation)
+
+    def interrupt(source, *targets, **kwargs):
+        if fresh.exists() and (
+            targets[0].parent == queue
+            if operation == "replace"
+            else source.parent == queue and source.suffix == ".jsonl"
+        ):
+            live.rename(tmp_path / "old")
+            fresh.rename(live)
+        return original(source, *targets, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(path), operation, interrupt)
+        run(**args)
+    assert (tmp_path / "old").exists()
+    queued = [drain._read_events(file) for file in queue.glob("*.jsonl")]
+    assert notes in queued
+    if operation == "replace":
+        assert [notes[1]] in queued
+    else:
+        assert len(queued) == 1
+    args["pause_sentinel_path"].unlink(missing_ok=True)
+    for _ in range(len(notes) + int(operation == "replace")):
+        run(**args)
+    assert not list(queue.glob("*.jsonl"))
+    with apsw.Connection(str(db)) as new:
+        assert list(new.execute("SELECT id FROM chunks ORDER BY id")) == [
+            (note["chunk_id"],) for note in notes if note["kind"] == "watcher_chunk"
+        ]
+
+
+def _exit_during_cleanup(tmp_path):
+    # Exit after the queue mutation, before the second identity check.
+    child = """
+import os, sys
+from pathlib import Path
+from brainlayer import drain
+root = Path(sys.argv[1])
+queue = root / "queue"
+check = drain._can_retire_queue
+def interrupt(*args):
+    if list(queue.glob("*.retiring.jsonl")) or any("drain-original" in file.name for file in queue.iterdir()):
+        os._exit(43)
+    return check(*args)
+drain._can_retire_queue = interrupt
+drain.drain_once(db_path=root/'live/test.db', queue_dir=queue, log_path=root/'log', pause_sentinel_path=root/'pause')
+"""
+    assert subprocess.run([sys.executable, "-c", child, tmp_path], timeout=30).returncode == 43
+
+
+@pytest.mark.parametrize("tail", [False, True])
+@pytest.mark.parametrize("swap", [False, True])
+def test_exit_during_queue_cleanup(tmp_path, monkeypatch, tail, swap):
+    live = tmp_path / "live"
+    live.mkdir()
+    db = live / "test.db"
+    VectorStore(db).close()
+    queue = tmp_path / "queue"
+    queue.mkdir()
+    notes = [event(i) for i in range(2 if tail else 1)]
+    (queue / "batch.jsonl").write_text("".join(json.dumps(note) + "\n" for note in notes))
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    monkeypatch.setenv("BRAINLAYER_DRAIN_MAX_EVENTS_PER_TRANSACTION", "1")
+    _exit_during_cleanup(tmp_path)
+    from brainlayer.mask_at_rest import _queue_files
+
+    assert len(list(queue.glob("*.jsonl"))) == 1
+    assert _queue_files(SimpleNamespace(queue_dir=queue, db_path=db)) == 1 + int(tail)
+    with apsw.Connection(str(db)) as conn:
+        assert list(conn.execute("SELECT id FROM chunks")) == [("id-0",)]
+    if swap:
+        live.rename(tmp_path / "old")
+        live.mkdir()
+        VectorStore(db).close()
+    drain.burn_drain_once(
+        db_path=db, queue_dir=queue, log_path=tmp_path / "log", pause_sentinel_path=tmp_path / "pause"
+    )
+    assert not list(queue.iterdir())
+    with apsw.Connection(str(db)) as conn:
+        assert list(conn.execute("SELECT id FROM chunks ORDER BY id")) == [(note["chunk_id"],) for note in notes]
+
+
+@pytest.mark.parametrize("boundary", ["restart", "rename", "replace", "unlink"])
+def test_append_survives_recovery(tmp_path, monkeypatch, boundary):
+    live = tmp_path / "live"
+    fresh = tmp_path / "fresh"
+    queue = tmp_path / "queue"
+    for directory in (live, fresh, queue):
+        directory.mkdir()
+    db = live / "test.db"
+    VectorStore(db).close()
+    VectorStore(fresh / db.name).close()
+    path = queue / "session.jsonl"
+    tail = boundary in {"restart", "replace"}
+    path.write_text("".join(json.dumps(event(i)) + "\n" for i in range(2 if tail else 1)))
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    monkeypatch.setenv("BRAINLAYER_DRAIN_MAX_EVENTS_PER_TRANSACTION", "1")
+    args = dict(db_path=db, queue_dir=queue, log_path=tmp_path / "log", pause_sentinel_path=tmp_path / "pause")
+
+    def append():
+        with path.open("a") as handle:
+            handle.write(json.dumps(event(9)) + "\n")
+
+    if boundary == "restart":
+        _exit_during_cleanup(tmp_path)
+        append()
+    else:
+        original = getattr(type(path), boundary)
+
+        def interrupt(source, *targets, **kwargs):
+            result = original(source, *targets, **kwargs)
+            if fresh.exists() and source.parent == queue and (boundary != "replace" or targets[0] == path):
+                live.rename(tmp_path / "old")
+                fresh.rename(live)
+                append()
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(path), boundary, interrupt)
+            drain.drain_once(**args)
+        assert not fresh.exists()
+    for _ in range(4):
+        drain.drain_once(**args)
+    assert not list(queue.iterdir())
+    with apsw.Connection(str(db)) as conn:
+        assert list(conn.execute("SELECT id FROM chunks ORDER BY rowid")) == (
+            [("id-0",), ("id-1",), ("id-9",)] if tail else [("id-0",), ("id-9",)]
+        )
+
+
+@pytest.mark.parametrize("burn", [False, True])
+def test_gone_before_cleanup_still_marks(tmp_path, monkeypatch, burn):
+    db, queue = tmp_path / "test.db", tmp_path / "queue"
+    VectorStore(db).close()
+    queue.mkdir()
+    path = queue / "note.jsonl"
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    note = dict(
+        kind="store_memory",
+        content="Saved fallback",
+        chunk_id="manual-test",
+        fallback_source_path=str(tmp_path / "note.md"),
+        metadata={"origin_checked": True},
+    )
+    path.write_text(json.dumps(note))
+    finish = drain._finish_queue_file
+
+    def remove(*args):
+        path.unlink()
+        return finish(*args)
+
+    marks = []
+    monkeypatch.setattr(drain, "_finish_queue_file", remove)
+    monkeypatch.setattr(drain, "_mark_fallback_replays_best_effort", lambda markers, *a, **kw: marks.extend(markers))
+    run = drain.burn_drain_once if burn else drain.drain_once
+    result = run(db_path=db, queue_dir=queue, log_path=tmp_path / "log", pause_sentinel_path=tmp_path / "pause")
+    assert [marker.chunk_id for marker in marks] == ["manual-test"]
+    if burn:
+        assert result.files_deleted == 1 and result.failed_files == 0
+
+
+def test_failed_recovery_and_link_do_not_block_tail(lane, monkeypatch):
+    backup = lane.publish([event(3)], "stuck.jsonl.drain-original")
+    path = lane.publish([event(0), event(1)])
+
+    def fail(*args):
+        raise OSError("links unavailable")
+
+    monkeypatch.setattr(type(path), "hardlink_to", fail)
+    monkeypatch.setenv("BRAINLAYER_DRAIN_MAX_EVENTS_PER_TRANSACTION", "1")
+    lane.run(2)
+    assert backup.exists() and not path.exists()
+    assert list(lane.writer.execute("SELECT id FROM chunks ORDER BY id")) == [("id-0",), ("id-1",)]
+    log = (lane.queue.parent / "log").read_text()
+    assert backup.name in log and log.count("rewriting tail without recovery copy") == 1
+
+
+def test_append_at_link_is_never_replaced(tmp_path, monkeypatch):
+    path = tmp_path / "enrichment-test.jsonl"
+    backup = path.with_suffix(".jsonl.drain-original")
+    backup.write_text("original")
+    link = type(path).hardlink_to
+
+    def append(target, source):
+        if target == path:
+            target.write_text("new")
+        link(target, source)
+
+    monkeypatch.setattr(type(path), "hardlink_to", append)
+    recovered = drain._restore_original(backup, path)
+    assert recovered.name.startswith("enrichment-") and recovered.name.endswith(".jsonl")
+    assert recovered.read_text() == "original" and path.read_text() == "new"
+    assert not backup.exists()
+
+
+def test_recovery_finishes_prefix_before_appended_tail(lane, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_DRAIN_MAX_EVENTS_PER_TRANSACTION", "1")
+    lane.publish([event(i) for i in range(4)], "session.jsonl.drain-original")
+    lane.publish([event(3), event(4)], "session.jsonl")
+    lane.run(6)
+    assert list(lane.writer.execute("SELECT id FROM chunks ORDER BY rowid")) == [(f"id-{i}",) for i in range(5)]
+
+
+def test_missing_file_at_link_recreates_unread_tail(lane, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_DRAIN_MAX_EVENTS_PER_TRANSACTION", "2")
+    path = lane.publish([event(i) for i in range(3)])
+    link = type(path).hardlink_to
+
+    def remove_before_link(target, source):
+        if source == path:
+            source.unlink()
+        link(target, source)
+
+    monkeypatch.setattr(type(path), "hardlink_to", remove_before_link)
+    lane.run(2)
+    assert list(lane.writer.execute("SELECT id FROM chunks ORDER BY rowid")) == [("id-0",), ("id-1",), ("id-2",)]
+    assert not list(lane.queue.glob("*.jsonl"))
+    assert (lane.queue.parent / "log").read_text().count("rewriting tail without recovery copy") == 1

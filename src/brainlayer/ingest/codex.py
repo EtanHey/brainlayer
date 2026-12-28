@@ -101,9 +101,11 @@ def _infer_project_from_cwd(cwd: Optional[str]) -> Optional[str]:
     """Derive a project name from the working directory path."""
     if not cwd:
         return None
+    from ..note_project import repository_project
+
     path = Path(cwd)
     # Return the last meaningful directory component
-    name = path.name
+    name = repository_project(cwd) or path.name
     if name and name not in ("", ".", "/"):
         return name
     return None
@@ -156,7 +158,7 @@ def parse_codex_session(file_path: Path) -> Iterator[dict]:
             if line_type == "session_meta":
                 session_id = payload.get("id")
                 session_timestamp = payload.get("timestamp") or line_ts
-                project = _infer_project_from_cwd(payload.get("cwd"))
+                project = project or _infer_project_from_cwd(payload.get("cwd"))
                 model_provider = payload.get("model_provider", "openai")
                 continue
 

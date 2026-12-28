@@ -167,7 +167,7 @@ def test_a_thousand_questions_over_a_random_history_match_sqlite_vec(make, monke
         elif kind == "drop":
             store.drop(rnd.sample(store.names, rnd.randint(1, 30)))
         elif kind == "drop_newest":
-            # Empty whole chunks from the end, so the next rows land in an older one.
+            # Empty whole chunks from the end, even when vec0 keeps them allocated.
             store.drop(store.names[-rnd.randint(1, 1100) :] if len(store.names) > 2200 else store.names[-3:])
         elif kind == "chunk":
             store.add(rnd.randint(200, 1300) if len(store.names) < 2700 else 1)
@@ -178,7 +178,8 @@ def test_a_thousand_questions_over_a_random_history_match_sqlite_vec(make, monke
         asked += len(rows)
         assert rows[1:] == [0, 0]
         whole += rows[0] == len(store.names)
-        last = store.writer.execute("SELECT max(chunk_id) FROM chunk_vectors_binary_chunks").fetchone()[0]
+        # Count retreats of the last occupied chunk. sqlite-vec 0.1.6 retains empty chunks.
+        last = store.writer.execute("SELECT max(chunk_id) FROM chunk_vectors_binary_rowids").fetchone()[0]
         went_back += last < newest
         newest = last
     assert asked == 1002

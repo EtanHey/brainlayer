@@ -48,6 +48,7 @@ from .dedupe import (
     resolve_watcher_id,
 )
 from .ingest_guard import recursive_mcp_output_reason
+from .note_project import encoded_project, repository_project, session_folder
 from .number_mask import mask_for_storage, masked_fields
 from .paths import get_db_path
 from .pipeline.chunk import Chunk, chunk_content, line_spans
@@ -342,7 +343,7 @@ def _normalize_project_name(raw: str) -> str:
     return name
 
 
-def _extract_workspace_project(entry: dict[str, Any] | None) -> str | None:
+def _workspace_projects(entry: dict[str, Any] | None) -> tuple[str, str] | None:
     """Return a project name from explicit session workspace metadata only."""
     if not isinstance(entry, dict):
         return None
@@ -359,7 +360,7 @@ def _extract_workspace_project(entry: dict[str, Any] | None) -> str | None:
                 continue
             name = _normalize_project_name(Path(value).name)
             if name and not name.isdigit():
-                return name
+                return repository_project(value) or name, name
     return None
 
 
@@ -378,27 +379,44 @@ def _extract_project_from_source(source_file: str, entry: dict[str, Any] | None 
             project = _normalize_project_name(parts[project_index])
             if not project.isdigit():
                 return project
-    return _extract_workspace_project(entry)
+    projects = _workspace_projects(entry)
+    return projects[0] if projects else None
 
 
-def _extract_project_from_session_file(source_file: str) -> str | None:
-    """Derive a project from the source file's durable session metadata."""
-    project = _extract_project_from_source(source_file)
-    if project is not None:
-        return project
+def _session_projects(source_file: str) -> tuple[str, str] | None:
+    """Return the write scope and the original ID scope in one metadata pass."""
+    legacy = _extract_project_from_source(source_file)
+    if legacy:
+        parts = Path(source_file).parts
+        folder = parts[parts.index("projects") + 1]
+        if not folder.startswith(("-", "Users-", "home-")):
+            return legacy, legacy
     try:
-        with Path(source_file).open(encoding="utf-8") as handle:
+        with Path(source_file).open(encoding="utf-8", errors="replace") as handle:
             for line in handle:
+                if legacy and '"cwd"' not in line:
+                    continue
                 try:
                     entry = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                project = _extract_project_from_source(source_file, entry)
-                if project is not None:
-                    return project
+                if legacy:
+                    start = session_folder(folder, entry.get("cwd")) if isinstance(entry, dict) else None
+                    if start:
+                        return repository_project(start) or legacy, legacy
+                elif projects := _workspace_projects(entry):
+                    return projects
     except OSError:
-        return None
+        pass
+    if legacy:
+        return encoded_project(folder) or legacy, legacy
     return None
+
+
+def _extract_project_from_session_file(source_file: str) -> str | None:
+    """String interface for the numeric-project repair script."""
+    projects = _session_projects(source_file)
+    return projects[0] if projects else None
 
 
 def _session_file_stem(source_file: str) -> str:
@@ -440,7 +458,7 @@ def _content_class_for_visibility(base_content_class: str, visibility: str) -> s
 
 
 def _archive_reconciliation_stored(
-    db_path, chunk_id, content, created_at, project, content_type, *, hidden=None, held_conn=None
+    db_path, chunk_id, content, created_at, project, content_type, *, hidden=None, held_conn=None, alias_project=None
 ):
     """A reread of acknowledged archive bytes is not another sighting.
 
@@ -472,6 +490,7 @@ def _archive_reconciliation_stored(
                     project=project,
                     content_type=content_type,
                     hidden=hidden,
+                    alias_project=alias_project,
                     exclude_sources=("t3",),
                 )[0]
                 is not None
@@ -497,7 +516,7 @@ def create_flush_callback(
         arbitrated = os.environ.get("BRAINLAYER_ARBITRATED") == "1"
     store = None if arbitrated else VectorStore(db_path or get_db_path())
     liveness_schema_ready = False
-    source_projects: dict[str, str] = {}
+    source_projects: dict[str, tuple[str, str]] = {}
     resolved_source_identities: dict[str, tuple[int, int, int]] = {}
     unresolved_source_versions: dict[str, tuple[int, int] | None] = {}
     agy_gate = AgyAttributionGate(Path(db_path or get_db_path()).expanduser().parent / STATE_FILE_NAME)
@@ -628,6 +647,8 @@ def create_flush_callback(
                 source_class=source_class,
                 **masked_fields("content"),
             )
+            if id_project != project:
+                row["alias_project"] = id_project
             if preview_chunks is not None:
                 preview_chunks.append(row)
             elif arbitrated:
@@ -688,32 +709,33 @@ def create_flush_callback(
                 provenance_decision = ProvenanceDecision(
                     T3_UNLINKED, "KEEP", "T3-origin Codex session never linked within the hold window", "cli-agent"
                 )
-            project = source_projects.get(source_file)
-            if project is None and entry.get("_compressed_archive"):
-                project = _extract_workspace_project(entry)
+            projects = source_projects.get(source_file)
+            if projects is None and entry.get("_compressed_archive"):
+                projects = _workspace_projects(entry)
             source_identity = _source_file_identity(source_file)
             cached_identity = resolved_source_identities.get(source_file)
-            if project is not None and source_identity is not None and cached_identity is not None:
+            if projects is not None and source_identity is not None and cached_identity is not None:
                 if source_identity[:2] != cached_identity[:2] or source_identity[2] < cached_identity[2]:
                     source_projects.pop(source_file, None)
                     resolved_source_identities.pop(source_file, None)
-                    project = None
+                    projects = None
                 else:
                     resolved_source_identities[source_file] = source_identity
-            if project is None:
+            if projects is None:
                 source_version = _source_file_fingerprint(source_file)
                 if (
                     source_file not in unresolved_source_versions
                     or unresolved_source_versions[source_file] != source_version
                 ):
-                    project = metrics.run("provenance", _extract_project_from_session_file, source_file)
-                    if project is not None:
-                        source_projects[source_file] = project
+                    projects = metrics.run("provenance", _session_projects, source_file)
+                    if projects is not None:
+                        source_projects[source_file] = projects
                         if source_identity is not None:
                             resolved_source_identities[source_file] = source_identity
                         unresolved_source_versions.pop(source_file, None)
                     else:
                         unresolved_source_versions[source_file] = source_version
+            project, id_project = projects or (None, None)
             claude_conversation_id = metrics.run("provenance", _extract_claude_conversation_id, source_file)
 
             # Never flatten private reasoning into the visible turn. If its classifier
@@ -760,7 +782,7 @@ def create_flush_callback(
                 clean_content = sqlite_text(mask_for_storage(secret_scrub_result.text))
                 content_hash = normalized_exact_hash(clean_content)[:16]
                 file_stem = _session_file_stem(source_file)
-                chunk_id = _realtime_chunk_id(file_stem, project, content_hash)
+                chunk_id = _realtime_chunk_id(file_stem, id_project, content_hash)
                 # Distinct origin IDs let the existing exact dedupe retain an alias in
                 # either arrival order, while the canonical content stays a single row.
                 # queued=true means first seen in the queue, not never delivered:
@@ -846,6 +868,7 @@ def create_flush_callback(
                             project,
                             chunk.content_type.value,
                             hidden=is_hidden_source_class(source_class),
+                            alias_project=id_project,
                             held_conn=store.conn if store is not None else None,
                         )
                     except ArchiveCheckpointHeldError as error:
@@ -905,6 +928,7 @@ def create_flush_callback(
                                 project=project,
                                 content_type=chunk.content_type.value,
                                 hidden=is_hidden_source_class(source_class),
+                                alias_project=id_project,
                                 exclude_sources=("t3",),
                             )
                             if duplicate is not None:

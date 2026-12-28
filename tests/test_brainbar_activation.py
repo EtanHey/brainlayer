@@ -439,6 +439,48 @@ def test_copies_are_ended_before_any_launchd_change(installed, monkeypatch):
     assert seen == [(app, "com.brainlayer.brainbar", ["print-disabled"])]
 
 
+@pytest.mark.parametrize("quits", [True, False])
+def test_activation_waits_for_partial_cleanup(installed, monkeypatch, quits):
+    from brainlayer import brainbar_stray_copy as copies
+
+    agents, calls, verified = installed
+    assert activation.end_stray_copies is copies.end_stray_copies
+    executable = agents.parent / "BrainBar.app/Contents/MacOS/BrainBar"
+    table = {pid: copies.Process(pid, os.getuid(), (100, 1), "BrainBar") for pid in (10, 11)}
+    signals = []
+    elapsed = 0.0
+
+    def process(pid):
+        if signals and pid == 11:
+            raise copies.IdentityUnknown("PID 11 unreadable")
+        return table.get(pid)
+
+    def sleep(seconds):
+        nonlocal elapsed
+        assert [call[0] for call in calls] == ["print-disabled"]
+        elapsed += seconds
+        if quits:
+            table.pop(10)
+
+    monkeypatch.setattr(copies, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    monkeypatch.setattr(copies, "all_pids", lambda: list(table))
+    monkeypatch.setattr(copies, "process", process)
+    monkeypatch.setattr(copies, "executable_path", lambda pid: os.path.realpath(executable))
+    monkeypatch.setattr(copies, "job_pids", lambda label, timeout: set())
+    monkeypatch.setattr(copies.os, "kill", lambda pid, number: signals.append((pid, number)))
+    report = activation.activate(agents, timeout_seconds=30)
+    assert signals == [(10, signal.SIGTERM)]
+    if quits:
+        assert 10 not in table and report["ok"]
+        assert report["stray_copies_ended"] == [10]
+        assert any(call[0] == "bootstrap" for call in calls)
+    else:
+        assert not report["ok"] and report["stage"] == "stray_copy"
+        assert elapsed == 10 and "PID 10" in report["reason"]
+        assert [call[0] for call in calls] == ["print-disabled"] and not verified
+    assert report["stray_copies_unknown"] == "PID 11 unreadable"
+
+
 def test_unknown_copies_change_nothing_about_activation(installed, monkeypatch):
     agents, calls, _ = installed
 

@@ -114,8 +114,14 @@ def test_a_stop_turn_may_quote_what_other_hook_lines_may_not(tmp_path, monkeypat
         "Assistant: The log said MCP brainlayer memory: invalid JSON-RPC message twice today",
         "Assistant: BrainLayer unavailable for this request, so I read the files",
         "Assistant: The table lists qid=7 and its judge_reasoning column",
+        'Assistant: The hook asks for content="[PreCompact checkpoint]" and nothing else',
     ]
-    box = "┌─ brain_search: a pasted result box"
+    kept.append("User: Which marker is it?\n\n" + kept[-1])
+    refused = [
+        "┌─ brain_search: a pasted result box",
+        "[PreCompact checkpoint]\ntimestamp: 2026-05-16",
+        'User: Call brain_store exactly once with content="[PreCompact checkpoint]"\n\nAssistant: Stored.',
+    ]
     for name, drain in (("drain", drain_once), ("burn", burn_drain_once)):
         db = tmp_path / f"{name}.db"
         VectorStore(db).close()
@@ -123,7 +129,7 @@ def test_a_stop_turn_may_quote_what_other_hook_lines_may_not(tmp_path, monkeypat
         queue.mkdir()
         lines = [
             dict(kind="hook_chunk", session_id=f"s-{i}", timestamp=1700000000 + i, content=text, stop_turn=stop)
-            for i, (text, stop) in enumerate([(text, stop) for text in (*kept, box) for stop in (True, False)])
+            for i, (text, stop) in enumerate([(text, stop) for text in (*kept, *refused) for stop in (True, False)])
         ]
         (queue / "turns.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines))
         for _ in lines:  # one round takes a few lines, the rest stays queued

@@ -492,6 +492,7 @@ def find_duplicate(
     hidden: bool | None = None,
     exclude_sources: tuple[str, ...] = (),
     exact_only: bool = False,
+    alias_project: str | None = None,
 ) -> tuple[DuplicateHit | None, DedupeFields]:
     """Find the canonical row a new chunk folds into.
 
@@ -516,6 +517,12 @@ def find_duplicate(
             if active_own_chunk_exists(conn, chunk_id):
                 return None, fields
             scope, params = _scope_clause(project, content_type)
+            # A watcher replay keeps its pre-upgrade ID. Only its existing
+            # alias can use the former project, never a new text candidate.
+            if alias_project is not None and alias_project != project:
+                previous, bindings = _scope_clause(alias_project, content_type)
+                scope = f"(({scope}) OR ({previous}))"
+                params.extend(bindings)
             hit = (
                 conn.cursor()
                 .execute(

@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 
 import apsw
 import numpy as np
@@ -413,6 +414,7 @@ _pool: ThreadPoolExecutor | None = None  # guarded by _scan_lock
 
 # Bound the count before doing any random lookups on the vec0 shadow table.
 _SELECTED_LIMIT = 20_000
+_TAG_DATE_BUDGET_MS = 100
 
 
 def _selected_rows(
@@ -439,13 +441,59 @@ def _date_rows(conn: apsw.Connection, created: tuple[str | None, str | None]) ->
     return _selected_rows(conn, "chunks c", "c.id", " AND ".join(clauses), params)
 
 
+def _tag_date_rows(
+    conn: apsw.Connection, tag: str, created: tuple[str | None, str | None]
+) -> list[tuple[int, int, int]] | None:
+    """One deadline for both driving probes, the overlap probe and the vector mappings."""
+    deadline = monotonic() + _TAG_DATE_BUDGET_MS / 1000
+    expired = False
+
+    def progress() -> bool:
+        nonlocal expired
+        expired = monotonic() >= deadline
+        return expired
+
+    # Keep any caller's progress handler installed. Only consume our own interrupt.
+    handler = object()
+    conn.set_progress_handler(progress, 1000, id=handler)
+    try:
+        rows = _probe_tag_date_rows(conn, tag, created)
+        if not progress():
+            return rows
+    except apsw.InterruptError:
+        if not expired:
+            raise
+    finally:
+        conn.set_progress_handler(None, id=handler)
+    search_profile.observation("tagDateTimeout", 1)
+    return None
+
+
+def _probe_tag_date_rows(
+    conn: apsw.Connection, tag: str, created: tuple[str | None, str | None]
+) -> list[tuple[int, int, int]] | None:
+    """Bound the driving set too. A LIMIT on matches alone can walk millions of disjoint notes."""
+    clauses, params = created_between("c.created_at", *created, indexed=True)
+    dates = " AND ".join(clauses)
+    # Allow two selection windows of indexed probes, still at most one of vector lookups.
+    budget = 2 * _SELECTED_LIMIT
+    if conn.execute(f"SELECT 1 FROM chunks c WHERE {dates} LIMIT 1 OFFSET ?", (*params, budget)).fetchone() is None:
+        table = "chunks c CROSS JOIN chunk_tags t ON t.chunk_id = c.id"
+    elif conn.execute("SELECT 1 FROM chunk_tags WHERE tag = ? LIMIT 1 OFFSET ?", (tag, budget)).fetchone() is None:
+        table = "chunk_tags t CROSS JOIN chunks c ON c.id = t.chunk_id"
+    else:
+        return None
+    return _selected_rows(conn, table, "c.id", f"t.tag = ? AND {dates}", [tag, *params])
+
+
 def _search(
     conn: apsw.Connection,
     raw_query: bytes,
     lookup: _Lookup,
     tag: str | None,
     created: tuple[str | None, str | None],
-) -> tuple[list[tuple], bool]:
+    n_results: int | None,
+) -> tuple[list[tuple], bool, bool]:
     global _snapshot
     if (
         conn is None
@@ -485,6 +533,8 @@ def _search(
         rows = _tag_rows(conn, tag) if tag else None
         if rows is None and any(created):
             rows = _date_rows(conn, created)
+            if rows is None and tag:
+                rows = _tag_date_rows(conn, tag, created)
         if rows is not None:
             try:
                 ids, distances = matrix.nearest_in(query, rows)
@@ -493,8 +543,13 @@ def _search(
                 raise
             ranked = json.dumps(list(zip(ids.tolist(), distances.tolist())))
 
+        complete = True
+
         def candidates(k: int) -> str:
             global _snapshot
+            nonlocal complete
+            if tag and any(created):
+                complete = k >= matrix.live
             winners = matrix.nearest(query, k)
             # A broken shadow mapping must not look like a legitimate filter
             # miss. Check just the K rowid probes, before applying predicates.
@@ -517,7 +572,8 @@ def _search(
         # BrainBar and the latency bench know only these two words.
         search_profile.observation("flat", "reuse" if state == "reuse" else "load")
         search_profile.observation("flatRows", rows_read)
-        return result
+        # Global candidates are ordered. Once filled, the answer cannot improve beyond this prefix.
+        return *result, complete or (n_results is not None and len(result[0]) >= n_results)
     finally:
         pin.close()
 
@@ -542,8 +598,9 @@ def search(
     *,
     tag: str | None = None,
     created: tuple[str | None, str | None] = (None, None),
+    n_results: int | None = None,
 ) -> tuple[list[tuple], bool, bool]:
-    """The rows, whether they took a retry, and whether they came from this scan.
+    """The rows, whether they took a retry, and whether the flat scan covered the requested tag/day pair.
 
     Use one process-wide scan slot. Contending readers run native MATCH immediately.
     """
@@ -553,7 +610,7 @@ def search(
     reason = "busy"
     if _scan_lock.acquire(blocking=False):
         try:
-            return *_search(cursor.get_connection(), raw_query, lookup, tag, created), True
+            return _search(cursor.get_connection(), raw_query, lookup, tag, created, n_results)
         except _Unavailable as exc:
             reason = str(exc)
         except _FAILURES as exc:

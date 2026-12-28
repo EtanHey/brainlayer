@@ -1880,7 +1880,7 @@ class SearchMixin:
             from . import flat_binary
 
             results, retried, scanned = flat_binary.search(
-                cursor, query_bytes, lookup, tag=tag_filter, created=(date_from, date_to)
+                cursor, query_bytes, lookup, tag=tag_filter, created=(date_from, date_to), n_results=n_results
             )
             # MATCH looks at the nearest notes of every tag and day, so it can miss some that the scan finds.
             degraded = not scanned and bool(tag_filter or date_from or date_to)

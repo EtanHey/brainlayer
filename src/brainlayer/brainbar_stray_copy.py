@@ -22,7 +22,28 @@ IDLE_STATES = {"not running", "spawn scheduled", "waiting", "exited"}
 
 
 class IdentityUnknown(Exception):
-    """Something about the running copies could not be proven, so none may be signalled."""
+    """Something about the running copies could not be proven, so stop sending signals."""
+
+    def __init__(self, message: str, *, ended: list[int] | None = None):
+        super().__init__(message)
+        self.ended = ended or []
+
+
+class CleanupTimeout(TimeoutError):
+    """The cleanup deadline expired after one or more quit requests."""
+
+    def __init__(self, ended: list[int], pending: list[int], unknown: IdentityUnknown | None):
+        self.ended = ended
+        self.pending = pending
+        self.unknown = unknown
+        if pending:
+            pids = ", ".join(map(str, pending))
+            message = f"another BrainBar copy did not quit: PID {pids}. Quit it, then try again"
+        else:
+            message = "no time left to end another BrainBar copy"
+        if ended:
+            message += ". Already ended: PID " + ", ".join(map(str, ended))
+        super().__init__(message)
 
 
 class Process(NamedTuple):
@@ -128,7 +149,8 @@ def has_exited(copy: Process) -> bool:
 def end_stray_copies(executable: Path, label: str, *, timeout: float) -> list[int]:
     """Ask every copy outside the LaunchAgent to quit, and return the PIDs whose exit is confirmed. Never force.
 
-    Raises IdentityUnknown before any signal when in doubt, TimeoutError when the time ends without that proof.
+    Uncertainty during preflight prevents all signals. Later uncertainty stops further signals.
+    Always account for earlier quit requests before reporting uncertainty or a deadline.
     """
     deadline = time.monotonic() + timeout
 
@@ -143,31 +165,52 @@ def end_stray_copies(executable: Path, label: str, *, timeout: float) -> list[in
         return []
     # Ask launchd after listing: a job that started in between is not on the list.
     own = job_pids(label, remaining())
-    # Look at everything again before the first signal: one doubt, and nobody is asked.
-    confirmed = []
-    for copy in copies:
-        if copy.pid in own:
-            continue
+
+    def still_installed(copy: Process) -> bool:
         path = path_of(copy)
+        installed_path = os.path.realpath(executable)
         if process(copy.pid) != copy:
-            continue  # It is gone, and its PID may belong to another process by now.
-        if path != os.path.realpath(executable):
+            return False  # It is gone, and its PID may belong to another process by now.
+        if path != installed_path:
             raise IdentityUnknown(f"PID {copy.pid} no longer runs the installed app")
-        confirmed.append(copy)
-    if file_identity(executable) != installed_file:
-        raise IdentityUnknown("the installed app changed during the check")
+        return True
+
+    def check_installation() -> None:
+        if file_identity(executable) != installed_file:
+            raise IdentityUnknown("the installed app changed during the check")
+
+    # Look at everything again before the first signal: one doubt, and nobody is asked.
+    confirmed = [copy for copy in copies if copy.pid not in own and still_installed(copy)]
+    check_installation()
     asked = []
+    interrupted = None
     for copy in confirmed:
-        remaining()
+        try:
+            remaining()
+            # A previous signal may have outlived the next copy. PID checks and kill are not atomic.
+            check_installation()
+            if not still_installed(copy):
+                continue
+            remaining()
+        except (IdentityUnknown, TimeoutError) as exc:
+            if not asked:
+                raise
+            interrupted = exc
+            break
         try:
             os.kill(copy.pid, signal.SIGTERM)
         except ProcessLookupError:
             continue
         asked.append(copy)
+    unknown = interrupted if isinstance(interrupted, IdentityUnknown) else None
     while alive := [copy.pid for copy in asked if not has_exited(copy)]:
         if (seconds := deadline - time.monotonic()) <= 0:
-            raise TimeoutError(
-                "another BrainBar copy did not quit: PID " + ", ".join(map(str, alive)) + ". Quit it, then try again"
-            )
+            ended = [copy.pid for copy in asked if copy.pid not in alive]
+            raise CleanupTimeout(ended, alive, unknown) from interrupted
         time.sleep(min(0.05, seconds))
-    return [copy.pid for copy in asked]
+    ended = [copy.pid for copy in asked]
+    if unknown:
+        raise IdentityUnknown(str(unknown), ended=ended) from unknown
+    if interrupted:
+        raise CleanupTimeout(ended, [], None) from interrupted
+    return ended

@@ -46,7 +46,7 @@ def test_unicode_and_prompt_survive_drain(tmp_path, monkeypatch):
 
     pending = tmp_path / ".brainlayer/pending/test-session.txt"
     pending.parent.mkdir(parents=True)
-    pending.write_text("שאלה")
+    pending.write_text("שאלה", encoding="utf-8")
     message = "Response with emoji 😀 and lone surrogate \ud800.  \n"
     subprocess.run([sys.executable, str(HOOK)], env=environment(tmp_path), input=turn(message), text=True, check=True)
     assert not pending.exists()
