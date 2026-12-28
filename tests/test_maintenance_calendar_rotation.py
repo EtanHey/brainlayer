@@ -1,6 +1,7 @@
 """Journal rotation preserves attempt boundaries and reader snapshots."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -81,6 +82,8 @@ def test_rotation_holds_stable_writer_lock(tmp_path, monkeypatch):
     publications = []
 
     def replace(source, destination):
+        if Path(destination).parent != tmp_path:  # telemetry's own thread replaces files too
+            return real_replace(source, destination)
         with (tmp_path / "runs.lock").open("a+b") as contender:
             with pytest.raises(BlockingIOError):
                 fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
