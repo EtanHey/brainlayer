@@ -91,6 +91,7 @@ class CalendarEmbeddings:
                 content=row["content"],
                 created_at=row["created_at"],
                 project=row["project"],
+                alias_project=row.get("alias_project"),
                 content_type=row["content_type"],
                 hidden=is_hidden_source_class(row["source_class"]),
                 exclude_sources=("t3",),
@@ -129,6 +130,7 @@ def index_chunks_to_sqlite(
     on_phase: Callable[[str], None] | None = None,
     numbers_masked: bool = False,
     calendar_embeddings: CalendarEmbeddings | None = None,
+    alias_project: str | None = None,
 ) -> int:
     """Index chunks to sqlite-vec database.
 
@@ -254,6 +256,7 @@ def index_chunks_to_sqlite(
                 "metadata": metadata,
                 "source_file": source_file,
                 "project": metadata.get("project") or project,
+                **({"alias_project": alias_project} if alias_project and not metadata.get("project") else {}),
                 "content_type": chunk.content_type.value,
                 "value_type": chunk.value.value,
                 "char_count": chunk.char_count,

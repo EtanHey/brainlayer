@@ -132,6 +132,7 @@ def parse_codex_session(file_path: Path) -> Iterator[dict]:
     session_id: Optional[str] = None
     session_timestamp: Optional[str] = None
     project: Optional[str] = None
+    alias_project = None
     model: Optional[str] = None
     model_provider: Optional[str] = None
 
@@ -158,7 +159,10 @@ def parse_codex_session(file_path: Path) -> Iterator[dict]:
             if line_type == "session_meta":
                 session_id = payload.get("id")
                 session_timestamp = payload.get("timestamp") or line_ts
-                project = project or _infer_project_from_cwd(payload.get("cwd"))
+                if project is None and (cwd := payload.get("cwd")):
+                    project = _infer_project_from_cwd(cwd)
+                    old_project = Path(cwd).name
+                    alias_project = old_project if old_project != project else None
                 model_provider = payload.get("model_provider", "openai")
                 continue
 
@@ -216,6 +220,7 @@ def parse_codex_session(file_path: Path) -> Iterator[dict]:
                     "session_id": session_id,
                     "timestamp": line_ts or session_timestamp,
                     "project": project,
+                    **({"alias_project": alias_project} if alias_project else {}),
                     "source": "codex_cli",
                     "metadata": {
                         "session_id": session_id,
@@ -245,6 +250,7 @@ def parse_codex_session(file_path: Path) -> Iterator[dict]:
                     "session_id": session_id,
                     "timestamp": line_ts or session_timestamp,
                     "project": project,
+                    **({"alias_project": alias_project} if alias_project else {}),
                     "source": "codex_cli",
                     "metadata": {
                         "session_id": session_id,
@@ -276,6 +282,7 @@ def parse_codex_session(file_path: Path) -> Iterator[dict]:
                     "session_id": session_id,
                     "timestamp": line_ts or session_timestamp,
                     "project": project,
+                    **({"alias_project": alias_project} if alias_project else {}),
                     "source": "codex_cli",
                     "metadata": {
                         "session_id": session_id,
@@ -347,12 +354,14 @@ def ingest_codex_session(
 
     all_chunks: List[Chunk] = []
     project: Optional[str] = project_override
+    alias_project = None
     session_id: Optional[str] = None
     session_ts: Optional[str] = None
 
     for entry in parse_codex_session(file_path):
         if project is None:
             project = entry.get("project")
+            alias_project = entry.get("alias_project")
         if session_id is None:
             session_id = entry.get("session_id")
         if session_ts is None:
@@ -400,6 +409,7 @@ def ingest_codex_session(
         all_chunks,
         source_file=str(logical_jsonl_path(file_path)),
         project=project,
+        alias_project=alias_project,
         db_path=db_path,
         # Pass source through the metadata; index_new reads chunk.metadata["source"]
     )

@@ -4875,6 +4875,7 @@ def index_fast(
                         checkpoint.fingerprint(jsonl_file, signature[1])
                     raw_proj = jsonl_file.parent.name if jsonl_file.parent != source else None
                     folder = jsonl_file.relative_to(source).parts[0] if raw_proj else None
+                    old_project = _normalize_project_name(raw_proj) if raw_proj else None
                     proj_name = None
 
                     # Parse, classify, and chunk each entry
@@ -4883,7 +4884,7 @@ def index_fast(
                         watchdog.raise_if_expired()
                         if folder and proj_name is None:
                             if start := session_folder(folder, entry.get("cwd")):
-                                proj_name = repository_project(start) or _normalize_project_name(raw_proj)
+                                proj_name = repository_project(start) or old_project
                         classified = classify_content(entry)
                         if classified is not None:  # Skip noise entries
                             chunks = chunk_content(classified)
@@ -4891,7 +4892,7 @@ def index_fast(
 
                     if all_chunks:
                         if folder and proj_name is None:
-                            proj_name = encoded_project(folder) or _normalize_project_name(raw_proj)
+                            proj_name = encoded_project(folder) or old_project
 
                         # Index with progress callback
                         def progress_callback(embedded_count, total_embed):
@@ -4917,6 +4918,7 @@ def index_fast(
                                         batch,
                                         source_file=str(jsonl_file),
                                         project=proj_name,
+                                        alias_project=old_project if old_project != proj_name else None,
                                         on_progress=progress_callback,
                                         deadline_monotonic=deadline_monotonic,
                                         store=runtime_store,
@@ -4960,6 +4962,7 @@ def index_fast(
                                 all_chunks,
                                 source_file=str(jsonl_file),
                                 project=proj_name,
+                                alias_project=old_project if old_project != proj_name else None,
                                 on_progress=progress_callback,
                                 deadline_monotonic=deadline_monotonic,
                                 store=runtime_store,

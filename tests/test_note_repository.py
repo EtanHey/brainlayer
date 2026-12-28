@@ -159,6 +159,82 @@ def test_replay_old_row_and_alias(home, monkeypatch, queued):
     assert read_files() == (rows, aliases)
 
 
+@pytest.mark.parametrize("mode", ["cli", "codex", "calendar", "new", "override"])
+def test_batch_replay_old_alias(home, monkeypatch, mode):
+    from typer.testing import CliRunner
+
+    from brainlayer import cli, index_new, note_project
+    from brainlayer.embeddings import EmbeddedChunk
+    from brainlayer.ingest.codex import ingest_codex_session
+
+    db = home / "batch.db"
+    VectorStore(db).close()
+    monkeypatch.setenv("BRAINLAYER_DB", str(db))
+    monkeypatch.setenv("BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD", "100000")
+    monkeypatch.setattr(cli, "get_db_path", lambda: db)
+    encoded = []
+
+    def embed(chunks, **kwargs):
+        encoded.extend(c.content for c in chunks)
+        return [EmbeddedChunk(c, [0.5] * 1024) for c in chunks]
+
+    monkeypatch.setattr(index_new, "embed_chunks", embed)
+    cwd = str(home / ".t3/worktrees/bright.site/t3-abcdef12")
+
+    def index(stem, override=None):
+        root = home / stem
+        path = root / encode_folder(cwd) / f"{stem}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if mode in ("codex", "override"):
+            lines = [
+                {"type": "session_meta", "payload": {"cwd": cwd, "id": stem}},
+                {
+                    "type": "response_item",
+                    "payload": {"role": "user", "type": "message", "content": [{"type": "input_text", "text": TEXT}]},
+                },
+            ]
+        else:
+            lines = [{"type": "user", "cwd": cwd, "message": {"role": "user", "content": TEXT}}]
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        if mode in ("codex", "override"):
+            ingest_codex_session(path, db, project_override=override)
+        else:
+            result = CliRunner().invoke(cli.app, ["index", str(root), "--force"])
+            assert result.exit_code == 0, result.output
+            if mode == "calendar" and note_project.repository_project(cwd):
+                assert "INDEX_VECTORS checked=1 current=1" in result.output
+        with VectorStore(db) as store:
+            return (
+                list(store.conn.execute("SELECT id,project FROM chunks ORDER BY id")),
+                list(store.conn.execute("SELECT old_chunk_id,canonical_chunk_id FROM chunk_id_alias")),
+            )
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(note_project, "repository_project", lambda _: None)
+        index("first")
+        rows, aliases = index("second")
+    assert len(rows) == len(aliases) == 1
+    assert rows[0][1] != "bright.site"
+    assert aliases[0][1] == rows[0][0]
+    if mode == "override":
+        overridden, _ = index("second", override="explicit")
+        assert [project for _, project in overridden] == [rows[0][1], "explicit"]
+        return
+    if mode == "new":
+        new_rows, new_aliases = index("third")
+        assert [project for _, project in new_rows] == [rows[0][1], "bright.site"]
+        assert new_aliases == aliases
+        return
+    if mode == "calendar":
+        monkeypatch.setenv("BRAINLAYER_LAUNCHD_SERVICE", "index")
+        monkeypatch.setattr(cli, "_calendar_index_budget_s", lambda: 90)
+    encoded.clear()
+    replay = index("second")
+    if mode == "calendar":
+        assert encoded == []
+    assert replay == (rows, aliases)
+
+
 def test_stop_uses_original_folder_after_cd(home):
     folder = re.sub(r"[^a-zA-Z0-9]", "-", str(home / "Gits/site.com"))
     source = home / ".claude/projects" / folder / "session.jsonl"

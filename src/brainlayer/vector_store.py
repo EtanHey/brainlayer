@@ -2828,6 +2828,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                                 content=chunk["content"],
                                 created_at=created_at,
                                 project=chunk.get("project"),
+                                alias_project=chunk.get("alias_project"),
                                 content_type=chunk.get("content_type"),
                                 hidden=is_hidden_source_class(chunk.get("source_class")),
                                 exclude_sources=("t3",),
