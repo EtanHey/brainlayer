@@ -23,7 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from brainlayer.paths import DEFAULT_DB_PATH
-from brainlayer.pipeline.entity_resolution import merge_entities
+from brainlayer.pipeline.entity_resolution import EntityFactCollision, merge_entities
 from brainlayer.vector_store import VectorStore
 
 
@@ -164,10 +164,18 @@ def run_dedup(db_path: Path, dry_run: bool = False) -> dict:
 
     # Execute merges inside the VectorStore's existing connection (auto-commit)
     print("\nMerging...")
+    completed = []
+    refusal = None
     for merge in merges:
         print(f"  Merging {merge['orphan_id']} -> {merge['survivor_id']}...")
-        merge_entities(store, keep_id=merge["survivor_id"], merge_id=merge["orphan_id"])
-    print("Done.")
+        try:
+            merge_entities(store, keep_id=merge["survivor_id"], merge_id=merge["orphan_id"])
+        except EntityFactCollision as exc:
+            refusal = str(exc)
+            break
+        completed.append(merge)
+    if not refusal:
+        print("Done.")
 
     after = get_stats(store)
     print(f"\nAfter: {json.dumps(after, indent=2)}")
@@ -182,7 +190,8 @@ def run_dedup(db_path: Path, dry_run: bool = False) -> dict:
         "after": after,
         "duplicates_found": len(duplicates),
         "entities_removed": entities_removed,
-        "merges": merges,
+        "merges": completed,
+        **({"refusal": refusal} if refusal else {}),
     }
 
 
@@ -216,6 +225,9 @@ def main():
     print(f"\n{'=' * 60}")
     print("REPORT:")
     print(json.dumps(report, indent=2))
+    if "refusal" in report:
+        print(report["refusal"], file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

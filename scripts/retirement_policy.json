@@ -3170,16 +3170,6 @@
         "target": "importlib.util.find_spec"
       }
     },
-    "60486f2c31fbd4af28db336ce804bcb712e79d01ad7cb847ddbcf4c8e6354b2d": {
-      "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
-      "site": {
-        "call_sha256": "c29043e777f09f403ce15d3e280e63478d7f6e773801ef58fedaf8e3ad986c2c",
-        "kind": "child_process",
-        "owner": "<module>._optional_sqlite_pragma_check",
-        "path": "src/brainlayer/backup_daily.py",
-        "target": "subprocess.run"
-      }
-    },
     "6069cba704c6838af9ece59a7c5bfdf5da10cb0f0f4f70d78e1a2c8fdea7b022": {
       "non_cloud_purpose": "Retained local longitudinal analysis; Ollama restricted to numeric loopback, no proxies or redirects",
       "site": {
@@ -4270,6 +4260,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "7fdea0ce73641d8c80d10bedb46ccf1cca09622783e42baddbaf19fdd3a7c4a6": {
+      "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
+      "site": {
+        "call_sha256": "f99d4999812cde3af4eefd2e7785efdc7c767eb9293ca2b27fb35d11dfbf980f",
+        "kind": "child_process",
+        "owner": "<module>._optional_sqlite_pragma_check",
+        "path": "src/brainlayer/backup_daily.py",
+        "target": "subprocess.run"
+      }
+    },
     "800da84bf99a94e9be0778b25f8ed589d3fef3dfccf9ae8205459ea70d383c95": {
       "non_cloud_purpose": "Stdlib local Unix control and CompletedProcess policy-seam metadata; no activation/network/model sender at import.",
       "site": {
@@ -4308,6 +4308,16 @@
         "owner": "<module>.run_bridge",
         "path": "src/brainlayer/mcp_stdio_bridge.py",
         "target": "socket.socket().recv"
+      }
+    },
+    "811d8f5e3463443ade8ce5eeb7b2a1cd18148b0da340bc5bb5aad61296af3636": {
+      "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
+      "site": {
+        "call_sha256": "1a895098c54ada75b176959ab13c1dc011fb352d7eca484f63c6a614377f8c3c",
+        "kind": "generic_send",
+        "owner": "<module>._sqlite_pragma_check",
+        "path": "src/brainlayer/backup_daily.py",
+        "target": "sqlite3.connect"
       }
     },
     "817e55b551eaf7f858dc555a32ad979ac4dc42c6abdcfb91f157020c6aa851c6": {
@@ -5934,16 +5944,6 @@
         "owner": "<module>.boot_id",
         "path": "src/brainlayer/maintenance_control.py",
         "target": "ctypes.byref"
-      }
-    },
-    "b0c6e48d86b1499cd5ee0a1e7c1270aeed6f918904e265cf7058bc10b82c8812": {
-      "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
-      "site": {
-        "call_sha256": "d7c8f92185c7d7a3310c38077dbc7809651d8bb5b60722dad01ef0ccdf26de8f",
-        "kind": "generic_send",
-        "owner": "<module>._sqlite_pragma_check",
-        "path": "src/brainlayer/backup_daily.py",
-        "target": "sqlite3.connect"
       }
     },
     "b0e101077c8bb5e4f7bb2fba70f961c401097e039172714ae15081db73b805bf": {

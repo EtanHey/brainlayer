@@ -549,6 +549,131 @@ def test_personal_cards_and_accounts(tmp_path):
     assert _filtered(tmp_path, result) == expected
 
 
+def test_secret_json_key_shifted_identity(tmp_path):
+    first, last = ("ghp_" + letter * 36 for letter in "AZ")
+    text = f'{{"tok {first}":1,"aSECRETSECRETSEC":1,"tok {first}":1,"q":1,"tok {last} extra":1}}'
+    known = f'SECRETSECRETSEC":1,"tok {first}":1,"q'
+    entry = {
+        "anchor": known[:4],
+        "length": len(known),
+        "sha256": hashlib.sha256(known.encode()).hexdigest(),
+        "source": "test",
+    }
+    (tmp_path / "index.json").write_text(json.dumps([entry]))
+    result = cli(tmp_path, "--strict", data=text.encode())
+    assert result.returncode == 0
+    if any(s.encode() in result.stdout + result.stderr for s in (first, last, known)):
+        pytest.fail("sensitive output")
+    parsed = json.loads(result.stdout)
+    retained = parsed.get("tok [REDACTED:github] extra") == 1
+    if not retained or len(parsed) != 3:
+        pytest.fail(f"suffix retained={retained}, parsed values={len(parsed)}/3")
+
+
+def test_secret_json_key_collision(tmp_path):
+    from brainlayer import scrub_cli
+    from brainlayer.pipeline.secret_scrub import scrub_for_storage
+
+    assert Path(scrub_cli.__file__).resolve() == Path(__file__).resolve().parents[1] / "src/brainlayer/scrub_cli.py"
+    names = ["token ghp_" + letter * 36 for letter in "AZ"]
+    text = json.dumps(dict(zip(names, (1, 2), strict=True)))
+    stored, _ = scrub_for_storage(text, numbers=False)
+    marker = "token [REDACTED:github]"
+    if stored.encode() != ('{"' + marker + '": 1, "' + marker + '": 2}').encode():
+        pytest.fail("storage control changed")
+    result = cli(tmp_path, data=text.encode())
+    assert result.returncode == 0
+    if any(name[6:].encode() in result.stdout + result.stderr for name in names):
+        pytest.fail("sensitive output")
+    values = list(json.loads(result.stdout).values())
+    assert len(values) == 2
+    assert values == [1, 2]
+
+
+def test_secret_json_key_mixed_masks(tmp_path):
+    names = ["ghp_" + letter * 36 for letter in "AZ"]
+    text = json.dumps({f"{name} account 123456": name for name in names})
+    result = cli(tmp_path, data=text.encode())
+    assert result.returncode == 0
+    if any(s.encode() in result.stdout + result.stderr for s in [*names, "123456"]):
+        pytest.fail("sensitive output")
+    assert json.loads(result.stdout) == {
+        "[REDACTED:github] account [personal-number]": "[REDACTED:github]",
+        "[REDACTED:github:2] account [personal-number]": "[REDACTED:github]",
+    }
+    assert _filtered(tmp_path, result.stdout.decode()) == result.stdout.decode()
+
+
+def test_secret_json_key_stream(tmp_path):
+    first, second = ("invented-" + letter * 20 for letter in "xy")
+    entries = [
+        {"anchor": s[:4], "length": len(s), "sha256": hashlib.sha256(s.encode()).hexdigest(), "source": "test"}
+        for s in (first, second)
+    ]
+    (tmp_path / "index.json").write_text(json.dumps(entries))
+    plain = "[REDACTED:known]"
+    numbered = "[REDACTED:known:2]"
+    text = (
+        f'{{"{first}"\n:1,\n"nested":{{"{second}":3}},\n'
+        f'"{second}":2,"{second}":4,\n"note":"{second}"}}\n'
+        + json.dumps({plain: 1, numbered: 2, first: 3, second: 4})
+        + "\n"
+        + json.dumps({second: 1, first: 2, plain: 3, numbered: 4})
+        + "\n"
+        + json.dumps(json.dumps({second: 1, first: 2}))
+    )
+    result = cli(tmp_path, "--strict", data=text.encode())
+    assert result.returncode == 0
+    if any(s.encode() in result.stdout + result.stderr for s in (first, second)):
+        pytest.fail("sensitive output")
+    stream, literals_first, literals_last, encoded = result.stdout.decode().rsplit("\n", 3)
+    pairs = json.loads(stream, object_pairs_hook=list)
+    assert pairs == [(plain, 1), ("nested", [(plain, 3)]), (numbered, 2), (numbered, 4), ("note", plain)]
+    expected = {plain: 1, numbered: 2, "[REDACTED:known:3]": 3, "[REDACTED:known:4]": 4}
+    assert json.loads(literals_first) == json.loads(literals_last) == expected
+    assert json.loads(json.loads(encoded)) == {plain: 1, numbered: 2}
+    assert _filtered(tmp_path, result.stdout.decode(), "--strict") == result.stdout.decode()
+
+
+def test_personal_distinct_json_keys(tmp_path):
+    (tmp_path / "index.json").write_text("[]")
+    result = cli(tmp_path, data=b'{"account 123456":1,"account 654321":2}')
+    assert b"123456" not in result.stdout + result.stderr
+    assert b"654321" not in result.stdout + result.stderr
+    assert result.returncode == 0
+    assert list(json.loads(result.stdout).values()) == [1, 2]
+
+
+def test_personal_json_key_stream(tmp_path):
+    text = (
+        '{"account 123456"\n:1,\n"nested":{"account 654321":3},\n'
+        '"account 654321":2,"account 65432\\u0031":4,\n'
+        '"note":"account 654321"}\n{"account 654321":5}'
+    )
+    first, second = _filtered(tmp_path, text).split("}\n{")
+    pairs = json.loads(first + "}", object_pairs_hook=list)
+    plain = "account [personal-number]"
+    numbered = "account [personal-number:2]"
+    assert pairs == [(plain, 1), ("nested", [(plain, 3)]), (numbered, 2), (numbered, 4), ("note", plain)]
+    assert json.loads("{" + second) == {plain: 5}
+
+
+@pytest.mark.parametrize("literal_first", [True, False])
+def test_personal_json_key_literal_markers(tmp_path, literal_first):
+    literal = ["account [personal-number]", "account [personal-number:2]"]
+    labelled = ["account 123456", "account 654321"]
+    keys = literal + labelled if literal_first else labelled + literal
+    text = json.dumps(dict(zip(keys, range(4), strict=True)))
+    result = _filtered(tmp_path, text)
+    assert json.loads(result) == {
+        "account [personal-number]": 0,
+        "account [personal-number:2]": 1,
+        "account [personal-number:3]": 2,
+        "account [personal-number:4]": 3,
+    }
+    assert _filtered(tmp_path, result) == result
+
+
 def test_personal_json(tmp_path):
     card = _checked("4" + "23" * 7)
     number = _checked("65" * 4)

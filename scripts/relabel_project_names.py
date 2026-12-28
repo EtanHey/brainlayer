@@ -2,6 +2,7 @@
 """Repair old worktree project labels. Preview by default. Use a separate undo file per store."""
 
 import argparse
+import contextlib
 import fcntl
 import json
 import os
@@ -11,7 +12,6 @@ import stat
 import sys
 import tempfile
 from collections import Counter, defaultdict
-from contextlib import closing
 from datetime import date
 from pathlib import Path
 from time import monotonic, sleep
@@ -171,16 +171,22 @@ def artifact(path, changes=None):
             undo = [(key, new, old) for _, (key, old, new) in previous_records(path)]
             undo.reverse()
             return undo
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
-            os.fchmod(out.fileno(), 0o600)
-            if path.exists() or path.is_symlink():
-                for line, _ in previous_records(path):
-                    out.write(line if line.endswith(b"\n") else line + b"\n")
-            for row in changes:
-                out.write((json.dumps(row) + "\n").encode())
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(out.name, path)
+        out = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+        try:
+            with out:
+                os.fchmod(out.fileno(), 0o600)
+                if path.exists() or path.is_symlink():
+                    for line, _ in previous_records(path):
+                        out.write(line if line.endswith(b"\n") else line + b"\n")
+                for row in changes:
+                    out.write((json.dumps(row) + "\n").encode())
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(out.name, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(out.name)
+            raise
         os.fsync(directory)
     finally:
         os.close(directory)
@@ -262,7 +268,7 @@ def main(argv=None):
             ):
                 raise ValueError("Keep the rollback artifact separate from the database and its sidecars.")
         uri = args.db.absolute().as_uri() + ("?mode=rw" if writing else "?mode=ro")
-        with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=0.1)) as db:
+        with contextlib.closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=0.1)) as db:
             check_history(db, args.allow_history)
             if args.rollback:
                 changes = artifact(args.rollback_artifact)

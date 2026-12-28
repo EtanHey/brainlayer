@@ -296,6 +296,10 @@
       "statements": 4,
       "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
     },
+    "src/brainlayer/dedupe_merge.py dedupe_merge_runs": {
+      "statements": 3,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
     "src/brainlayer/dedupe_merge.py {ALIAS_PREIMAGE_TABLE}": {
       "statements": 1,
       "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
@@ -373,8 +377,8 @@
       "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
     },
     "src/brainlayer/kg_cleanup.py kg_entity_chunks": {
-      "statements": 2,
-      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+      "statements": 1,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
     },
     "src/brainlayer/kg_cleanup.py kg_relations": {
       "statements": 2,
@@ -435,6 +439,10 @@
     "src/brainlayer/pipeline/correction_mining.py kg_entity_aliases": {
       "statements": 1,
       "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "src/brainlayer/pipeline/entity_resolution.py entity_facts": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
     },
     "src/brainlayer/pipeline/entity_resolution.py kg_entity_aliases": {
       "statements": 1,

@@ -6,6 +6,7 @@ labelled kinds in stored text, and BrainBar's PersonalNumberMask.swift ports tha
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import deque
@@ -396,6 +397,41 @@ def _json_label(recent: tuple[str, ...], in_tags: bool = False) -> str:
             return ""
 
 
+_KEY_MARKER = re.compile(r"\[(personal-number|REDACTED:[\w-]+)(?::[0-9]+)?\]")
+
+
+class _MaskedKeys:
+    """Reserve decoded marker names until this object closes, including literal markers."""
+
+    def __init__(self) -> None:
+        self.assigned: dict[tuple[bytes, str], str] = {}
+        self.used: set[str] = set()
+        self.next_counter: dict[tuple[str, str, str], int] = {}
+
+    def reserve(self, original: str, masked: str) -> str:
+        marker = _KEY_MARKER.search(masked)
+        if not marker:
+            return masked
+        # A known value spanning JSON quotes can shift the original token
+        # alignment. Match the incoming name too, before adding any counter.
+        identity = hashlib.sha256(original.encode("utf-8", "surrogatepass")).digest(), masked
+        if identity in self.assigned:
+            return self.assigned[identity]
+        if masked in self.used:
+            # Earlier lines may already be on stdout. Give the arriving key
+            # the next free name even when it is itself a literal marker.
+            prefix, suffix = masked[: marker.start()], masked[marker.end() :]
+            family = prefix, marker[1], suffix
+            counter = self.next_counter.get(family, 2)
+            while masked in self.used:
+                masked = f"{prefix}[{marker[1]}:{counter}]{suffix}"
+                counter += 1
+            self.next_counter[family] = counter
+        self.assigned[identity] = masked
+        self.used.add(masked)
+        return masked
+
+
 class PersonalNumberFilter:
     """One instance per stream. Plain labels expire on the next nonempty line.
 
@@ -414,6 +450,7 @@ class PersonalNumberFilter:
         readable_json: bool = False,
         kept_fields: frozenset[str] = frozenset(),
         tags: bool = False,
+        distinct_keys: bool = False,
     ) -> None:
         if not kinds <= ALL_KINDS:
             raise ValueError("unknown personal number kind")
@@ -422,6 +459,9 @@ class PersonalNumberFilter:
         self.readable_json = readable_json
         self.kept_fields = kept_fields
         self.tags = tags
+        self.distinct_keys = distinct_keys
+        # One entry per open object. The record is made at its first masked key.
+        self._objects: list[_MaskedKeys | None] = []
         self._label = ""
         # In a tag list: the tag that gave the label, and the tag read last.
         self._label_text = ""
@@ -431,19 +471,20 @@ class PersonalNumberFilter:
         self._key = ""
         self._recent: tuple[str, ...] = ()
 
-    def mask(self, text: str) -> str:
-        return self._mask_line(text, 0)
+    def mask(self, text: str, *, original: str | None = None) -> str:
+        return self._mask_line(text, 0, original if self.distinct_keys else None)
 
-    def _mask_line(self, text: str, depth: int) -> str:
+    def _mask_line(self, text: str, depth: int, original: str | None = None) -> str:
         stripped = text.strip()
         if not stripped:
             return text
         if self._open or stripped.startswith(("{", "[")) or (depth < _JSON_DEPTH and stripped.startswith('"')):
             try:
-                return self._json_line(text, depth)
+                return self._json_line(text, depth, original if original != text else None)
             except ValueError:
                 # Log prefixes and backslash-escaped fragments are ordinary text.
                 self._open = []
+                self._objects.clear()
                 self._key = ""
                 self._recent = ()
         label, self._label = self._label, _end_label(text)
@@ -453,8 +494,9 @@ class PersonalNumberFilter:
             return result.replace("-" + _MARKER, _MARKER, 1)
         return result
 
-    def _json_line(self, text: str, depth: int) -> str:
+    def _json_line(self, text: str, depth: int, original: str | None) -> str:
         pos = 0
+        original_pos = 0
         parts = []
         token = _STORED_TOKEN if self.readable_json else _TOKEN
         while pos < len(text):
@@ -464,18 +506,39 @@ class PersonalNumberFilter:
                 raise ValueError
             raw = match[0]
             pos = match.end()
+            # The CLI has already replaced secrets. Match the input in lockstep
+            # for key identity only, never for output or masking decisions.
+            source = None
+            if original is not None:
+                before = token.match(original, original_pos)
+                if before and before[0] == raw:
+                    original_pos = before.end()
+                elif before and raw.startswith('"') and before[0].startswith('"'):
+                    original_pos = before.end()
+                    try:
+                        source = json.loads(before[0])
+                    except json.JSONDecodeError:
+                        # A malformed original must not disrupt value masking.
+                        original = None
+                else:
+                    original = None
             if raw.isspace():
                 parts.append(raw)
                 continue
             if raw in "{[":
                 self._open.append((raw, raw == "[" and self._is_kept_field()))
+                if self.distinct_keys and raw == "{":
+                    self._objects.append(None)
             elif raw in "}]" and self._open:
-                self._open.pop()
+                bracket, _ = self._open.pop()
+                if self.distinct_keys and bracket == "{":
+                    self._objects.pop()
             if self.readable_json and raw.startswith('"') and self._is_key(text, pos):
                 self._key = json.loads(raw)
                 category, masked = _field_label(self._key), raw
             else:
-                category, masked = self._json_token(raw, depth)
+                is_key = bool(self._objects) and raw.startswith('"') and self._is_key(text, pos)
+                category, masked = self._json_token(raw, depth, is_key, source)
             self._recent = (*self._recent[-5:], category)
             parts.append(masked)
         self._label = self._label_text = ""
@@ -502,6 +565,7 @@ class PersonalNumberFilter:
             kinds=self.kinds,
             readable_json=self.readable_json,
             kept_fields=self.kept_fields,
+            distinct_keys=self.distinct_keys,
         )
         nested._label, nested._label_text = label, label_text
         return nested
@@ -516,7 +580,7 @@ class PersonalNumberFilter:
         # A label and its number can also stand on two lines with words between.
         return self._nested("")._mask_line(masked, 1) if "\n" in tag else masked
 
-    def _json_token(self, raw: str, depth: int) -> tuple[str, str]:
+    def _json_token(self, raw: str, depth: int, is_key: bool, source: str | None) -> tuple[str, str]:
         if raw in "[]{}:,":
             return raw, raw
         in_tags = self.tags and bool(self._open) and self._open[-1][0] == "["
@@ -536,7 +600,10 @@ class PersonalNumberFilter:
                 # quoted, but do not recurse into any more encoded documents.
                 masked = _mask_text(value, self.all_numbers, context, self.kinds, label_text)
             else:
-                masked = self._nested(context, label_text)._mask_line(value, depth + 1)
+                masked = self._nested(context, label_text)._mask_line(value, depth + 1, source)
+            if is_key and _KEY_MARKER.search(masked):
+                keys = self._objects[-1] = self._objects[-1] or _MaskedKeys()
+                masked = keys.reserve(value if source is None else source, masked)
             if masked == value:
                 return _field_label(value), raw
             encoded = _encode_readable(raw, masked) if self.readable_json else _encode_changed(raw, value, masked)

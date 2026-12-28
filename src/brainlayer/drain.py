@@ -2445,6 +2445,7 @@ def drain_once(
 
         drained = 0
         collisions_dropped = 0
+        progress_error_logged = False
         # Each file commits separately. Share Git observations only for this drain pass.
         git_cache = DrainGitCache()
         # Only a fully successful pass can request a faster return. Each file
@@ -2589,11 +2590,17 @@ def drain_once(
                             collision_ids.append(result.collision_chunk_id)
                         attempt_drained += 1
                     metrics.run("commit", conn.execute, "COMMIT")
+                    drained += attempt_drained
                     metrics.committed(committed_events)
                     telemetry_span.finish("commit", rows_touched=attempt_drained)
                     _record_drain_unblocked(db_path, log_path, blocked_reporter)
                     if attempt_drained and progress_reporter is not None:
-                        progress_reporter(drained + attempt_drained)
+                        try:
+                            progress_reporter(drained)
+                        except Exception:
+                            if not progress_error_logged:
+                                progress_error_logged = True
+                                logger.error("Drain progress reporter failed")
                     # Best-effort WAL checkpoint. Keep the live writer path PASSIVE:
                     # TRUNCATE can block behind long-lived readers on the live multi-GB
                     # WAL, which stalls queue drain before it can publish health.
@@ -2603,7 +2610,6 @@ def drain_once(
                     if not _can_retire_queue(db_path, opened_store, log_path):
                         stop_draining = True
                         break
-                    drained += attempt_drained
                     collisions_dropped += len(collision_ids)
                     for chunk_id in collision_ids:
                         _log(log_path, f"WARN: queued chunk_id {chunk_id} collided with existing row, dropped")

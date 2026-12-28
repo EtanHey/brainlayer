@@ -11,7 +11,9 @@ Hebrew prefix stripping handles morphological prefixes (ב,ל,מ,ש,ה,ו,כ).
 import logging
 import re
 import unicodedata
+from contextlib import contextmanager
 from typing import Callable, List, Optional
+from uuid import uuid4
 
 from ..vector_store import VectorStore
 
@@ -207,6 +209,24 @@ def orphan_counts(store: VectorStore) -> dict[str, int]:
     }
 
 
+class EntityFactCollision(ValueError):
+    """Both entities already have judgments for the same fact text."""
+
+
+@contextmanager
+def _merge_savepoint(conn):
+    # sqlite3's connection context commits even a caller-owned transaction.
+    name = f"entity_merge_{uuid4().hex}"
+    conn.execute(f"SAVEPOINT {name}")
+    try:
+        yield
+        conn.execute(f"RELEASE {name}")
+    except BaseException:
+        conn.execute(f"ROLLBACK TO {name}")
+        conn.execute(f"RELEASE {name}")
+        raise
+
+
 def merge_entities_preserving_links(store: VectorStore, keep_id: str, merge_id: str) -> dict[str, int]:
     """Merge merge_id into keep_id while preserving stronger duplicate evidence.
 
@@ -216,7 +236,7 @@ def merge_entities_preserving_links(store: VectorStore, keep_id: str, merge_id: 
     3. Move relations (both directions) from merge_id to keep_id
     4. Merge duplicate relation support instead of dropping richer conflicts
     5. Store merged entity's name as alias on keep_id
-    6. Delete merge_id entity
+    6. Transfer fact judgments and delete merge_id atomically
     """
     stats = {
         "chunk_links_moved": 0,
@@ -229,10 +249,32 @@ def merge_entities_preserving_links(store: VectorStore, keep_id: str, merge_id: 
     if keep_id == merge_id:
         return stats
 
+    # Read from the writer to see the caller's uncommitted rows.
+    with _merge_savepoint(store.conn):
+        cursor = store.conn.cursor()
+        merged = cursor.execute("SELECT name FROM kg_entities WHERE id = ?", (merge_id,)).fetchone()
+        if not merged:
+            return stats
+        if not cursor.execute("SELECT 1 FROM kg_entities WHERE id = ?", (keep_id,)).fetchone():
+            raise ValueError("Missing merge survivor")
+        if cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_facts'").fetchone():
+            shared = cursor.execute(
+                """SELECT COUNT(*) FROM entity_facts losing
+                   JOIN entity_facts kept ON kept.fact_text = losing.fact_text
+                   WHERE losing.entity_id = ? AND kept.entity_id = ?""",
+                (merge_id, keep_id),
+            ).fetchone()[0]
+            if shared:
+                raise EntityFactCollision(f"Cannot merge {merge_id!r} into {keep_id!r}. Shared facts: {shared}")
+            # The composite key remains the final guard against overwriting either judgment.
+            cursor.execute("UPDATE entity_facts SET entity_id = ? WHERE entity_id = ?", (keep_id, merge_id))
+        return _merge_existing_entities(store, keep_id, merge_id, merged[0], stats)
+
+
+def _merge_existing_entities(
+    store: VectorStore, keep_id: str, merge_id: str, merged_name: str, stats: dict[str, int]
+) -> dict[str, int]:
     cursor = store.conn.cursor()
-    merged = store.get_entity(merge_id)
-    if not merged:
-        return stats
 
     # 1. Move chunk links, merging same-chunk conflicts into the canonical row.
     chunk_rows = list(
@@ -395,7 +437,7 @@ def merge_entities_preserving_links(store: VectorStore, keep_id: str, merge_id: 
     stats["aliases_moved"] += len(alias_rows)
 
     # Store merged entity's name as alias.
-    store.add_entity_alias(merged["name"], keep_id, alias_type="merged")
+    store.add_entity_alias(merged_name, keep_id, alias_type="merged")
 
     # 4. Delete vector embedding for merged entity.
     cursor.execute("DELETE FROM kg_vec_entities WHERE entity_id = ?", (merge_id,))

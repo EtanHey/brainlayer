@@ -36,7 +36,7 @@ from .job_alerts import active_alerts, report
 from .launchd_calendar import local_now
 from .maintenance_control import MAINTENANCE_RUN_ID_ENV, MaintenanceHold
 from .paths import mkdir_runtime_directory
-from .queue_io import get_queue_dir, recent_queue_writes
+from .queue_io import QueueUnreadable, get_queue_dir, maintenance_queue_files, recent_queue_writes
 from .supervisor_guard import (
     MAX_STALL_GRACE_S,
     Custody,
@@ -939,7 +939,10 @@ def finish(
             count = prior.get("count", 0) + 1 if gap == 1 else max(1, prior.get("count", 0)) if gap == 0 else 1
             state["deferrals"][key] = dict(date=date.isoformat(), count=count)
             if missed or count >= defer_after:
-                notice = (key, f"BrainLayer {step.name}: quiet window missed" if missed else f"Deferred {count} nights")
+                message = f"BrainLayer {step.name}: quiet window missed" if missed else f"Deferred {count} nights"
+                if not missed and reason and reason.startswith("queue-unreadable:"):
+                    message += ": queue-unreadable"
+                notice = (key, message)
         else:
             state["deferrals"].pop(key, None)
             notice = (key, None if code == 0 else f"BrainLayer {step.name} exited {code}; see its log")
@@ -1025,7 +1028,7 @@ def _check_queue(env, now_fn, *, warned=False):
             LOG.warning("Queue check skipped for %s (%s)", key, type(exc).__name__)
         return True
     queue = get_queue_dir(override=configured if configured is not None else env.get(key))
-    if any(recent_queue_writes(queue.glob("*.jsonl"), now_fn().timestamp())):
+    if any(recent_queue_writes(maintenance_queue_files(queue), now_fn().timestamp())):
         raise QueueBusy
     return warned
 
@@ -1617,6 +1620,8 @@ async def run_calendar(
                             code, reason = 75, "maintenance-window"
                         except QueueBusy:
                             code, reason = 75, "recent-queue-write"
+                        except QueueUnreadable as exc:
+                            code, reason = 75, str(exc)
                         except HoldBusy as exc:
                             holders = getattr(exc, "holders", [])
                             code, reason = 75, "maintenance-hold-busy"

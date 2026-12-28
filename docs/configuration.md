@@ -807,6 +807,11 @@ brainlayer mask-at-rest forget-undo --undo-file undo.json --apply --owner-approv
   masked store that was put back from a backup, add `--restored-store`. Undo brings back every
   row and every vector exactly, but not SQLite's statistics samples (`sqlite_stat4`), which
   apply cleared; the next `ANALYZE` makes new ones.
+  Before it writes, undo checks every saved vector against its SHA-256 in the undo file and
+  refuses the whole file if one differs (`invalid-undo-vectors`). An undo file from 1.6.44 or
+  older has no such checksums: undo still works, warns, and answers `vectors_checked: false`.
+  1.6.44 and older cannot read an undo file made by 1.6.45, so undo a masking before you go
+  back a version.
 - **The undo file holds the old values in readable form.** It is on disk before the
   commit, and apply names it in its output (`undo_file`), also if the run is refused after
   that. Nothing deletes it by itself. `forget-undo` shows what would go, and removes the file

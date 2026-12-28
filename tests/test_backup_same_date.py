@@ -60,6 +60,43 @@ def same_date(tmp_path, monkeypatch, local_clock):
     return SimpleNamespace(db=db, staging=staging, archive=archive, log=log, receipt=receipt, now=now, probes=probes)
 
 
+@pytest.mark.parametrize("copy", ["missing", "changed", "intact"])
+def test_selected_upload_without_drive_identity(same_date, monkeypatch, copy):
+    lane = same_date
+    backup._append_json_log(lane.log, dict(lane.receipt, drive_file=None))
+    before = lane.log.read_bytes()
+    monkeypatch.setenv("BRAINLAYER_BACKUP_UPLOAD_SNAPSHOT", lane.archive.name)
+    monkeypatch.setenv("BRAINLAYER_BACKUP_UPLOAD_SHA256", lane.receipt["local_artifact"]["sha256"])
+    monkeypatch.setattr(backup, "build_drive_service", lambda: object())
+    monkeypatch.setattr(backup, "ensure_drive_folder_chain", lambda *a: "folder")
+    monkeypatch.setattr(backup, "assert_drive_folder_owned_by_machine", lambda *a, **kw: None)
+    monkeypatch.setattr(backup, "verify_drive_upload", lambda *a, **kw: None)
+    monkeypatch.setattr(backup, "verify_sqlite_backup_artifact", lambda *a, **kw: {"verified": True})
+    uploads = []
+
+    def upload(path, *args, **kwargs):
+        uploads.append(path.read_bytes())
+        return {"id": "new-copy", "name": path.name}
+
+    monkeypatch.setattr(backup, "upload_file_to_drive_raw", upload)
+    args = dict(db_path=lane.db, staging_dir=lane.staging, log_path=lane.log, phase="upload")
+    if copy == "intact":
+        result = backup.run_backup(**args)
+        assert uploads == [b"verified archive"]
+        assert result["verified"] and result["drive_file"]["id"] == "new-copy"
+        assert backup.run_backup(**args)["upload_state"] == "nothing_pending"
+        assert len(uploads) == 1
+    else:
+        if copy == "missing":
+            lane.archive.unlink()
+        else:
+            lane.archive.write_bytes(b"modified archive")
+        with pytest.raises(RuntimeError, match="Selected recovery snapshot is no longer pending or intact"):
+            backup.run_backup(**args)
+        assert uploads == []
+    assert lane.log.read_bytes().startswith(before)
+
+
 @pytest.mark.parametrize("case", ["verified", "no-pin", "missing", "changed", "mismatch", "unverified", "foreign"])
 def test_selected_upload_after_queue_wait(same_date, monkeypatch, case):
     from brainlayer.observability_backup import _daily_snapshot

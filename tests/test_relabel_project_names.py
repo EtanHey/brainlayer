@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import sqlite3
@@ -9,7 +10,7 @@ import pytest
 from brainlayer.note_project import encode_folder
 from brainlayer.vector_store import VectorStore
 
-GUEST_HOME = Path.home().parent / "guest"
+GUEST_HOME = Path("/home/guest")
 GUEST = encode_folder(str(GUEST_HOME))
 OLD = f"{GUEST}--t3-worktrees-brainlayer-t3-12345678"
 
@@ -300,3 +301,67 @@ def test_unsafe_or_corrupt_undo_never_writes(home):
     assert run(db, "--rollback") == 1
     assert snapshot(db) == initial
     assert undo.read_text() == '["id","old","new"]\n['
+
+
+@pytest.mark.parametrize("unlink_fails", [False, True])
+@pytest.mark.parametrize("step", ["fchmod", "damaged", "read", "write", "fsync", "replace"])
+def test_failed_undo_file_keeps_the_old_one_and_the_first_error(tmp_path, monkeypatch, step, unlink_fails):
+    from scripts import relabel_project_names as repair
+
+    undo = tmp_path / "undo.jsonl"
+    undo.write_text('["a", "b", "c"]\n' + ("[" if step == "damaged" else ""))
+    undo.chmod(0o600)
+    before = undo.read_bytes()
+    temporary, open_path = repair.tempfile.NamedTemporaryFile, Path.open
+
+    def fail(*args, **kwargs):
+        raise OSError(step)
+
+    def unwritable(*args, **kwargs):
+        out = temporary(*args, **kwargs)
+        out.write = fail
+        return out
+
+    class Unreadable(io.BytesIO):
+        __next__ = fail
+
+    with monkeypatch.context() as patch:
+        if step == "write":
+            patch.setattr(repair.tempfile, "NamedTemporaryFile", unwritable)
+        elif step == "read":
+            patch.setattr(Path, "open", lambda p, *a, **k: Unreadable() if p == undo else open_path(p, *a, **k))
+        elif step != "damaged":
+            patch.setattr(repair.os, step, fail)
+        if unlink_fails:
+            patch.setattr(repair.os, "unlink", lambda *a, **k: fail_unlink())
+        with pytest.raises(ValueError if step == "damaged" else OSError) as stop:
+            repair.artifact(undo, [("id", "old", "new")])
+    assert step == "damaged" or str(stop.value) == step
+    assert undo.read_bytes() == before
+    assert len(list(tmp_path.iterdir())) == (2 if unlink_fails else 1)
+
+
+def fail_unlink():
+    raise PermissionError("unlink")
+
+
+def test_undo_file_is_whole_when_only_the_folder_sync_fails(tmp_path, monkeypatch):
+    from scripts import relabel_project_names as repair
+
+    undo = tmp_path / "undo.jsonl"
+    undo.write_text('["a", "b", "c"]\n')
+    undo.chmod(0o600)
+    sync, calls = os.fsync, []
+
+    def second_fails(handle):
+        calls.append(handle)
+        if len(calls) == 2:
+            raise OSError("folder")
+        sync(handle)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repair.os, "fsync", second_fails)
+        with pytest.raises(OSError, match="folder"):
+            repair.artifact(undo, [("id", "old", "new")])
+    assert repair.artifact(undo) == [("id", "new", "old"), ("a", "c", "b")]
+    assert list(tmp_path.iterdir()) == [undo]

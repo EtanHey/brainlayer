@@ -1053,7 +1053,7 @@ def test_run_jsonl_backup_uploads_incremental_bundle_verifies_and_enqueues_summa
 
     def fake_prune(service, *, folder_parts, retention_policy):  # noqa: ARG001
         pruned.append(retention_policy.keep_latest)
-        return ["claude-jsonl-2026-05-01.tar.gz"]
+        return [("old-id", "claude-jsonl-2026-05-01.tar.gz")]
 
     monkeypatch.setattr(jsonl_backup.backup_daily, "upload_file_to_drive_raw", fake_upload)
     monkeypatch.setattr(jsonl_backup, "_prune_drive_backups_to_trash", fake_prune)
@@ -1071,6 +1071,7 @@ def test_run_jsonl_backup_uploads_incremental_bundle_verifies_and_enqueues_summa
 
     assert uploads == [tmp_path / "staging" / "claude-jsonl-2026-06-05.tar.gz"]
     assert pruned == [30]
+    assert result["retention_deleted"] == ["claude-jsonl-2026-05-01.tar.gz"]
     assert result["status"] == "uploaded"
     assert result["uploaded"] is True
     assert result["verified"] is True

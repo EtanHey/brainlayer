@@ -55,6 +55,24 @@ def get_queue_dir(*, override: str | None = None) -> Path:
 RECENT_WRITE_GRACE_SECONDS = 180.0
 
 
+class QueueUnreadable(RuntimeError):
+    """Queue activity cannot be ruled out. Only the error kind belongs in receipts."""
+
+    def __init__(self, error: OSError):
+        super().__init__(f"queue-unreadable:{type(error).__name__}")
+
+
+def maintenance_queue_files(queue_dir: Path) -> list[Path]:
+    """Unlike Path.glob, surface scan failures so maintenance cannot mistake them for idle."""
+    try:
+        with os.scandir(queue_dir) as entries:
+            return [queue_dir / entry.name for entry in entries if entry.name.endswith(".jsonl")]
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise QueueUnreadable(exc) from None
+
+
 def recent_queue_writes(
     files: Iterable[Path], now_ts: float, grace_seconds: float = RECENT_WRITE_GRACE_SECONDS
 ) -> Iterator[Path]:
@@ -64,6 +82,8 @@ def recent_queue_writes(
             modified = path.stat().st_mtime
         except FileNotFoundError:
             continue
+        except OSError as exc:
+            raise QueueUnreadable(exc) from None
         if now_ts - modified < grace_seconds:
             yield path
 

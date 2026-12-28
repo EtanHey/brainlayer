@@ -758,7 +758,7 @@ def _raise_backup_stopped(signum, frame) -> None:  # noqa: ARG001
 
 def _sqlite_pragma_check(db_path: Path, pragma_name: str, *, capacity_check=None) -> str:
     _check_backup_interrupt()
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True)
     try:
         # Bound integrity-check memory while avoiding tiny-cache index thrashing.
         conn.execute("PRAGMA cache_size=-131072")
@@ -796,15 +796,15 @@ def _optional_sqlite_pragma_check(db_path: Path, pragma_name: str) -> str:
         raise ValueError(f"unsupported SQLite check: {pragma_name}")
     check_script = (
         "import sqlite3,sys; "
-        "path,check=sys.argv[1:3]; "
-        "conn=sqlite3.connect('file:'+path+'?mode=ro', uri=True); "
+        "uri,check=sys.argv[1:3]; "
+        "conn=sqlite3.connect(uri+'?mode=ro', uri=True); "
         "row=conn.execute('PRAGMA '+check).fetchone(); "
         "conn.close(); "
         "print(str(row[0]) if row else '')"
     )
     try:
         completed = subprocess.run(
-            [sys.executable, "-c", check_script, str(Path(db_path).expanduser().resolve()), pragma_name],
+            [sys.executable, "-c", check_script, Path(db_path).expanduser().resolve().as_uri(), pragma_name],
             check=False,
             capture_output=True,
             text=True,
@@ -4273,7 +4273,15 @@ def _local_upload_receipt(
                 and not receipt.get("verification_error")
                 and receipt.get("drive_md5_match") is not False
             ):
-                return receipt
+                drive_file = receipt.get("drive_file")
+                file_id = drive_file.get("id") if isinstance(drive_file, dict) else None
+                if isinstance(file_id, str) and file_id.strip():
+                    return receipt
+                if _local_snapshot_intact(receipt):
+                    # Start a fresh upload from proven bytes without changing the journal entry.
+                    retry = dict(receipt, uploaded=False, verified=False, drive_file=None)
+                    retry.pop("resumable_upload", None)
+                    return retry
             continue
         if receipt.get("local_verified") is not True:
             continue

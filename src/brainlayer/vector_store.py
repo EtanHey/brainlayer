@@ -2353,6 +2353,13 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         return int(row[0]), int(row[1]), int(row[2]), int(row[3])
 
     @staticmethod
+    def _fts5_drift_pct(expected: int, actual: int) -> float:
+        # With no expected rows, every indexed row is an orphan.
+        if expected == 0:
+            return 100.0 if actual else 0.0
+        return abs(expected - actual) * 100.0 / expected
+
+    @staticmethod
     def _build_fts5_health_result(
         chunk_count: int,
         fts_count: int,
@@ -2362,15 +2369,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         operational_fts_count: int = 0,
     ) -> Dict[str, Any]:
         """Shape a health payload from count data."""
-        knowledge_desync_pct = 0.0
-        if chunk_count > 0:
-            knowledge_desync_pct = round(abs(chunk_count - fts_count) * 100.0 / chunk_count, 2)
-        operational_desync_pct = 0.0
-        if operational_chunk_count > 0:
-            operational_desync_pct = round(
-                abs(operational_chunk_count - operational_fts_count) * 100.0 / operational_chunk_count,
-                2,
-            )
+        knowledge_desync_pct = round(VectorStore._fts5_drift_pct(chunk_count, fts_count), 2)
+        operational_desync_pct = round(VectorStore._fts5_drift_pct(operational_chunk_count, operational_fts_count), 2)
         desync_pct = max(knowledge_desync_pct, operational_desync_pct)
         return {
             "synced": desync_pct <= 1.0,
@@ -2392,15 +2392,11 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             return dict(cache["result"])
 
         chunk_count, fts_count, operational_chunk_count, operational_fts_count = self._get_fts5_health_counts()
-        knowledge_desync_pct = 0.0 if chunk_count == 0 else abs(chunk_count - fts_count) * 100.0 / chunk_count
-        operational_desync_pct = (
-            0.0
-            if operational_chunk_count == 0
-            else abs(operational_chunk_count - operational_fts_count) * 100.0 / operational_chunk_count
-        )
+        knowledge_desync_pct = self._fts5_drift_pct(chunk_count, fts_count)
+        operational_desync_pct = self._fts5_drift_pct(operational_chunk_count, operational_fts_count)
         desync_pct = max(knowledge_desync_pct, operational_desync_pct)
 
-        if desync_pct > 20.0 and auto_rebuild:
+        if desync_pct > 20.0 and auto_rebuild and not self._readonly:
             self._log_health_event(
                 "fts5_desync_critical",
                 "emergency",
