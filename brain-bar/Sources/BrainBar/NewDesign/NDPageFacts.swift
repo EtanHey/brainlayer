@@ -143,12 +143,12 @@ struct NDPageFacts: Equatable {
     }
 
     /// The pages' content heights, measuring only those whose facts changed. `facts` are the store's, from this same turn.
-    func contents(_ store: NDStore, facts: [NDPageFacts]) -> [CGFloat] {
+    func contents(_ store: NDStore, facts: [NDPageFacts], nowForTesting: TimeInterval? = nil) -> [CGFloat] {
         facts.map { fact in
             if let known = kept[fact.page], known.facts == fact { return known.height }
             let height = NDPageHeight.content(store, page: fact.page)
             kept[fact.page] = (fact, height)
-            lastMeasured = CACurrentMediaTime()
+            lastMeasured = nowForTesting ?? CACurrentMediaTime()
             return height
         }
     }

@@ -278,9 +278,42 @@ final class BrainBarServer: @unchecked Sendable {
         return loggableMethods.contains(method) ? method : "<other>"
     }
 
+    // Queue-confined. A ping can finish ahead of an earlier search. Keep IDs only until
+    // delivery, and withhold timing if duplicate or invalid IDs make matching ambiguous.
+    final class PendingAnswers {
+        private var arrivals: [AnyHashable: TimeInterval] = [:]
+        private var ambiguous = false
+        private(set) var count = 0
+
+        func receive(_ id: Any, at time: TimeInterval) {
+            count += 1
+            guard id is String || id is NSNumber, let key = id as? AnyHashable,
+                  arrivals.updateValue(time, forKey: key) == nil else {
+                ambiguous = true
+                return
+            }
+        }
+
+        func answered(_ id: Any) {
+            count -= 1
+            if let key = id as? AnyHashable, arrivals.removeValue(forKey: key) == nil { ambiguous = true }
+            if count == 0 {
+                arrivals.removeAll()
+                ambiguous = false
+            }
+        }
+
+        func longestMS(at time: TimeInterval) -> Int? {
+            guard !ambiguous, arrivals.count == count, let first = arrivals.values.min() else { return nil }
+            return Int(max(0, time - first) * 1000)
+        }
+    }
+
     struct ClientState {
         let connectedAt: TimeInterval
-        var pendingRequests = 0
+        let pending = PendingAnswers()
+        var pendingRequests: Int { pending.count }
+        var streamPeerClosed = false
         var searchesInFlight = 0
         var appending = false
         /// The client closed its sending side but still waits for search answers. `source` is
@@ -695,27 +728,31 @@ final class BrainBarServer: @unchecked Sendable {
             if n == -1, errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
                 return
             }
+            let peerClosed = n == 0 ? !Self.peerIsStillOpen(fd) : errno == ECONNRESET
             if n < 0 { transportHealth?.record(.readErrors) }
-            if n == 0, let state = clients[fd], state.searchesInFlight > 0, Self.peerIsStillOpen(fd) {
+            if n == 0, let state = clients[fd], state.searchesInFlight > 0, !peerClosed {
                 clients[fd]?.finishedSending = true
                 state.source.suspend()
                 return
             }
-            disconnectClient(fd: fd)
+            disconnectClient(fd: fd, peerClosed: peerClosed)
             return
         }
 
         guard var state = clients[fd] else { return }
+        let arrival = transportClock.uptime()
         let incoming = Data(buf[0..<n])
         trace("RECV fd=\(fd) (\(incoming.count) bytes)")
         state.framing.append(incoming)
 
         let messages = state.framing.extractMessages()
         // BrainBus opens a notification stream; it has no JSON-RPC answer lifecycle.
-        let requests = messages.filter {
-            $0["id"] != nil && !($0["id"] is NSNull) && $0["method"] as? String != "watch-brain-bus"
-        }.count
-        state.pendingRequests += requests
+        let before = state.pendingRequests
+        for message in messages {
+            guard let id = message["id"], !(id is NSNull), message["method"] as? String != "watch-brain-bus" else { continue }
+            state.pending.receive(id, at: arrival)
+        }
+        let requests = state.pendingRequests - before
         if requests > 0 { transportHealth?.record(.requestsReceived, count: requests) }
         // Detect framing mode from first message extraction
         if !messages.isEmpty {
@@ -959,7 +996,7 @@ final class BrainBarServer: @unchecked Sendable {
     private func dropSearch(of session: MCPRouter.PaletteSession, on fd: Int32) {
         guard clients[fd]?.paletteSession === session else { return }
         clients[fd]?.searchesInFlight -= 1
-        if clients[fd]?.finishedSending == true { disconnectClient(fd: fd) }
+        if clients[fd]?.finishedSending == true { disconnectClient(fd: fd, peerClosed: true) }
     }
 
     /// Records what an unread search delivered, if the subscriber still belongs to this connection.
@@ -1076,9 +1113,10 @@ final class BrainBarServer: @unchecked Sendable {
                         usleep(1000) // 1 ms
                         continue
                     }
-                    NSLog("[BrainBar] Write error on fd %d: errno %d", fd, errno)
+                    let error = errno
+                    NSLog("[BrainBar] Write error on fd %d: errno %d", fd, error)
                     transportHealth?.record(.writeErrors)
-                    disconnectClient(fd: fd)
+                    disconnectClient(fd: fd, peerClosed: error == EPIPE || error == ECONNRESET)
                     return false
                 }
                 if n == 0 {
@@ -1092,10 +1130,9 @@ final class BrainBarServer: @unchecked Sendable {
             }
             return true
         }
-        if delivered, response["id"] != nil, !(response["id"] is NSNull),
-           var state = clients[fd], state.pendingRequests > 0 {
-            state.pendingRequests -= 1
-            clients[fd] = state
+        if delivered, let id = response["id"], !(id is NSNull),
+           let state = clients[fd], state.pendingRequests > 0 {
+            state.pending.answered(id)
             transportHealth?.record(.requestsAnswered)
         }
         return delivered
@@ -1117,6 +1154,7 @@ final class BrainBarServer: @unchecked Sendable {
                         usleep(1000)
                         continue
                     }
+                    clients[fd]?.streamPeerClosed = errno == EPIPE || errno == ECONNRESET
                     transportHealth?.record(.writeErrors)
                     return false
                 }
@@ -1365,13 +1403,18 @@ final class BrainBarServer: @unchecked Sendable {
         return stripped
     }
 
-    private func disconnectClient(fd: Int32) {
-        guard let state = clients[fd] else { return }
+    private func recordClose(_ state: ClientState, peerClosed: Bool) {
         transportHealth?.record(.connectionsClosed)
-        if state.pendingRequests > 0 {
-            transportHealth?.record(.disconnectsWithInFlight)
-            transportHealth?.record(.requestsDropped, count: state.pendingRequests)
-        }
+        guard state.pendingRequests > 0 else { return }
+        transportHealth?.record(.disconnectsWithInFlight)
+        let wait = state.pending.longestMS(at: transportClock.uptime())
+        transportHealth?.record(.requestsDropped, count: state.pendingRequests,
+                                peerClosed: wait == nil ? nil : peerClosed, longestMS: wait ?? 0)
+    }
+
+    private func disconnectClient(fd: Int32, peerClosed: Bool = false) {
+        guard let state = clients[fd] else { return }
+        recordClose(state, peerClosed: peerClosed || state.streamPeerClosed)
         if let subscriptionID = clients[fd]?.brainBusSubscriptionID {
             brainBus.unsubscribeSynchronously(subscriptionID)
         }
@@ -1440,11 +1483,7 @@ final class BrainBarServer: @unchecked Sendable {
         listenSource?.cancel()
         listenSource = nil
         for (_, state) in clients {
-            transportHealth?.record(.connectionsClosed)
-            if state.pendingRequests > 0 {
-                transportHealth?.record(.disconnectsWithInFlight)
-                transportHealth?.record(.requestsDropped, count: state.pendingRequests)
-            }
+            recordClose(state, peerClosed: false)
             if let subscriptionID = state.brainBusSubscriptionID {
                 brainBus.unsubscribeSynchronously(subscriptionID)
             }

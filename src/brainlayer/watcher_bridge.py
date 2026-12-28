@@ -343,8 +343,8 @@ def _normalize_project_name(raw: str) -> str:
     return name
 
 
-def _workspace_projects(entry: dict[str, Any] | None) -> tuple[str, str] | None:
-    """Return a project name from explicit session workspace metadata only."""
+def workspace_folder(entry: dict[str, Any] | None) -> tuple[str, str] | None:
+    """Select the explicit workspace path and legacy label in watcher priority order."""
     if not isinstance(entry, dict):
         return None
 
@@ -360,7 +360,14 @@ def _workspace_projects(entry: dict[str, Any] | None) -> tuple[str, str] | None:
                 continue
             name = _normalize_project_name(Path(value).name)
             if name and not name.isdigit():
-                return repository_project(value) or name, name
+                return value, name
+    return None
+
+
+def _workspace_projects(entry: dict[str, Any] | None) -> tuple[str, str] | None:
+    if workspace := workspace_folder(entry):
+        value, name = workspace
+        return repository_project(value) or name, name
     return None
 
 

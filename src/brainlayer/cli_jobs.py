@@ -1,6 +1,5 @@
 """Explicit consolidated launcher and component CLI commands."""
 
-import asyncio
 import datetime as dt
 import json
 import os
@@ -27,6 +26,8 @@ def register(app, jobs_app):
         ),
     ):
         """Run BrainLayer Maintenance for one scheduled date."""
+        import asyncio
+
         from .maintenance_calendar import calendar_steps, run_calendar
         from .paths import supervisor_socket_path
 

@@ -160,6 +160,10 @@
       "statements": 2,
       "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
     },
+    "scripts/relabel_project_names.py chunks": {
+      "statements": 1,
+      "decision": "no text: only the repository label changes"
+    },
     "scripts/retag_t3_app_provenance.py chunks": {
       "statements": 2,
       "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"

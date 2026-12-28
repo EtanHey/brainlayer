@@ -142,34 +142,46 @@ final class BrainBarPageHeightTests: XCTestCase {
         let controller = makeController()
         XCTAssertFalse(controller.windowForTesting.isVisible)
         XCTAssertFalse(controller.windowForTesting.occlusionState.contains(.visible))
-        // The look at 100 ms says something only inside the interval; a Mac too busy for that gets another try.
-        for _ in 0..<10 {
-            publish(Fixture.inputs(.driveSignedOut), to: controller)
-            turn(0.6)
-            XCTAssertNil(controller.streamedPageFit, "settled")
-            layouts = []
-            let start = CACurrentMediaTime() // before the measurement, so the interval ends later than start + 0.25
-            publish(Fixture.inputs(.calm), to: controller)
-            turn(0.05)
-            XCTAssertEqual(passes, 1, "calm is measured")
-            let calm = shownHeight(controller)
-            publish(Fixture.inputs(.twoFaults), to: controller)
-            turn(0.05)
-            let looked = (height: shownHeight(controller), passes: passes, waits: controller.streamedPageFit != nil)
-            guard CACurrentMediaTime() - start < 0.25 else { continue }
+        // Start beyond the controller's initial fit, then give calm a full interval of its own.
+        let interval = NDPageHeights.interval
+        let start = CACurrentMediaTime().rounded(.up) + interval
+        controller.pageFitTimeForTesting = start
+        publish(Fixture.inputs(.driveSignedOut), to: controller)
+        turn()
+        XCTAssertNil(controller.streamedPageFit, "settled")
+        layouts = []
+        let measuredAt = start + interval
+        controller.pageFitTimeForTesting = measuredAt
+        publish(Fixture.inputs(.calm), to: controller)
+        turn()
+        XCTAssertEqual(passes, 1, "calm is measured")
+        let calm = shownHeight(controller)
 
-            XCTAssertEqual(looked.height, calm, "still the old height")
-            XCTAssertEqual(looked.passes, 1, "the change is not measured yet")
-            XCTAssertTrue(looked.waits, "one fit waits")
-            for _ in 0..<200 where controller.streamedPageFit != nil || shownHeight(controller) == calm { turn(0.01) }
-            XCTAssertNil(controller.streamedPageFit)
-            XCTAssertEqual(passes, 2, "the waiting fit measured once")
-            XCTAssertEqual(shownHeight(controller) - calm, freshHeight(controller) - calmHeight(controller), accuracy: 0.5,
-                           "the new height, with nothing published after the change")
-            XCTAssertGreaterThan(shownHeight(controller), calm)
-            return
+        // Hold the actual refit task halfway through the interval. A busy run loop cannot miss this observation.
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        var waits: [TimeInterval] = []
+        controller.pageFitSleepForTesting = { delay in
+            waits.append(delay)
+            for await _ in gate {}
         }
-        XCTFail("never looked inside the interval: this Mac is too busy for the test")
+        controller.pageFitTimeForTesting = measuredAt + interval / 2
+        publish(Fixture.inputs(.twoFaults), to: controller)
+        // Drain the observer and its task without advancing the measurement clock.
+        for _ in 0..<200 where waits.isEmpty { turn(0.01) }
+        XCTAssertEqual(waits, [interval / 2], "observed one fit waiting inside the interval")
+        XCTAssertEqual(shownHeight(controller), calm, "still the old height")
+        XCTAssertEqual(passes, 1, "the change is not measured yet")
+        XCTAssertTrue(controller.streamedPageFit != nil, "one fit waits")
+
+        controller.pageFitTimeForTesting = measuredAt + interval
+        controller.pageFitSleepForTesting = nil
+        release.finish()
+        for _ in 0..<200 where controller.streamedPageFit != nil || shownHeight(controller) == calm { turn(0.01) }
+        XCTAssertNil(controller.streamedPageFit)
+        XCTAssertEqual(passes, 2, "the waiting fit measured once")
+        XCTAssertEqual(shownHeight(controller) - calm, freshHeight(controller) - calmHeight(controller), accuracy: 0.5,
+                       "the new height, with nothing published after the change")
+        XCTAssertGreaterThan(shownHeight(controller), calm)
     }
 
     private func calmHeight(_ controller: BrainBarDashboardPanelController) -> CGFloat {

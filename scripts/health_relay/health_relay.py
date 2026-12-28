@@ -522,6 +522,24 @@ def _badge_facts(snap: dict):
     return stamp if isinstance(stamp, str) and len(stamp) <= 64 else None, critical
 
 
+# Keep only numbers. Neither reason text nor a producer timestamp belongs in relay state.
+_TRANSPORT_WAIT = re.compile(
+    r"BrainBar answered too slowly\. Callers gave up on ([0-9]{1,19}) requests "
+    r"in 15 minutes \(longest wait ([0-9]{1,19}) (m?s)\)"
+    r"(?: \(historical transport episode at [0-9T:+.Z-]{1,40}\))?"
+)
+
+
+def _transport_wait(snap: dict) -> list[int] | None:
+    try:
+        reason = json.loads(snap["sources"]["job-alerts"]["text"])["mcp-transport"]
+        if match := _TRANSPORT_WAIT.fullmatch(reason):
+            return [int(match[1]), int(match[2]) * (1000 if match[3] == "s" else 1)]
+    except (KeyError, TypeError, ValueError, RecursionError):
+        pass
+    return None
+
+
 def _observe(host: dict, cfg: dict, hstate: dict, clock: float, epoch: str) -> None:
     """Advance one host's episodes. `_plan` decides what each destination hears about them."""
     hstate.setdefault("first_seen", clock)
@@ -554,6 +572,8 @@ def _observe(host: dict, cfg: dict, hstate: dict, clock: float, epoch: str) -> N
     episodes = hstate.setdefault("episodes", {})
     for issue in sorted(issues):
         episode = episodes.setdefault(issue, {"open": False})
+        if issue == "job-alert:mcp-transport" and issue in observed:
+            episode["transport_wait"] = _transport_wait(snap)
         if not episode["open"]:
             hstate["seq"] = hstate.get("seq", 0) + 1
             episode.update(
@@ -604,8 +624,18 @@ def _event_id(host_id: str, epoch: str, seq: int, issue: str) -> str:
     return f"bl-{host_id}-{epoch}-{seq}-{issue.replace(':', '.')}"
 
 
-def _sentence(label: str, issue: str, kind: str, event_id: str) -> str:
+def _sentence(label: str, issue: str, kind: str, event_id: str, wait: list[int] | None = None) -> str:
     text = next((text for pattern, text in SENTENCES if re.fullmatch(pattern, issue)), "a fault was reported")
+    if (
+        issue == "job-alert:mcp-transport"
+        and isinstance(wait, list)
+        and len(wait) == 2
+        and all(type(n) is int and 0 <= n <= 2**63 - 1 for n in wait)
+        and wait[0] >= 3
+    ):
+        count, ms = wait
+        duration = f"{ms // 1000} s" if ms >= 1000 else f"{ms} ms"
+        text = f"callers gave up waiting for BrainBar on {count} requests in 15 minutes (longest wait {duration})"
     if kind == "cleared":
         return f"{label}: this is over: {text}."
     if kind == "still":
@@ -626,7 +656,8 @@ def _event(host: dict, issue: str, episode: dict, kind: str, clock: float, suffi
         "id": event_id,
         "ts": datetime.fromtimestamp(clock, timezone.utc).isoformat(timespec="seconds"),
         "line": line,
-        "plain": _sentence(host["label"], issue, kind, episode["event_id"]),
+        "plain": _sentence(host["label"], issue, kind, episode["event_id"], episode.get("transport_wait")),
+        **({"transport_wait": episode["transport_wait"]} if episode.get("transport_wait") else {}),
         "host": host["id"],
         "issue": issue,
         "seq": episode["seq"],
@@ -739,7 +770,7 @@ def _merge_openings(cfg: dict, queue: list) -> None:
             since = event["since"][:16].replace("T", " ")
             label = labels.get(event["host"], event["host"])
             event["plain"] = (
-                _sentence(label, event["issue"], "blocked", event["id"])
+                _sentence(label, event["issue"], "blocked", event["id"], event.get("transport_wait"))
                 + f" It opened {times} times since {since} UTC, before this could be written."
             )
         merged[key] = event
