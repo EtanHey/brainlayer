@@ -3165,6 +3165,7 @@ def test_stop_during_purge_never_reaches_writer(tmp_path, monkeypatch):
     monkeypatch.setattr(
         backup_daily, "request_brainbar_vacuum_into", lambda *_args, **_kwargs: pytest.fail("writer reached")
     )
+    monkeypatch.setattr(backup_daily, "_backup_interrupt", None)
     previous = signal.signal(signal.SIGTERM, backup_daily._raise_backup_stopped)
     try:
         with pytest.raises(backup_daily.BackupStoppedError):
@@ -3183,6 +3184,7 @@ def test_stop_during_vacuum_never_retries(tmp_path, monkeypatch):
         os.kill(os.getpid(), signal.SIGTERM)
 
     monkeypatch.setattr(backup_daily, "_send_brainbar_json_request", stop_on_request)
+    monkeypatch.setattr(backup_daily, "_backup_interrupt", None)
     previous = signal.signal(signal.SIGTERM, backup_daily._raise_backup_stopped)
     try:
         with pytest.raises(backup_daily.BackupStoppedError):
