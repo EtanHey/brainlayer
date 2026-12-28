@@ -6,6 +6,11 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
+    inputs:
+      pair_313:
+        description: "Pilot isolated paired unit workers on Python 3.13"
+        type: boolean
+        default: false
   schedule:
     - cron: "0 3 * * 1"
 
@@ -562,11 +567,13 @@ jobs:
         # A broken import fails the independent collection in part 1. Still run the other files.
         if: success() || (!cancelled() && steps.collection.outcome == 'failure')
         env:
+          CI_PAIR: ${{ github.event_name == 'workflow_dispatch' && inputs.pair_313 && matrix.python-version == '3.13' }}
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
         run: >
           python scripts/ci/run_with_deadline.py --seconds 1500 --label ci-unit --
-          python -m pytest tests/ -v --tb=short --timeout=300 --timeout-method=thread -m "not integration and not live and not crash_sweep" --maxfail=20 -rfE
+          python -m scripts.ci.suite_pair
+          -m pytest tests/ -v --tb=short --timeout=300 --timeout-method=thread -m "not integration and not live and not crash_sweep" --maxfail=20 -rfE
           --continue-on-collection-errors -p scripts.ci.suite_part_plugin --suite-part ${{ matrix.part }}/4
           --suite-receipt "$RUNNER_TEMP/suite/receipt-${{ matrix.part }}.json"
           --ignore=tests/test_eval_framework.py

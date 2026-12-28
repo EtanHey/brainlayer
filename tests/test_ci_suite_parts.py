@@ -305,3 +305,151 @@ def test_part_one_can_run_after_full_collection_failure():
     assert (
         step("test-part", "Unit tests")["if"] == "success() || (!cancelled() && steps.collection.outcome == 'failure')"
     )
+
+
+def test_pair_part_owns_each_file_once(isolate_brainlayer_runtime_paths):
+    times = {"a": 100, "b": 90, "c": 10, "d": 10, "solo": 5}
+    files = [*times, "new"]
+    serial = suite_parts.assign(files, 1, times)
+    assert set(serial.values()) == {1}
+    groups = suite_parts.pair_groups(files, times, {"solo"})
+    assert groups == suite_parts.pair_groups(reversed(files), times, {"solo"})
+    assert groups == {"left": ["a", "d"], "right": ["b", "c", "new"], "serial": ["solo"]}
+    assert sorted(name for group in groups.values() for name in group) == sorted(files)
+
+    def load(names):
+        return sum(times.get(name, 1) for name in names)
+
+    assert load(serial) == 216
+    assert max(load(groups["left"]), load(groups["right"])) + load(groups["serial"]) == 115
+
+
+def test_pair_receipts_reject_faults(isolate_brainlayer_runtime_paths):
+    from copy import deepcopy
+
+    plan = {"left": FULL[:4], "right": FULL[4:6], "serial": FULL[6:]}
+    good = {
+        role: dict(
+            python="3.13",
+            part=2,
+            parts=4,
+            run="fresh",
+            worker=role,
+            exit=0,
+            ran=ids,
+            plan=plan,
+            seconds={},
+            collection_errors=0,
+        )
+        for role, ids in plan.items()
+    }
+    for key, value in [
+        ("run", "stale"),
+        ("worker", "right"),
+        ("part", 1),
+        ("parts", 3),
+        ("python", "3.12"),
+        ("exit", 1),
+        ("exit", 124),
+        ("exit", -15),
+        ("collection_errors", 1),
+        ("ran", FULL[:4] + FULL[:1]),
+        ("ran", FULL[:4] + ["extra"]),
+        ("ran", FULL[2:4]),
+        ("plan", {}),
+        (None, None),
+    ]:
+        bad = deepcopy(good)
+        if key is None:
+            del bad["left"]
+        else:
+            bad["left"][key] = value
+        with pytest.raises(ValueError):
+            suite_parts.combine_pair(bad, "fresh", 2, 4)
+    assert suite_parts.combine_pair(good, "fresh", 2, 4)["ran"] == FULL
+
+
+def test_pair_pilot_is_explicit_and_private(tmp_path, monkeypatch):
+    from scripts.ci import suite_pair
+
+    unit = step("test-part", "Unit tests")
+    assert (
+        unit["env"]["CI_PAIR"]
+        == "${{ github.event_name == 'workflow_dispatch' && inputs.pair_313 && matrix.python-version == '3.13' }}"
+    )
+    assert "python -m scripts.ci.suite_pair -m pytest tests/" in unit["run"]
+    repo = tmp_path / "source"
+    repo.mkdir()
+    (repo / "sample").write_text("original")
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(suite_pair, "network_id", lambda: "123")
+    root = tmp_path / "private"
+    for role in suite_parts.ROLES:
+        command = suite_pair.worker_command(root, role, "nonce", ["-m", "pytest"])
+        assert command[0] == "bwrap" and "--unshare-all" in command
+        assert "--tmpfs /tmp " in " ".join(command)
+        assert command[command.index("--suite-receipt") + 1] == str(root / role / "worker.json")
+        assert command[command.index("HOME") + 1] == str(root / role / "home")
+        assert command[command.index("--bind") + 1] == str(root / role)
+        copy = root / role / "repo/sample"
+        assert copy.read_text() == "original" and not copy.samefile(repo / "sample")
+        copy.write_text(role)
+    assert (repo / "sample").read_text() == "original"
+
+
+@pytest.mark.parametrize("role", ["single", "left", "right", "serial"])
+def test_worker_selection_on_invented_suite(tmp_path, role):
+    import shutil
+
+    # Run one real selection with the same six files, without an inherited import path.
+    suite = tmp_path / "tests"
+    suite.mkdir()
+    (tmp_path / "pytest.ini").write_text("[pytest]\nmarkers = serial: exclusive file\n")
+    ci = tmp_path / "scripts/ci"
+    ci.mkdir(parents=True)
+    for script in ["suite_part_plugin.py", "suite_parts.py", "suite_pair.py"]:
+        shutil.copyfile(ROOT / "scripts/ci" / script, ci / script)
+    weights = {"a": 100, "b": 90, "c": 10, "d": 10, "solo": 5}
+    (ci / "suite_times.json").write_text(json.dumps({f"tests/test_{k}.py": v for k, v in weights.items()}))
+    for name in [*weights, "new"]:
+        mark = "@pytest.mark.serial\n" if name == "solo" else ""
+        (suite / f"test_{name}.py").write_text(f"import pytest\n{mark}def test_one(): pass\ndef test_two(): pass\n")
+    options = [] if role == "single" else ["--pair-run", "fresh", "--pair-worker", role]
+    receipt = tmp_path / "result.json"
+    child_env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "CI_PAIR", "PYTEST_ADDOPTS"}}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "scripts.ci.suite_pair",
+            "-m",
+            "pytest",
+            "tests/",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "scripts.ci.suite_part_plugin",
+            "--suite-part",
+            "1/1",
+            "--suite-receipt",
+            str(receipt),
+            *options,
+        ],
+        cwd=tmp_path,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "startup " in result.stdout and "collection " in result.stdout
+    data = json.loads(receipt.read_text())
+    names = {"single": [*weights, "new"], "left": ["a", "d"], "right": ["b", "c", "new"], "serial": ["solo"]}
+    assert sorted(data["ran"]) == sorted(
+        f"tests/test_{name}.py::test_{case}" for name in names[role] for case in ["one", "two"]
+    )
+    if role != "single":
+        assert data["worker"] == role and data["plan"][role] == data["ran"]
+    print(result.stdout)

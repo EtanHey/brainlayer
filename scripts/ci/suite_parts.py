@@ -23,6 +23,44 @@ UNKNOWN_SECONDS = 1.0  # what a file without a recorded time costs on average
 LISTED_SECONDS = 5  # shorter files stay out of the table
 FIRST_PART_EXTRA_SECONDS = 75.0  # part 1 also makes the full collection and runs the once-per-version gates
 SHOWN = 20
+ROLES = ("left", "right", "serial")
+
+
+def pair_groups(files, times, singletons):
+    groups = {role: [] for role in ROLES}
+    loads = {"left": 0, "right": 0}
+    for name in sorted(set(files), key=lambda name: (-times.get(name, UNKNOWN_SECONDS), name)):
+        if name in singletons:
+            groups["serial"].append(name)
+        else:
+            role = min(loads, key=loads.get)
+            groups[role].append(name)
+            loads[role] += times.get(name, UNKNOWN_SECONDS)
+    return groups
+
+
+def combine_pair(receipts, run, part, parts):
+    """Cross-check three independent selections before the usual full-suite verdict."""
+    if set(receipts) != set(ROLES):
+        raise ValueError("missing or unexpected worker")
+    plan = receipts["serial"]["plan"]
+    if set(plan) != set(ROLES):
+        raise ValueError("incomplete plan")
+    result = dict(python="3.13", part=part, parts=parts, exit=0)
+    ran, seconds, files = [], {}, set()
+    for role in ROLES:
+        receipt = receipts[role]
+        expected = dict(result, worker=role, run=run, collection_errors=0, plan=plan)
+        if any(receipt.get(k) != v for k, v in expected.items()):
+            raise ValueError(f"{role}: wrong or failed worker")
+        ids = receipt["ran"]
+        owned = {file_of(node) for node in ids}
+        if not ids or Counter(ids) != Counter(plan[role]) or len(set(ids)) != len(ids) or owned & files:
+            raise ValueError(f"{role}: wrong inventory")
+        files.update(owned)
+        ran.extend(ids)
+        seconds.update(receipt["seconds"])
+    return dict(result, ran=ran, seconds=seconds)
 
 
 def assign(files, parts: int, times: dict[str, float]) -> dict[str, int]:

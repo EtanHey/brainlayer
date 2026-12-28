@@ -6,12 +6,13 @@
 import argparse
 import json
 import sys
+import time
 from collections import defaultdict
 from pathlib import Path
 
 import pytest
 
-from scripts.ci.suite_parts import TIMES, assign, file_of
+from scripts.ci.suite_parts import ROLES, TIMES, assign, file_of, pair_groups
 
 
 def parse_part(value):
@@ -25,6 +26,9 @@ def pytest_addoption(parser):
     group = parser.getgroup("suite parts")
     group.addoption("--suite-part", type=parse_part, metavar="PART/PARTS", required=True)
     group.addoption("--suite-receipt", type=Path, metavar="FILE", required=True)
+    group.addoption("--pair-worker", choices=ROLES)
+    group.addoption("--pair-run")
+    group.addoption("--suite-start", type=float)
 
 
 def pytest_configure(config):
@@ -38,17 +42,50 @@ class SuitePart:
         self.receipt.unlink(missing_ok=True)  # A timeout may never reach sessionfinish.
         self.ran = []
         self.seconds = defaultdict(float)
+        self.worker = config.getoption("--pair-worker")
+        self.run = config.getoption("--pair-run")
+        self.errors = 0
+        self.launch = config.getoption("--suite-start")
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_collection(self):
+        self.started = time.monotonic()
+        if self.launch is not None:
+            print(f"suite {self.worker or 'single'} startup {self.started - self.launch:.3f}s", flush=True)
 
     @pytest.hookimpl(trylast=True)  # after -m, so files with nothing selected do not count
     def pytest_collection_modifyitems(self, config, items):
-        where = assign((file_of(item.nodeid) for item in items), self.parts, json.loads(TIMES.read_text()))
+        times = json.loads(TIMES.read_text())
+        where = assign((file_of(item.nodeid) for item in items), self.parts, times)
+        if self.worker:
+            files = {name for name, part in where.items() if part == self.part}
+            solo = {
+                file_of(item.nodeid)
+                for item in items
+                if item.get_closest_marker("embedding_model") or item.get_closest_marker("serial")
+            }
+            # Ensure the separate phase has real work even in a part without marked files.
+            if files and not files & solo:
+                solo.add(min(files, key=lambda name: (times.get(name, 1), name)))
+            groups = pair_groups(files, times, solo)
+            owner = {name: role for role, names in groups.items() for name in names}
+            self.plan = {role: [] for role in ROLES}
         mine, others = [], []
         for item in items:
-            (mine if where[file_of(item.nodeid)] == self.part else others).append(item)
+            name = file_of(item.nodeid)
+            selected = where[name] == self.part
+            if self.worker and selected:
+                self.plan[owner[name]].append(item.nodeid)
+                selected = owner[name] == self.worker
+            (mine if selected else others).append(item)
         items[:] = mine
         config.hook.pytest_deselected(items=others)
 
+    def pytest_collection_finish(self):
+        print(f"suite {self.worker or 'single'} collection {time.monotonic() - self.started:.3f}s", flush=True)
+
     def pytest_collectreport(self, report):
+        self.errors += int(report.failed)
         self._show_failure(report)
 
     @staticmethod
@@ -65,7 +102,7 @@ class SuitePart:
         self.ran.append(nodeid)
 
     def pytest_sessionfinish(self, exitstatus):
-        if exitstatus != pytest.ExitCode.OK:
+        if exitstatus != pytest.ExitCode.OK or self.errors:
             return
         receipt = {
             "python": "{}.{}".format(*sys.version_info),
@@ -75,5 +112,7 @@ class SuitePart:
             "ran": self.ran,
             "seconds": {name: round(value, 2) for name, value in sorted(self.seconds.items())},
         }
+        if self.worker:
+            receipt.update(worker=self.worker, run=self.run, plan=self.plan, collection_errors=self.errors)
         self.receipt.parent.mkdir(parents=True, exist_ok=True)
         self.receipt.write_text(json.dumps(receipt, indent=1) + "\n")
