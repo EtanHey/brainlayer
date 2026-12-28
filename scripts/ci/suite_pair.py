@@ -5,7 +5,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -59,6 +58,8 @@ def worker_command(root, role, run, pytest_args):
         str(repo / ".git"),
         "--unsetenv",
         "CI_PAIR",
+        "--unsetenv",
+        "CI_PAIR_ROOT",
     ]
     cache = Path.home() / ".cache/huggingface"
     if role == "serial":
@@ -122,32 +123,43 @@ def main(args):
         raise RuntimeError("pair pilot requires hosted Python 3.13")
     if not shutil.which("bwrap"):
         raise RuntimeError("pair pilot requires bubblewrap with user and network namespace support")
+    cache = Path.home() / ".cache/huggingface"
+    if not cache.is_dir():
+        raise RuntimeError(f"pair pilot requires a warmed model cache directory at {cache}")
     part, parts = map(int, args[args.index("--suite-part") + 1].split("/"))
     run = uuid.uuid4().hex
-    with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
-        root = Path(directory)
-        started = time.monotonic()
-        commands = {role: worker_command(root, role, run, args) for role in ROLES}
-        print(f"pair workspace preparation {time.monotonic() - started:.3f}s", flush=True)
-        for phase in [("serial",), ("left", "right")]:
-            children = []
-            try:
-                for role in phase:
-                    children.append(subprocess.Popen(commands[role]))
-                codes = [child.wait() for child in children]
-                if any(codes):
-                    raise RuntimeError(f"failed workers {phase}: {codes}")
-            finally:
-                for child in children:
-                    if child.poll() is None:
-                        child.kill()
-                        child.wait()
-        receipts = {role: json.loads((root / role / "worker.json").read_text()) for role in ROLES}
-        result = combine_pair(receipts, run, part, parts)
-        for role, receipt in receipts.items():
-            print(f"{role}: {len(receipt['ran'])} nodes, {sum(receipt['seconds'].values()):.2f}s")
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(json.dumps(result) + "\n")
+    # The deadline wrapper owns this directory so it can recover logs even after SIGKILL.
+    from scripts.ci.run_with_deadline import replay_worker
+
+    root = Path(os.environ["CI_PAIR_ROOT"])
+    started = time.monotonic()
+    commands = {role: worker_command(root, role, run, args) for role in ROLES}
+    print(f"pair workspace preparation {time.monotonic() - started:.3f}s", flush=True)
+    failures = {}
+    for phase in [("serial",), ("left", "right")]:
+        children = {}
+        try:
+            for role in phase:
+                with (root / f"{role}.log").open("xb") as log:
+                    children[role] = subprocess.Popen(commands[role], stdout=log, stderr=subprocess.STDOUT)
+            for role, child in children.items():
+                code = child.wait()
+                replay_worker(root, role)
+                if code:
+                    failures[role] = code
+        finally:
+            for child in children.values():
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+    if failures:
+        raise RuntimeError(f"failed workers: {failures}")
+    receipts = {role: json.loads((root / role / "worker.json").read_text()) for role in ROLES}
+    result = combine_pair(receipts, run, part, parts)
+    for role, receipt in receipts.items():
+        print(f"{role}: {len(receipt['ran'])} nodes, {sum(receipt['seconds'].values()):.2f}s")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(result) + "\n")
 
 
 if __name__ == "__main__":

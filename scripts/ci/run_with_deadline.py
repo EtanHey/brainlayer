@@ -16,11 +16,14 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from pathlib import Path
 
 PYTEST_NODE = re.compile(rb"(tests/[^\s]+::[^\s]+)")
 FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -43,7 +46,9 @@ def _exited(child, may_reap: bool) -> bool:
     # the exit status: the unreaped leader must keep its process-group ID pinned.
     result = subprocess.run(
         ["/bin/ps", "-o", "stat=", "-p", str(child.pid)],
-        capture_output=True, text=True, timeout=1,
+        capture_output=True,
+        text=True,
+        timeout=1,
     )
     return result.returncode == 0 and result.stdout.strip().startswith("Z")
 
@@ -98,12 +103,38 @@ def main() -> int:
             signal.signal(signum, handler)
 
 
+def replay_worker(root: Path, role: str) -> None:
+    log = root / f"{role}.log"
+    print(f"\n--- {role} worker ---", flush=True)
+    with log.open("rb") as stream:
+        shutil.copyfileobj(stream, sys.stdout.buffer)
+    sys.stdout.buffer.flush()
+    log.rename(log.with_suffix(".printed"))
+
+
 def _run(args: argparse.Namespace, command: list[str], pending: list[int]) -> int:
+    if args.label == "ci-unit" and os.environ.get("CI_PAIR") == "true":
+        with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
+            root = Path(directory)
+            result = _run_command(args, command, pending, root)
+            # After the group stops, recover any streams the launcher couldn't finish printing.
+            for role in ("serial", "left", "right"):
+                if (root / f"{role}.log").exists():
+                    active = root / role / "worker.active"
+                    name = active.read_text() if active.exists() else "no active test"
+                    print(f"{role}: {name}", file=sys.stderr, flush=True)
+                    replay_worker(root, role)
+            return result
+    return _run_command(args, command, pending)
+
+
+def _run_command(args: argparse.Namespace, command: list[str], pending: list[int], root: Path | None = None) -> int:
     child = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,
+        env={**os.environ, "CI_PAIR_ROOT": str(root)} if root else None,
     )
     assert child.stdout is not None
     last_node = b"unknown"
@@ -140,6 +171,9 @@ def _run(args: argparse.Namespace, command: list[str], pending: list[int]) -> in
             return 128 + signum
         _stop_group(child, signal.SIGTERM, args.grace, lambda: bool(pending))
         reader.join(timeout=2)
+        if root:
+            print(f"ERROR: {args.label} exceeded {args.seconds:g}s; push blocked", file=sys.stderr, flush=True)
+            return 124
         with output_lock:
             node = last_node.decode(errors="replace")
         print(

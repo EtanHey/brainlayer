@@ -59,12 +59,8 @@ class SuitePart:
         where = assign((file_of(item.nodeid) for item in items), self.parts, times)
         if self.worker:
             files = {name for name, part in where.items() if part == self.part}
-            solo = {
-                file_of(item.nodeid)
-                for item in items
-                if item.get_closest_marker("embedding_model") or item.get_closest_marker("serial")
-            }
-            # Ensure the separate phase has real work even in a part without marked files.
+            solo = {file_of(item.nodeid) for item in items if item.get_closest_marker("embedding_model")}
+            # With no marked file, reserve the lightest file so serial still produces a real receipt.
             if files and not files & solo:
                 solo.add(min(files, key=lambda name: (times.get(name, 1), name)))
             groups = pair_groups(files, times, solo)
@@ -98,7 +94,16 @@ class SuitePart:
         self._show_failure(report)
         self.seconds[file_of(report.nodeid)] += report.duration
 
+    def pytest_runtest_logstart(self, nodeid):
+        if self.worker:
+            # The deadline reader must never see a partial path or depend on pytest's output buffering.
+            pending = self.receipt.with_suffix(".pending")
+            pending.write_text(file_of(nodeid))
+            pending.replace(self.receipt.with_suffix(".active"))
+
     def pytest_runtest_logfinish(self, nodeid):
+        if self.worker:
+            self.receipt.with_suffix(".active").unlink(missing_ok=True)
         self.ran.append(nodeid)
 
     def pytest_sessionfinish(self, exitstatus):

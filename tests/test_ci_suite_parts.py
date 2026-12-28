@@ -404,7 +404,7 @@ def test_worker_selection_on_invented_suite(tmp_path, role):
     # Run one real selection with the same six files, without an inherited import path.
     suite = tmp_path / "tests"
     suite.mkdir()
-    (tmp_path / "pytest.ini").write_text("[pytest]\nmarkers = serial: exclusive file\n")
+    (tmp_path / "pytest.ini").write_text("[pytest]\nmarkers = embedding_model: exclusive file\n")
     ci = tmp_path / "scripts/ci"
     ci.mkdir(parents=True)
     for script in ["suite_part_plugin.py", "suite_parts.py", "suite_pair.py"]:
@@ -412,7 +412,7 @@ def test_worker_selection_on_invented_suite(tmp_path, role):
     weights = {"a": 100, "b": 90, "c": 10, "d": 10, "solo": 5}
     (ci / "suite_times.json").write_text(json.dumps({f"tests/test_{k}.py": v for k, v in weights.items()}))
     for name in [*weights, "new"]:
-        mark = "@pytest.mark.serial\n" if name == "solo" else ""
+        mark = "@pytest.mark.embedding_model\n" if name == "solo" else ""
         (suite / f"test_{name}.py").write_text(f"import pytest\n{mark}def test_one(): pass\ndef test_two(): pass\n")
     options = [] if role == "single" else ["--pair-run", "fresh", "--pair-worker", role]
     receipt = tmp_path / "result.json"
@@ -453,3 +453,159 @@ def test_worker_selection_on_invented_suite(tmp_path, role):
     if role != "single":
         assert data["worker"] == role and data["plan"][role] == data["ran"]
     print(result.stdout)
+
+
+def test_pair_setup(isolate_brainlayer_runtime_paths):
+    steps = JOBS["test-part"]["steps"]
+    setup = step("test-part", "Prepare paired workers")
+    assert steps.index(setup) < steps.index(step("test-part", "Unit tests"))
+    gate = "github.event_name == 'workflow_dispatch' && inputs.pair_313 && matrix.python-version == '3.13'"
+    assert setup["if"] == gate
+    assert step("test-part", "Unit tests")["env"]["CI_PAIR"] == "${{ " + gate + " }}"
+    assert "--seconds 1500 --label ci-unit" in step("test-part", "Unit tests")["run"]
+    assert setup["run"].splitlines() == [
+        "sudo apt-get install -y bubblewrap",
+        "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0",
+        "bwrap --unshare-all --die-with-parent --ro-bind / / -- /bin/true",
+    ]
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    assert workflow[True]["workflow_dispatch"]["inputs"]["pair_313"]["default"] is False
+    for job in JOBS.values():
+        for other in job.get("steps", []):
+            if other is not setup:
+                assert not any(word in other.get("run", "") for word in ("bubblewrap", "userns", "bwrap "))
+
+
+def test_pair_marker_contract(isolate_brainlayer_runtime_paths):
+    from types import SimpleNamespace
+
+    from scripts.ci.suite_part_plugin import SuitePart
+
+    def marker(name):
+        assert name == "embedding_model"
+        return None
+
+    plugin = SuitePart.__new__(SuitePart)
+    plugin.part = plugin.parts = 1
+    plugin.worker = "serial"
+    items = [SimpleNamespace(nodeid=f"tests/{x}.py::test", get_closest_marker=marker) for x in "cba"]
+    config = SimpleNamespace(hook=SimpleNamespace(pytest_deselected=lambda items: None))
+    plugin.pytest_collection_modifyitems(config, items)
+    assert [item.nodeid for item in items] == ["tests/a.py::test"]
+
+
+@pytest.fixture
+def pilot(tmp_path, monkeypatch, isolate_brainlayer_runtime_paths):
+    from scripts.ci import suite_pair
+
+    monkeypatch.setenv("CI_PAIR", "true")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("CI_PAIR_ROOT", str(tmp_path))
+    monkeypatch.setattr(sys, "version_info", (3, 13))
+    monkeypatch.setattr(suite_pair.shutil, "which", lambda name: name)
+    output = tmp_path / "result.json"
+    output.write_text("stale")
+
+    def launch():
+        suite_pair.main(["-m", "pytest", "--suite-part", "1/4", "--suite-receipt", str(output)])
+
+    return launch, output
+
+
+def test_pair_startup(pilot, monkeypatch):
+    from scripts.ci import suite_pair
+
+    launch, output = pilot
+    monkeypatch.setattr(suite_pair, "worker_command", lambda *args: pytest.fail("prepared a worker"))
+    with pytest.raises(RuntimeError, match="model cache"):
+        launch()
+    assert not output.exists()
+    monkeypatch.setenv("GITHUB_ACTIONS", "false")
+    with pytest.raises(RuntimeError, match="hosted Python"):
+        launch()
+    monkeypatch.setattr(suite_pair, "network_id", lambda: "same")
+    with pytest.raises(RuntimeError, match="isolation failed"):
+        suite_pair.main(["--inside", "same", "0"])
+
+
+@pytest.mark.parametrize("failure", ["serial", "right", "missing"])
+def test_pair_launch(pilot, monkeypatch, capsys, failure):
+    from scripts.ci import suite_pair
+
+    launch, output = pilot
+    (Path.home() / ".cache/huggingface").mkdir(parents=True, exist_ok=True)
+    events = []
+    logs = []
+
+    def command(root, role, run, args):
+        (root / role).mkdir()
+        return [role]
+
+    class Worker:
+        code = None
+
+        def __init__(self, cmd, stdout=None, stderr=None):
+            self.role = cmd[0]
+            events.append(self.role)
+            if stdout is not None:
+                assert stderr == subprocess.STDOUT
+                logs.append(stdout.name)
+                stdout.write(f"first {self.role}\nlast {self.role}\n".encode())
+
+        def wait(self):
+            events.append("end " + self.role)
+            self.code = int(self.role == failure)
+            return self.code
+
+        def poll(self):
+            return self.code
+
+    monkeypatch.setattr(suite_pair, "worker_command", command)
+    monkeypatch.setattr(subprocess, "Popen", Worker)
+    with pytest.raises(FileNotFoundError if failure == "missing" else RuntimeError):
+        launch()
+    assert not output.exists()
+    assert events == ["serial", "end serial", "left", "right", "end left", "end right"]
+    assert len(set(logs)) == 3
+    stream = capsys.readouterr().out
+    for role in ("serial", "left", "right"):
+        _, found, stream = stream.partition(f"first {role}\nlast {role}\n")
+        assert found
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_pair_timeout(tmp_path, monkeypatch, capsys, isolate_brainlayer_runtime_paths, cancel):
+    from types import SimpleNamespace
+
+    from scripts.ci import run_with_deadline as deadline
+    from scripts.ci.suite_part_plugin import SuitePart
+
+    monkeypatch.setenv("CI_PAIR", "true")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    stopped = []
+
+    def spawn(*args, **kwargs):
+        root = Path(kwargs["env"]["CI_PAIR_ROOT"])
+        for role in ("left", "right"):
+            work = root / role
+            work.mkdir()
+            plugin = SuitePart.__new__(SuitePart)
+            plugin.worker = role
+            plugin.receipt = work / "worker.json"
+            plugin.ran = []
+            plugin.pytest_runtest_logstart(f"tests/{role}.py::test_it")
+            (root / f"{role}.log").write_text(f"first failure {role}\n")
+        return SimpleNamespace(stdout=SimpleNamespace(fileno=lambda: 0))
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(deadline.os, "read", lambda *args: b"")
+    monkeypatch.setattr(deadline, "_wait_leader", lambda *args, **kwargs: False)
+    monkeypatch.setattr(deadline, "_stop_group", lambda child, sig, *args: stopped.append(sig))
+    args = SimpleNamespace(label="ci-unit", seconds=1500, grace=5)
+    pending = [deadline.signal.SIGINT] if cancel else []
+    assert deadline._run(args, ["fake"], pending) == (130 if cancel else 124)
+    assert stopped == [deadline.signal.SIGINT if cancel else deadline.signal.SIGTERM]
+    captured = capsys.readouterr()
+    assert "left: tests/left.py" in captured.err and "right: tests/right.py" in captured.err
+    assert "first failure left" in captured.out and "first failure right" in captured.out
