@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import threading
@@ -210,7 +211,8 @@ def test_helper_preserves_brain_search_mcp_error(monkeypatch, tmp_path):
     }
 
 
-@pytest.mark.parametrize("failing", ["first", "second", "both"])
+@pytest.mark.parametrize("via_helper", [True, False])
+@pytest.mark.parametrize("failing", ["first", "second", "both", "neither"])
 @pytest.mark.parametrize(
     "query, first, second",
     [
@@ -219,7 +221,9 @@ def test_helper_preserves_brain_search_mcp_error(monkeypatch, tmp_path):
         ("what am I working on", "_current_context", "_think"),
     ],
 )
-def test_one_failed_lookup_leaves_the_other_ones_answer(query, first, second, failing, monkeypatch, tmp_path):
+def test_one_failed_lookup_leaves_the_other_ones_answer(
+    query, first, second, failing, via_helper, monkeypatch, tmp_path
+):
     from brainlayer.mcp import _shared, search_handler
 
     asked = []
@@ -236,13 +240,28 @@ def test_one_failed_lookup_leaves_the_other_ones_answer(query, first, second, fa
 
     monkeypatch.setattr(search_handler, first, lookup(first, "first"))
     monkeypatch.setattr(search_handler, second, lookup(second, "second"))
-    helper = HybridSearchHelper(socket_path=tmp_path / "helper.sock", db_path=tmp_path / "test.db")
-
-    response = helper._handle_request({"method": "brain_search", "arguments": {"query": query}})
+    if via_helper:
+        helper = HybridSearchHelper(socket_path=tmp_path / "helper.sock", db_path=tmp_path / "test.db")
+        response = helper._handle_request({"method": "brain_search", "arguments": {"query": query}})
+        assert response["ok"] is True
+        error = response.get("isError", False)
+        text = response["text"]
+    else:
+        result = asyncio.run(search_handler._brain_search(query=query, allow_helper_route=False))
+        error = isinstance(result, CallToolResult) and result.is_error
+        text = "\n".join(block.text for block in (result.content if error else result))
 
     assert asked == [first, second]
-    assert response["ok"] is True
-    assert response["text"] == {"first": "second answer", "second": "first answer", "both": ""}[failing]
+    assert error == (failing == "both")
+    if failing == "both":
+        assert text == f"{first} error: disk is full"
+    elif failing == "neither":
+        assert text == "first answer\nsecond answer"
+    else:
+        answer, notice = text.split("\n")
+        assert answer == ("second answer" if failing == "first" else "first answer")
+        assert "try again" in notice.lower()
+        assert "disk" not in notice and "_" not in notice and "harbour" not in notice
 
 
 def test_content_text_extracts_single_dict_text():

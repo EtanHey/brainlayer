@@ -24,7 +24,8 @@ if [[ ! "$NUM_RESULTS" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
-for cmd in date grep python3 socat timeout; do
+adapter="$(dirname "$0")/../../brain-bar/Scripts/brainbar_stdio_adapter.py"
+for cmd in date grep python3 timeout; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "FAIL: required command not found: $cmd"
     exit 2
@@ -49,7 +50,7 @@ echo "socket: $SOCK   deadline: ${DEADLINE_SECS}s   query: $QUERY"
 start=$(date +%s)
 set +e
 out="$(printf '%s\n%s\n%s\n%s\n' "$init" "$inited" "$listtools" "$callsearch" \
-  | timeout "$DEADLINE_SECS" socat - "UNIX-CONNECT:$SOCK" 2>/dev/null)"
+  | timeout "$DEADLINE_SECS" python3 "$adapter" --socket "$SOCK")"
 rc=$?
 set -e
 end=$(date +%s)

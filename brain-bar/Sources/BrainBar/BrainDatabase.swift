@@ -1023,12 +1023,32 @@ final class BrainDatabase: @unchecked Sendable {
         return false
     }
     var observeStorePolicyForTesting: ((Int32, Int) -> Void)?
+    @TaskLocal static var appendWaitingForTesting: (@Sendable () -> Void)?
     @TaskLocal static var afterOpenForTesting: (@Sendable () throws -> Void)?
     var beforeSchemaForTesting: ((BrainDatabase) throws -> Void)?
     var onStoreTransactionForTesting: (() -> Void)?
     var onBackupStagingCreatedForTesting: (() -> Void)?
 #endif
     private static let pendingStoreFileLock = NSLock()
+    /// Queue folders this process has locked a queue in. One of them that is missing was moved or deleted.
+    private final class SeenFolders: @unchecked Sendable {
+        private let lock = NSLock()
+        private var paths = Set<String>()
+        func contains(_ folder: URL) -> Bool { lock.withLock { paths.contains(folder.standardizedFileURL.path) } }
+        func insert(_ folder: URL) { lock.withLock { _ = paths.insert(folder.standardizedFileURL.path) } }
+    }
+    private static let queueFoldersSeen = SeenFolders()
+    // The file mutex is process-wide. A waiter must be visible without taking
+    // that mutex, including when the append uses a different database handle.
+    private final class AppendWaiters: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+
+        func enter() { lock.withLock { count += 1 } }
+        func leave() { lock.withLock { count -= 1 } }
+        var isWaiting: Bool { lock.withLock { count > 0 } }
+    }
+    private static let appendWaiters = AppendWaiters()
     private var openState = false
     private(set) var isOpen: Bool {
         get {
@@ -2521,6 +2541,37 @@ final class BrainDatabase: @unchecked Sendable {
         busyTimeoutMillis: Int32 = 30_000,
         retries: Int = 3
     ) throws -> StoreWriteOutcome {
+        switch try prepareStoreWithinBudget(
+            content: content, tags: tags, importance: importance, source: source, project: project,
+            conversationID: conversationID, callerModel: callerModel, busyTimeoutMillis: busyTimeoutMillis, retries: retries
+        ) {
+        case .stored(let stored): return .stored(stored)
+        case .append(let reason, let write):
+            let queued = try write()
+            return .queued(queueID: queued.queueID, queuedAt: queued.queuedAt, chunkID: queued.chunkID, reason: reason)
+        }
+    }
+
+    typealias QueueReceipt = (queueID: String, queuedAt: String, chunkID: String)
+    typealias AppendWork = @Sendable () throws -> QueueReceipt
+    enum StoreAttempt {
+        case stored(StoredChunk)
+        case append(reason: String, write: AppendWork)
+    }
+
+    /// The transaction (including rollback and recursive unlock) finishes on the
+    /// caller's thread. Only the file write can be handed to a different queue.
+    func prepareStoreWithinBudget(
+        content: String,
+        tags: [String],
+        importance: Int,
+        source: String,
+        project: String? = nil,
+        conversationID: String? = nil,
+        callerModel: String? = nil,
+        busyTimeoutMillis: Int32 = 30_000,
+        retries: Int = 3
+    ) throws -> StoreAttempt {
 #if DEBUG
         observeStorePolicyForTesting?(busyTimeoutMillis, retries)
 #endif
@@ -2555,20 +2606,13 @@ final class BrainDatabase: @unchecked Sendable {
             } else {
                 reason = "DB_BUSY"
             }
-            let queued = try queuePendingStore(
-                content: content,
-                tags: tags,
-                importance: importance,
-                source: source,
-                project: project,
-                createdAt: createdAt,
-                chunkID: chunkID,
-                conversationID: conversationID,
-                callerModel: callerModel,
-                reason: reason,
-                lockTimeout: Self.appendLockTimeout
-            )
-            return .queued(queueID: queued.queueID, queuedAt: queued.queuedAt, chunkID: queued.chunkID, reason: reason)
+            return .append(reason: reason) { [self] in
+                try queuePendingStore(
+                    content: content, tags: tags, importance: importance, source: source, project: project,
+                    createdAt: createdAt, chunkID: chunkID, conversationID: conversationID,
+                    callerModel: callerModel, reason: reason, lockTimeout: Self.appendLockTimeout
+                )
+            }
         }
     }
 
@@ -2711,15 +2755,14 @@ final class BrainDatabase: @unchecked Sendable {
         excludingChunkIDs excludedChunkIDs: Set<String> = [],
         busyTimeoutMillis: Int32? = nil,
         retries: Int = 3,
-        onRequestLockFailure: (() -> Void)? = nil
+        shouldReplay: () -> Bool = { true }
     ) -> [FlushedPendingStore] {
         let path = pendingStorePath()
         do {
             return try Self.withPendingStoreProcessLock(
-                for: path, directorySync: pendingStoreDirectorySyncForTesting,
-                timeout: onRequestLockFailure == nil ? nil : .milliseconds(100)
+                for: path, makesFolder: false, directorySync: pendingStoreDirectorySyncForTesting
             ) {
-                guard FileManager.default.fileExists(atPath: path.path) else { return [] }
+                guard shouldReplay(), FileManager.default.fileExists(atPath: path.path) else { return [] }
                 guard let snapshot = Self.readPendingStoreData(at: path) else {
                     NSLog("[BrainBar] Failed to read pending stores queue at %@", path.path)
                     return []
@@ -2732,8 +2775,14 @@ final class BrainDatabase: @unchecked Sendable {
                 var flushed: [FlushedPendingStore] = []
                 var remaining: [Data] = []
                 var mustKeepPlaces = false
+                var attemptedStore = false
 
                 for (lineIndex, line) in lines.enumerated() {
+                    // Preserve every legacy line position on yield. A resumed pass must
+                    // get past the committed prefix before yielding to another append.
+                    guard shouldReplay(), !(attemptedStore && Self.appendWaiters.isWaiting) else {
+                        return currentFileIdentity == nil ? [] : flushed
+                    }
                     let decodedItem: PendingStoreItem
                     do {
                         decodedItem = try decoder.decode(PendingStoreItem.self, from: line)
@@ -2784,6 +2833,7 @@ final class BrainDatabase: @unchecked Sendable {
                         if try hasStoredQueuedItem(queueID: queueID) {
                             continue
                         }
+                        attemptedStore = true
                         let stored = try store(
                             content: item.content,
                             tags: item.tags,
@@ -2847,8 +2897,6 @@ final class BrainDatabase: @unchecked Sendable {
                 return flushed
             }
         } catch {
-            // This call may follow a commit. Leave replay to the scheduler and keep the receipt.
-            onRequestLockFailure?()
             NSLog("[BrainBar] Failed to lock pending stores queue for flush: %@", String(describing: error))
             return []
         }
@@ -5785,30 +5833,21 @@ final class BrainDatabase: @unchecked Sendable {
         }
     }
 
-    enum PendingStorePreflight { case empty, pending, contended }
-
-    func pendingStorePreflight() -> PendingStorePreflight {
-        do {
-            return try pendingStoreQueueSnapshotStrict(lockTimeout: .milliseconds(100)).depth > 0 ? .pending : .empty
-        } catch let error as DBError where error.sqliteCode == SQLITE_BUSY {
-            // The queue is advisory for a direct write. Leave replay to the scheduler.
-            return .contended
-        } catch {
-            NSLog("[BrainBar] Failed to inspect pending stores queue: %@", String(describing: error))
-            return .empty
-        }
-    }
-
-    private func pendingStoreQueueSnapshotStrict(lockTimeout: DispatchTimeInterval? = nil) throws -> PendingStoreQueueSnapshot {
+    private func pendingStoreQueueSnapshotStrict() throws -> PendingStoreQueueSnapshot {
         let path = pendingStorePath()
+        let folder = path.deletingLastPathComponent()
+        let database = URL(fileURLWithPath: self.path)
+        let besideTheStore = folder.standardizedFileURL == database.deletingLastPathComponent().standardizedFileURL
+        // A queue kept elsewhere has no folder before its first note. One that had a folder, or belongs
+        // beside the store, is away: its notes are unknown, and the caller has to look again.
+        if !besideTheStore, access(folder.path, F_OK) != 0, errno == ENOENT, !Self.queueFoldersSeen.contains(folder) {
+            return PendingStoreQueueSnapshot(depth: 0, oldestQueuedAt: nil)
+        }
+        let opened = besideTheStore ? openedFileIdentity : nil
         return try Self.withPendingStoreProcessLock(
-            for: path, directorySync: pendingStoreDirectorySyncForTesting, timeout: lockTimeout
+            for: path, makesFolder: false, directorySync: pendingStoreDirectorySyncForTesting
         ) {
-            guard FileManager.default.fileExists(atPath: path.path) else {
-                return PendingStoreQueueSnapshot(depth: 0, oldestQueuedAt: nil)
-            }
-            let data = try Data(contentsOf: path)
-
+            let data = try Self.queueData(at: path, besideStore: opened, named: database.lastPathComponent)
             let lines = Self.pendingStoreLines(from: data)
             guard !lines.isEmpty else {
                 return PendingStoreQueueSnapshot(depth: 0, oldestQueuedAt: nil)
@@ -5829,6 +5868,31 @@ final class BrainDatabase: @unchecked Sendable {
 
             return PendingStoreQueueSnapshot(depth: lines.count, oldestQueuedAt: oldest, identityKeys: identityKeys)
         }
+    }
+
+    /// Every look goes through one open folder, so a folder moved away and back between two looks
+    /// cannot pass for an empty queue. `store` is the file this connection has open: only a folder that
+    /// holds it can say that this store has no waiting notes.
+    private static func queueData(at path: URL, besideStore store: FileIdentity?, named name: String) throws -> Data {
+        let folder = open(path.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard folder >= 0 else {
+            throw DBError.exec(SQLITE_CANTOPEN, "the pending store queue's folder cannot be opened: \(String(cString: strerror(errno)))")
+        }
+        defer { Darwin.close(folder) }
+        let file = openat(folder, path.lastPathComponent, O_RDONLY | O_CLOEXEC)
+        if file >= 0 {
+            let data = try FileHandle(fileDescriptor: file, closeOnDealloc: true).readToEnd() ?? Data()
+            if !data.isEmpty { return data }
+        } else if errno != ENOENT {
+            throw DBError.exec(SQLITE_IOERR, "the pending store queue cannot be opened: \(String(cString: strerror(errno)))")
+        }
+        guard let store else { return Data() }
+        var info = stat()
+        guard fstatat(folder, name, &info, 0) == 0,
+              Int64(info.st_dev) == store.device, Int64(info.st_ino) == store.inode else {
+            throw DBError.exec(SQLITE_CANTOPEN, "the store is not in the pending store queue's folder")
+        }
+        return Data()
     }
 
     private static func pendingStoreLines(from data: Data) -> [Data] {
@@ -5892,8 +5956,10 @@ final class BrainDatabase: @unchecked Sendable {
     // Both readers require pending-stores.jsonl, so an append cannot spill to another file.
     static let appendLockTimeout: DispatchTimeInterval = .seconds(2)
 
+    /// Only an append makes the queue's folder. A reader that made it would put an empty
+    /// folder in the way of a store that somebody is moving back.
     private static func withPendingStoreProcessLock<T>(
-        for path: URL, directorySync: ((URL) throws -> Void)? = nil,
+        for path: URL, makesFolder: Bool = true, directorySync: ((URL) throws -> Void)? = nil,
         timeout: DispatchTimeInterval? = nil, _ body: () throws -> T
     ) throws -> T {
         func waitForRetry(until deadline: DispatchTime) throws {
@@ -5903,11 +5969,25 @@ final class BrainDatabase: @unchecked Sendable {
             Thread.sleep(forTimeInterval: 0.002)
         }
         let lockPath = pendingStoreLockPath(for: path)
-        try createDurableQueueDirectory(at: lockPath.deletingLastPathComponent(), sync: directorySync)
+        let folder = lockPath.deletingLastPathComponent()
+        if makesFolder {
+            try createDurableQueueDirectory(at: folder, sync: directorySync)
+        } else {
+            try createDurableQueueDirectory(at: folder, sync: directorySync, create: { missing in
+                throw DBError.exec(SQLITE_CANTOPEN, "the pending store queue's folder is missing: \(missing.path)")
+            })
+        }
         // Start one shared budget for NSLock and flock after the parent barriers.
         let deadline = timeout.map { DispatchTime.now() + $0 }
         if let deadline {
-            while !pendingStoreFileLock.try() { try waitForRetry(until: deadline) }
+            if !pendingStoreFileLock.try() {
+                appendWaiters.enter()
+                defer { appendWaiters.leave() }
+#if DEBUG
+                appendWaitingForTesting?()
+#endif
+                while !pendingStoreFileLock.try() { try waitForRetry(until: deadline) }
+            }
         } else {
             pendingStoreFileLock.lock()
         }
@@ -5932,6 +6012,7 @@ final class BrainDatabase: @unchecked Sendable {
         }
         defer { flock(fd, LOCK_UN) }
 
+        queueFoldersSeen.insert(folder)
         return try body()
     }
 

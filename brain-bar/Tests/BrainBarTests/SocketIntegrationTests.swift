@@ -1229,6 +1229,320 @@ final class SocketIntegrationTests: XCTestCase {
         XCTAssertTrue(text.contains("ERROR") && text.contains("Retry"), text)
     }
 
+    private func withWaitingAppend(
+        ping: Bool = false, seed: Bool = false, takeover: ClientLifecycleCapture? = nil,
+        beforeSync: (() throws -> Void)? = nil,
+        check: (Int32, URL, Int32, DispatchSemaphore) throws -> Void
+    ) throws {
+        try withServerOpeningItsOwnStore { queue in
+            if let takeover {
+                // Put the readiness probe behind us before numbering accepted clients.
+                _ = try sendMCPRequest(["jsonrpc": "2.0", "id": 79, "method": "ping"])
+                server.onClientAccepted = { takeover.recordAccepted($0) }
+            }
+            let fd = try (takeover == nil ? connectClient() : subscribe(agent: "waiting-writer", tags: ["waiting"]))
+            defer { close(fd) }
+            // Only now is the probe's own close over; earlier it could count as this client's.
+            if let takeover { server.onClientDescriptorClosed = { takeover.recordClosed($0) } }
+            if takeover == nil { try initializeClient(fd: fd, name: "waiting-writer") }
+            let lock = open(queue.deletingLastPathComponent().appendingPathComponent(".pending-stores.jsonl.lock").path,
+                            O_CREAT | O_RDWR, 0o600)
+            guard lock >= 0 else { return XCTFail("Cannot open queue lock") }
+            defer { close(lock) }
+            // Finish the startup scan first, then keep replay from racing the file assertions.
+            let paused = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            server.enqueueStoreDrainForTesting {
+                paused.signal()
+                _ = release.wait(timeout: .now() + 6)
+            }
+            defer { release.signal() }
+            guard paused.wait(timeout: .now() + 2) == .success else { return XCTFail("Drain did not pause") }
+            if seed {
+                // Seed without a scheduled drain racing the shutdown assertions.
+                try db.queuePendingStore(content: "already acknowledged", tags: [], importance: 5, source: "mcp")
+            }
+            guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { return XCTFail("Cannot hold queue lock") }
+            if let beforeSync {
+                db.pendingStoreSyncForTesting = { descriptor in
+                    try beforeSync()
+                    try BrainDatabase.syncPendingStoreDescriptor(descriptor)
+                }
+            }
+            let admitted = DispatchSemaphore(value: 0)
+            db.observeStorePolicyForTesting = { _, _ in admitted.signal() }
+            db.failNextStoreWithBusyForTesting = true
+            var batch = try MCPFraming.encode([
+                "jsonrpc": "2.0", "id": 81, "method": "tools/call",
+                "params": ["name": "brain_store", "arguments": ["content": "waiting for disk"]],
+            ])
+            if ping { batch.append(try MCPFraming.encode(["jsonrpc": "2.0", "id": 82, "method": "ping"])) }
+            XCTAssertEqual(batch.withUnsafeBytes { write(fd, $0.baseAddress, batch.count) }, batch.count)
+            guard admitted.wait(timeout: .now() + 2) == .success else { return XCTFail("No store attempt") }
+            try check(fd, queue, lock, release)
+        }
+    }
+
+    func testWaitingAppendLetsOtherClientsPingAndSearch() throws {
+        try withWaitingAppend(ping: true) { fd, queue, lock, _ in
+            let unlockAt = DispatchTime.now() + 1
+            let reader = try connectClient()
+            defer { close(reader) }
+            try sendMCPRequest(on: reader, request: ["jsonrpc": "2.0", "id": 83, "method": "ping"])
+            try sendMCPRequest(on: reader, request: [
+                "jsonrpc": "2.0", "id": 84, "method": "tools/call",
+                "params": ["name": "brain_search", "arguments": ["query": "Kestrel"]],
+            ])
+            let probeReplies = try readMCPMessages(fd: reader, expectedCount: 2, timeout: 0.75)
+            XCTAssertEqual(probeReplies.compactMap { $0["id"] as? Int }, [83, 84])
+            for reply in probeReplies {
+                let result = try XCTUnwrap(reply["result"] as? [String: Any])
+                XCTAssertNotEqual(result["isError"] as? Bool, true)
+            }
+            _ = DispatchSemaphore(value: 0).wait(timeout: unlockAt)
+            var byte: UInt8 = 0
+            XCTAssertEqual(recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT), -1, "Premature receipt or ping")
+            XCTAssertEqual(flock(lock, LOCK_UN), 0)
+            let replies = try readMCPMessages(fd: fd, expectedCount: 2, timeout: 2)
+            XCTAssertEqual(replies.compactMap { $0["id"] as? Int }, [81, 82])
+            let receipt = try XCTUnwrap(replies.first?["result"] as? [String: Any])
+            XCTAssertEqual(receipt["status"] as? String, "DEFERRED")
+            let lines = try Data(contentsOf: queue).split(separator: 0x0A)
+            XCTAssertEqual(lines.count, 1)
+            let item = try JSONDecoder().decode(BrainDatabase.PendingStoreItem.self, from: XCTUnwrap(lines.first))
+            XCTAssertEqual(item.content, "waiting for disk")
+            XCTAssertEqual(item.queueID, try XCTUnwrap(receipt["queue_id"] as? String))
+            XCTAssertEqual(item.chunkID, try XCTUnwrap(receipt["chunk_id"] as? String))
+        }
+    }
+
+    private func assertDeferredThenEOF(_ fd: Int32) throws {
+        let reply = try readMCPMessage(fd: fd, timeout: 2)
+        XCTAssertEqual(reply["id"] as? Int, 81)
+        XCTAssertEqual((reply["result"] as? [String: Any])?["status"] as? String, "DEFERRED")
+        try assertEndOfStream(fd)
+    }
+
+    private func assertEndOfStream(_ fd: Int32) throws {
+        XCTAssertTrue(unreadMCPBytes[fd]?.isEmpty ?? true, "Unexpected buffered frame")
+        var event = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        XCTAssertEqual(poll(&event, 1, 2000), 1)
+        var byte: UInt8 = 0
+        XCTAssertEqual(read(fd, &byte, 1), 0, "Expected EOF immediately after the last reply")
+    }
+
+    private func queuedNotes(_ queue: URL) throws -> [String] {
+        try Data(contentsOf: queue).split(separator: 0x0A).map {
+            try JSONDecoder().decode(BrainDatabase.PendingStoreItem.self, from: $0).content
+        }
+    }
+
+    func testWaitingAppendSurvivesStopOnce() throws {
+        try withWaitingAppend(ping: true, seed: true) { fd, queue, lock, release in
+            let stopping = DispatchSemaphore(value: 0)
+            let stopped = DispatchSemaphore(value: 0)
+            let running = try XCTUnwrap(server)
+            running.onFixtureDrainStartedForTesting = { stopping.signal() }
+            DispatchQueue.global().async {
+                XCTAssertEqual(running.stopAndDrainForTesting(), .finished)
+                stopped.signal()
+            }
+            XCTAssertEqual(stopping.wait(timeout: .now() + 0.5), .success)
+            release.signal()
+            XCTAssertEqual(stopped.wait(timeout: .now() + 0.05), .timedOut)
+            XCTAssertEqual(flock(lock, LOCK_UN), 0)
+            XCTAssertEqual(stopped.wait(timeout: .now() + 3), .success)
+            try assertDeferredThenEOF(fd)
+            XCTAssertEqual(try queuedNotes(queue), ["already acknowledged", "waiting for disk"])
+        }
+    }
+
+    func testReplayLimitStopSendsReceiptAndLeavesBothNotesForRestart() throws {
+        try withServerOpeningItsOwnStore { queue in
+            let fd = try connectClient()
+            defer { close(fd) }
+            try initializeClient(fd: fd, name: "restart-writer")
+            let startup = DispatchSemaphore(value: 0)
+            server.enqueueStoreDrainForTesting { startup.signal() }
+            XCTAssertEqual(startup.wait(timeout: .now() + 5), .success)
+            try db.queuePendingStore(content: "older note", tags: [], importance: 5, source: "mcp")
+
+            // Stop after the request has seen the backlog, while its own append is syncing.
+            let syncing = DispatchSemaphore(value: 0)
+            let release = DispatchGroup()
+            release.enter()
+            db.pendingStoreSyncForTesting = { descriptor in
+                syncing.signal()
+                XCTAssertEqual(release.wait(timeout: .now() + 10), .success)
+                try BrainDatabase.syncPendingStoreDescriptor(descriptor)
+            }
+            db.failNextStoreWithBusyForTesting = true
+            try sendMCPRequest(on: fd, request: [
+                "jsonrpc": "2.0", "id": 81, "method": "tools/call",
+                "params": ["name": "brain_store", "arguments": ["content": "new note"]],
+            ])
+            XCTAssertEqual(syncing.wait(timeout: .now() + 5), .success)
+            let running = try XCTUnwrap(server)
+            let stopping = DispatchSemaphore(value: 0)
+            let stopped = DispatchSemaphore(value: 0)
+            running.onFixtureDrainStartedForTesting = { stopping.signal() }
+            DispatchQueue.global().async {
+                XCTAssertEqual(running.stopAndDrainForTesting(), .finished)
+                stopped.signal()
+            }
+            XCTAssertEqual(stopping.wait(timeout: .now() + 5), .success)
+            release.leave()
+            try assertDeferredThenEOF(fd)
+            XCTAssertEqual(stopped.wait(timeout: .now() + 5), .success)
+            XCTAssertEqual(try queuedNotes(queue), ["older note", "new note"])
+
+            let reopened = BrainDatabase(path: tempDBPath)
+            defer { reopened.close() }
+            let replayed = DispatchSemaphore(value: 0)
+            let router = MCPRouter(onPendingStoresFlushed: { items in
+                XCTAssertEqual(items.count, 2)
+                replayed.signal()
+            })
+            defer { XCTAssertTrue(router.stopPendingStoreDrains()) }
+            router.setDatabase(reopened)
+            XCTAssertEqual(replayed.wait(timeout: .now() + 5), .success)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+            XCTAssertEqual(try queryString(
+                "SELECT group_concat(content, '|') FROM (SELECT content FROM chunks ORDER BY rowid)",
+                on: reopened.dbHandle
+            ), "older note|new note")
+        }
+    }
+
+    func testWaitingAppendProductionStopAnswersBeforeEOF() throws {
+        try withWaitingAppend { fd, queue, lock, release in
+            let running = try XCTUnwrap(server)
+            let stopped = DispatchSemaphore(value: 0)
+            let started = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                started.signal()
+                running.stop()
+                stopped.signal()
+            }
+            XCTAssertEqual(started.wait(timeout: .now() + 1), .success)
+            release.signal()
+            XCTAssertEqual(stopped.wait(timeout: .now() + 0.2), .timedOut)
+            XCTAssertEqual(flock(lock, LOCK_UN), 0)
+            XCTAssertEqual(stopped.wait(timeout: .now() + 3), .success)
+            try assertDeferredThenEOF(fd)
+            XCTAssertEqual(try queuedNotes(queue), ["waiting for disk"])
+        }
+    }
+
+    func testWaitingAppendHalfCloseStillAnswers() throws {
+        try withWaitingAppend { fd, queue, lock, _ in
+            XCTAssertEqual(shutdown(fd, SHUT_WR), 0)
+            XCTAssertEqual(flock(lock, LOCK_UN), 0)
+            try assertDeferredThenEOF(fd)
+            XCTAssertEqual(try queuedNotes(queue), ["waiting for disk"])
+        }
+    }
+
+    func testWaitingAppendClosedClientCannotAnswerOnReusedDescriptor() throws {
+        var attempts = [String]()
+        for _ in 1...3 {
+            let lifecycle = ClientLifecycleCapture()
+            let syncing = DispatchSemaphore(value: 0)
+            let resume = DispatchSemaphore(value: 0)
+            var reused = false
+            try withWaitingAppend(takeover: lifecycle, beforeSync: {
+                syncing.signal()
+                guard resume.wait(timeout: .now() + 5) == .success else {
+                    XCTFail("Replacement did not release the queued write")
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                resume.signal() // The same hook also syncs the directory.
+            }) { fd, queue, lock, release in
+                defer { resume.signal() }
+                let original = try XCTUnwrap(lifecycle.waitForAccepted(at: 0))
+                // Admission precedes open(lock) and open(queue). Keep the old socket
+                // alive through both opens, then hold the receipt until after accept.
+                XCTAssertEqual(flock(lock, LOCK_UN), 0)
+                guard syncing.wait(timeout: .now() + 2) == .success else {
+                    return XCTFail("Append did not reach file sync")
+                }
+                let replacement = socket(AF_UNIX, SOCK_STREAM, 0)
+                guard replacement >= 0 else { return XCTFail("Cannot reserve replacement") }
+                defer { close(replacement) }
+                XCTAssertEqual(shutdown(fd, SHUT_RDWR), 0)
+                // Takeover disconnects the suspended reader. Reserve lower holes
+                // before connect so accept is the next allocation at the target.
+                let owner = try subscribe(agent: "waiting-writer", tags: ["waiting"])
+                defer { close(owner) }
+                guard lifecycle.waitForClosed(original, timeout: 1) else { return XCTFail("No disconnect") }
+                var fillers = [Int32]()
+                defer { fillers.forEach { close($0) } }
+                while true {
+                    let hole = socket(AF_UNIX, SOCK_STREAM, 0)
+                    guard hole >= 0 else { return XCTFail("Cannot reserve descriptor") }
+                    if hole >= original {
+                        close(hole)
+                        break
+                    }
+                    fillers.append(hole)
+                }
+                try connectReservedClient(replacement)
+                let accepted = try XCTUnwrap(lifecycle.waitForAccepted(at: 2, timeout: 1))
+                attempts.append("\(original) -> \(accepted)")
+                reused = accepted == original
+                try sendMCPRequest(on: replacement, request: ["jsonrpc": "2.0", "id": 91, "method": "ping"])
+                XCTAssertEqual(try readMCPMessage(fd: replacement)["id"] as? Int, 91)
+                resume.signal()
+                release.signal()
+                server.stop()
+                try assertEndOfStream(replacement)
+                XCTAssertEqual(try queuedNotes(queue), ["waiting for disk"])
+            }
+            // Other threads share the descriptor table. Only a missed allocation
+            // gets another fresh fixture. Any failed assertion still fails the test.
+            if reused { return }
+        }
+        XCTFail("No replacement reused the waiting client's server descriptor in three attempts: \(attempts)")
+    }
+
+    func testWaitingAppendBackupStartsBeforeUnlockThenReplays() throws {
+        try withWaitingAppend { fd, _, lock, release in
+            let gate = SQLiteProgressGate()
+            sqlite3_progress_handler(db.dbHandle, 1, blockSQLiteProgress, Unmanaged.passUnretained(gate).toOpaque())
+            defer {
+                gate.release.signal()
+                sqlite3_progress_handler(db.dbHandle, 0, nil, nil)
+            }
+            let target = brainBarTestTemporaryPath() + "waiting-backup-\(UUID().uuidString).db"
+            defer { removeBrainBarTestDatabase(target) }
+            defer { try? FileManager.default.removeItem(atPath: target + ".complete") }
+            let backup = try connectClient()
+            defer { close(backup) }
+            release.signal()
+            try sendMCPRequest(on: backup, request: [
+                "jsonrpc": "2.0", "id": 92, "method": "tools/call",
+                "params": ["name": "brain_backup_vacuum_into", "arguments": ["target_path": target]],
+            ])
+            guard gate.entered.wait(timeout: .now() + 1) == .success else { return XCTFail("Backup did not start") }
+            XCTAssertEqual(flock(lock, LOCK_UN), 0)
+            let receipt = try readMCPMessage(fd: fd, timeout: 1)
+            let result = try XCTUnwrap(receipt["result"] as? [String: Any])
+            XCTAssertEqual(result["status"] as? String, "DEFERRED")
+            let chunk = try XCTUnwrap(result["chunk_id"] as? String)
+            XCTAssertEqual(db.pendingStoreQueueSnapshot().depth, 1)
+            gate.release.signal()
+            let response = try readMCPMessage(fd: backup, timeout: 3)
+            XCTAssertNil(response["error"])
+            XCTAssertTrue(FileManager.default.fileExists(atPath: target + ".complete"))
+            let deadline = Date().addingTimeInterval(5)
+            while db.pendingStoreQueueSnapshot().depth != 0 && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            XCTAssertEqual(db.pendingStoreQueueSnapshot().depth, 0)
+            XCTAssertEqual(try db.getChunk(id: chunk)?["content"] as? String, "waiting for disk")
+        }
+    }
+
     func testBrainStoreBoundsLocalQueueLockBehindAnotherAppend() throws {
         try withServerOpeningItsOwnStore { _ in
             let fd = try connectClient()
@@ -2267,7 +2581,7 @@ final class SocketIntegrationTests: XCTestCase {
             try queueRepeats(tags: [["to-a"], ["to-b", madeUpToken], [], ["to-b", madeUpToken]], in: queue)
 
             let trigger = try store(on: publisher, id: 3, content: "this one starts the replay", tags: ["unrelated"])
-            XCTAssertEqual(trigger["flushed_count"] as? Int, 4)
+            XCTAssertEqual(trigger["flushed_count"] as? Int, 0)
 
             try assertNextNotification(on: a, content: "please continue", tags: ["to-a"])
             try assertNextNotification(
@@ -2282,7 +2596,7 @@ final class SocketIntegrationTests: XCTestCase {
             try queueRepeats(tags: [["to-a", "to-b"], ["to-b", "to-a"]], in: queue)
 
             let trigger = try store(on: publisher, id: 3, content: "this one starts the replay", tags: ["unrelated"])
-            XCTAssertEqual(trigger["flushed_count"] as? Int, 2)
+            XCTAssertEqual(trigger["flushed_count"] as? Int, 0)
 
             try assertNextNotification(on: a, content: "please continue", tags: ["to-a", "to-b"])
             try assertNextNotification(on: b, content: "please continue", tags: ["to-a", "to-b"])
@@ -2321,7 +2635,7 @@ final class SocketIntegrationTests: XCTestCase {
     }
 
     /// Writes a repeat for B into the queue, then sends two requests in one write: a store that
-    /// replays the queue, and `second`.
+    /// schedules replay, and `second`.
     private func replayThenSend(
         _ second: String, arguments: [String: Any], on publisher: Int32, queueFile: URL
     ) throws {
@@ -2343,57 +2657,54 @@ final class SocketIntegrationTests: XCTestCase {
         XCTAssertEqual(frames.withUnsafeBytes { write(publisher, $0.baseAddress!, frames.count) }, frames.count)
     }
 
-    func testAStoresReplayIsPushedBeforeTheNextRequestUnsubscribes() throws {
+    func testReplaySkipsAnAgentWhoUnsubscribedBeforeItRan() throws {
         try withServerOpeningItsOwnStore { queue in
+            let witness = try subscribe(agent: "agent-a", tags: ["to-a"])
+            defer { close(witness) }
             let b = try subscribe(agent: "agent-b", tags: ["to-b", "to-all"])
             let publisher = try connectClient()
             defer { close(b); close(publisher) }
             try initializeClient(fd: publisher, name: "publisher")
 
+            let release = DispatchSemaphore(value: 0)
+            server.enqueueStoreDrainForTesting { XCTAssertEqual(release.wait(timeout: .now() + 10), .success) }
+            defer { release.signal() }
             try replayThenSend(
                 "brain_unsubscribe", arguments: ["agent_id": "agent-b", "tags": ["to-b"]],
                 on: publisher, queueFile: queue
             )
             let answers = try readMCPMessages(fd: publisher, expectedCount: 2)
             XCTAssertEqual(answers.compactMap { $0["id"] as? Int }, [3, 4])
-            XCTAssertEqual((answers.first?["result"] as? [String: Any])?["flushed_count"] as? Int, 2)
+            XCTAssertEqual((answers.first?["result"] as? [String: Any])?["flushed_count"] as? Int, 0)
             XCTAssertNil((answers.last?["result"] as? [String: Any])?["isError"])
 
-            try assertNextNotification(on: b, content: "please continue", tags: ["to-b"], rowTags: ["to-a"])
+            release.signal()
+            try assertNextNotification(on: witness, content: "please continue", tags: ["to-a"])
             _ = try store(on: publisher, id: 5, content: "after leaving", tags: ["to-b"])
             _ = try store(on: publisher, id: 6, content: "last note", tags: ["to-all"])
             try assertNextNotification(on: b, content: "last note", tags: ["to-all"])
         }
     }
 
-    func testAStoresReplayIsNotPushedToWhoeverTheNextRequestSubscribes() throws {
+    func testReplayReachesAnAgentWhoSubscribedBeforeItRan() throws {
         try withServerOpeningItsOwnStore { queue in
             let newcomer = try connectClient()
             defer { close(newcomer) }
             try initializeClient(fd: newcomer, name: "newcomer")
 
+            let release = DispatchSemaphore(value: 0)
+            server.enqueueStoreDrainForTesting { XCTAssertEqual(release.wait(timeout: .now() + 10), .success) }
+            defer { release.signal() }
             try replayThenSend(
                 "brain_subscribe", arguments: ["agent_id": "agent-new", "tags": ["to-b"]],
                 on: newcomer, queueFile: queue
             )
-            // Once an answer is waiting, the server has read both requests, so this one comes in a
-            // later read: after anything the first read left behind on the server's queue.
-            var answer = pollfd(fd: newcomer, events: Int16(POLLIN), revents: 0)
-            XCTAssertEqual(poll(&answer, 1, 5_000), 1)
-            try sendMCPRequest(on: newcomer, request: [
-                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
-                "params": [
-                    "name": "brain_store", "arguments": ["content": "last note", "tags": ["to-b"]] as [String: Any],
-                ] as [String: Any],
-            ])
-
-            // Three answers and one push: an extra push would take the place of the last answer.
-            let received = try readMCPMessages(fd: newcomer, expectedCount: 4)
-            XCTAssertEqual((received.first?["result"] as? [String: Any])?["flushed_count"] as? Int, 2)
-            XCTAssertEqual(
-                received.compactMap { ($0["params"] as? [String: Any])?["content"] as? String }, ["last note"]
-            )
-            XCTAssertEqual(received.compactMap { $0["id"] as? Int }, [3, 4, 5])
+            let answers = try readMCPMessages(fd: newcomer, expectedCount: 2)
+            XCTAssertEqual(answers.compactMap { $0["id"] as? Int }, [3, 4])
+            XCTAssertEqual((answers.first?["result"] as? [String: Any])?["flushed_count"] as? Int, 0)
+            XCTAssertNil((answers.last?["result"] as? [String: Any])?["isError"])
+            release.signal()
+            try assertNextNotification(on: newcomer, content: "please continue", tags: ["to-b"], rowTags: ["to-a"])
         }
     }
 
@@ -2934,6 +3245,16 @@ final class SocketIntegrationTests: XCTestCase {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "socket() failed"]) }
 
+        do {
+            try connectReservedClient(fd)
+            return fd
+        } catch {
+            close(fd)
+            throw error
+        }
+    }
+
+    private func connectReservedClient(_ fd: Int32) throws {
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
@@ -2950,13 +3271,11 @@ final class SocketIntegrationTests: XCTestCase {
             }
         }
         guard connectResult == 0 else {
-            close(fd)
             throw NSError(domain: "test", code: 2, userInfo: [NSLocalizedDescriptionKey: "connect() failed: errno \(errno)"])
         }
         let flags = fcntl(fd, F_GETFL)
         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
         unreadMCPBytes[fd] = nil // The number may be reused from a closed connection.
-        return fd
     }
 
     private func initializeClient(fd: Int32, name: String) throws {

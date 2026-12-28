@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import BrainBarLifecycle
 
 struct HybridSearchResponse {
@@ -21,6 +22,7 @@ protocol HybridSearchReadinessProviding: AnyObject, Sendable {
 }
 
 final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchReadinessProviding, @unchecked Sendable {
+    private static let logger = BrainBarLog.logger("hybrid-helper")
     private static let maxResponseBytes = 10 * 1024 * 1024
     private static let defaultSocketIOTimeout: TimeInterval = 60
     private static let defaultReadinessTimeout: TimeInterval = 180
@@ -28,6 +30,7 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
     private static let defaultReadinessProbeTimeout: TimeInterval = 1
     private static let queueKey = DispatchSpecificKey<UUID>()
     private let socketPath: String
+    private let peer: SocketPeer
     private let dbPath: String
     private let pythonExecutable: String
     private let environment: [String: String]
@@ -45,6 +48,11 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
     private var stopped = false
     private var ready = false
     private var warming = false
+    private let scheduleWarmupRetry: (DispatchQueue, TimeInterval, DispatchWorkItem) -> Void
+    // Owned by queue. A search may warm immediately while the delayed item is pending.
+    private var warmupRetry: DispatchWorkItem?
+    private var fastRetryDeadline: DispatchTime?
+    private var fastRetries = 0
 
     init(
         socketPath: String? = nil,
@@ -55,13 +63,19 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         readinessTimeout: TimeInterval = defaultReadinessTimeout,
         readinessProbeInterval: TimeInterval = defaultReadinessProbeInterval,
         readinessProbeTimeout: TimeInterval = defaultReadinessProbeTimeout,
-        updateRoot: String = BrainBarKegLaunch.root
+        updateRoot: String = BrainBarKegLaunch.root,
+        scheduleWarmupRetry: @escaping (DispatchQueue, TimeInterval, DispatchWorkItem) -> Void = {
+            queue, delay, item in queue.asyncAfter(deadline: .now() + delay, execute: item)
+        },
+        peer: SocketPeer = .system
     ) {
         self.socketPath = socketPath ?? Self.defaultSocketPath()
+        self.peer = peer
         self.dbPath = dbPath
         self.pythonExecutable = pythonExecutable ?? Self.resolvePythonExecutable(environment: environment)
         self.environment = environment
         self.updateRoot = updateRoot
+        self.scheduleWarmupRetry = scheduleWarmupRetry
         self.socketIOTimeout = socketIOTimeout
         self.readinessTimeout = max(0.001, readinessTimeout)
         self.readinessProbeInterval = max(0.001, readinessProbeInterval)
@@ -192,20 +206,51 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
 
     func startWarming() {
         guard markWarmingIfNeeded() else { return }
-        queue.async {
-            defer { self.setWarming(false) }
-            guard !self.stopped else { return }
-            do {
-                try self.startLocked()
-                try self.waitUntilReadyLocked(timeout: self.readinessTimeout)
-                NSLog("[BrainBar] Hybrid search helper ready socket=%@", self.socketPath)
-            } catch let blocked as BrainBarKegLaunch.Blocked {
-                NSLog("[BrainBar] Hybrid search warmup deferred: %@", blocked.localizedDescription)
-            } catch {
-                NSLog("[BrainBar] Hybrid search helper warmup failed: %@", HybridSearchHelperError.loggable(error))
-                self.stopLocked()
+        queue.async { self.warmLocked() }
+    }
+
+    private func warmLocked(retrying: Bool = false) {
+        guard !stopped else { setWarming(false); return }
+        do {
+            try startLocked()
+            pollReadinessLocked(until: .now() + readinessTimeout, yielding: retrying)
+        } catch let blocked as BrainBarKegLaunch.Blocked {
+            Self.logger.notice("[BrainBar] Hybrid search warmup deferred: \(blocked.localizedDescription, privacy: .public)")
+            setWarming(false)
+            if blocked == .updating {
+                scheduleRetryLocked()
+            } else {
+                cancelRetryLocked()
             }
+        } catch {
+            let reason = HybridSearchHelperError.loggable(error)
+            Self.logger.error("[BrainBar] Hybrid search helper warmup failed: \(reason, privacy: .public)")
+            stopLocked()
         }
+    }
+
+    private func scheduleRetryLocked() {
+        guard warmupRetry == nil else { return }
+        let now = DispatchTime.now()
+        let deadline = fastRetryDeadline ?? (now + 600)
+        fastRetryDeadline = deadline
+        let fast = fastRetries < 300 && now < deadline
+        if fast { fastRetries += 1 }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.warmupRetry = nil
+            guard !self.stopped, self.process?.isRunning != true, self.markWarmingIfNeeded() else { return }
+            self.warmLocked(retrying: true)
+        }
+        warmupRetry = item
+        scheduleWarmupRetry(queue, fast ? 2 : 60, item)
+    }
+
+    private func cancelRetryLocked() {
+        warmupRetry?.cancel()
+        warmupRetry = nil
+        fastRetryDeadline = nil
+        fastRetries = 0
     }
 
     /// Final: a second stop does nothing, and a start after it is refused.
@@ -232,7 +277,12 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         SearchProfileLogger.log(scope: "search.brainbar", step: "helper_rpc_start", queryID: profileQueryID)
         do {
             let response = try queue.sync {
-                try startLocked()
+                do {
+                    try startLocked()
+                } catch BrainBarKegLaunch.Blocked.updating {
+                    scheduleRetryLocked()
+                    throw BrainBarKegLaunch.Blocked.updating
+                }
                 guard isReady else {
                     throw HybridSearchHelperError.notReady
                 }
@@ -265,6 +315,7 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
     }
 
     private func stopLocked() {
+        cancelRetryLocked()
         setReady(false)
         setWarming(false)
         if let process, process.isRunning {
@@ -298,6 +349,7 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
             return
         }
 
+        process = nil // Retire a dead helper even if custody prevents its replacement.
         setReady(false)
         try Self.validateSocketPath(socketPath)
 
@@ -343,6 +395,7 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
                 try proc.run()
             }
             process = proc
+            cancelRetryLocked()
             NSLog("[BrainBar] Hybrid search helper started pid=%d socket=%@", proc.processIdentifier, socketPath)
         } catch let blocked as BrainBarKegLaunch.Blocked {
             throw blocked
@@ -357,6 +410,10 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         let decoded = try sendRequest(method: "brain_search", arguments: arguments, timeout: socketIOTimeout)
         if let ok = decoded["ok"] as? Bool, !ok {
             throw HybridSearchHelperError.helperError(HybridSearchHelperError.helperErrorClass(fromResponse: decoded["error"]))
+        }
+        // A successful RPC can carry a failed search. NSNumber also bridges 1 to Bool.
+        if let flag = decoded["isError"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue {
+            throw HybridSearchHelperError.helperError("SearchError")
         }
         guard let text = decoded["text"] as? String else {
             throw HybridSearchHelperError.invalidResponse
@@ -373,7 +430,7 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         return decoded["ready"] as? Bool == true
     }
 
-    private func sendRequest(method: String, arguments: [String: Any]?, timeout: TimeInterval) throws -> [String: Any] {
+    func sendRequest(method: String, arguments: [String: Any]?, timeout: TimeInterval) throws -> [String: Any] {
         let fd = try connectWithRetry(timeout: timeout)
         defer { close(fd) }
 
@@ -392,26 +449,31 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         return decoded
     }
 
-    private func waitUntilReadyLocked(timeout: TimeInterval) throws {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            guard process?.isRunning == true else {
-                throw HybridSearchHelperError.notReady
+    private func pollReadinessLocked(until deadline: DispatchTime, yielding: Bool) {
+        while DispatchTime.now() < deadline, let polled = process, polled.isRunning {
+            // The socket may exist before accept is ready.
+            if FileManager.default.fileExists(atPath: socketPath), (try? sendStatusProbeLocked()) == true {
+                setReady(true)
+                setWarming(false)
+                Self.logger.notice("[BrainBar] Hybrid search helper ready: status handshake succeeded")
+                return
             }
-            if FileManager.default.fileExists(atPath: socketPath) {
-                do {
-                    if try sendStatusProbeLocked() {
-                        setReady(true)
+            if yielding {
+                // An automatic retry must let stop and search through between probes.
+                queue.asyncAfter(deadline: .now() + readinessProbeInterval) { [weak self] in
+                    guard let self, !self.stopped else { return }
+                    guard self.process === polled else {
+                        self.setWarming(false)
                         return
                     }
-                } catch {
-                    // A helper may create the socket slightly before accept is ready.
-                    // Keep polling until the readiness deadline.
+                    self.pollReadinessLocked(until: deadline, yielding: true)
                 }
+                return
             }
             Thread.sleep(forTimeInterval: readinessProbeInterval)
         }
-        throw HybridSearchHelperError.notReady
+        Self.logger.error("[BrainBar] Hybrid search helper warmup failed: notReady")
+        stopLocked()
     }
 
     private func setReady(_ isReady: Bool) {
@@ -466,6 +528,9 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
             }
             if rc == 0 {
                 do {
+                    guard peer.matchesUser(fd: fd, path: socketPath) else {
+                        throw HybridSearchHelperError.connect(ECONNREFUSED)
+                    }
                     try Self.configureSocketTimeouts(fd: fd, timeout: timeout ?? socketIOTimeout)
                     return fd
                 } catch {

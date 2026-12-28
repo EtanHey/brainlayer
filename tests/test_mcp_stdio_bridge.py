@@ -545,8 +545,8 @@ def test_stdio_bridge_exits_after_notification_only_frame_at_stdin_eof(monkeypat
         def fileno(self) -> int:
             return self.client.fileno()
 
-        def getsockopt(self, _level: int, _option: int) -> int:
-            return 0
+        def getsockopt(self, *args):
+            return self.client.getsockopt(*args)
 
         def send(self, data: bytes | memoryview) -> int:
             payload = bytes(data)
@@ -637,8 +637,8 @@ def test_stdio_bridge_ignores_unmatched_backend_response_id_before_eof_drain(mon
         def fileno(self) -> int:
             return self.client.fileno()
 
-        def getsockopt(self, _level: int, _option: int) -> int:
-            return 0
+        def getsockopt(self, *args):
+            return self.client.getsockopt(*args)
 
         def send(self, data: bytes | memoryview) -> int:
             payload = bytes(data)
@@ -738,8 +738,8 @@ def test_stdio_bridge_replays_full_frame_after_partial_socket_send_then_reconnec
         def fileno(self) -> int:
             return self.client.fileno()
 
-        def getsockopt(self, _level: int, _option: int) -> int:
-            return 0
+        def getsockopt(self, *args):
+            return self.client.getsockopt(*args)
 
         def send(self, data: bytes | memoryview) -> int:
             payload = bytes(data)
@@ -1009,8 +1009,8 @@ def test_stdio_bridge_returns_error_when_backend_disconnects_after_full_send(mon
         def fileno(self) -> int:
             return self.client.fileno()
 
-        def getsockopt(self, _level: int, _option: int) -> int:
-            return 0
+        def getsockopt(self, *args):
+            return self.client.getsockopt(*args)
 
         def send(self, data: bytes | memoryview) -> int:
             request_received.set()
@@ -1104,8 +1104,8 @@ def test_stdio_bridge_exits_when_backend_never_replies_after_stdin_eof(monkeypat
         def fileno(self) -> int:
             return self.client.fileno()
 
-        def getsockopt(self, _level: int, _option: int) -> int:
-            return 0
+        def getsockopt(self, *args):
+            return self.client.getsockopt(*args)
 
         def send(self, data: bytes | memoryview) -> int:
             request_received.set()
@@ -1209,8 +1209,8 @@ def test_stdio_bridge_forwards_server_initiated_tools_list_changed(monkeypatch) 
         def fileno(self) -> int:
             return self.client.fileno()
 
-        def getsockopt(self, _level: int, _option: int) -> int:
-            return 0
+        def getsockopt(self, *args):
+            return self.client.getsockopt(*args)
 
         def send(self, data: bytes | memoryview) -> int:
             payload = bytes(data)

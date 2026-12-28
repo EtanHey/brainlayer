@@ -934,7 +934,7 @@ def test_the_health_check_sends_the_mark_whatever_word_it_asks(monkeypatch, tmp_
     monkeypatch.setattr(health_check, "_brainbar_request", lambda path, request, timeout: sent.append(request) or {})
     health_check.send_brainbar_search_canary(tmp_path / "b.sock", "harbour", 1.0)
     assert sent[0]["params"]["arguments"] == {"query": "harbour", "num_results": 1}
-    assert sent[0]["params"].get("_meta") == {"brainlayer/unrecorded": True}
+    assert sent[0]["params"].get("_meta") == {"brainlayer/unrecorded": True, "brainlayer/timing": True}
 
 
 def test_the_mark_never_reaches_the_search(tmp_path, monkeypatch):
@@ -1037,6 +1037,7 @@ class NotesStore:
     """Just enough of a store. ``faults`` names the calls that raise."""
 
     def __init__(self, hits, faults):
+        self.timeline_error = faults.get("timeline")
         self.hits = hits
         for name in ("hybrid_search", "get_file_regression"):
             if name in faults:
@@ -1057,6 +1058,9 @@ class NotesStore:
         return results
 
     def get_file_timeline(self, *_, **__):
+        if self.timeline_error:  # Recall reads the timeline again.
+            error, self.timeline_error = self.timeline_error, None
+            raise error
         return []
 
     def get_file_regression(self, *_, **__):
@@ -1163,6 +1167,11 @@ WITH_FACTS = {"kg_degraded": True, "kg_degrade_reason": KG_REASON, "entity": "Ha
 ALL, NONE = (2, "answered", False, False), (0, "answered", False, False)
 FAILED, TIMED_OUT = (None, "failed", None, None), (None, "timed out", True, None)
 
+NO_ACTIVITY = "Could not read recent activity. Try again for the full answer."
+NO_HISTORY = "Could not read the file's full history. Try again for the full answer."
+NO_REGRESSION = "Could not check the file for regressions. Try again for the full answer."
+NO_NOTES = "Could not retrieve related notes. Try again for the full answer."
+
 # (the question, how many notes match, what goes wrong, the answer, the row)
 ROUTES = {
     "recall": (
@@ -1197,18 +1206,54 @@ ROUTES = {
     "think, no notes": (THINK, 0, {}, says(NO_THINK, think_found()), NONE),
     "think, failed": (THINK, 2, {"model": NO_MODEL}, says("Think error: no model", error=True), FAILED),
     "think, timed out": (THINK, 2, {"hybrid_search": LATE}, says("Think error: timed out", error=True), TIMED_OUT),
-    # Two lookups as one text. A failed one leaves no trace in it.
+    # Two lookups as one text. The recorder sees their typed outcomes independently.
     "context and think": (CONTEXT, 2, {}, says(f"{NO_CONTEXT}\n{thought(CONTEXT)}"), ALL),
     "context and think, no notes": (CONTEXT, 0, {}, says(f"{NO_CONTEXT}\n{NO_THINK}"), NONE),
-    "context failed, think": (CONTEXT, 2, {"current_context": FULL}, says(thought(CONTEXT)), FAILED),
-    "context, think timed out": (CONTEXT, 2, {"hybrid_search": LATE}, says(NO_CONTEXT), TIMED_OUT),
+    "context failed, think": (
+        CONTEXT,
+        2,
+        {"current_context": FULL},
+        says(f"{thought(CONTEXT)}\n{NO_ACTIVITY}"),
+        FAILED,
+    ),
+    "context, think failed": (CONTEXT, 2, {"model": NO_MODEL}, says(f"{NO_CONTEXT}\n{NO_NOTES}"), FAILED),
+    "context, think timed out": (CONTEXT, 2, {"hybrid_search": LATE}, says(f"{NO_CONTEXT}\n{NO_NOTES}"), TIMED_OUT),
+    "context and think failed": (
+        CONTEXT,
+        2,
+        {"current_context": FULL, "model": NO_MODEL},
+        says("Current context error: disk is full", error=True),
+        FAILED,
+    ),
     "file and recall": (FILE, 2, {}, says(f"{NO_FILE}\n{recalled(FILE)}"), ALL),
     "file and recall, no notes": (FILE, 0, {}, says(f"{NO_FILE}\n{NO_RECALL.format(FILE)}"), NONE),
-    "file, recall failed": (FILE, 2, {"hybrid_search": FULL}, says(NO_FILE), FAILED),
-    "file, recall stopped": (FILE, 2, {"hybrid_search": STOPPED}, says(NO_FILE), TIMED_OUT),
+    "file failed, recall": (FILE, 2, {"timeline": FULL}, says(f"{recalled(FILE)}\n{NO_HISTORY}"), FAILED),
+    "file, recall failed": (FILE, 2, {"hybrid_search": FULL}, says(f"{NO_FILE}\n{NO_NOTES}"), FAILED),
+    "file, recall stopped": (FILE, 2, {"hybrid_search": STOPPED}, says(f"{NO_FILE}\n{NO_NOTES}"), TIMED_OUT),
+    "file and recall failed": (
+        FILE,
+        2,
+        {"timeline": FULL, "model": NO_MODEL},
+        says("File timeline error: disk is full", error=True),
+        FAILED,
+    ),
     "regression and recall": (BROKEN, 2, {}, says(f"{NO_FILE}\n{recalled(FILE)}"), ALL),
-    "regression failed, recall": (BROKEN, 2, {"get_file_regression": FULL}, says(recalled(FILE)), FAILED),
-    "regression, recall failed": (BROKEN, 2, {"model": NO_MODEL}, says(NO_FILE), FAILED),
+    "regression and recall, no notes": (BROKEN, 0, {}, says(f"{NO_FILE}\n{NO_RECALL.format(FILE)}"), NONE),
+    "regression failed, recall": (
+        BROKEN,
+        2,
+        {"get_file_regression": FULL},
+        says(f"{recalled(FILE)}\n{NO_REGRESSION}"),
+        FAILED,
+    ),
+    "regression, recall failed": (BROKEN, 2, {"model": NO_MODEL}, says(f"{NO_FILE}\n{NO_NOTES}"), FAILED),
+    "regression and recall failed": (
+        BROKEN,
+        2,
+        {"get_file_regression": FULL, "model": NO_MODEL},
+        says("Regression error: disk is full", error=True),
+        FAILED,
+    ),
     "ranked": (RANKED, 2, {}, says(HITS_TEXT, ranked_found(HITS)), ALL),
     "ranked, no notes": (RANKED, 0, {}, says("No results found.", ranked_found()), NONE),
     "ranked, failed": (

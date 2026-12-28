@@ -60,7 +60,7 @@ sys.path.insert(0, str(SRC))
 from brainlayer import __version__
 from brainlayer.paths import get_db_path
 from brainlayer.search_response import search_result_rows as served_search_result_rows
-from brainlayer.socket_hygiene import refuse_production_brainbar_socket
+from brainlayer.socket_hygiene import refuse_production_brainbar_socket, require_same_user
 
 sys.path.insert(0, str(ROOT))
 from scripts import ratchet_margins as margins  # noqa: E402  (ROOT must be on sys.path first, as SRC is above)
@@ -87,11 +87,16 @@ def contains_key(value, key: str) -> bool:
 
 class MCPClient:
     def __init__(self, path: str, timeout: float):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(timeout)
         refuse_production_brainbar_socket(path)
-        self.sock.connect(path)
-        self.stream = self.sock.makefile("rwb")
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.sock.settimeout(timeout)
+            self.sock.connect(path)
+            require_same_user(self.sock, path)
+            self.stream = self.sock.makefile("rwb")
+        except OSError:
+            self.sock.close()
+            raise
         self.request_id = 0
 
     def close(self) -> None:

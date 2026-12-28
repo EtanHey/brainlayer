@@ -9,6 +9,9 @@ on:
   schedule:
     - cron: "0 3 * * 1"
 
+permissions:
+  contents: read
+
 # Coalesce PR label/synchronize events; preserve every main/batch SHA's receipt.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}
@@ -16,6 +19,9 @@ concurrency:
 
 jobs:
   changes:
+    permissions:
+      contents: read
+      pull-requests: read  # paths-filter asks GitHub which files the PR changes
     runs-on: ubuntu-latest
     outputs:
       brain_bar: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || steps.filter.outputs.brain_bar }}
@@ -119,16 +125,29 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Check source pins
+        if: github.event_name == 'pull_request'
+        working-directory: formal/backup-verdict
+        run: |
+          python3 - <<'PYTHON'
+          import check
+
+          stale = check.sync_report()
+          for item in stale:
+              print(f"SYNC STALE: {item} changed since coverage.json was pinned")
+          raise SystemExit(bool(stale))
+          PYTHON
+
       # Two replay refs are #1583 PR-branch heads (672c9f97, 7f7f6245), not on main.
       # conform-ingest-s1a5 replays against #1600's head 4e07651b, which a squash merge leaves off main.
       - name: Fetch replay refs
         run: |
           git fetch --no-tags origin +refs/pull/1583/head:refs/remotes/pull/1583
           git fetch --no-tags origin +refs/pull/1600/head:refs/remotes/pull/1600
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
 
       - uses: actions/setup-java@v4
         with:
@@ -193,6 +212,19 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Check source pins
+        if: github.event_name == 'pull_request'
+        working-directory: formal/ingest-coverage
+        run: |
+          python3 - <<'PYTHON'
+          import check
+
+          stale = check.sync_problems()
+          for item in stale:
+              print(item)
+          raise SystemExit(bool(stale))
+          PYTHON
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -235,6 +267,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        if: needs.changes.outputs.brain_bar == 'true'
 
       - name: Select Xcode (Swift 6)
         if: needs.changes.outputs.brain_bar == 'true'
@@ -424,6 +457,7 @@ jobs:
     # so the named ci-unit deadline fires first.
     timeout-minutes: 40
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
         part: [1, 2, 3, 4]
@@ -500,6 +534,7 @@ jobs:
 
       # One full collection without the splitting plugin. The `test` job compares it with what ran.
       - name: Full collection
+        id: collection
         if: matrix.part == 1
         env:
           HF_HUB_OFFLINE: "1"
@@ -517,13 +552,15 @@ jobs:
       # The whole suite took 2219s to 3155s in one process (runs 51725621513 and 51809946028), so a
       # quarter is about 560s to 800s. 1500s keeps a hard bound.
       - name: Unit tests
+        # A broken import fails the independent collection in part 1. Still run the other files.
+        if: success() || (!cancelled() && steps.collection.outcome == 'failure')
         env:
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
         run: >
           python scripts/ci/run_with_deadline.py --seconds 1500 --label ci-unit --
-          python -m pytest tests/ -v --tb=short --timeout=300 --timeout-method=thread -m "not integration and not live and not crash_sweep" -x
-          -p scripts.ci.suite_part_plugin --suite-part ${{ matrix.part }}/4
+          python -m pytest tests/ -v --tb=short --timeout=300 --timeout-method=thread -m "not integration and not live and not crash_sweep" --maxfail=20 -rfE
+          --continue-on-collection-errors -p scripts.ci.suite_part_plugin --suite-part ${{ matrix.part }}/4
           --suite-receipt "$RUNNER_TEMP/suite/receipt-${{ matrix.part }}.json"
           --ignore=tests/test_eval_framework.py
           --ignore=tests/test_follow_up_rewrite.py
@@ -540,7 +577,7 @@ jobs:
           pytest tests/test_doctor.py -v --tb=short --timeout=300 --timeout-method=thread
 
       - name: Isolated eval and hook routing tests
-        if: matrix.part == 1
+        if: ${{ !cancelled() && matrix.part == 1 }}
         env:
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
@@ -550,7 +587,7 @@ jobs:
           tests/test_eval_framework.py
           tests/test_follow_up_rewrite.py
           tests/test_prompt_classification.py
-          -v --tb=short --timeout=300 --timeout-method=thread -x
+          -v --tb=short --timeout=300 --timeout-method=thread --maxfail=20 -rfE
 
       - name: MCP tool registration
         if: matrix.part == 1
@@ -596,6 +633,10 @@ jobs:
           test "$PARTS_RESULT" = success
 
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /scripts/ci/suite_parts.py
+          sparse-checkout-cone-mode: false
 
       - name: Collect what the parts ran
         uses: actions/download-artifact@v4

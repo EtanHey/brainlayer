@@ -14,7 +14,6 @@ import logging
 import os
 import re
 import sqlite3
-import subprocess
 import time
 import uuid
 from contextlib import contextmanager
@@ -24,6 +23,7 @@ from typing import Any
 
 from ..kg_schema import KG_CURRENT_FACTS_SQL
 from ..number_mask import mask_metadata_for_storage, mask_value_for_storage
+from ..process_start import ps_start_time
 
 try:
     import fcntl
@@ -142,19 +142,7 @@ def _pid_start_time(pid: int) -> str | None:
             return _linux_proc_stat_start_time(stat_path.read_text(encoding="utf-8"))
     except OSError:
         pass
-    try:
-        result = subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(pid)],
-            capture_output=True,
-            check=False,
-            text=True,
-            timeout=1,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if result.returncode != 0:
-        return None
-    return " ".join(result.stdout.split()) or None
+    return ps_start_time(pid)
 
 
 def _pid_is_alive(pid: int) -> bool:

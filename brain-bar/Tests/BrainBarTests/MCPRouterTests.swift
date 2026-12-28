@@ -2486,7 +2486,7 @@ No results found.
 
     // MARK: - brain_store queue fallback
 
-    func testLockedReplayStopsAtFirstOfTwoHundredNotes() throws {
+    func testLockedStoreDoesNotAttemptAnyOfTwoHundredWaitingNotes() throws {
         let dir = makeTempTestDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let path = dir.appendingPathComponent("brainbar.db").path
@@ -2514,12 +2514,14 @@ No results found.
         db.onStoreTransactionForTesting = { attempts += 1 }
         let request = toolCall(id: 1, name: "brain_store", arguments: ["content": "incoming"])
         let result = try XCTUnwrap(router.handle(request)["result"] as? [String: Any])
-        db.onStoreTransactionForTesting = nil
         XCTAssertEqual(result["status"] as? String, "DEFERRED")
-        XCTAssertEqual(attempts, 2, "one direct write and one replay attempt")
+        XCTAssertEqual(attempts, 1, "only the direct write")
         let pending = try String(contentsOf: queue, encoding: .utf8).split(separator: "\n").map(String.init)
         XCTAssertEqual(pending.count, 201)
-        XCTAssertEqual(Array(pending.dropFirst().dropLast()), Array(lines.dropFirst()))
+        XCTAssertEqual(Array(pending.dropLast()), lines)
+        XCTAssertTrue(db.flushPendingStores(busyTimeoutMillis: 25, retries: 0).isEmpty)
+        db.onStoreTransactionForTesting = nil
+        XCTAssertEqual(attempts, 2, "a locked pass must stop after one additional attempt")
         XCTAssertEqual(sqlite3_exec(handle, "ROLLBACK", nil, nil, nil), SQLITE_OK)
         _ = db.flushPendingStores()
         XCTAssertEqual(db.pendingStoreQueueSnapshot().depth, 0)
@@ -3986,6 +3988,158 @@ No results found.
         XCTAssertFalse(FileManager.default.fileExists(atPath: drainingQueuePath.path))
     }
 
+    func testReplayLimitInterruptedPassKeepsLegacyPositions() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let bytes = Data("""
+        {"content":"first","tags":[],"importance":5,"source":"mcp","queue_id":"one"}
+        {"content":"legacy","tags":[],"importance":5,"source":"mcp"}
+        {"content":"last","tags":[],"importance":5,"source":"mcp","queue_id":"three"}
+        """.utf8)
+        try bytes.write(to: queue)
+        var attempted = false
+        db.onStoreTransactionForTesting = { attempted = true }
+        let first = db.flushPendingStores(shouldReplay: { !attempted })
+        db.onStoreTransactionForTesting = nil
+        XCTAssertEqual(first.count, 1)
+        XCTAssertEqual(try Data(contentsOf: queue), bytes)
+        XCTAssertEqual(db.flushPendingStores().count, 2)
+        XCTAssertEqual(try chunkContents(path: path), ["first", "legacy", "last"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+    }
+
+    func testReplayLimitYieldsToWaitingAppend() throws {
+        try checkReplayYield(forBackup: false)
+    }
+
+    func testReplayLimitYieldsToBackup() throws {
+        try checkReplayYield(forBackup: true)
+    }
+
+    private func checkReplayYield(forBackup: Bool) throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let backlog = (0..<32).map { "waiting-\($0)" }
+        let lines = backlog.map { #"{"content":"\#($0)","chunk_id":"\#($0)","tags":[],"importance":5,"source":"mcp"}"# }
+        let bytes = Data((lines.joined(separator: "\n") + "\n").utf8)
+        try bytes.write(to: queue)
+
+        // Hold the first transaction until the competing request is observable.
+        // A non-yielding pass blocks on the second note until the save has answered.
+        let first = DispatchSemaphore(value: 0)
+        let resumeFirst = DispatchSemaphore(value: 0)
+        let remaining = DispatchGroup()
+        remaining.enter()
+        var attempts = 0
+        db.onStoreTransactionForTesting = {
+            attempts += 1
+            if attempts == 1 {
+                first.signal()
+                XCTAssertEqual(resumeFirst.wait(timeout: .now() + 10), .success)
+            } else if attempts == 2 {
+                XCTAssertEqual(remaining.wait(timeout: .now() + 10), .success)
+            }
+        }
+        let yielded = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        let router = MCPRouter(profile: "full", dbPath: path, onPendingStoresFlushed: { items in
+            if items.count == 1 {
+                XCTAssertEqual(items.first?.storedChunk.chunkID, backlog.first)
+                yielded.signal()
+                // Keep later passes out of the file until the receipt and bytes
+                // have been checked. The callback runs after both locks are free.
+                XCTAssertEqual(remaining.wait(timeout: .now() + 10), .success)
+            } else {
+                XCTAssertEqual(items.count, backlog.count)
+                finished.signal()
+            }
+        })
+        defer {
+            resumeFirst.signal()
+            router.backupSnapshotFinished()
+            XCTAssertTrue(router.stopPendingStoreDrains())
+        }
+        router.setDatabase(db)
+        do {
+            defer { remaining.leave() }
+            guard first.wait(timeout: .now() + 5) == .success else { return XCTFail("Replay never started") }
+            if forBackup {
+                router.backupSnapshotStarted()
+                resumeFirst.signal()
+                // The backup alone must interrupt replay, before the save even starts.
+                XCTAssertEqual(yielded.wait(timeout: .now() + 5), .success)
+            } else {
+                db.failNextStoreWithBusyForTesting = true
+            }
+            let call = toolCall(id: 2, name: "brain_store", arguments: ["content": "second save"])
+            let response = BrainDatabase.$appendWaitingForTesting.withValue({ resumeFirst.signal() }) {
+                router.handle(call, deferStoreForBackup: forBackup)
+            }
+            let receipt = try XCTUnwrap(response["result"] as? [String: Any])
+            XCTAssertEqual(receipt["status"] as? String, "DEFERRED")
+            guard receipt["isError"] as? Bool != true else { return }
+            if !forBackup { XCTAssertEqual(yielded.wait(timeout: .now() + 5), .success) }
+            let file = try Data(contentsOf: queue)
+            XCTAssertTrue(file.starts(with: bytes))
+            XCTAssertEqual(file.split(separator: 0x0A).count, backlog.count + 1)
+            XCTAssertEqual(try chunkContents(path: path), [backlog[0]])
+        }
+        if forBackup { router.backupSnapshotFinished() }
+        XCTAssertEqual(finished.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(try chunkContents(path: path), backlog + ["second save"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+    }
+
+    func testReplayLimitAnswersBeforeBacklogAndDrainsWithoutAnotherRequest() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let drains = DispatchQueue(label: "test.receipt-before-replay")
+        let replayed = DispatchSemaphore(value: 0)
+        let backlog = (0..<64).map { "waiting-\($0)" }
+        let router = MCPRouter(profile: "full", pendingStoreDrainQueue: drains, onPendingStoresFlushed: { items in
+            XCTAssertEqual(items.map { $0.storedChunk.chunkID }, backlog)
+            replayed.signal()
+        })
+        defer { XCTAssertTrue(router.stopPendingStoreDrains()) }
+        router.setDatabase(db)
+        drains.sync {} // Startup saw an empty file. Only this save can initiate replay.
+        drains.suspend()
+        do {
+            defer { drains.resume() }
+            let lines = backlog.map { #"{"content":"\#($0)","chunk_id":"\#($0)","tags":[],"importance":5,"source":"mcp"}"# }
+            let bytes = Data((lines.joined(separator: "\n") + "\n").utf8)
+            try bytes.write(to: queue)
+            let call = toolCall(id: 1, name: "brain_store", arguments: ["content": "incoming"])
+            let result = try XCTUnwrap(router.handle(call)["result"] as? [String: Any])
+            XCTAssertEqual(result["status"] as? String, "STORED")
+            XCTAssertEqual(result["flushed_count"] as? Int, 0)
+            XCTAssertEqual((result["_brainbarFlushedQueuedChunks"] as? [[String: Any]])?.count, 0)
+            XCTAssertEqual(try chunkContents(path: path), ["incoming"])
+            XCTAssertEqual(try Data(contentsOf: queue), bytes)
+        }
+        XCTAssertEqual(replayed.wait(timeout: .now() + 15), .success)
+        XCTAssertEqual(try chunkContents(path: path), ["incoming"] + backlog)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+    }
+
     func testBrainStoreFlushesPendingQueueAfterSuccessfulStore() throws {
         let tempDir = makeTempTestDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -4003,7 +4157,9 @@ No results found.
         let db = BrainDatabase(path: dbPath)
         defer { db.close() }
 
-        let router = MCPRouter(profile: "full")
+        let replayed = DispatchSemaphore(value: 0)
+        let router = MCPRouter(profile: "full", onPendingStoresFlushed: { _ in replayed.signal() })
+        defer { XCTAssertTrue(router.stopPendingStoreDrains()) }
         router.setDatabase(db)
 
         let response = router.handle([
@@ -4022,14 +4178,9 @@ No results found.
 
         let result = response["result"] as? [String: Any]
         XCTAssertNil(result?["isError"])
-        XCTAssertEqual(result?["flushed_count"] as? Int, 1)
-        let flushed = result?["_brainbarFlushedQueuedChunks"] as? [[String: Any]]
-        XCTAssertEqual(flushed?.count, 1)
-        XCTAssertNotNil(flushed?.first?["chunk_id"] as? String)
-        XCTAssertNotNil(flushed?.first?["rowid"])
-        XCTAssertNil(flushed?.first?["content"])
-        XCTAssertNil(flushed?.first?["tags"])
-        XCTAssertNil(flushed?.first?["importance"])
+        XCTAssertEqual(result?["flushed_count"] as? Int, 0)
+        XCTAssertEqual((result?["_brainbarFlushedQueuedChunks"] as? [[String: Any]])?.count, 0)
+        XCTAssertEqual(replayed.wait(timeout: .now() + 5), .success)
         XCTAssertFalse(FileManager.default.fileExists(atPath: queuePath.path), "successful store should drain the pending queue")
 
         let contents = try chunkContents(path: dbPath)
@@ -4055,7 +4206,11 @@ No results found.
         defer { db.close() }
         db.failNextStoreWithBusyForTesting = true
 
-        let router = MCPRouter(profile: "full")
+        let replayed = DispatchSemaphore(value: 0)
+        let drains = DispatchQueue(label: "test.queued-save-replay")
+        let router = MCPRouter(profile: "full", pendingStoreDrainQueue: drains, onPendingStoresFlushed: { _ in replayed.signal() })
+        defer { XCTAssertTrue(router.stopPendingStoreDrains()) }
+        drains.suspend()
         router.setDatabase(db)
 
         let response = router.handle([
@@ -4072,32 +4227,20 @@ No results found.
             ] as [String: Any]
         ])
 
+        drains.resume()
         let result = response["result"] as? [String: Any]
         XCTAssertNil(result?["isError"])
         // The live write queued (busy DB), but the existing backlog must still drain.
         XCTAssertEqual(result?["queued"] as? Bool, true)
-        XCTAssertEqual(result?["flushed_count"] as? Int, 1)
-        let flushed = result?["_brainbarFlushedQueuedChunks"] as? [[String: Any]]
-        XCTAssertEqual(flushed?.count, 1)
-        // Receipts stay privacy-stripped (chunk_id + rowid only), matching the .stored path.
-        XCTAssertNotNil(flushed?.first?["chunk_id"] as? String)
-        XCTAssertNotNil(flushed?.first?["rowid"])
-        XCTAssertNil(flushed?.first?["content"])
-        XCTAssertNil(flushed?.first?["tags"])
-        XCTAssertNil(flushed?.first?["importance"])
+        XCTAssertEqual(result?["flushed_count"] as? Int, 0)
+        XCTAssertEqual((result?["_brainbarFlushedQueuedChunks"] as? [[String: Any]])?.count, 0)
+        XCTAssertEqual(replayed.wait(timeout: .now() + 5), .success)
 
-        // Only the just-queued LIVE chunk remains queued (the seeded backlog item was drained).
-        let queuedPayloadAfterFlush = try XCTUnwrap(readSinglePendingStorePayload(queuePath: queuePath))
-        XCTAssertEqual(queuedPayloadAfterFlush["content"] as? String, "Live write queues but still triggers flush")
-
-        // The pre-seeded backlog item flushed to the DB exactly once; the live chunk did not.
-        let contents = try chunkContents(path: dbPath)
-        XCTAssertEqual(
-            contents.filter { $0 == "Queued item should flush even when live write queues" }.count,
-            1,
-            "the seeded backlog item should be stored exactly once"
-        )
-        XCTAssertFalse(contents.contains("Live write queues but still triggers flush"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queuePath.path))
+        XCTAssertEqual(try chunkContents(path: dbPath), [
+            "Queued item should flush even when live write queues",
+            "Live write queues but still triggers flush"
+        ])
     }
 
     func testBrainStoreFlushKeepsMalformedQueueLines() throws {
@@ -4118,7 +4261,9 @@ No results found.
         let db = BrainDatabase(path: dbPath)
         defer { db.close() }
 
-        let router = MCPRouter(profile: "full")
+        let replayed = DispatchSemaphore(value: 0)
+        let router = MCPRouter(profile: "full", onPendingStoresFlushed: { _ in replayed.signal() })
+        defer { XCTAssertTrue(router.stopPendingStoreDrains()) }
         router.setDatabase(db)
 
         let response = router.handle([
@@ -4137,14 +4282,9 @@ No results found.
 
         let result = response["result"] as? [String: Any]
         XCTAssertNil(result?["isError"])
-        XCTAssertEqual(result?["flushed_count"] as? Int, 1)
-        let flushed = result?["_brainbarFlushedQueuedChunks"] as? [[String: Any]]
-        XCTAssertEqual(flushed?.count, 1)
-        XCTAssertNotNil(flushed?.first?["chunk_id"] as? String)
-        XCTAssertNotNil(flushed?.first?["rowid"])
-        XCTAssertNil(flushed?.first?["content"])
-        XCTAssertNil(flushed?.first?["tags"])
-        XCTAssertNil(flushed?.first?["importance"])
+        XCTAssertEqual(result?["flushed_count"] as? Int, 0)
+        XCTAssertEqual((result?["_brainbarFlushedQueuedChunks"] as? [[String: Any]])?.count, 0)
+        XCTAssertEqual(replayed.wait(timeout: .now() + 5), .success)
 
         let remainingText = try String(contentsOf: queuePath, encoding: .utf8)
         XCTAssertEqual(remainingText.trimmingCharacters(in: .whitespacesAndNewlines), "not-json")
@@ -4172,7 +4312,9 @@ No results found.
         let db = BrainDatabase(path: dbPath)
         defer { db.close() }
 
-        let router = MCPRouter(profile: "full")
+        let replayed = DispatchSemaphore(value: 0)
+        let router = MCPRouter(profile: "full", onPendingStoresFlushed: { _ in replayed.signal() })
+        defer { XCTAssertTrue(router.stopPendingStoreDrains()) }
         router.setDatabase(db)
 
         let response = router.handle([
@@ -4191,14 +4333,9 @@ No results found.
 
         let result = response["result"] as? [String: Any]
         XCTAssertNil(result?["isError"])
-        XCTAssertEqual(result?["flushed_count"] as? Int, 1)
-        let flushed = result?["_brainbarFlushedQueuedChunks"] as? [[String: Any]]
-        XCTAssertEqual(flushed?.count, 1)
-        XCTAssertNotNil(flushed?.first?["chunk_id"] as? String)
-        XCTAssertNotNil(flushed?.first?["rowid"])
-        XCTAssertNil(flushed?.first?["content"])
-        XCTAssertNil(flushed?.first?["tags"])
-        XCTAssertNil(flushed?.first?["importance"])
+        XCTAssertEqual(result?["flushed_count"] as? Int, 0)
+        XCTAssertEqual((result?["_brainbarFlushedQueuedChunks"] as? [[String: Any]])?.count, 0)
+        XCTAssertEqual(replayed.wait(timeout: .now() + 5), .success)
 
         let remainingData = try Data(contentsOf: queuePath)
         XCTAssertEqual(remainingData, invalidLine)

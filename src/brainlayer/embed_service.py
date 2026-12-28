@@ -35,6 +35,8 @@ from array import array
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, List, Optional, TypeVar
 
+from .socket_hygiene import require_same_user
+
 if TYPE_CHECKING:
     from .embeddings import EmbeddedChunk, EmbeddingModel
     from .pipeline.chunk import Chunk
@@ -222,6 +224,7 @@ class EmbedServiceClient:
             sock.settimeout(self.connect_timeout)
             try:
                 sock.connect(target)
+                require_same_user(sock, target)
             except OSError as exc:
                 raise EmbedServiceUnavailable(f"connect {type(exc).__name__}") from None
             sock.settimeout(self.io_timeout)

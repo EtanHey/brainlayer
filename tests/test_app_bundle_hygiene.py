@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from scripts import check_stray_apps
+
 ROOT = Path(__file__).resolve().parents[1]
 CHECK = ROOT / "scripts/check_stray_apps.py"
 
@@ -329,3 +331,42 @@ def test_build_refuses_other_noindex_output_overrides(tmp_path, output):
     )
     assert result.returncode == 1, result.stdout + result.stderr
     assert "must live under" in result.stderr
+
+
+def test_a_folder_that_goes_during_the_scan_is_no_error_but_an_unreadable_one_is(tmp_path, monkeypatch):
+    root = tmp_path / "docs.local"
+    going = root / "pytest-cache-files-x"
+    going.mkdir(parents=True)
+    (root / "note.txt").write_text("text")
+
+    def another_run_cleans_up(path):
+        going.rmdir()
+        return False
+
+    with monkeypatch.context() as patch:
+        patch.setattr(check_stray_apps, "is_binary", another_run_cleans_up)
+        assert check_stray_apps.find_stray_apps(root) == []
+    assert not going.exists()
+
+    def refuse(path):
+        raise PermissionError(path)
+
+    monkeypatch.setattr(os, "scandir", refuse)
+    with pytest.raises(PermissionError):
+        check_stray_apps.find_stray_apps(root)
+
+
+def test_a_scan_whose_root_goes_before_it_starts_is_an_error(tmp_path, monkeypatch):
+    root = tmp_path / "checkout"
+    (root / "Bad.app").mkdir(parents=True)
+    scandir = os.scandir
+
+    def root_goes_first(path):
+        if Path(path) == root.resolve():
+            root.rename(tmp_path / "moved")
+        return scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", root_goes_first)
+        with pytest.raises(FileNotFoundError):
+            check_stray_apps.find_stray_apps(root)

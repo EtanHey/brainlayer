@@ -679,6 +679,13 @@ map_changed_files_to_pytests() {
           if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
         done
         ;;
+      src/brainlayer/process_start.py)
+        # One ps look-up behind the maintenance hold and the writer pid file.
+        mapped=1
+        for rel in test_writer_pidfile_mutex.py test_scrub_at_rest_command.py test_watchdog_hold.py test_code_intelligence.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
+        done
+        ;;
       src/brainlayer/scrub_at_rest.py)
         # No test_scrub_at_rest.py; unmapped, a push escalated to the full suite and timed out (2026-11-05).
         mapped=1

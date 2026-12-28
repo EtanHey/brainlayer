@@ -35,6 +35,7 @@ class SuitePart:
     def __init__(self, config):
         self.part, self.parts = config.getoption("--suite-part")
         self.receipt = config.getoption("--suite-receipt").absolute()
+        self.receipt.unlink(missing_ok=True)  # A timeout may never reach sessionfinish.
         self.ran = []
         self.seconds = defaultdict(float)
 
@@ -47,13 +48,25 @@ class SuitePart:
         items[:] = mine
         config.hook.pytest_deselected(items=others)
 
+    def pytest_collectreport(self, report):
+        self._show_failure(report)
+
+    @staticmethod
+    def _show_failure(report):
+        # A later thread timeout can kill pytest before its final summary.
+        if report.failed:
+            print(f"\n{report.nodeid}\n{report.longreprtext}", file=sys.stderr, flush=True)
+
     def pytest_runtest_logreport(self, report):
+        self._show_failure(report)
         self.seconds[file_of(report.nodeid)] += report.duration
 
     def pytest_runtest_logfinish(self, nodeid):
         self.ran.append(nodeid)
 
     def pytest_sessionfinish(self, exitstatus):
+        if exitstatus != pytest.ExitCode.OK:
+            return
         receipt = {
             "python": "{}.{}".format(*sys.version_info),
             "part": self.part,

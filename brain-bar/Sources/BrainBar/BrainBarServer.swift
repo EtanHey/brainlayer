@@ -116,6 +116,12 @@ final class BrainBarServer: @unchecked Sendable {
     private let instanceLockPath: String
     private static let queueKey = DispatchSpecificKey<UUID>()
     private let queue = DispatchQueue(label: BrainBarServer.requestQueueLabel, qos: .userInitiated)
+    private let appendQueue = DispatchQueue(label: "com.brainlayer.brainbar.append", qos: .userInitiated)
+    // Only the request queue counts submissions and takes completions. The file
+    // writer can publish a result even while stop() occupies the request queue.
+    private var pendingAppends = 0
+    private let appendReady = NSCondition()
+    private var completedAppends: [(Bool) -> Void] = [] // protected by appendReady
     private let pushDeliveryQueue = DispatchQueue(label: "com.brainlayer.brainbar.push-delivery", qos: .utility)
     // Pending marks belong to one server run, even when tests reuse the same database object.
     private final class DeliveryLifetime: Sendable {}
@@ -138,8 +144,6 @@ final class BrainBarServer: @unchecked Sendable {
     private var router: MCPRouter!
     private var database: BrainDatabase!
     private var readDatabase: BrainDatabase?
-    /// Queued items the running `brain_store` replayed, still to be pushed. Used on `queue` only.
-    private var replayedByCurrentStore: [BrainDatabase.FlushedPendingStore] = []
     private var searchDatabase: BrainDatabase?
     private var hybridSearchHelperClient: HybridSearchHelperClient?
     private let providedHybridSearchClient: HybridSearchClientProtocol?
@@ -182,10 +186,11 @@ final class BrainBarServer: @unchecked Sendable {
     func stopAndDrainForTesting(deadline: DispatchTime = .now() + 5) -> FixtureShutdownResult {
         guard drainFixtureQueueForTesting(queue, deadline: deadline, work: {
             self.fixtureStopping = true
-            self.stopSources()
             self.onFixtureDrainStartedForTesting?()
+            self.finishAppendsAndStopSources()
         }) == .finished else { return .timedOut }
-        guard drainFixtureQueueForTesting(backupToolQueue, deadline: deadline) == .finished,
+        guard drainFixtureQueueForTesting(appendQueue, deadline: deadline) == .finished,
+              drainFixtureQueueForTesting(backupToolQueue, deadline: deadline) == .finished,
               drainFixtureQueueForTesting(searchQueue, deadline: deadline) == .finished,
               drainFixtureQueueForTesting(pushDeliveryQueue, deadline: deadline) == .finished,
               (router?.finishOwnedWorkForTesting(deadline: deadline) ?? .finished) == .finished,
@@ -276,6 +281,7 @@ final class BrainBarServer: @unchecked Sendable {
         let connectedAt: TimeInterval
         var pendingRequests = 0
         var searchesInFlight = 0
+        var appending = false
         /// The client closed its sending side but still waits for search answers. `source` is
         /// suspended then, because end-of-file would fire it without pause.
         var finishedSending = false
@@ -399,17 +405,11 @@ final class BrainBarServer: @unchecked Sendable {
             dbPath: dbPath,
             onPendingStoresFlushed: { [weak self] flushedStores in
                 guard let self else { return }
-                if DispatchQueue.getSpecific(key: Self.queueKey) == self.queueID {
-                    // A store on this queue ran the replay. `handleMessage` sends these pushes as soon
-                    // as the router returns, before a later request can change who is subscribed.
-                    self.replayedByCurrentStore += flushedStores
-                } else {
-                    self.queue.async { [weak self] in
+                self.queue.async { [weak self] in
 #if DEBUG
-                        self?.beforeBackgroundPushForTesting?()
+                    self?.beforeBackgroundPushForTesting?()
 #endif
-                        self?.publishReplayedStores(flushedStores)
-                    }
+                    self?.publishReplayedStores(flushedStores)
                 }
             },
             receiptStore: BrainBarOperationReceipts(url: BrainBarOperationReceipts.fileURL(dbPath: dbPath))
@@ -686,6 +686,7 @@ final class BrainBarServer: @unchecked Sendable {
 #if DEBUG
         guard !fixtureStopping else { return }
 #endif
+        guard clients[fd]?.appending == false else { return }
         var buf = [UInt8](repeating: 0, count: 65536)
         let n = read(fd, &buf, buf.count)
 
@@ -721,41 +722,34 @@ final class BrainBarServer: @unchecked Sendable {
         }
         clients[fd] = state
         trace("EXTRACTED \(messages.count) messages from fd=\(fd) (framing=\(state.usesContentLengthFraming ? "content-length" : "newline-json"), buffer remaining: \(state.framing.bufferCount) bytes)")
-        for msg in messages {
+        processMessages(messages[...], fd: fd)
+    }
+
+    private func processMessages(_ messages: ArraySlice<[String: Any]>, fd: Int32) {
+        guard let state = clients[fd] else { return }
+        for index in messages.indices {
+            let msg = messages[index]
             let method = Self.loggableMethod(msg)
             trace("  MSG fd=\(fd): method=\(method)")
             // Include calls racing the first open, before the separate search,
             // backup and subscription routes. Keep initialize and tools/list live.
-            if database == nil, let call = parseToolCall(msg), call.name != "expand_palette",
-               waitingForStore || BrainDatabase.hasStoreMarker(dbPath) && BrainDatabase.storeFileMissing(dbPath) {
-                guard let id = msg["id"], !(id is NSNull) else {
-                    if call.name == "brain_store" {
-                        // The router skips notifications. Dispatch the save internally
-                        // with a local ID and never send its receipt on the wire.
-                        var save = msg
-                        save["id"] = 0
-                        let receipt = router.handle(save, session: clients[fd]?.paletteSession)
-                        if isToolError(receipt) { NSLog("[BrainBar] Could not queue store notification") }
-                    }
+            if let call = parseToolCall(msg), call.name != "expand_palette" {
+                let missing = database == nil && (waitingForStore ||
+                    BrainDatabase.hasStoreMarker(dbPath) && BrainDatabase.storeFileMissing(dbPath))
+                if call.name == "brain_store" {
+                    let tail = messages[(index + 1)...]
+                    handleStore(msg, arguments: call.arguments, fd: fd, missing: missing, tail: tail)
+                    guard clients[fd]?.appending == false else { return }
                     continue
                 }
-                let message = BrainDatabase.MissingStore(path: dbPath).localizedDescription
-                var response: [String: Any]
-                if call.name == "brain_store" {
-                    // Keep validation, masking, durable queue and the DEFERRED receipt.
-                    response = router.handle(msg, session: clients[fd]?.paletteSession)
-                    if var result = response["result"] as? [String: Any], result["status"] as? String == "DEFERRED",
-                       var content = result["content"] as? [[String: String]], let receipt = content.first?["text"] {
-                        content[0]["text"] = receipt + " " + message
-                        result["content"] = content
-                        response["result"] = result
-                    }
-                } else {
-                    response = toolErrorResponse(id: id, message: message)
+                if missing {
+                    guard let id = msg["id"], !(id is NSNull) else { continue }
+                    let message = BrainDatabase.MissingStore(path: dbPath).localizedDescription
+                    sendResponse(fd: fd, response: toolErrorResponse(id: id, message: message),
+                                 useContentLength: state.usesContentLengthFraming)
+                    if clients[fd] == nil { return }
+                    continue
                 }
-                sendResponse(fd: fd, response: response, useContentLength: state.usesContentLengthFraming)
-                if clients[fd] == nil { return }
-                continue
             }
             if parseToolCall(msg)?.name == "brain_backup_vacuum_into" {
                 handleBackupToolCallAsync(
@@ -800,24 +794,72 @@ final class BrainBarServer: @unchecked Sendable {
                 if clients[fd] == nil { return }
             }
         }
+    }
 
-        if var latest = clients[fd] {
-            latest.framing = state.framing
-            latest.usesContentLengthFraming = state.usesContentLengthFraming
-            clients[fd] = latest
+    private func handleStore(
+        _ request: [String: Any], arguments: [String: Any], fd: Int32, missing: Bool,
+        tail: ArraySlice<[String: Any]>
+    ) {
+        guard let state = clients[fd] else { return }
+        let session = state.paletteSession
+        let notification = request["id"] == nil || request["id"] is NSNull
+        guard !notification || missing else { return }
+        var save = request
+        if notification { save["id"] = 0 } // Save missing-store notifications without a wire reply.
+        func deliver(_ receipt: [String: Any]) {
+            if !self.isToolError(receipt) {
+                self.publishStoredChunk(from: receipt, arguments: arguments)
+            }
+            if notification {
+                if self.isToolError(receipt) { NSLog("[BrainBar] Could not queue store notification") }
+                return
+            }
+            var response = receipt
+            if missing, var result = response["result"] as? [String: Any], result["status"] as? String == "DEFERRED",
+               var content = result["content"] as? [[String: String]], let text = content.first?["text"] {
+                content[0]["text"] = text + " " + BrainDatabase.MissingStore(path: self.dbPath).localizedDescription
+                result["content"] = content
+                response["result"] = result
+            }
+            self.sendResponse(fd: fd, response: response, useContentLength: state.usesContentLengthFraming)
         }
+
+        let submit: MCPRouter.SubmitAppend = { [self] write, finish in
+            // Stop just this reader. Keep the already decoded tail ahead of any
+            // later bytes, including EOF from a client that half-closed.
+            clients[fd]?.appending = true
+            state.source.suspend()
+            pendingAppends += 1
+            let completion = SendableBox { [self] (result: Result<BrainDatabase.QueueReceipt, Error>, stopping: Bool) in
+                guard clients[fd]?.paletteSession === session else {
+                    // A failed push can disconnect a suspended reader. Still arrange
+                    // replay, unless shutdown has handed the file to the next run.
+                    if listenFD >= 0, case .success = result { router.scheduleDrainAfterBackup() }
+                    return
+                }
+                clients[fd]?.appending = false
+                state.source.resume()
+                deliver(finish(result))
+                if !stopping, clients[fd]?.paletteSession === session { processMessages(tail, fd: fd) }
+            }
+            appendQueue.async { [self] in
+                let result = Result { try write() }
+                appendReady.lock()
+                completedAppends.append { stopping in completion.value(result, stopping) }
+                appendReady.signal()
+                appendReady.unlock()
+                queue.async { [self] in finishAppend(stopping: false) }
+            }
+        }
+        let response = router.handle(
+            save, session: session, deferStoreForBackup: backupToolCallInProgress && !missing, submitAppend: submit
+        )
+        if !response.isEmpty { deliver(response) }
     }
 
     private func handleMessage(fd: Int32, request: [String: Any]) -> [String: Any] {
         let paletteSession = clients[fd]?.paletteSession
         if let toolCall = parseToolCall(request) {
-            if backupToolCallInProgress, toolCall.name == "brain_store" {
-                return router.handle(
-                    request,
-                    session: paletteSession,
-                    deferStoreForBackup: true
-                )
-            }
             if backupToolCallInProgress, !canHandleDuringBackup(toolCall.name) {
                 return [
                     "jsonrpc": "2.0",
@@ -848,16 +890,7 @@ final class BrainBarServer: @unchecked Sendable {
                 }
                 return handleAckTool(id: request["id"], arguments: toolCall.arguments)
             default:
-                let response = router.handle(request, session: paletteSession)
-                if toolCall.name == "brain_store" {
-                    if !isToolError(response) {
-                        publishStoredChunk(from: response, arguments: toolCall.arguments)
-                    }
-                    let replayed = replayedByCurrentStore
-                    replayedByCurrentStore = []
-                    publishReplayedStores(replayed)
-                }
-                return response
+                return router.handle(request, session: paletteSession)
             }
         }
         if let method = request["method"] as? String {
@@ -950,7 +983,7 @@ final class BrainBarServer: @unchecked Sendable {
     private static func cancelSource(of state: ClientState) {
         state.source.cancel()
         // A suspended source never runs its cancel handler, which closes the descriptor.
-        if state.finishedSending { state.source.resume() }
+        if state.finishedSending || state.appending { state.source.resume() }
     }
 
     /// VACUUM INTO can run for minutes on the production database. It must not
@@ -1360,10 +1393,29 @@ final class BrainBarServer: @unchecked Sendable {
         return clients.values.filter { now - $0.connectedAt >= MCPTransportHealth.minimumConnectionAgeSeconds }.count
     }
 
-    private func cleanup() {
+    private func finishAppend(stopping: Bool) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        appendReady.lock()
+        while stopping && completedAppends.isEmpty { appendReady.wait() }
+        // A queued callback can run after shutdown already delivered its result.
+        let completion = completedAppends.isEmpty ? nil : completedAppends.removeFirst()
+        appendReady.unlock()
+        guard let completion else { return }
+        pendingAppends -= 1
+        completion(stopping)
+    }
+
+    private func finishAppendsAndStopSources() {
+        router?.stopSchedulingPendingStores()
+        // Send each receipt as soon as its own write finishes. A later blocked
+        // append must not cost it the daemon's 1.5 s SIGTERM/SIGINT grace period.
+        // No new requests can enter here, and completions skip their buffered tail.
+        while pendingAppends > 0 { finishAppend(stopping: true) }
         stopSources()
-        // The backup runs off the request queue so protocol traffic stays live.
-        // Drain it before closing the shared SQLite connection during shutdown.
+    }
+
+    private func cleanup() {
+        finishAppendsAndStopSources()
         backupToolQueue.sync {}
         finishCleanup()
     }

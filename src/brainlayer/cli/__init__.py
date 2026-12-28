@@ -2517,6 +2517,9 @@ def reembed_backfill_command(
         rprint(f"Skipped (changed during the run, run again): {result.skipped}")
     rprint(f"Throughput: {result.chunks_per_second:.1f} chunks/sec")
     rprint(f"Wall-clock: {result.elapsed_seconds:.1f}s")
+    if result.failed:
+        rprint("Check the write warnings, fix the cause, then rerun reembed-backfill.")
+        raise typer.Exit(1)
 
 
 repair_vectors_app = typer.Typer(

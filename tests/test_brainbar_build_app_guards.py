@@ -63,8 +63,14 @@ def _prepare_build_repo(tmp_path: Path, repo_name: str, branch: str = "main") ->
     script_dir.mkdir(parents=True, exist_ok=True)
     source_script = Path(__file__).resolve().parents[1] / "brain-bar" / "build-app.sh"
     target_script = script_dir / "build-app.sh"
-    helper = source_script.with_name("install-services.py")
-    _write_tracked_file(repo, "brain-bar/install-services.py", helper.read_text())
+    for relative in (
+        "brain-bar/install-services.py",
+        "brain-bar/Scripts/brainbar_stdio_adapter.py",
+        "src/brainlayer/__init__.py",
+        "src/brainlayer/parent_death.py",
+        "src/brainlayer/socket_hygiene.py",
+    ):
+        _write_tracked_file(repo, relative, (source_script.parents[1] / relative).read_text())
     shutil.copy2(source_script, target_script)
     _write_tracked_file(repo, "README.md", "# test repo\n")
     _write_tracked_file(repo, ".gitignore", ".venv/\ndocs.local/\n.build.noindex/\n")

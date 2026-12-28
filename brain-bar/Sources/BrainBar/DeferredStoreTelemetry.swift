@@ -34,7 +34,8 @@ enum DeferredStoreTelemetry {
                          reason: ["DB_BUSY", "DB_NOT_OPEN", "BACKUP_SNAPSHOT", "STORE_CHANGED"].contains(reason) ? reason : "UNKNOWN",
                          recorded_at: ISO8601DateFormatter().string(from: now), queued_at_epoch: epoch,
                          queue_to_commit_ms: event == "committed" ? epoch.map { (now.timeIntervalSince1970 - $0) * 1000 } : nil)
-        let path = env["BRAINLAYER_DEFERRED_TELEMETRY_PATH"].map { URL(fileURLWithPath: $0) }
+        let chosen = env["BRAINLAYER_DEFERRED_TELEMETRY_PATH"].map { URL(fileURLWithPath: $0) }
+        let path = chosen
             ?? URL(fileURLWithPath: dbPath).deletingLastPathComponent().appendingPathComponent("logs/deferred-stores.jsonl")
         guard slots.wait(timeout: .now()) == .success else {
             NSLog("[BrainBar] Deferred telemetry dropped: sink saturated")
@@ -42,17 +43,22 @@ enum DeferredStoreTelemetry {
         }
         queue.async {
             defer { slots.signal() }
-            do { try write(item, path: path) }
+            do { try write(item, path: path, makesParents: chosen != nil) }
             catch { NSLog("[BrainBar] Deferred telemetry unavailable") }
         }
     }
 
     static func waitForWritesForTesting() { queue.sync {} }
 
-    private static func write(_ item: Event, path: URL) throws {
+    /// Beside the store only `logs` is made: a store folder that is away stays away, and the event is dropped.
+    private static func write(_ item: Event, path: URL, makesParents: Bool) throws {
         let fm = FileManager.default
         let directory = path.deletingLastPathComponent()
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        if makesParents {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        } else if mkdir(directory.path, 0o755) != 0, errno != EEXIST {
+            throw CocoaError(.fileWriteUnknown)
+        }
         let fd = open(path.path + ".lock", O_CREAT | O_RDWR, 0o600)
         guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
         defer { Darwin.close(fd) }

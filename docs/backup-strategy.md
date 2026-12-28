@@ -632,9 +632,9 @@ same action applies.
    the second listing and check that only the marker, if present, remains for this store.
    **To start fresh instead of restoring**, with writers still stopped and the old files
    safely aside, move the marker into that same saved directory. Copy nothing and skip
-   step 6: there is no file to check until BrainBar makes the new store in step 7. Run
-   step 6's command after step 7 instead; it must print `ok`, and the count starts near
-   zero and grows as waiting notes replay.
+   step 6: there is no file to check until BrainBar makes the new store. In step 7, load
+   only the first two jobs (BrainBar), then run step 6's command. Load the other jobs only
+   when it prints `ok`. The count starts near zero and grows as waiting notes replay.
 
    **To restore**, leave the marker where it is and install the verified snapshot:
 
@@ -650,6 +650,15 @@ same action applies.
 
    **Run step 7 only if the check succeeds, prints `ok` and gives the expected note count**
    (the step 3 count for the snapshot, a known good count for the old store).
+
+   `unable to open database file (14)` does not mean the store is damaged. The `sqlite3` that
+   comes with macOS answers this for a store in WAL mode that was closed cleanly, which the old
+   store can be. **Only if no `brainlayer.db-wal` lies beside it**, check it this way instead. With
+   a `-wal` present this form leaves out the newest notes, so do not use it then.
+
+   ```bash
+   sqlite3 "file:$HOME/.local/share/brainlayer/brainlayer.db?immutable=1" 'PRAGMA integrity_check; SELECT count(*) FROM chunks;'
+   ```
 
    If step 5 or 6 fails, keep all jobs off. Compare the saved listing with `ls -li` in
    both directories. Leave originals still in place alone. If the copy started, move the

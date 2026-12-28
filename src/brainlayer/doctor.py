@@ -41,13 +41,11 @@ from .health_check import (
     DEFAULT_DRAIN_LABEL,
     DEFAULT_HOTLANE_LABEL,
     DEFAULT_WATCH_LABEL,
-    MISSING_EMBEDDINGS_SQL,
     CommandRunner,
     _default_command_runner,
     _default_ps_output,
     _load_json,
     _queue_stats,
-    count_missing_embeddings,
     parse_hotlane_processes,
 )
 from .launchd_primitive import (
@@ -548,37 +546,22 @@ class _DoctorSnapshotStore(VectorStore):
         return self.conn
 
 
-def _recent_unvectored_chunks(
-    db_path: Path, now: datetime, window_hours: int, *, snapshot: apsw.Connection | None = None
-) -> int:
-    cutoff = (now - timedelta(hours=window_hours)).isoformat()
-    with nullcontext(snapshot) if snapshot is not None else closing(_ro_conn(db_path)) as conn:
-        row = conn.execute(
-            """
-            SELECT COUNT(*)
-            FROM chunks c
-            LEFT JOIN chunk_vectors_rowids r ON r.id = c.id
-            WHERE r.id IS NULL
-              AND c.created_at >= ?
-              AND c.content IS NOT NULL
-              AND c.content != ''
-              AND c.archived_at IS NULL
-              AND c.superseded_by IS NULL
-              AND c.aggregated_into IS NULL
-            """,
-            (cutoff,),
-        ).fetchone()
-    return int(row[0] if row else 0)
+@dataclass
+class _UnvectoredStats:
+    count: int = 0
+    oldest_age: float = 0.0
+    unknown_age_count: int = 0
+    age_error: str | None = None
 
 
-def _unvectored_age_stats(
+def _unvectored_stats(
     db_path: Path,
     now: datetime,
     window_hours: int | None = None,
     *,
     snapshot: apsw.Connection | None = None,
-) -> tuple[float, int]:
-    """Return oldest known age and the count with unknown creation age."""
+) -> _UnvectoredStats:
+    """Count and age the same missing rows without retaining their timestamps."""
     # EXCEPT bounds all-time content reads to missing IDs; a LEFT JOIN scans all content.
     # The recent path can instead use the created_at index.
     with nullcontext(snapshot) if snapshot is not None else closing(_ro_conn(db_path)) as conn:
@@ -598,18 +581,24 @@ def _unvectored_age_stats(
             + (" AND c.created_at >= ?" if window_hours is not None else ""),
             ((now - timedelta(hours=window_hours)).isoformat(),) if window_hours is not None else (),
         )
-        ages = []
-        unknown_age_count = 0
+        stats = _UnvectoredStats()
         for (created_at,) in rows:
-            if created_at is None:
-                unknown_age_count += 1
+            stats.count += 1
+            if stats.age_error is not None:
                 continue
-            created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-            if created.tzinfo is None:
-                created = created.replace(tzinfo=UTC)
-            ages.append((now - created).total_seconds() / 3600)
-    # The hotlane may finish the backlog between count and age reads.
-    return max(0.0, max(ages, default=0.0)), unknown_age_count
+            if created_at is None:
+                stats.unknown_age_count += 1
+                continue
+            try:
+                created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=UTC)
+                stats.oldest_age = max(stats.oldest_age, (now - created).total_seconds() / 3600)
+            except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+                # The former count query succeeded even when the age check failed.
+                # Finish counting and report the first malformed timestamp as before.
+                stats.age_error = str(exc)
+    return stats
 
 
 def _index_completeness(
@@ -932,14 +921,12 @@ def _check_vector_coverage(
     config: DoctorConfig, result: DoctorResult, now: datetime, snapshot: apsw.Connection | None
 ) -> None:
     try:
-        result.recent_unvectored_chunks = _recent_unvectored_chunks(
-            config.db_path,
-            now,
-            config.recent_window_hours,
-            snapshot=snapshot,
-        )
-        if result.recent_unvectored_chunks > 0:
-            oldest_age, _ = _unvectored_age_stats(config.db_path, now, config.recent_window_hours, snapshot=snapshot)
+        recent = _unvectored_stats(config.db_path, now, config.recent_window_hours, snapshot=snapshot)
+        result.recent_unvectored_chunks = recent.count
+        if recent.age_error is not None:
+            result.fatal("recent_vector_coverage_failed", f"could not check recent vector coverage: {recent.age_error}")
+        elif recent.count:
+            oldest_age = recent.oldest_age
             report = result.fatal if oldest_age > config.embedding_grace_hours else result.warning
             report(
                 "recent_unvectored_chunks",
@@ -953,19 +940,18 @@ def _check_vector_coverage(
         result.fatal("recent_vector_coverage_failed", f"could not check recent vector coverage: {exc}")
 
     try:
-        result.missing_vectors = (
-            int(snapshot.execute(MISSING_EMBEDDINGS_SQL).fetchone()[0])
-            if snapshot is not None
-            else count_missing_embeddings(config.db_path)
-        )
-        if result.missing_vectors and result.missing_vectors > 0:
-            oldest_age, unknown_age_count = _unvectored_age_stats(config.db_path, now, snapshot=snapshot)
-            if unknown_age_count:
+        overall = _unvectored_stats(config.db_path, now, snapshot=snapshot)
+        result.missing_vectors = overall.count
+        if overall.age_error is not None:
+            result.fatal("vector_parity_failed", f"could not check vector parity: {overall.age_error}")
+        elif overall.count:
+            if overall.unknown_age_count:
                 result.warning(
                     "unvectored_age_unknown",
                     "active unvectored chunks have unknown creation age",
-                    count=unknown_age_count,
+                    count=overall.unknown_age_count,
                 )
+            oldest_age = overall.oldest_age
             report = result.fatal if oldest_age > config.embedding_grace_hours else result.warning
             report(
                 "vector_parity_gap",

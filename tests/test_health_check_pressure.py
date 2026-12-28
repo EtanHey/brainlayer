@@ -1,5 +1,6 @@
 import fcntl
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -725,12 +726,20 @@ def test_missing_store_resets_only_dependent_breaker_during_update(tmp_path, mon
     assert trips == {keys[1]}
 
 
-def test_missing_store_backlog_message_and_page(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("reason", "words"),
+    [
+        ("store_missing", "store missing"),
+        ("store_inaccessible", "store cannot be read"),
+        ("store_not_file", "store path is not a file"),
+    ],
+)
+def test_missing_store_backlog_message_and_page(tmp_path, monkeypatch, reason, words):
     pages = []
     monkeypatch.setattr(health, "_log_health_event", lambda kind, message, **kw: pages.append(message))
     config = health.HealthCheckConfig(db_path=tmp_path / "absent", heal=True)
     result = health.HealthCheckResult("now", False, [health.HealthIssue("queue_backed_up", "warning", "backlog")])
-    result.actions.append(f"heal_backoff:{config.drain_label}:queue_backed_up:store_missing")
+    result.actions.append(f"heal_backoff:{config.drain_label}:queue_backed_up:{reason}")
     health._report_queue_backlog(
         config=config,
         result=result,
@@ -746,5 +755,107 @@ def test_missing_store_backlog_message_and_page(tmp_path, monkeypatch):
         now=_clock_at(25)(),
     )
     for text in (result.issues[0].message, pages[0]):
-        assert "outcome=store missing; no repair until it is back" in text
+        assert f"outcome={words}; no repair until it is back" in text
         assert "uninterruptible" not in text
+
+
+@pytest.mark.parametrize(
+    ("kind", "description"),
+    [("missing", "store file is missing"), ("folder", "folder"), ("inaccessible", "PermissionError")],
+)
+def test_store_look_holds_repairs_and_writes_red(tmp_path, monkeypatch, kind, description):
+    commands = []
+    db, tick = _store_ticks(tmp_path, monkeypatch, commands)
+    events = []
+    monkeypatch.setattr(health, "_emit_heal_event", events.append)
+
+    def timeout_with_path(*_):
+        raise TimeoutError(f"could not open {db}")
+
+    mode = db.parent.stat().st_mode
+    if kind == "folder":
+        db.mkdir()
+    elif kind == "inaccessible":
+        if os.geteuid() == 0:
+            pytest.skip("root can traverse a closed directory")
+        _make_db(db, total=3, vector_rows=3)
+    try:
+        if kind == "inaccessible":
+            db.parent.chmod(0)
+        for _ in range(3):
+            _, state = tick(timeout_with_path)
+            assert state["verdict"]["checks"]["search"]["state"] == "red"
+    finally:
+        db.parent.chmod(mode)
+    messages = [
+        e["message"]
+        for e in events
+        if e["_type"] == "health_issue_detected" and e["issue_code"] == "brain_search_canary_failed"
+    ]
+    assert len(messages) == 3
+    assert all(description in message and str(tmp_path) not in message for message in messages)
+    key = health._heal_key(DAEMON, "brain_search_canary_failed")
+    assert state["heal_failures"][key] == 1
+    assert key not in state["heal_tripped"]
+    assert not _daemon_kickstarts(commands) and ["kill", "-TERM", "456"] not in commands
+    if kind == "folder":
+        db.rmdir()
+    if not db.exists():
+        _make_db(db, total=3, vector_rows=3)
+    assert "recycle_helper:456" in tick()[0]
+
+
+def test_store_look_is_shared_when_store_returns_after_issue(tmp_path, monkeypatch):
+    commands = []
+    db, tick = _store_ticks(tmp_path, monkeypatch, commands)
+    tick()
+
+    def restore(event):
+        if event["_type"] == "health_issue_detected" and event["issue_code"] == "brain_search_canary_failed":
+            assert "store file is missing" in event["message"]
+            _make_db(db, total=3, vector_rows=3)
+
+    monkeypatch.setattr(health, "_emit_heal_event", restore)
+    actions, state = tick()
+    assert db.is_file()
+    assert state["canary_status"] == "store_missing"
+    assert f"heal_backoff:{DAEMON}:brain_search_canary_failed:store_missing" in actions
+    assert ["kill", "-TERM", "456"] not in commands
+
+
+@pytest.mark.parametrize("failure", [_retrieval_error, _timed_out])
+@pytest.mark.parametrize("change", ["file", "folder", "inaccessible"])
+def test_store_lost_during_search_holds_repair(tmp_path, monkeypatch, failure, change):
+    if change == "inaccessible" and os.geteuid() == 0:
+        pytest.skip("root can traverse a closed directory")
+    commands = []
+    db, tick = _store_ticks(tmp_path, monkeypatch, commands)
+    _make_db(db, total=3, vector_rows=3)
+    tick(failure)
+    commands.clear()
+    mode = db.parent.stat().st_mode
+    target = db if change == "file" else db.parent
+    away = tmp_path / "away"
+
+    def lose_store(*args):
+        if change == "inaccessible":
+            db.parent.chmod(0)
+        else:
+            target.rename(away)
+        return failure(*args)
+
+    try:
+        actions, state = tick(lose_store)
+    finally:
+        if change == "inaccessible":
+            db.parent.chmod(mode)
+        elif away.exists():
+            away.rename(target)
+    assert not _daemon_kickstarts(commands) and ["kill", "-TERM", "456"] not in commands
+    reason = "store_inaccessible" if change == "inaccessible" else "store_missing"
+    assert f"heal_backoff:{DAEMON}:brain_search_canary_failed:{reason}" in actions
+    key = health._heal_key(DAEMON, "brain_search_canary_failed")
+    assert state["heal_failures"][key] == 1
+    assert key not in state["heal_tripped"]
+    tick(failure)
+    assert _daemon_kickstarts(commands) or ["kill", "-TERM", "456"] in commands

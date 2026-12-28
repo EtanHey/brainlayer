@@ -795,6 +795,21 @@ async def test_think_filters_with_expanded_lead_scope(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_file_timeline_shows_a_row_without_a_session(monkeypatch):
+    from brainlayer.mcp.search_handler import _file_timeline
+
+    class FakeStore:
+        def get_file_timeline(self, file_path, project=None, limit=50):  # noqa: ANN001, ARG002
+            return [{"file_path": file_path, "timestamp": "2026-06-01T00:00:00Z", "session_id": None, "action": "edit"}]
+
+    monkeypatch.setattr("brainlayer.mcp.search_handler._get_vector_store", lambda: FakeStore())
+
+    text = _text_parts(await _file_timeline(file_path="src/app.py"))
+    assert "Found 1 interactions" in text
+    assert "(session: ?, project: ?)" in text
+
+
+@pytest.mark.asyncio
 async def test_lead_file_timeline_skips_single_project_prefilter(monkeypatch):
     from brainlayer.mcp.search_handler import _file_timeline
 

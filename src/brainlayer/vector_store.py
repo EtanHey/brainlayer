@@ -14,7 +14,6 @@ import logging
 import os
 import stat
 import struct
-import subprocess
 import threading
 import time
 from contextlib import contextmanager
@@ -67,6 +66,7 @@ from .kg_repo import KGMixin
 from .kg_schema import KG_CURRENT_FACTS_SQL
 from .number_mask import mask_for_storage
 from .paths import mkdir_runtime_directory
+from .process_start import ps_start_time
 from .schema_ddl_ledger import RuntimeDDLAudit, atomic_ddl_step
 from .search_repo import SearchMixin
 from .session_repo import SessionMixin
@@ -734,19 +734,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                     return fields[21]
         except OSError:
             pass
-        try:
-            result = subprocess.run(
-                ["ps", "-o", "lstart=", "-p", str(pid)],
-                capture_output=True,
-                check=False,
-                text=True,
-                timeout=1,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if result.returncode != 0:
-            return None
-        return " ".join(result.stdout.split()) or None
+        return ps_start_time(pid)
 
     @staticmethod
     def _pid_is_alive(pid: int) -> bool:

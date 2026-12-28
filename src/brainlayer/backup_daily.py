@@ -45,7 +45,7 @@ import requests
 
 from . import backup_budget, backup_clone, backup_sleep, backup_vacuum, disk_space, drive_credentials
 from .paths import get_db_path, mkdir_runtime_directory, resolve_db_path
-from .socket_hygiene import refuse_production_brainbar_socket
+from .socket_hygiene import refuse_production_brainbar_socket, require_same_user
 
 _sleep = time.sleep
 _reclaim_clock = time.monotonic
@@ -2747,6 +2747,7 @@ def _send_brainbar_json_request(
         client.settimeout(backup_vacuum.cleanup_timeout(timeout_seconds))
         refuse_production_brainbar_socket(socket_path)
         client.connect(str(socket_path))
+        require_same_user(client, socket_path)
         client.settimeout(backup_vacuum.cleanup_timeout(timeout_seconds))
         client.sendall(payload)
         data = b""

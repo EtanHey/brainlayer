@@ -3,16 +3,35 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
-import subprocess
+import socket
 import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
 
 MCP_SOCKET_PATH = "/tmp/brainbar.sock"
+PACKAGE_HINT = "BrainLayer socket check unavailable. Update the BrainLayer package."
+
+
+class _SocketCheckUnavailable(RuntimeError):
+    pass
+
+
+def _first_package_hint(queue: Path, session_id: str) -> bool:
+    # Each stop runs in its own process. Claim the hint atomically beside the queue.
+    key = hashlib.sha256(session_id.encode()).hexdigest()
+    try:
+        (queue.parent / f".brainlayer-update-{key}").touch(mode=0o600, exist_ok=False)
+    except FileExistsError:
+        return False
+    except OSError:
+        # Still surface the update if the queue directory cannot save the marker.
+        return True
+    return True
 
 
 def _plugin_root() -> Path:
@@ -72,51 +91,55 @@ def _read_message(stream) -> dict[str, Any]:
 
 
 def call_mcp_tool(tool_name: str, arguments: dict[str, Any], socket_path: str = MCP_SOCKET_PATH) -> dict[str, Any]:
-    proc = subprocess.Popen(
-        ["socat", "STDIO", f"UNIX-CONNECT:{socket_path}"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    assert proc.stdin is not None
-    assert proc.stdout is not None
-
     try:
-        _write_message(
-            proc.stdin,
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {},
-                    "clientInfo": {"name": "brainlayer-plugin", "version": "0.1.0"},
-                },
-            },
-        )
-        _read_message(proc.stdout)
+        from brainlayer.socket_hygiene import refuse_production_brainbar_socket, require_same_user
 
-        _write_message(proc.stdin, {"jsonrpc": "2.0", "method": "notifications/initialized"})
-        _write_message(
-            proc.stdin,
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": tool_name, "arguments": arguments},
-            },
-        )
+        refuse_production_brainbar_socket(socket_path)
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(socket_path)
+            require_same_user(client, socket_path)
+            with client.makefile("rwb") as stream:
+                return _exchange(stream, tool_name, arguments)
+    except ImportError as exc:
+        print(PACKAGE_HINT, file=sys.stderr)
+        raise _SocketCheckUnavailable(f"{tool_name} unavailable") from exc
+    except OSError as exc:
+        raise RuntimeError(f"{tool_name} unavailable") from exc
 
-        while True:
-            message = _read_message(proc.stdout)
-            if message.get("id") == 2:
-                if "error" in message:
-                    raise RuntimeError(message["error"])
-                return message.get("result", {})
-    finally:
-        proc.kill()
-        proc.wait(timeout=1)
+
+def _exchange(stream, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    _write_message(
+        stream,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "brainlayer-plugin", "version": "0.1.0"},
+            },
+        },
+    )
+    _read_message(stream)
+
+    _write_message(stream, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+    _write_message(
+        stream,
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": arguments},
+        },
+    )
+
+    while True:
+        message = _read_message(stream)
+        if message.get("id") == 2:
+            if "error" in message:
+                raise RuntimeError(message["error"])
+            return message.get("result", {})
 
 
 def _result_text(result: Any) -> str:
@@ -222,6 +245,7 @@ def handle_stop(
         flushed = flush_queue_fn(resolved_queue)
 
     sleep_note = "triggered brain_sleep"
+    hint = ""
     try:
         invoke_tool(
             "brain_sleep",
@@ -231,12 +255,16 @@ def handle_stop(
                 "cwd": payload.get("cwd"),
             },
         )
+    except _SocketCheckUnavailable:
+        sleep_note = "brain_sleep unavailable"
+        if _first_package_hint(resolved_queue, str(payload.get("session_id") or "unknown")):
+            hint = f" {PACKAGE_HINT}"
     except RuntimeError as exc:
         if "brain_sleep" not in str(exc):
             raise
         sleep_note = "brain_sleep unavailable"
 
-    return {"systemMessage": f"BrainLayer queued {flushed} memory events and {sleep_note}."}
+    return {"systemMessage": f"BrainLayer queued {flushed} memory events and {sleep_note}.{hint}"}
 
 
 def main() -> int:

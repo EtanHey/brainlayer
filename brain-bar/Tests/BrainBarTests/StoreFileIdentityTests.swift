@@ -15,6 +15,8 @@ private func identityText(_ result: [String: Any]) -> String {
     (result["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
 }
 
+private final class LookedDepth: @unchecked Sendable { var value: Int? }
+
 final class StoreFileIdentityTests: XCTestCase {
     private let directory = brainBarTestTemporaryDirectory().appendingPathComponent(UUID().uuidString)
     private var live: URL { directory.appendingPathComponent("live") }
@@ -260,6 +262,116 @@ final class StoreFileIdentityTests: XCTestCase {
         try FileManager.default.moveItem(at: live, to: directory.appendingPathComponent("partial"))
         try FileManager.default.moveItem(at: old, to: live)
         XCTAssertTrue(identityText(lookup()).contains("old-note"))
+    }
+
+    func testReadingTheQueueNeverMakesTheFolderOfAMovedStore() throws {
+        let id = try db.queuePendingStore(content: "A note that waits while the folder is away",
+                                          tags: [], importance: 5, source: "mcp").chunkID
+        DeferredStoreTelemetry.waitForWritesForTesting()
+        try FileManager.default.moveItem(at: live, to: old)
+        XCTAssertNil(db.pendingStoreQueueSnapshotIfReadable(), "A queue that is away is not an empty one.")
+        XCTAssertTrue(db.flushPendingStores().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: live.path))
+        try FileManager.default.moveItem(at: old, to: live)
+        XCTAssertEqual(db.pendingStoreQueueSnapshotIfReadable()?.depth, 1)
+        XCTAssertEqual(db.flushPendingStores().count, 1)
+        XCTAssertNotNil(try db.getChunk(id: id))
+    }
+
+    func testAFolderBackBetweenTwoLooksIsNotAnEmptyQueue() throws {
+        _ = try db.queuePendingStore(content: "A note that waits while the folder is away",
+                                     tags: [], importance: 5, source: "mcp")
+        DeferredStoreTelemetry.waitForWritesForTesting()
+        try FileManager.default.moveItem(at: live, to: old)
+        // Asking whether the open file is still in place needs the database's lock.
+        // Holding that lock stops such a reader between its two looks.
+        let held = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0), looked = DispatchSemaphore(value: 0)
+        let database: BrainDatabase = db
+        DispatchQueue.global().async {
+            try? database.withSQLiteHandleForTesting { _ in held.signal(); release.wait() }
+        }
+        held.wait()
+        defer { release.signal() }
+        let depth = LookedDepth()
+        DispatchQueue.global().async { depth.value = database.pendingStoreQueueSnapshotIfReadable()?.depth; looked.signal() }
+        // The answer comes at once; the long limit is only spent by a reader that waits for the lock.
+        let unblocked = looked.wait(timeout: .now() + 20) == .success
+        try FileManager.default.moveItem(at: old, to: live)
+        release.signal()
+        if !unblocked { looked.wait() }
+        XCTAssertNil(depth.value, "The folder was away at the first look.")
+        XCTAssertEqual(db.pendingStoreQueueSnapshotIfReadable()?.depth, 1)
+    }
+
+    func testAnEmptyFolderInTheStoresPlaceIsNotAnEmptyQueue() throws {
+        XCTAssertEqual(db.pendingStoreQueueSnapshotIfReadable()?.depth, 0)
+        _ = try db.queuePendingStore(content: "A note that waits while the folder is away",
+                                     tags: [], importance: 5, source: "mcp")
+        DeferredStoreTelemetry.waitForWritesForTesting()
+        try moveAside()
+        XCTAssertNil(db.pendingStoreQueueSnapshotIfReadable())
+        try Data().write(to: live.appendingPathComponent("pending-stores.jsonl"))
+        XCTAssertNil(db.pendingStoreQueueSnapshotIfReadable(), "An empty queue file of another store.")
+        try FileManager.default.removeItem(at: live)
+        try FileManager.default.moveItem(at: old, to: live)
+        XCTAssertEqual(db.pendingStoreQueueSnapshotIfReadable()?.depth, 1)
+    }
+
+    /// The router alone stores the note once its folder is back: no save, search or restart helps it.
+    func testTheRouterKeepsLookingForAQueueFolderThatIsAway() throws {
+        let key = "BRAINBAR_PENDING_STORES_PATH"
+        let previous = ProcessInfo.processInfo.environment[key]
+        defer { if let previous { setenv(key, previous, 1) } else { unsetenv(key) } }
+        for besideTheStore in [false, true] {
+            let folder = besideTheStore ? live : directory.appendingPathComponent("queue")
+            if besideTheStore {
+                unsetenv(key)
+            } else {
+                setenv(key, folder.appendingPathComponent("pending-stores.jsonl").path, 1)
+                XCTAssertEqual(db.pendingStoreQueueSnapshotIfReadable()?.depth, 0, "No folder before the first note.")
+            }
+            let id = try db.queuePendingStore(content: "A note waiting in \(folder.lastPathComponent)",
+                                              tags: [], importance: 5, source: "mcp").chunkID
+            DeferredStoreTelemetry.waitForWritesForTesting()
+            let away = directory.appendingPathComponent("away")
+            try FileManager.default.moveItem(at: folder, to: away)
+            let stored = expectation(description: "stored")
+            let looked = expectation(description: "looked while the folder was away")
+            looked.assertForOverFulfill = false
+            let client = MCPRouter(profile: "full", dbPath: path, onPendingStoresFlushed: { _ in stored.fulfill() })
+            defer { client.stopPendingStoreDrains() }
+            client.observeScanScheduledForTesting { ownsRetries in if ownsRetries { looked.fulfill() } }
+            client.setDatabases(write: db, read: reader, search: search)
+            wait(for: [looked], timeout: 5)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+            try FileManager.default.moveItem(at: away, to: folder)
+            wait(for: [stored], timeout: 10)
+            XCTAssertNotNil(try db.getChunk(id: id))
+        }
+    }
+
+    func testTheDeferredLogNeverMakesTheFolderOfAMovedStore() throws {
+        let key = "BRAINLAYER_DEFERRED_TELEMETRY_PATH"
+        let previous = ProcessInfo.processInfo.environment[key]
+        let enabled = "BRAINLAYER_WRITER_TELEMETRY"
+        let wasEnabled = ProcessInfo.processInfo.environment[enabled]
+        unsetenv(key)
+        setenv(enabled, "1", 1)
+        defer {
+            if let previous { setenv(key, previous, 1) }
+            if let wasEnabled { setenv(enabled, wasEnabled, 1) } else { unsetenv(enabled) }
+        }
+        func record() {
+            DeferredStoreTelemetry.record("queued", dbPath: path, queueID: "q", chunkID: "c", origin: nil, queuedAt: nil)
+            DeferredStoreTelemetry.waitForWritesForTesting()
+        }
+        try FileManager.default.moveItem(at: live, to: old)
+        record()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: live.path))
+        if FileManager.default.fileExists(atPath: live.path) { try FileManager.default.removeItem(at: live) }
+        try FileManager.default.moveItem(at: old, to: live)
+        record()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: live.appendingPathComponent("logs/deferred-stores.jsonl").path))
     }
 
     func testEmptyHelperCannotResurrectOldNoteAndOtherReadsFailClosed() throws {

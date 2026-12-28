@@ -252,3 +252,30 @@ def test_flush_clears_events_when_brainbar_accepts_store(tmp_path, monkeypatch):
 
     assert flushed == 1
     assert rows == []
+
+
+def test_stop_shows_package_update_once_per_session_across_processes(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    queue = tmp_path / "events.jsonl"
+    note = {"tool_name": "fixture", "session_id": "one"}
+    queue.write_text(json.dumps(note) + "\n")
+
+    def stop(session):
+        # Isolated interpreter without site packages models a plugin ahead of the package.
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", str(HOOK_HELPER_PATH), "session-stop"],
+            env={**os.environ, "BRAINLAYER_PLUGIN_QUEUE": str(queue), "CLAUDE_PLUGIN_ROOT": str(PLUGIN_ROOT)},
+            input=json.dumps({"session_id": session}),
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=5,
+        )
+        assert json.loads(queue.read_text()) == note
+        return json.loads(result.stdout)["systemMessage"]
+
+    hint = "Update the BrainLayer package."
+    assert [stop(session).count(hint) for session in ("one", "one", "two", "one", "two")] == [1, 0, 1, 0, 0]

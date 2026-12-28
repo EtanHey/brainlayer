@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .paths import supervisor_socket_path
 from .pause import DEFAULT_PAUSE_SENTINEL_PATH, pause_applies_to_label, pause_sentinel_state
-from .supervisor_guard import peer_uid
+from .socket_hygiene import require_same_user
 
 ALIASES = {
     f"com.brainlayer.{name}": name
@@ -120,8 +120,7 @@ class SupervisorCommands:
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(timeout)
             client.connect(str(self.path))
-            if peer_uid(client) != os.getuid():
-                raise PermissionError("supervisor peer uid differs")
+            require_same_user(client, self.path)
             client.sendall(json.dumps(dict(action=action, component=component, owner=owner)).encode() + b"\n")
             with client.makefile("rb") as reader:
                 response = json.loads(reader.readline(65537))
