@@ -60,7 +60,8 @@ def test_stop_fallback(tmp_path, monkeypatch, failure, caplog):
         _apply_event(store.conn, event)
         _apply_event(store.conn, event)
         rows = store.conn.execute("SELECT id, content, metadata FROM chunks").fetchall()
-        digest = hashlib.sha256(body.encode()).hexdigest()[:16]
+        digest = hashlib.sha256(event["content"].encode()).hexdigest()[:16]
+        assert digest != hashlib.sha256(body.encode()).hexdigest()[:16]
         assert event["numbers_masked"] == ["content"]
         assert "12345678" not in event["content"]
         ((chunk_id, content, metadata),) = rows

@@ -936,12 +936,17 @@ If the mask itself fails, the raw text is not stored:
 
 The first three log a line without the text. For the last one, logging is up to the caller.
 
-It does not change rows already stored, session files, backups or the prompt route log. With the
-setting on, a reread through the watcher, index, T3 or the queue finds a row that was masked in place
-under its old id. If you turn it on and read a session again before its old rows are masked, the
-unmasked row can stay beside the new one. Two memories that differ only in a masked number merge. The
-Python write queue can hold unmasked text until the drain runs, but never unmasked tags: they are masked
-before the file is written.
+It does not change rows already stored, session files, backups or the prompt route log. Existing
+rows keep their id (and any historical `id_digest` in their metadata), because other rows —
+aliases, vectors, entity links and supersessions — point to them. Newly written turns hash the
+masked text for both their id and `id_digest`, so a masked number cannot be guessed back from a
+new row's hashes; an older row that was stored unmasked and masked in place later still keeps its
+original id. With the setting on, a reread through the watcher, index, T3 or the queue finds a row
+that was masked in place under its old id and merges into it rather than creating a second row. If
+you turn it on and read a session again before its old rows are masked, the unmasked row can stay
+beside the new one. Two memories that differ only in a masked number merge. The Python write queue
+can hold unmasked text until the drain runs, but never unmasked tags: they are masked before the
+file is written.
 
 ### Record the questions agents ask
 

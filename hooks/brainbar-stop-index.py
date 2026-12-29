@@ -87,11 +87,12 @@ def publish_turn(payload, session_id, response_text, prompt_text):
     if prompt_text:
         content = f"User: {prompt_text}\n\n{content}"
 
-    # Preserve the old turn identity. The drain hashes the cleaned text for dedupe.
-    digest = hashlib.sha256(content.encode()).hexdigest()[:16]
     now = time.time()
     try:
         clean, findings = secret_scrub.scrub_for_storage(content)
+        # Hash the stored text so a masked personal number cannot be guessed back
+        # from the row id or id_digest.
+        digest = hashlib.sha256(clean.encode("utf-8", "surrogatepass")).hexdigest()[:16]
         if secret_scrub.scrub_for_storage(session_id, numbers=False)[0] != session_id:
             raise ValueError("session identifier requires redaction")
         source_file = payload.get("transcript_path") or "realtime-hook"

@@ -19,8 +19,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..chunk_write import insert_canonical_chunk
+from ..chunk_write import insert_canonical_chunk, sqlite_text
 from ..note_project import repository_project
+from ..number_mask import MASKED_FIELDS_KEY, masked_fields
+from ..pipeline.secret_scrub import scrub_for_storage
 from ..queue_io import enqueue_hook_chunk, get_queue_dir
 
 logger = logging.getLogger(__name__)
@@ -125,13 +127,20 @@ class RealtimeIndexer:
         else:
             content = f"Assistant: {response_text}"
 
+        # Scrub and mask once before deriving id_digest/chunk_id so a masked
+        # personal number cannot be guessed back from the row id or id_digest,
+        # and so direct and queued writes agree on the same chunk identity.
+        clean_content, scrub_metadata = scrub_for_storage(content)
+        clean_content = sqlite_text(clean_content)
+
         # Truncated digest that NAMES the chunk (id suffix + queue key). It is not
         # a content hash: the content_hash column is filled by the canonical
         # contract in chunk_write, which is the single scheme for that column.
-        id_digest = hashlib.sha256(content.encode()).hexdigest()[:16]
+        id_digest = hashlib.sha256(clean_content.encode("utf-8", "surrogatepass")).hexdigest()[:16]
         chunk_id = f"rt-{session_id[:8]}-{id_digest}"
         project = self._extract_project(cwd)
         created_at = datetime.now(timezone.utc).isoformat()
+        already_masked = masked_fields("content").get(MASKED_FIELDS_KEY)
 
         # The canonical VectorStore schema must flow through the queue/drain path
         # so drain can serialize writes and populate chunk_vectors.
@@ -140,11 +149,13 @@ class RealtimeIndexer:
                 cursor = self._insert_realtime_chunk(
                     chunk_id=chunk_id,
                     session_id=session_id,
-                    content=content,
+                    content=clean_content,
                     id_digest=id_digest,
                     project=project,
                     source_file=cwd,
                     created_at=created_at,
+                    scrub_metadata=scrub_metadata,
+                    numbers_masked=already_masked,
                 )
                 if cursor.fetchone()[0] == 0:
                     # INSERT OR IGNORE skipped — duplicate
@@ -153,10 +164,30 @@ class RealtimeIndexer:
                 return chunk_id
             except Exception as exc:
                 logger.warning("DB write failed: %s", exc)
-                self._write_to_queue(session_id, content, id_digest, project, source_file=cwd, created_at=created_at)
+                self._write_to_queue(
+                    session_id,
+                    clean_content,
+                    id_digest,
+                    project,
+                    chunk_id=chunk_id,
+                    source_file=cwd,
+                    created_at=created_at,
+                    metadata=scrub_metadata,
+                    numbers_masked=already_masked,
+                )
                 return None
         else:
-            self._write_to_queue(session_id, content, id_digest, project, source_file=cwd, created_at=created_at)
+            self._write_to_queue(
+                session_id,
+                clean_content,
+                id_digest,
+                project,
+                chunk_id=chunk_id,
+                source_file=cwd,
+                created_at=created_at,
+                metadata=scrub_metadata,
+                numbers_masked=already_masked,
+            )
             return None
 
     # MARK: - Chapter boundaries (PostCompact)
@@ -236,14 +267,19 @@ class RealtimeIndexer:
         project: str,
         source_file: str,
         created_at: str,
+        scrub_metadata: dict[str, object] | None = None,
+        numbers_masked: list[str] | None = None,
     ) -> sqlite3.Cursor:
         if not self._db:
             raise RuntimeError("database is not open")
         columns = self._chunk_columns()
+        metadata: dict[str, object] = {"session_id": session_id, "id_digest": id_digest}
+        if scrub_metadata:
+            metadata.update(scrub_metadata)
         payload: dict[str, object] = {
             "id": chunk_id,
             "content": content,
-            "metadata": {"session_id": session_id, "id_digest": id_digest},
+            "metadata": metadata,
             "source_file": source_file,
             "project": project,
             "content_type": "assistant_text",
@@ -253,6 +289,8 @@ class RealtimeIndexer:
             "created_at": created_at,
             "conversation_id": session_id,
         }
+        if numbers_masked is not None:
+            payload[MASKED_FIELDS_KEY] = numbers_masked
         if "chunk_id" in columns:
             payload["chunk_id"] = chunk_id
         if "session_id" in columns:
@@ -267,8 +305,11 @@ class RealtimeIndexer:
         content_hash: str,
         project: str,
         *,
+        chunk_id: str | None = None,
         source_file: str | None,
         created_at: str,
+        metadata: dict[str, object] | None = None,
+        numbers_masked: list[str] | None = None,
     ):
         """Fallback: write to queue directory when DB is unavailable."""
         if not self.queue_dir:
@@ -276,10 +317,13 @@ class RealtimeIndexer:
         enqueue_hook_chunk(
             session_id=session_id,
             content=content,
+            chunk_id=chunk_id,
             content_hash=content_hash,
             project=project,
             source_file=source_file,
             created_at=created_at,
+            metadata=metadata or None,
+            numbers_masked=numbers_masked,
             queue_dir=Path(self.queue_dir),
         )
 
