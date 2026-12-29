@@ -76,7 +76,7 @@ transport has already closed needs a fresh MCP connection or session.
    - `brain_expand` - Open one search result in full, with surrounding chunks
    - `expand_palette` - Expose the other 12 tools for this session
 
-   `expand_palette` answers with tool names only. After it, `tools/list` on the same connection returns
+   `expand_palette` returns a status and the names of the added tools, not their schemas. After it, `tools/list` on the same connection returns
    all 16 with their full descriptions. Starting the server with `BRAINLAYER_MCP_PROFILE=full` does so
    from the start. A gated tool called before expanding returns an error saying so, except
    `brain_backup_vacuum_into`, which can always be called.

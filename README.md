@@ -30,24 +30,26 @@ These parts use the network:
 
 | What | What is sent | When |
 |------|--------------|------|
-| Drive backup of the memory store | A compressed copy of the whole database, to your own Google Drive | Every night, once the background jobs are installed and Google Drive is authorized |
+| Drive backup of the memory store | A compressed copy of the whole database, to your own Google Drive | Every night, once the background jobs are installed and BrainLayer has Drive access |
 | Drive backup of raw sessions | Session files of Claude, Codex, Cursor and [other agent tools](docs/backup-strategy.md#agent-transcripts-which-sessions-are-backed-up) found on the Mac, including files BrainLayer does not index | The same |
+| iCloud copy of raw sessions | The same session archive | Only if you set `BRAINLAYER_JSONL_BACKUP_ICLOUD_DIR`. The session backup job copies each archive there first, so this needs no Google sign-in and happens even when Drive fails. If iCloud syncs that folder, the copy leaves the Mac |
 | Update check | A request to GitHub for version numbers. No memories | BrainBar does this at launch and every six hours |
-| Model download | A request to Hugging Face for the search model. No memories | The first time a model is needed and is not on disk. The optional reranker only when you fetch it |
-| Telemetry | Counts, timings, versions and fixed status codes. No note text | Only if you install the `telemetry` extra and set `AXIOM_TOKEN` |
+| Model download | A request to Hugging Face for the search model. No memories | When a process first loads the model and cannot use the copy on disk. The optional reranker only when you fetch it |
+| Telemetry, to Axiom | Counts, timings, versions, fixed status codes, process numbers and a short fixed hash of the Mac's name. No note text | Only if `AXIOM_TOKEN` is set and the `axiom-py` package is there, however it was installed. The watcher sends its first event at start |
 | Search results | The text of the notes a search returns | Goes to the agent that asked, which may send it to its model provider |
 
 Commands that fetch something for you, such as YouTube indexing, also use the network.
 
-**The two backups are on in the settings file that `brainlayer setup` writes.** They upload nothing
-until the jobs are installed (`brainlayer setup --launchd`) and Drive access exists. If you already
-use the Google Drive MCP server, BrainLayer copies its saved sign-in once and does not ask again.
+**The two backups are on in the settings file that `brainlayer setup` writes.** They run only once their
+jobs are installed. A Drive upload also needs Drive access, which may already be there: if you use the
+Google Drive MCP server, BrainLayer copies its saved sign-in once and does not ask again.
 BrainLayer does not encrypt the files itself before it uploads them.
 
-To keep the backups off, set these lines in `~/.config/brainlayer/brainlayer.env` before you install
-the jobs. The first one also turns off the job's local database snapshots:
+To keep both off, change these two lines in `~/.config/brainlayer/brainlayer.env` from `1` to `0` before
+you install the jobs. The first also stops the local database snapshots. The second stops the session
+backup to Drive and to the iCloud folder:
 
-```bash
+```ini
 BRAINLAYER_LAUNCHD_BACKUP_DAILY_ENABLED=0
 BRAINLAYER_LAUNCHD_JSONL_BACKUP_ENABLED=0
 ```
@@ -58,19 +60,21 @@ Agents reach BrainLayer through **BrainBar**, its macOS app. On a new Mac with H
 order:
 
 ```bash
-brew install etanhey/layers/brainlayer         # the CLI, the background jobs and the MCP bridge
-brainlayer setup                               # write the settings file
-brainlayer bootstrap-db                        # create the memory store, only if there is none
-brainlayer index                               # index your Claude Code sessions (skip it if you have none)
-brew install --cask etanhey/layers/brainbar    # the app that serves MCP
-brainlayer brainbar activate                   # start BrainBar and check the MCP connection
+brew install etanhey/layers/brainlayer
+brainlayer setup
+brainlayer bootstrap-db
+brainlayer index
+brew install --cask etanhey/layers/brainbar
+brainlayer brainbar activate
 ```
 
+They install the CLI and the MCP bridge, write the settings file, create the memory store, index your
+Claude Code sessions, install the app that serves MCP, and start it. Leave out `brainlayer index` if
+this Mac has no Claude Code sessions: without their folder it stops with an error.
+
 Create the store before BrainBar first starts: `bootstrap-db` never replaces an existing file.
-The first `index` downloads the search model. `brainlayer index` reads old sessions; to follow new
-ones, install the background jobs with `brainlayer setup --launchd`. Read
-[what can leave your Mac](#what-stays-on-your-mac-and-what-can-leave-it) first, because that also
-installs the backups.
+The first `index` downloads the search model. New sessions are not followed yet: that needs the
+background jobs, a separate step below.
 
 If you already have BrainLayer MCP entries, `brainlayer setup` backs those files up and moves the old
 forms to the bridge. `brainlayer setup --no-migrate-mcp` leaves your client settings alone.
@@ -145,6 +149,33 @@ See [docs/mcp-config.md](docs/mcp-config.md).
 
 </details>
 
+## Background jobs
+
+This is a separate, optional step, after the Quick Start. `brainlayer setup --launchd` installs all jobs,
+the two backups included, so read
+[what can leave your Mac](#what-stays-on-your-mac-and-what-can-leave-it) first.
+
+On a new Mac it stops before it installs any job and says `did not provide GOOGLE_API_KEY`. The installer
+still checks the settings file for `GOOGLE_API_KEY` or `GOOGLE_GENERATIVE_AI_API_KEY`. The check is kept
+for older installs; no current feature needs the key.
+
+If your Google key is in 1Password, give its reference in the same command:
+
+```bash
+brainlayer setup --launchd --google-api-key-op-ref 'op://VAULT/ITEM/FIELD'
+```
+
+`--target NAME` installs one job instead of all, and does not make this check. To follow new sessions
+you need three: `drain`, `watch` and `hotlane`. For example:
+
+```bash
+brainlayer setup --launchd --target watch
+```
+
+Without the jobs, search, storing notes, the MCP tools and `brainlayer index` work. These do not happen
+by themselves: following new sessions (run `brainlayer index` again), adding vectors to notes that agents
+store (keyword search still finds them), backups, and maintenance.
+
 ## MCP Tools (16)
 
 The agent-facing MCP server is **BrainBar** on `/tmp/brainbar.sock`. It defines 16 tools. In the full
@@ -153,8 +184,9 @@ hints that say which calls only read. The short core list leaves them out.
 
 **Sessions boot into a core palette of 5.** By default `tools/list` returns `brain_search`,
 `brain_store`, `brain_recall`, `brain_expand`, and `expand_palette` — with short descriptions, to
-keep the boot payload small. To get all 16, call `expand_palette`, which answers with names only, then
-`tools/list` again on the same connection. `BRAINLAYER_MCP_PROFILE=full` on the server gives all 16 from
+keep the boot payload small. To get all 16, call `expand_palette`, then
+`tools/list` again on the same connection. `expand_palette` itself returns a status and the names of the
+added tools, not their schemas. `BRAINLAYER_MCP_PROFILE=full` on the server gives all 16 from
 the start. Calling a gated tool before expanding returns an error that tells you to expand, except for
 `brain_backup_vacuum_into`, which always works.
 
@@ -256,7 +288,7 @@ flowchart LR
 `BrainBarDaemon` owns the MCP server, `/tmp/brainbar.sock`, its own database writes, the `watch-brain-bus` stream, and helper subprocess lifecycle. `BrainBar` owns only the `NSStatusItem`, transient `NSPopover`, SwiftUI surfaces, hotkey routing, and a reconnecting socket subscriber. Killing the UI does not stop the daemon socket.
 
 ```bash
-bash brain-bar/build-app.sh    # Build, sign, install LaunchAgent
+bash brain-bar/build-app.sh
 ```
 
 The build script builds both `BrainBar` and `BrainBarDaemon`, embeds both binaries in `BrainBar.app`, then installs `com.brainlayer.brainbar.plist` and `com.brainlayer.brainbar-daemon.plist` with `ProcessType=Interactive`. It refuses non-canonical checkouts and dirty trees by default ([#265](https://github.com/EtanHey/brainlayer/pull/265)) and stamps each bundle with `GitCommit`, `GitDescribe`, and `BuildTimeUTC` in `Info.plist` ([#264](https://github.com/EtanHey/brainlayer/pull/264)) so a stale install is diagnosable in seconds.
@@ -354,31 +386,34 @@ The private token lives at `~/.config/brainlayer/drive-tokens.json`; `BRAINLAYER
 BrainBar uses `brainlayer backup auth --status --json` to check and `brainlayer backup auth --json` to authorize.
 See [backup retention and recovery](docs/backup-strategy.md) for the local/Drive policy and configuration.
 
-```bash
-brainlayer setup              # Create ~/.config/brainlayer/brainlayer.env, move old MCP entries to the bridge
-brainlayer setup --launchd    # The same, and install all launchd agents (backups included)
-brainlayer init               # Show what is on this Mac (writes no settings file)
-brainlayer bootstrap-db       # Create the memory store on a new install
-brainlayer index              # Batch index Claude Code conversations
-brainlayer watch              # Real-time watcher (persistent, ≥30s poll interval)
-brainlayer search "query"     # Semantic + keyword search
-brainlayer stats              # Database statistics
-brainlayer brain-export       # Brain graph JSON (needs pip install "brainlayer[brain]")
-brainlayer export-obsidian    # Export to Obsidian vault
-brainlayer dashboard          # Interactive TUI (source checkout only)
-```
+### Commands
+
+| Command | What it does |
+|---------|--------------|
+| `brainlayer setup` | Create `~/.config/brainlayer/brainlayer.env`, move old MCP entries to the bridge |
+| `brainlayer setup --launchd` | The same, and install all launchd agents, backups included. See [Background jobs](#background-jobs) |
+| `brainlayer init` | Show what is on this Mac. Writes no settings file |
+| `brainlayer bootstrap-db` | Create the memory store on a new install |
+| `brainlayer index` | Batch index Claude Code conversations |
+| `brainlayer watch` | Real-time watcher (persistent, ≥30s poll interval). It queues what it reads; the drain writes it |
+| `brainlayer search "query"` | Semantic + keyword search |
+| `brainlayer stats` | Database statistics |
+| `brainlayer brain-export` | Brain graph JSON. Needs the `brain` extra |
+| `brainlayer export-obsidian` | Export to Obsidian vault |
+| `brainlayer dashboard` | Interactive TUI (source checkout only) |
 
 ## Testing
 
 ```bash
 pip install -e ".[dev]"
-git config core.hooksPath .githooks     # install repo pre-push hook once per clone
-pytest tests/                           # Python tests (--collect-only -q counts them)
-# Without the tests that need a real store, a live setup or a real model:
+git config core.hooksPath .githooks
 pytest tests/ -m "not integration and not live and not embedding_model"
-ruff check src/ && ruff format src/     # Lint + format
-# BrainBar's Swift tests: cd brain-bar && swift test
+ruff check src/ && ruff format src/
 ```
+
+`git config` installs the repo's pre-push hook, once per clone. The marker expression leaves out the tests
+that need a real store, a live setup or a real model; `pytest tests/` runs them all, and
+`--collect-only -q` counts them. BrainBar's Swift tests run with `swift test` in `brain-bar`.
 
 <details>
 <summary>Configuration (environment variables)</summary>
@@ -396,14 +431,14 @@ See [full configuration reference](https://etanhey.github.io/brainlayer/configur
 <details>
 <summary>Optional extras</summary>
 
-```bash
-pip install "brainlayer[brain]"       # Brain graph visualization + FAISS
-pip install "brainlayer[youtube]"     # YouTube transcript indexing
-pip install "brainlayer[ast]"         # AST-aware code chunking (tree-sitter)
-pip install "brainlayer[kg]"          # GliNER entity extraction (209M params)
-pip install "brainlayer[telemetry]"   # Axiom observability
-pip install "brainlayer[dev]"         # Development: pytest, ruff
-```
+| Command | What it adds |
+|---------|--------------|
+| `pip install "brainlayer[brain]"` | Brain graph visualization + FAISS |
+| `pip install "brainlayer[youtube]"` | YouTube transcript indexing |
+| `pip install "brainlayer[ast]"` | AST-aware code chunking (tree-sitter) |
+| `pip install "brainlayer[kg]"` | GliNER entity extraction (209M params) |
+| `pip install "brainlayer[telemetry]"` | The `axiom-py` package for telemetry. It also needs `AXIOM_TOKEN` |
+| `pip install "brainlayer[dev]"` | Development: pytest, ruff |
 
 </details>
 

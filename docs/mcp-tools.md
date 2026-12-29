@@ -5,7 +5,7 @@ The agent-facing MCP server is **BrainBar** on `/tmp/brainbar.sock`. It defines 
 
 **A session boots into a core palette of 5**, not all 16: `brain_search`, `brain_store`,
 `brain_recall`, `brain_expand`, and `expand_palette` — with short descriptions, so the boot payload
-stays small. To get the rest, call `expand_palette`. It answers with tool names only. Then ask for
+stays small. To get the rest, call `expand_palette`. It returns a status and the names of the added tools, an empty list the second time. Then ask for
 `tools/list` again on the same connection: it now returns all 16 with descriptions, input schemas and
 ToolAnnotations. `BRAINLAYER_MCP_PROFILE=full` on the server gives the full list from the start. The
 short core definitions carry no ToolAnnotations, so treat annotations as hints that may be missing.
@@ -166,7 +166,7 @@ The Python handler also looks for relations, sentiment, action items, decisions 
 
 There is no `source` parameter. The source is always `digest`.
 
-**Returns:** On BrainBar, the chunk ID with the linked entities, candidates, URLs and code references. In Python, a digest summary.
+**Returns:** On BrainBar, counts and content-integrity metadata, no chunk ID and no names. In Python, a digest summary.
 
 **Use when:** Ingesting meeting transcripts, long documents, or conversation logs. Batch 5-10 messages for short chat — don't call per-message.
 
@@ -265,7 +265,7 @@ Old `brainlayer_*` names are still handled by the **Python library handlers** un
 `src/brainlayer/mcp/`. They are **not** served by BrainBar, which is the agent transport — so an
 agent connected over `/tmp/brainbar.sock` cannot call them. New wiring should use `brain_*`.
 
-- `brainlayer_search` is the older form of `brain_search`, and `brainlayer_store` of `brain_store`.
+- `brainlayer_search` is the older form of `brain_search`, and `brainlayer_store` of `brain_store`. `brainlayer_store` requires both `content` and `type`.
 - `brainlayer_current_context`, `brainlayer_sessions` and `brainlayer_session_summary` match the `context`, `sessions` and `summary` modes of `brain_recall`.
 - The others are operations of their own, not other names for a search:
 

@@ -3,8 +3,8 @@
 BrainLayer is a Python package with a macOS app, BrainBar, that serves it to agents. Indexing, search
 and the memory store run locally and need no outside service.
 
-Some parts use the network: nightly backups to your Google Drive once the jobs are installed and Drive
-is authorized, BrainBar's update check on GitHub, a model download on first use, and telemetry if you
+Some parts use the network: nightly backups to your Google Drive once the jobs are installed and there is
+Drive access, a copy of the session archives to an iCloud folder if you set one, BrainBar's update check on GitHub, a model download on first use, and telemetry if you
 set it up. Note text that a search returns goes to the agent that asked, which may send it to its
 model provider. The [README](https://github.com/EtanHey/brainlayer#what-stays-on-your-mac-and-what-can-leave-it)
 lists what each one sends and how to keep the backups off.

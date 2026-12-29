@@ -529,12 +529,11 @@ same action applies.
    Download the snapshot into the folder it prints. Run the following steps in this same shell:
    they use `$restore`.
 
-3. Decompress and verify integrity:
+3. Decompress and verify integrity, with the real date in the file name. For a gzip snapshot the first
+   line is `gunzip -c "${restore:?}/YYYY-MM-DD.db.gz" > "$restore/brainlayer.db"`:
 
    ```bash
    zstd -d -c "${restore:?}/YYYY-MM-DD.db.zst" > "$restore/brainlayer.db"
-   # gzip snapshot instead:
-   # gunzip -c "${restore:?}/YYYY-MM-DD.db.gz" > "$restore/brainlayer.db"
    sqlite3 "$restore/brainlayer.db" 'PRAGMA integrity_check; SELECT count(*) FROM chunks;'
    ```
 

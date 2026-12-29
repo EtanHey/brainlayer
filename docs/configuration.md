@@ -281,8 +281,8 @@ applies. Freshness is the interval plus import runtime and any
 writer contention, so five minutes is a scheduling target rather than a hard
 searchability guarantee. Semantic search finds new text only after the hotlane has
 embedded it. Writer contention exits cleanly for the next interval
-and records alerting `writer_busy` health. The importer checks for changes and writes
-them in one hold of the writer. Other indexing failures
+and records alerting `writer_busy` health. For each source file the importer
+checks for changes and writes them in one hold of the writer. Other indexing failures
 still fail. Indexed chunks with unchanged scrubbed content are not written again,
 so repeat runs do not increment seen counts or add dedupe audit rows.
 Each run writes at most 200 changed chunks across both source files. Within each
@@ -441,8 +441,11 @@ The transcript job covers more than Claude: Codex and Cursor sessions, Cursor pl
 databases, images and video, and the other tools listed in
 [Backup Strategy](backup-strategy.md#agent-transcripts-which-sessions-are-backed-up). It does not use
 the indexing filters, so it also uploads sessions that are not indexed. Both backup jobs are on by
-default and need Drive access before they can upload. Setting `BRAINLAYER_JSONL_BACKUP_ICLOUD_DIR`
-adds a copy of each transcript archive in that folder, made before the Drive upload.
+default. A Drive upload needs Drive access, which may already exist: a saved Google Drive MCP sign-in is
+copied once. Setting `BRAINLAYER_JSONL_BACKUP_ICLOUD_DIR` adds a copy of each transcript archive in that
+folder. It is made before the Drive step, so it needs no Google sign-in and stays if Drive fails.
+`BRAINLAYER_LAUNCHD_JSONL_BACKUP_ENABLED=0` turns off both, `BRAINLAYER_LAUNCHD_BACKUP_DAILY_ENABLED=0`
+the database backup.
 
 Backup admission settings, including all `BRAINLAYER_BACKUP_HEAVY_*` knobs and the
 private `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` and `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH`, are documented in
@@ -638,12 +641,10 @@ timeout receipt is written before the calendar stops the process group. Both pha
 
 Scheduled FTS row-count checks use a read-only connection and do not acquire the maintenance writer lock. Full FTS rebuilds require an explicit offline database copy path.
 
-Install the remaining packaged agents with:
-
-```bash
-brainlayer setup
-brainlayer setup --launchd
-```
+`brainlayer setup --launchd` installs the remaining packaged agents. It needs `GOOGLE_API_KEY` or
+`GOOGLE_GENERATIVE_AI_API_KEY` in the settings file, a check kept for older installs, and stops without
+one. [Quick Start](quickstart.md#background-jobs) says what works without the jobs and how to install one
+job at a time.
 
 Keep existing Google key configuration until the release re-renders installed
 hotlane plists. Do not install, load, or resume the retired enrichment service.
@@ -666,7 +667,7 @@ written to disk by BrainLayer.
 
 Migration for an existing hardcoded LaunchAgent: move the existing key value into
 `~/.config/brainlayer/brainlayer.env` as a 1Password `op read` reference, using
-`brainlayer setup --google-api-key-op-ref`, then have the
+`brainlayer setup --google-api-key-op-ref 'op://VAULT/ITEM/FIELD'` with your own reference, then have the
 deployment lead reinstall the repo-generated plist. Do not paste the key into
 shell history, logs, PRs, or chat.
 

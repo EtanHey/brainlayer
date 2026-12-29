@@ -82,18 +82,19 @@ Each `claude-jsonl-YYYY-MM-DD.tar.gz` bundle stores every selected transcript as
 under `source-{root-index}/<source-relative-path>`, outside the BrainLayer database. The SQLite
 session stores of some tools go in as cleaned copies instead of raw files.
 
-The job records a digest of each file as it bundles it. Before upload, every file in the bundle must
-match its recorded digest; one mismatch fails the whole bundle. The job also compares the bundle with
-the files on disk. A transcript that only grew since then still matches. One that was edited since then
-is marked `rewritten`, and one that was removed is marked `vanished`. Neither stops the upload: the
-bundle holds the file as it was when it was bundled.
+The job records a digest of each file as it bundles it, and checks the bundle before upload. A fresh
+transcript is compared with the file on disk; one that only grew since then still matches. The saved
+digest is used for a transcript that was edited (`rewritten`) or removed (`vanished`) since then, for
+SQLite copies, and for a bundle resumed from an earlier run. An edited or removed file does not stop the
+upload if the bundle still matches the digest. One mismatch fails the whole bundle.
 
 ## Backups (Manual)
 
 Before any bulk operation, back up the database:
 
+This copy is safe while the database is in WAL mode:
+
 ```bash
-# WAL-safe copy
 sqlite3 ~/.local/share/brainlayer/brainlayer.db "VACUUM INTO '/path/to/backup/brainlayer-$(date +%Y%m%d).db'"
 ```
 
