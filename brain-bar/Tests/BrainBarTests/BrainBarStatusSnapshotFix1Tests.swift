@@ -261,9 +261,7 @@ final class BrainBarStatusSnapshotFix1Tests: XCTestCase {
     }
 
     private func document(_ backups: ObservabilityDocument.Backups, at date: Date) throws -> ObservabilityReadResult {
-        guard case let .readable(base) = BrainBarDashboardFixture.healthyObservabilityResult else {
-            throw XCTSkip("fixture must be readable")
-        }
+        let base = try BrainBarDashboardFixture.healthyObservabilityResult.requiredFixtureDocument()
         return .readable(base.replacingBackupsForStatusTests(backups, generatedAt: date))
     }
 

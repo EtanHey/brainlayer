@@ -70,10 +70,7 @@ final class BrainBarDashboardHeroTests: XCTestCase {
             withExtension: "json",
             subdirectory: "Fixtures"
         ))
-        guard case let .readable(document) = ObservabilityReader.read(url: url) else {
-            throw XCTSkip("observability fixture was unreadable")
-        }
-        return document
+        return try ObservabilityReader.read(url: url).requiredFixtureDocument()
     }
 
     private func document(
@@ -345,5 +342,19 @@ final class BrainBarDashboardHeroTests: XCTestCase {
         XCTAssertEqual(hero.healthTone, .amber)
         XCTAssertEqual(hero.healthVerdict, "Checking health")
         XCTAssertEqual(hero.healthReason, "Loading observability data.")
+    }
+}
+
+struct UnreadableObservabilityFixture: Error {
+    let reason: String
+}
+
+extension ObservabilityReadResult {
+    /// For fixtures that always ship with the tests or the app: an unreadable one fails the test.
+    func requiredFixtureDocument() throws -> ObservabilityDocument {
+        switch self {
+        case let .readable(document): return document
+        case let .unreadable(reason): throw UnreadableObservabilityFixture(reason: reason)
+        }
     }
 }

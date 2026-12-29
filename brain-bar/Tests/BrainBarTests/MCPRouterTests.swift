@@ -4504,6 +4504,14 @@ No results found.
         let queuedText = try String(contentsOf: queuePath, encoding: .utf8)
         let lines = queuedText.split(whereSeparator: \.isNewline)
         XCTAssertEqual(lines.count, iterations)
+        let queuedContents = try lines.map {
+            try JSONDecoder().decode(BrainDatabase.PendingStoreItem.self, from: Data($0.utf8)).content
+        }
+        XCTAssertEqual(
+            queuedContents.sorted(),
+            (0..<iterations).map { "Concurrent queue item \($0)" }.sorted(),
+            "Every submitted text must be queued exactly once"
+        )
     }
 
     func testPendingStoreRetryReusesReceiptOnlyWithinConversationAndProject() throws {

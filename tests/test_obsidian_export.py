@@ -8,11 +8,13 @@ import yaml
 class InventedStore:
     def __init__(self, paths):
         self.conn = apsw.Connection(":memory:")
-        self.conn.execute("CREATE TABLE session_context(session_id, started_at, project)")
+        self.conn.execute(
+            "CREATE TABLE session_context(session_id, started_at, project, branch, plan_name, plan_phase)"
+        )
         self.conn.execute("CREATE TABLE file_interactions(session_id, file_path, project)")
         for i, path in enumerate(paths):
             sid = f"sample{i}"
-            self.conn.execute("INSERT INTO session_context VALUES (?, ?, 'demo')", (sid, i))
+            self.conn.execute("INSERT INTO session_context VALUES (?, ?, 'demo', NULL, NULL, NULL)", (sid, i))
             self.conn.executemany("INSERT INTO file_interactions VALUES (?, ?, 'demo')", [(sid, path)] * (i + 1))
 
     def get_session_context(self, sid):
@@ -274,3 +276,345 @@ def test_surrogate_file_destination(tmp_path, isolate_brainlayer_runtime_paths):
     session = obsidian_export.generate_session_note({"session_id": "sample"}, [], [path], names)
     assert linked_stems(session) == [target.stem]
     assert frontmatter(target.read_text(encoding="utf-8"))["file"] == "demo/part\ufffdend.ts"
+
+
+def test_mixed_export(tmp_path, isolate_brainlayer_runtime_paths):
+    import json
+
+    from brainlayer.pipeline import obsidian_export
+
+    assert (
+        Path(obsidian_export.__file__).resolve()
+        == Path(__file__).resolve().parents[1] / "src/brainlayer/pipeline/obsidian_export.py"
+    )
+    bad = json.loads(r'"private\ud800"')
+    control = "a\x7fb\x85c"
+    paths = ["demo/a\nb.ts", "demo/a-b.ts", "demo/good.ts"]
+
+    class JsonStore(InventedStore):
+        def get_session_context(self, sid):
+            if sid == "sample1":
+                return {"session_id": sid, "branch": bad, "plan_name": bad, "plan_phase": control}
+            return {"session_id": sid, "branch": control if sid == "sample0" else ""}
+
+        def get_session_operations(self, sid):
+            return [{"summary": bad, "outcome": bad}] if sid == "sample0" else []
+
+        def get_file_timeline(self, path, **kwargs):
+            return [{"action": bad, "branch": bad}] if path == paths[0] else []
+
+        def get_plan_linking_stats(self):
+            return {"plans": {bad: 1}}
+
+        def get_sessions_by_plan(self, **kwargs):
+            return [self.get_session_context("sample1")]
+
+    store = JsonStore(paths)
+    with pytest.raises(UnicodeEncodeError):
+        store.conn.execute("SELECT ?", (bad,))
+    assert store.conn.execute("SELECT ?", (r"\ud800",)).fetchone() == (r"\ud800",)
+    vault = tmp_path / "vault"
+    result = obsidian_export.export_obsidian(store, str(vault))
+    assert [result[key] for key in ("sessions", "files", "plans", "dashboards")] == [3, 3, 1, 3]
+    assert result["repaired"] == 4
+    ids = result["repaired_ids"]
+    assert len(set(ids)) == 4
+    assert {"session:sample0", "session:sample1"} <= set(ids)
+    assert any(value.startswith("file:") for value in ids)
+    assert any(value.startswith("plan:") for value in ids)
+    assert "private" not in str(result)
+    sessions = {frontmatter(note.read_text())["session_id"]: note for note in (vault / "Sessions").glob("*.md")}
+    assert set(sessions) == {"sample0", "sample1", "sample2"}
+    assert frontmatter(sessions["sample0"].read_text())["branch"] == control
+    assert frontmatter(sessions["sample1"].read_text())["phase"] == control
+    assert "private\ufffd" in sessions["sample0"].read_text()
+    plan = next((vault / "Plans").glob("*.md"))
+    assert frontmatter(plan.read_text())["plan"] == "private\ufffd"
+    assert f"[[{sessions['sample1'].stem}]]" in plan.read_text()
+    assert f"[[{plan.stem}]]" in sessions["sample1"].read_text()
+    for i, path in enumerate(paths):
+        (stem,) = linked_stems(sessions[f"sample{i}"].read_text())
+        note = (vault / "Files" / f"{stem}.md").read_text()
+        assert frontmatter(note)["file"] == path
+        if i == 0:
+            assert "private\ufffd" in note
+        if i == 2:
+            assert stem == "good"
+
+
+def test_line_break_destinations(tmp_path, export_store):
+    from brainlayer.pipeline.obsidian_export import export_obsidian
+
+    paths = ["demo/a\nb.ts", "demo/a-b.ts", "demo/good.ts"]
+    paths.extend(f"demo/start{char}end.ts" for char in ("\x7f", "\x85", " \u2028 ", " \u2029 "))
+    record(export_store, "ordinary", paths)
+    control = "a\x7fb\x85c"
+    export_store.store_session_context("controls", "demo", branch=control, plan_name=control, plan_phase=control)
+    vault = tmp_path / "vault"
+    result = export_obsidian(export_store, str(vault))
+    session = (vault / "Sessions/unknown session (ordinary).md").read_text()
+    stems = linked_stems(session)
+    assert len(set(stems)) == result["files"] == len(paths)
+    assert "good" in stems
+    linked = [frontmatter((vault / "Files" / f"{stem}.md").read_text())["file"] for stem in stems]
+    assert linked == frontmatter(session)["file_paths"]
+    assert set(linked) == set(paths)
+    meta = frontmatter(next((vault / "Sessions").glob("*(controls).md")).read_text())
+    assert meta["branch"] == meta["plan"] == meta["phase"] == control
+    assert frontmatter(next((vault / "Plans").glob("*.md")).read_text())["plan"] == control
+
+
+@pytest.mark.parametrize("case", ["slash", "long", "session", "links"])
+def test_export_destinations(tmp_path, isolate_brainlayer_runtime_paths, case):
+    import json
+
+    from brainlayer.pipeline import obsidian_export
+
+    assert (
+        Path(obsidian_export.__file__).resolve()
+        == Path(__file__).resolve().parents[1] / "src/brainlayer/pipeline/obsidian_export.py"
+    )
+    plans = {
+        "slash": ["a/b"],
+        "long": ["a" * 300],
+        "session": [],
+        "links": ["a/b", "a-b", "a?b", 'quote"\\line\nend#[]|^', "界" * 100 + "1", "界" * 100 + "2", "ordinary"],
+    }[case]
+    contexts = (
+        {f"sameid00{i}": {"session_id": f"sameid00{i}", "plan_name": plan} for i, plan in enumerate(plans)}
+        if case == "links"
+        else {}
+    )
+    if case == "session":
+        contexts["demo"] = {"session_id": "demo", "branch": "界" * 300}
+
+    class Store(InventedStore):
+        def get_session_context(self, sid):
+            return contexts[sid]
+
+        def get_plan_linking_stats(self):
+            return {"plans": dict.fromkeys(plans)}
+
+        def get_sessions_by_plan(self, plan_name, project):
+            return [ctx for ctx in contexts.values() if ctx.get("plan_name") == plan_name]
+
+    store = Store([])
+    store.conn.executemany(
+        "INSERT INTO session_context VALUES (?, 0, 'demo', NULL, NULL, NULL)", [(sid,) for sid in contexts]
+    )
+    result = obsidian_export.export_obsidian(store, str(tmp_path))
+    assert result["sessions"] == len(contexts)
+    assert result["plans"] == len(plans)
+    assert result["dashboards"] == 3
+    notes = list(tmp_path.rglob("*.md"))
+    assert len(notes) == len(contexts) + len(plans) + 3
+    assert all(len(n.name.encode()) <= 255 and n.parent.parent == tmp_path for n in notes)
+    if case == "links":
+        assert (tmp_path / "Plans/ordinary.md").is_file()
+        assert (tmp_path / "Sessions/unknown ordinary (sameid00).md").is_file()
+        for note in (tmp_path / "Plans").glob("*.md"):
+            plan = frontmatter(note.read_text())["plan"]
+            assert plan in plans
+            assert f"WHERE plan = {json.dumps(plan, ensure_ascii=False)}\n" in note.read_text()
+            session = note.read_text().split("[[", 1)[1].split("]]", 1)[0]
+            text = (tmp_path / "Sessions" / f"{session}.md").read_text()
+            assert frontmatter(text)["plan"] == plan
+            assert f"[[{note.stem}]]" in text
+            assert not set("#[]|^") & set(note.stem + session)
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_bad_destination(tmp_path, isolate_brainlayer_runtime_paths, force):
+    from brainlayer.pipeline.obsidian_export import _note_id, export_obsidian
+
+    # A directory used to raise IsADirectoryError with force or silently skip without it.
+    # Both must report the failure while preserving later notes and user edits.
+    store = InventedStore(["bad.ts", "later.ts"])
+    blocked = tmp_path / "Sessions/unknown session (sample0).md"
+    blocked.mkdir(parents=True)
+    edited = tmp_path / "Files/bad.md"
+    edited.parent.mkdir()
+    edited.write_text("edited")
+    result = export_obsidian(store, str(tmp_path), force=force)
+    assert result["failed"] == 1
+    assert result["failed_ids"] == ["session:" + _note_id("sample0")]
+    assert "sample0" not in str(result)
+    assert result["sessions"] == 1 and result["dashboards"] == 3
+    assert result["files"] == 1 + force
+    assert (edited.read_text() == "edited") is (not force)
+    assert blocked.is_dir()
+
+
+def test_shared_session_titles(tmp_path, export_store):
+    from brainlayer.pipeline.obsidian_export import _note_id, export_obsidian
+
+    vault = tmp_path / "vault"
+    title = "2026-12-29 shared (019b2c3d)"
+    late, early = "019b2c3d-late", "019b2c3d-early"
+
+    def add(sid, project, number):
+        export_store.store_session_context(
+            sid, project, branch="main", plan_name="shared", pr_number=number, started_at=f"2026-12-29T00:00:0{number}"
+        )
+
+    add(late, "two", 2)
+    export_obsidian(export_store, str(vault))
+    original = vault / "Sessions" / f"{title}.md"
+    before = original.read_bytes()
+    add(early, "one", 1)
+    assert export_obsidian(export_store, str(vault))["sessions"] == 2
+    assert original.read_bytes() == before
+    for project, expected in [(None, [early, late]), ("one", [early]), ("two", [late])]:
+        fresh = tmp_path / str(project)
+        assert export_obsidian(export_store, str(fresh), project=project)["sessions"] == len(expected)
+        plan = (fresh / "Plans/shared.md").read_text()
+        for sid in (early, late):
+            stem = f"{title}-{_note_id(sid)}"
+            assert (f"[[{stem}]]" in plan) == (sid in expected)
+            note = fresh / "Sessions" / f"{stem}.md"
+            assert note.exists() == (sid in expected)
+            if sid in expected:
+                assert note.read_bytes() == (vault / "Sessions" / note.name).read_bytes()
+                assert frontmatter(note.read_text())["pr"] == (1 if sid == early else 2)
+                assert "[[shared]]" in note.read_text()
+
+
+@pytest.mark.parametrize("failure", ["partial", "short", "rename", "permission"])
+def test_publish_note(tmp_path, isolate_brainlayer_runtime_paths, monkeypatch, failure):
+    import errno
+    import os
+
+    from brainlayer.pipeline.obsidian_export import _note_id, export_obsidian
+
+    store = InventedStore(["first.ts", "second.ts", "later.ts"])
+    folder = tmp_path / "Sessions"
+    folder.mkdir()
+    targets = tmp_path / "targets"
+    targets.mkdir()
+    existing = targets / "existing.md"
+    existing.write_text("original")
+    existing.chmod(0o640)
+    new = targets / "new.md"
+    links = [folder / f"unknown session (sample{i}).md" for i in range(2)]
+    links[0].symlink_to(existing)
+    links[1].symlink_to(new)
+    real_open, real_replace = Path.open, os.replace
+    attempts = []
+
+    def injected_open(path, mode="r", *args, **kwargs):
+        if (path.parent != targets and path not in links) or mode not in ("wb", "xb"):
+            return real_open(path, mode, *args, **kwargs)
+        if mode == "xb" and failure == "permission":
+            attempts.append(path)
+            raise PermissionError(errno.EACCES, "synthetic")
+        stream = real_open(path, mode, *args, **kwargs)
+        write = stream.write
+
+        def interrupted(data):
+            size = write(data[:10])
+            if failure == "partial":
+                raise OSError(errno.ENOSPC, "synthetic")
+            return size
+
+        if failure in ("partial", "short"):
+            stream.write = interrupted
+        return stream
+
+    def injected_replace(src, dst):
+        if Path(dst).parent == targets:
+            raise PermissionError(errno.EACCES, "synthetic rename")
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", injected_open)
+        if failure == "rename":
+            patch.setattr(os, "replace", injected_replace)
+        result = export_obsidian(store, str(tmp_path), force=True)
+    if failure == "permission":
+        assert len(attempts) == 2
+        assert frontmatter(existing.read_text())["session_id"] == "sample0"
+        failed = ["sample1"]
+    else:
+        assert existing.read_text() == "original"
+        failed = ["sample0", "sample1"]
+    assert result["failed_ids"] == ["session:" + _note_id(sid) for sid in failed]
+    assert result["sessions"] == 3 - len(failed) and result["dashboards"] == 3
+    assert list(targets.iterdir()) == [existing]
+    assert existing.stat().st_mode & 0o777 == 0o640
+    assert all(link.is_symlink() for link in links)
+    assert export_obsidian(store, str(tmp_path), force=True)["sessions"] == 3
+    assert existing.stat().st_mode & 0o777 == 0o640
+    assert frontmatter(new.read_text())["session_id"] == "sample1"
+    assert all(link.is_symlink() for link in links)
+
+
+def test_linked_folder(tmp_path, isolate_brainlayer_runtime_paths):
+    from brainlayer.pipeline.obsidian_export import export_obsidian
+
+    target = tmp_path / "synced"
+    target.mkdir()
+    folder = tmp_path / "Sessions"
+    folder.symlink_to(target, target_is_directory=True)
+    result = export_obsidian(InventedStore(["demo.ts"]), str(tmp_path))
+    assert result["sessions"] == 1 and not result.get("failed")
+    assert folder.is_symlink()
+    assert frontmatter((target / "unknown session (sample0).md").read_text())["session_id"] == "sample0"
+
+
+def test_linked_notes(tmp_path, isolate_brainlayer_runtime_paths):
+    from brainlayer.pipeline.obsidian_export import _note_id, export_obsidian
+
+    store = InventedStore(["existing.ts", "new.ts", "missing.ts", "later.ts"])
+    folder = tmp_path / "Sessions"
+    folder.mkdir()
+    existing = tmp_path / "edited.md"
+    existing.write_text("user edit")
+    new = tmp_path / "new.md"
+    missing = tmp_path / "absent" / "private.md"
+    links = [folder / f"unknown session (sample{i}).md" for i in range(3)]
+    for link, target in zip(links, (existing, new, missing), strict=True):
+        link.symlink_to(target)
+
+    result = export_obsidian(store, str(tmp_path))
+    assert existing.read_text() == "user edit"
+    assert result["failed_ids"] == ["session:" + _note_id("sample2")]
+    assert result["failed"] == 1 and result["sessions"] == 2 and result["dashboards"] == 3
+    assert frontmatter(new.read_text())["session_id"] == "sample1"
+    assert (folder / "unknown session (sample3).md").is_file()
+    assert all(link.is_symlink() for link in links)
+
+    forced = export_obsidian(store, str(tmp_path), force=True)
+    assert forced["sessions"] == 3 and forced["failed_ids"] == result["failed_ids"]
+    assert frontmatter(existing.read_text())["session_id"] == "sample0"
+    assert not missing.parent.exists()
+    assert all(link.is_symlink() for link in links)
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_export_cli(tmp_path, isolate_brainlayer_runtime_paths, monkeypatch, blocked):
+    from typer.testing import CliRunner
+
+    from brainlayer import cli, vector_store
+    from brainlayer.pipeline.obsidian_export import _note_id
+
+    class Store(InventedStore):
+        def __init__(self, db_path):
+            assert tmp_path.parent in Path(db_path).parents
+            super().__init__(["private.ts", "later.ts"])
+
+        def get_session_operations(self, sid):
+            return [{"summary": "broken\ud800"}] if sid == "sample1" else []
+
+        def close(self):
+            self.conn.close()
+
+    monkeypatch.setattr(vector_store, "VectorStore", Store)
+    if blocked:
+        (tmp_path / "Files/private.md").mkdir(parents=True)
+    result = CliRunner().invoke(cli.app, ["export-obsidian", "--vault", str(tmp_path)])
+    assert result.exit_code == int(blocked), result.output
+    assert "Repaired: 1" in result.output and f"Failed: {int(blocked)}" in result.output
+    assert "private" not in result.output and "broken" not in result.output
+    if blocked:
+        assert "file:" + _note_id("private.ts") in result.output
+    assert len(list((tmp_path / "Dashboards").glob("*.md"))) == 3

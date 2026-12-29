@@ -75,6 +75,64 @@ def test_identical_unlinked_edit_counts_as_coverage_even_after_project_rename(ov
     assert run(store, force=True)["file_interactions_added"] == 0
 
 
+def test_force_busy_retries_and_continues(overlay, monkeypatch):
+    import apsw
+    from typer.testing import CliRunner
+
+    from brainlayer import vector_store
+    from brainlayer.cli import app
+    from brainlayer.pipeline import git_overlay
+
+    store, write_actions, run = overlay
+    write_actions(2)
+    project = Path.home() / ".claude" / "projects" / "invented"
+    (project / "z.jsonl").write_bytes((project / "sample.jsonl").read_bytes())
+    context = store.store_session_context
+    insert = store.store_file_interactions
+    waits = []
+    attempts = []
+
+    def sleep(delay):
+        assert store.conn.getautocommit()
+        waits.append(delay)
+        assert len(waits) < 10
+
+    def busy_context(**kwargs):
+        context(**kwargs)
+        if not waits:
+            raise apsw.BusyError("context busy")
+
+    def busy_insert(actions):
+        if actions:
+            attempts.append(actions[0]["session_id"])
+        if actions and (attempts[-1] == "sample" or attempts.count("z") == 1):
+            assert len(actions) == 2
+            assert insert(actions[:1]) == 1
+            raise apsw.exception_for(apsw.SQLITE_BUSY_SNAPSHOT)
+        return insert(actions)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(git_overlay, "sleep", sleep, raising=False)
+        patch.setattr(store, "store_session_context", busy_context)
+        patch.setattr(store, "store_file_interactions", busy_insert)
+        patch.setattr(vector_store, "VectorStore", lambda path: store)
+        patch.setattr(store, "close", lambda: None)
+        result = CliRunner().invoke(app, ["git-overlay", "--force"])
+        assert result.exit_code == 1
+        assert "Unfinished sessions: 1" in result.output
+        assert "Sessions: 1" in result.output
+        assert "File interactions: 2" in result.output
+        assert len(waits) > 1
+        assert attempts.count("sample") > 1
+        assert attempts.count("z") == 2
+    assert store.get_session_context("z")
+    assert not store.get_session_context("sample")
+    assert store.get_git_overlay_stats()["file_interactions"] == 2
+    assert run(store, force=True)["file_interactions_added"] == 2
+    assert run(store, force=True)["file_interactions_added"] == 0
+    assert store.get_git_overlay_stats()["file_interactions"] == 4
+
+
 def test_force_rolls_back_partial_additions(overlay, monkeypatch):
     store, write_actions, run = overlay
     write_actions(1)

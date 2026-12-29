@@ -397,6 +397,14 @@ final class BrainBarServer: @unchecked Sendable {
         }
     }
 
+    /// Without a socket no agent can reach the server, so the daemon must not stay up.
+    /// `error` is the errno the caller read before any cleanup could change it.
+    private func rejectStart(step: String, error: Int32) {
+        let reason = "\(step) failed with errno \(error) (\(String(cString: strerror(error)))): \(socketPath)"
+        NSLog("[BrainBar] Refusing to start: %@", reason)
+        onStartRejected?(reason)
+    }
+
     private func startOnQueue() {
         // First, before any early return: a stale debug log from an older build
         // is 0644 and holds request bytes, whether or not this start succeeds.
@@ -457,7 +465,7 @@ final class BrainBarServer: @unchecked Sendable {
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            NSLog("[BrainBar] Failed to create socket: errno %d", errno)
+            rejectStart(step: "socket()", error: errno)
             return
         }
 
@@ -465,9 +473,12 @@ final class BrainBarServer: @unchecked Sendable {
         addr.sun_family = sa_family_t(AF_UNIX)
         let pathBytes = socketPath.utf8CString
         guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
-            NSLog("[BrainBar] Socket path too long (%d > %d): %@",
-                  pathBytes.count, MemoryLayout.size(ofValue: addr.sun_path), socketPath)
+            // Both numbers without the terminating NUL.
+            let reason = "socket path is \(pathBytes.count - 1) bytes long, "
+                + "the limit is \(MemoryLayout.size(ofValue: addr.sun_path) - 1): \(socketPath)"
+            NSLog("[BrainBar] Refusing to start: %@", reason)
             close(fd)
+            onStartRejected?(reason)
             return
         }
         withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
@@ -484,17 +495,19 @@ final class BrainBarServer: @unchecked Sendable {
             }
         }
         guard bindResult == 0 else {
-            NSLog("[BrainBar] Failed to bind: errno %d", errno)
+            let error = errno
             close(fd)
+            rejectStart(step: "bind()", error: error)
             return
         }
 
         chmod(socketPath, 0o600)
 
         guard listen(fd, 16) == 0 else {
-            NSLog("[BrainBar] Failed to listen: errno %d", errno)
+            let error = errno
             close(fd)
             unlink(socketPath)
+            rejectStart(step: "listen()", error: error)
             return
         }
 

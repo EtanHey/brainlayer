@@ -20,12 +20,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import tempfile
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator, List, Optional
+from typing import Generator, List, Optional
 
 from ..pipeline.classify import transcript_author_model
 from ..zstd_stream import ZstdDecodedFile, logical_jsonl_path
@@ -133,9 +134,10 @@ def _valid_timestamp(value: object) -> bool:
         return False
 
 
-def parse_codex_session(file_path: Path) -> Iterator[dict]:
+def parse_codex_session(file_path: Path) -> Generator[dict, None, bool]:
     """Parse a Codex session JSONL and yield normalized BrainLayer-compatible entries.
 
+    Return True on exhaustion only for a single valid session header.
     Each yielded dict has:
         content      : str
         content_type : str  (user_message | assistant_text | ai_code | stack_trace |
@@ -173,11 +175,13 @@ def parse_codex_session(file_path: Path) -> Iterator[dict]:
     # Canonical identity is the logical FILE path. Native session ids are metadata only;
     # forks can share a first session_meta id and must never collapse whole files.
     source_file = str(logical_jsonl_path(file_path))
+    records = 0
     with ZstdDecodedFile(file_path) if file_path.name.endswith(".jsonl.zst") else open(file_path, "rb") as fh:
         for raw in fh:
             raw = raw.strip()
             if not raw:
                 continue
+            records += 1  # Count malformed records too, even when skipped below.
             try:
                 line = json.loads(raw)
             except (json.JSONDecodeError, ValueError):
@@ -334,6 +338,8 @@ def parse_codex_session(file_path: Path) -> Iterator[dict]:
             fallbacks,
             unresolved,
         )
+    valid_id = isinstance(session_id, (str, int)) and not isinstance(session_id, bool) and str(session_id).strip()
+    return records == 1 and bool(valid_id)
 
 
 _STACK_TRACE_RE = re.compile(
@@ -367,6 +373,13 @@ def _classify_tool_output(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+_MISMATCH = "stored Codex position differs or is missing; file left unchanged"
+
+
+def _digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
 class _Resume:
     """Check every assigned position, including sightings merged into another row."""
 
@@ -375,6 +388,50 @@ class _Resume:
         self.prefix = f"{logical_jsonl_path(path)}:"
         self.last = None
         self.pending = 0
+        self.session_id = None
+        self.blocked = None
+
+    def context_receipt(self):
+        if not self.session_id:
+            return None
+        row = (
+            self.store._read_cursor()
+            .execute("SELECT rowid FROM session_context WHERE session_id = ?", (self.session_id,))
+            .fetchone()
+        )
+        if not row:
+            raise ValueError("missing Codex session context")
+        return [row[0], _digest(str(self.session_id))]
+
+    def context_present(self, marker):
+        # Rowids can be reused. Verify identity without saving a native id or path.
+        if marker is None:
+            return True
+        if (
+            not isinstance(marker, list)
+            or len(marker) != 2
+            or not isinstance(marker[0], int)
+            or not -(2**63) <= marker[0] < 2**63
+        ):
+            return False
+        row = (
+            self.store._read_cursor()
+            .execute("SELECT session_id FROM session_context WHERE rowid = ?", (marker[0],))
+            .fetchone()
+        )
+        return bool(row and row[0] and _digest(row[0]) == marker[1])
+
+    def still_blocked(self, marker):
+        # Only the conflicting position needs to survive to prove the same conflict.
+        if not isinstance(marker, list) or len(marker) != 2 or not str(marker[0]).isdigit():
+            return False
+        rows = self.store._read_cursor().execute(
+            """SELECT content FROM chunks WHERE id = ?1 UNION ALL
+               SELECT c.content FROM chunk_id_alias a LEFT JOIN chunks c ON c.id = a.canonical_chunk_id
+               WHERE a.old_chunk_id = ?1""",
+            (self.prefix + str(marker[0]),),
+        )
+        return any(_digest(json.dumps(content)) == marker[1] for (content,) in rows)
 
     def stored(self):
         # Both ranges use primary keys. Ignore longer filenames sharing the prefix.
@@ -394,7 +451,8 @@ class _Resume:
             if not key[len(self.prefix) :].isdigit():
                 continue
             if content is None or expected.get(key) != content:
-                raise ValueError("stored Codex position differs or is missing; file left unchanged")
+                self.blocked = [key[len(self.prefix) :], _digest(json.dumps(content))]
+                raise ValueError(_MISMATCH)
             existing.add(key)
         self.last = rows[-1]["position"] if rows else None
         self.pending = len(rows) - len(existing)
@@ -409,6 +467,16 @@ class _Resume:
             (f"{self.prefix}{position}",),
         )
         return cursor.fetchone() is not None
+
+    def entries(self, path):
+        self.header_only = yield from parse_codex_session(path)
+
+
+def _header_receipt(source, database):
+    # A null position distinguishes a header from an indexed session. There is
+    # no chunk or context to validate, so bind it to the exact file identities.
+    identity = [source.st_dev, source.st_ino, source.st_ctime_ns, database.st_dev]
+    return [source.st_size, source.st_mtime_ns, None, identity, database.st_ino]
 
 
 def _save_receipts(path, receipts):
@@ -458,7 +526,7 @@ def ingest_codex_session(
     session_id: Optional[str] = None
     session_ts: Optional[str] = None
 
-    for entry in parse_codex_session(file_path):
+    for entry in _resume.entries(file_path) if _resume is not None else parse_codex_session(file_path):
         if project is None:
             project = entry.get("project")
             alias_project = entry.get("alias_project")
@@ -518,6 +586,8 @@ def ingest_codex_session(
 
     # A prior folder import may have committed every chunk before context failed.
     # Check only after position validation, and never replace existing folder context.
+    if _resume is not None:
+        _resume.session_id = session_id
     if session_id and (
         _resume is None or (_resume.last is not None and _resume.store.get_session_context(session_id) is None)
     ):
@@ -541,17 +611,35 @@ def ingest_codex_session(
 
 
 def _open_directory_reader(db_path: Path):
+    import apsw
+
     from ..runtime_store import ReadonlyStore, SchemaFingerprintMismatch
 
     try:
         return ReadonlyStore(db_path)
-    except SchemaFingerprintMismatch:
+    except (SchemaFingerprintMismatch, apsw.ReadOnlyError) as exc:
+        if (
+            isinstance(exc, apsw.ReadOnlyError)
+            and getattr(exc, "extendedresult", None) != apsw.SQLITE_READONLY_ROLLBACK
+        ):
+            raise
         if not db_path.exists():
             raise
         from ..vector_store import VectorStore
 
-        # Migrate once without recreating a destination that disappeared.
-        VectorStore(db_path, create=False).close()
+        # Let SQLite roll back a hot journal or migrate once under the normal writer claim.
+        try:
+            VectorStore(db_path, create=False).close()
+        except apsw.ReadOnlyError as failure:
+            if (
+                not isinstance(exc, apsw.ReadOnlyError)
+                or getattr(failure, "extendedresult", None) != apsw.SQLITE_READONLY_ROLLBACK
+            ):
+                raise
+            raise PermissionError(
+                "SQLite needs to recover an interrupted write, so restore write access to the database and its "
+                "directory and retry the Codex import."
+            ) from None
         return ReadonlyStore(db_path)
 
 
@@ -595,8 +683,10 @@ def ingest_codex_dir(
     receipts = {}
     changed = False
     if not dry_run:
+        from .. import __version__, number_mask
         from ..paths import DEFAULT_DB_PATH
 
+        mask_enabled = number_mask.enabled()
         db_path = Path(db_path or DEFAULT_DB_PATH)
         receipt_path = db_path.with_name(db_path.name + ".codex-import.json")
         try:
@@ -610,6 +700,8 @@ def ingest_codex_dir(
 
     files_processed = total_chunks = 0
     with nullcontext() if dry_run else _open_directory_reader(db_path) as store:
+        database = None if dry_run else db_path.stat()
+        store_inode = None if database is None else database.st_ino
         for f in jsonl_files:
             try:
                 resume = None
@@ -617,17 +709,31 @@ def ingest_codex_dir(
                     resume = _Resume(store, f)
                     # The key and position together identify the last ID without
                     # putting source paths or transcript text in the receipt.
-                    key = hashlib.sha256(resume.prefix.encode()).hexdigest()
+                    key = _digest(resume.prefix)
                     before = f.stat()
                     stamp = [before.st_size, before.st_mtime_ns]
                     prior = receipts.get(key)
+                    block_stamp = [*stamp, before.st_ino, before.st_ctime_ns, store_inode, __version__, mask_enabled]
+                    if (
+                        isinstance(prior, dict)
+                        and prior.get("stamp") == block_stamp
+                        and resume.still_blocked(prior.get("blocked"))
+                    ):
+                        logger.warning("Failed to ingest %s: %s", f.name, _MISMATCH)
+                        continue
+                    # Legacy three-field receipts need one pass to discover the session.
                     if (
                         isinstance(prior, list)
-                        and len(prior) == 3
+                        and len(prior) == 5
+                        and prior[4] == store_inode
                         and prior[:2] == stamp
                         and isinstance(prior[2], int)
                         and resume.present(prior[2])
+                        and resume.context_present(prior[3])
                     ):
+                        continue
+                    if prior == _header_receipt(before, database) and os.path.samestat(database, db_path.stat()):
+                        resume([])  # Detect positions added since the header was seen.
                         continue
                     if key in receipts:
                         del receipts[key]
@@ -646,13 +752,20 @@ def ingest_codex_dir(
                         resume([])  # Empty or entirely filtered after a truncation.
                     after = f.stat()
                     if (
+                        resume.last is None
+                        and resume.header_only
+                        and _header_receipt(before, database) == _header_receipt(after, db_path.stat())
+                    ):
+                        receipts[key] = _header_receipt(before, database)
+                        changed = True
+                    if (
                         resume.last is not None
                         and n == resume.pending
                         and stamp == [after.st_size, after.st_mtime_ns]
                         and before.st_ino == after.st_ino
                         and resume.present(resume.last)
                     ):
-                        receipts[key] = [*stamp, resume.last]
+                        receipts[key] = [*stamp, resume.last, resume.context_receipt(), store_inode]
                         changed = True
                 files_processed += 1
                 total_chunks += n
@@ -660,6 +773,9 @@ def ingest_codex_dir(
                     print(f"Indexed {n} new chunks from {f.name}")
             except Exception as exc:
                 logger.warning("Failed to ingest %s: %s", f.name, exc)
+                if resume is not None and resume.blocked is not None:
+                    receipts[key] = {"stamp": block_stamp, "blocked": resume.blocked}
+                    changed = True
 
     if changed:
         _save_receipts(receipt_path, receipts)
