@@ -3106,8 +3106,10 @@ class SearchMixin:
 
         # Penalize literal pre-compact or quarantined signals after all positive boosts.
         # This keeps them discoverable but deprioritizes them in normal ranking.
+        noisy = set()
         for i, (score, cid, doc, meta, dist) in enumerate(scored):
             if _contains_precompact_or_quarantined_meta(meta, doc, include_checkpoints=include_checkpoints):
+                noisy.add(cid)
                 scored[i] = (score * _NOISE_RERANK_DEMOTION, cid, doc, meta, dist)
 
         # Sort by boosted RRF score descending
@@ -3124,7 +3126,8 @@ class SearchMixin:
             and len(scored) > _RERANK_MERGED
             and len(query_text.split()) >= _RERANK_MIN_WORDS
         ):
-            eligible = {row[1]: row for row in scored}
+            # A demoted note never jumps over the ordinary tail.
+            eligible = {row[1]: row for row in scored if row[1] not in noisy}
             # semantic_by_id retains first occurrence order. At most 20 can overlap the merged head.
             for cid in semantic_by_id:
                 if cid in eligible:

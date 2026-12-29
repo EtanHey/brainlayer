@@ -42,7 +42,8 @@ def test_reference(monkeypatch):
             errors.append(max(abs(np.array(actual) - expected)))
             assert np.argsort(actual).tolist() == np.argsort(expected).tolist(), errors
             assert direct.score(query, [texts[1]])[0] == pytest.approx(actual[1], abs=0.0001)
-        question = "איפה העץ? " + "print(tree) " * 150
+        question = "איפה העץ? " + "print(tree) " * 200
+        assert len(question) > rerank._QUESTION_CHARS
         bounded = direct.score(question, texts[:3])
         monkeypatch.setattr(rerank, "_QUESTION_CHARS", 32768)
         assert direct.score(question, texts[:3]) == bounded
@@ -909,6 +910,20 @@ def test_closest_excludes_meta_noise_after_semantic_search(orchard, monkeypatch)
     assert semantic_ids[0] == "meaning0"
     assert len(seen) == 30 and all("brain_search(" not in text for text in seen)
     assert "meaning0" not in result
+
+
+def test_closest_leaves_quarantined_notes_behind_ordinary_tail(orchard):
+    orchard.conn.execute("UPDATE chunks SET tags='[\"quarantined\"]' WHERE id='meaning0'")
+    seen = []
+
+    def prefer_groves(q, texts):
+        seen.extend(texts)
+        return [int(t.startswith("sunny")) for t in texts]
+
+    result = ask(orchard, prefer_groves, n=70)
+    assert result[-1] == ask(orchard, n=70)[-1] == "meaning0"
+    assert seen[20:] == [f"sunny groves {i}" for i in range(1, 11)]
+    assert result[0] == "meaning1" and len(result) == 62
 
 
 def test_late_question_word_selects_passage():
