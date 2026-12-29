@@ -574,6 +574,29 @@ def test_changed_prefix(transcript, caplog, truncate):
     assert "blocked" in next(iter(json.loads(receipt(db).read_text()).values()))
 
 
+@pytest.mark.parametrize("whole", [True, False], ids=["whole-original", "inner-item"])
+def test_list_item_inside_merged_original_is_not_stored(transcript, caplog, whole):
+    from brainlayer.ingest.codex import ingest_codex_dir
+    from brainlayer.vector_store import VectorStore
+
+    path, db, _ = transcript
+    item = "Restore every record of the invented seed catalogue."
+    listed = f"{FIRST}\n\n1. Keep the invented garden plan private.\n\n2. {item}"
+    encoded = json.dumps(FIRST)[1:-1]
+    path.write_text(path.read_text().replace(encoded, json.dumps(listed)[1:-1]))
+    assert ingest_codex_dir(path.parent, db) == (1, 1)
+    with VectorStore(db) as store:  # as releases before November wrote a merged note
+        merged = f"[Merged duplicate originals]\n\n1. {listed}\n\n2. {listed.upper()}"
+        store.conn.execute("UPDATE chunks SET content=?, seen_count=2", (merged,))
+    original = snapshot(db)
+    if not whole:
+        path.write_text(path.read_text().replace(json.dumps(listed)[1:-1], item))
+    append_message(path, SECOND, LATER)
+    assert ingest_codex_dir(path.parent, db) == ((1, 1) if whole else (0, 0))
+    assert ("stored Codex position" in caplog.text) is not whole
+    assert snapshot(db)[:1] == original
+
+
 def test_rejected_position_and_stale_receipt(transcript):
     from brainlayer.ingest.codex import ingest_codex_dir
     from brainlayer.vector_store import VectorStore

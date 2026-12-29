@@ -138,3 +138,14 @@ def test_watchdog_hold_owner_is_known_in_another_zone(tmp_path, reused):
         result = harness.run("fleet-watchdog-resume")
     assert result.process.returncode and not result.commands
     assert ("brainlayer health-check --heal" if reused else "wait for it to finish") in result.process.stderr
+
+
+def test_missing_process_library_leaves_the_ps_line(monkeypatch):
+    from brainlayer import process_start
+
+    def missing(name):
+        raise OSError(name)
+
+    monkeypatch.setattr(process_start.sys, "platform", "darwin")
+    monkeypatch.setattr(process_start.ctypes, "CDLL", missing)
+    assert process_start.kernel_start_time(1) is None

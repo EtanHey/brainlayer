@@ -69,6 +69,21 @@ def _name_key(name: str) -> str:
     return unicodedata.normalize("NFC", name.casefold())
 
 
+def _header_text(value: str) -> str:
+    """The exporter writes JSON strings; an editor may leave the same text as other quoted YAML."""
+    if value[:1] not in ('"', "'"):
+        return value
+    try:
+        return json.loads(value)
+    except ValueError:
+        import yaml
+
+        try:
+            return str(yaml.safe_load(value))
+        except yaml.YAMLError as exc:
+            raise ValueError("unreadable note header") from exc
+
+
 def _note_owner(path: Path, field: str) -> tuple[bool, str | None]:
     """Distinguish a missing note from an existing note with its header edited out."""
     try:
@@ -91,11 +106,7 @@ def _note_owner(path: Path, field: str) -> tuple[bool, str | None]:
             elif line == "---":
                 break
             elif line.startswith(field + ":"):
-                # The exporter writes JSON strings, including escaped line breaks.
-                value = line.partition(":")[2].strip()
-                if value.startswith('"'):
-                    return True, json.loads(value)
-                return True, value
+                return True, _header_text(line.partition(":")[2].strip())
             remaining -= len(raw)
     return True, None
 
@@ -112,7 +123,12 @@ def _reserve_name(name: str, identity: str, used: set[str], directory: Path, fie
 
     candidate = name
     serial = 0
-    while _name_key(candidate) in used or _note_owner(directory / f"{candidate}.md", field)[1] not in (None, owner):
+    while True:
+        if _name_key(candidate) not in used:
+            exists, previous = _note_owner(directory / f"{candidate}.md", field)
+            # A note without an owner is taken over only under its own plain name.
+            if not exists or previous == owner or (previous is None and serial == 0):
+                break
         candidate = _hashed_stem(name, identity, serial)
         serial += 1
     used.add(_name_key(candidate))

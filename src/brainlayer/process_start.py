@@ -39,7 +39,11 @@ def kernel_start_time(pid: int) -> str | None:
         return None
     # sys/proc_info.h: PROC_PIDTBSDINFO, 136-byte proc_bsdinfo, timeval at 120 (as supervisor_guard.start_time).
     info = ctypes.create_string_buffer(136)
-    if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo(pid, 3, 0, info, len(info)) != len(info):
+    try:
+        proc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    except OSError:
+        return None  # the ps line still names the owner
+    if proc.proc_pidinfo(pid, 3, 0, info, len(info)) != len(info):
         return None
     return "kernel:{}:{}".format(*struct.unpack_from("QQ", info.raw, 120))
 

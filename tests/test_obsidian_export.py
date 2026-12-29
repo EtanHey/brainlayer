@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import apsw
@@ -715,6 +716,51 @@ def test_formerly_shared_title(tmp_path, export_store, force, project):
     assert (hashed.read_bytes() == before) is not force
     assert frontmatter(hashed.read_text(encoding="utf-8"))["pr"] == (2 if force else 1)
     assert f"[[{hashed.stem}]]" in (vault / "Plans/shared.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_redirected_plan_leaves_ownerless_note(tmp_path, export_store, force):
+    from brainlayer.pipeline.obsidian_export import _hashed_stem, _note_name, export_obsidian
+
+    vault = tmp_path / "vault"
+    literal = _note_name("a?b")
+    export_store.store_session_context("first", "demo", plan_name="a?b")
+    export_obsidian(export_store, str(vault))
+    mine = vault / "Plans" / f"{_hashed_stem(literal, literal)}.md"
+    mine.write_text("my notes", encoding="utf-8")
+    export_store.store_session_context("second", "demo", plan_name=literal)
+    for _ in range(2):
+        export_obsidian(export_store, str(vault), force=force)
+    assert mine.read_text(encoding="utf-8") == "my notes"
+    plans = {
+        note: frontmatter(note.read_text(encoding="utf-8"))["plan"] for note in vault.glob("Plans/*.md") if note != mine
+    }
+    assert sorted(plans.values()) == sorted(["a?b", literal])
+    target = next(note.stem for note, plan in plans.items() if plan == literal)
+    session = next((vault / "Sessions").glob("*(second).md")).read_text(encoding="utf-8")
+    assert f"[[{target}]]" in session
+
+
+@pytest.mark.parametrize("edit", ["'{}'", '"{}" # remark', "'{}' # remark"])
+def test_requoted_owner_keeps_its_note(tmp_path, export_store, edit):
+    from brainlayer.pipeline.obsidian_export import export_obsidian
+
+    vault = tmp_path / "vault"
+    record(export_store, "demo", ["src/a.py"])
+    export_store.conn.execute("UPDATE session_context SET plan_name='plain'")
+    export_obsidian(export_store, str(vault))
+    notes = sorted(vault.rglob("*.md"))
+    changed = 0
+    for note in notes:
+        text = note.read_text(encoding="utf-8")
+        for field, value in (("session_id", "demo"), ("plan", "plain"), ("file", "src/a.py")):
+            text, count = re.subn(f'(?m)^{field}: "{value}"$', f"{field}: " + edit.format(value), text)
+            changed += count
+        note.write_text(text, encoding="utf-8")
+    assert changed >= 3
+    result = export_obsidian(export_store, str(vault), force=True)
+    assert result.get("failed_ids", []) == []
+    assert sorted(vault.rglob("*.md")) == notes
 
 
 def test_first_export_bytes(tmp_path, export_store):

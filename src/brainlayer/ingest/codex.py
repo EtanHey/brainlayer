@@ -459,7 +459,8 @@ class _Resume:
             matches = content is not None and original == content
             if not matches and content is not None and original is not None:
                 if alias or ((seen or 0) > 1 and content.startswith(_MERGED_MARKER)):
-                    matches = _merged_content(content, original) == content
+                    # Only a whole original counts, never a list item inside one.
+                    matches = _merged_content(content, original, outer=True) == content
             if not matches:
                 self.blocked = [key[len(self.prefix) :], _digest(json.dumps(content))]
                 raise ValueError(_MISMATCH)

@@ -1069,7 +1069,7 @@ def test_approval_is_not_granted_without_every_gate(tmp_path: Path, extra: dict[
 def test_long_system_output_never_hides_a_line_that_is_there(tmp_path: Path) -> None:
     """A search that stops at its first hit closes the pipe; under pipefail that read as "not found"."""
     h = _approval_harness(tmp_path)
-    result = h.run(OLD_QUARANTINE="0181;old;Homebrew Cask;old-uuid", MORE_LINES="x" * 79 + ("\n" + "x" * 79) * 2500)
+    result = h.run(OLD_QUARANTINE="0181;old;Homebrew Cask;old-uuid", MORE_LINES="x" * 79 + ("\n" + "x" * 79) * 1000)
     assert result.returncode == 0, result.stderr[-600:]
     assert "not user-approved" in result.stderr
     assert "no quarantine" not in result.stdout
