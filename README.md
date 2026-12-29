@@ -13,7 +13,7 @@
 
 Every architecture decision, every debugging session, every preference you've expressed — **gone between sessions.** You repeat yourself constantly. Your agents rediscover bugs they already fixed, and re-make choices the team already reasoned through.
 
-BrainLayer gives any MCP-compatible AI agent persistent memory across conversations — and gives a whole **fleet** of agents a shared organizational memory: what one agent learns (a fix, a decision, what eroded and why) becomes experience the others inherit before they repeat the mistake. One SQLite file. No cloud. No Docker. Just `pip install`.
+BrainLayer gives any MCP-compatible AI agent persistent memory across conversations — and gives a whole **fleet** of agents a shared organizational memory: what one agent learns (a fix, a decision, what eroded and why) becomes experience the others inherit before they repeat the mistake. One SQLite file. No Docker. Indexing and search run on your Mac. Just `pip install`.
 
 ```text
 "What approach did I use for auth last month?"     →  brain_search
@@ -21,6 +21,35 @@ BrainLayer gives any MCP-compatible AI agent persistent memory across conversati
 "What was I working on yesterday?"                 →  brain_recall
 "Ingest this meeting transcript"                   →  brain_digest
 "What do we know about this person?"               →  brain_get_person
+```
+
+## What stays on your Mac, and what can leave it
+
+Indexing, search and the memory store are local. There is no BrainLayer server and no account.
+These parts use the network:
+
+| What | What is sent | When |
+|------|--------------|------|
+| Drive backup of the memory store | A compressed copy of the whole database, to your own Google Drive | Every night, once the background jobs are installed and Google Drive is authorized |
+| Drive backup of raw sessions | Session files of Claude, Codex, Cursor and [other agent tools](docs/backup-strategy.md#agent-transcripts-which-sessions-are-backed-up) found on the Mac, including files BrainLayer does not index | The same |
+| Update check | A request to GitHub for version numbers. No memories | BrainBar does this at launch and every six hours |
+| Model download | A request to Hugging Face for the search model. No memories | The first time a model is needed and is not on disk. The optional reranker only when you fetch it |
+| Telemetry | Counts, timings, versions and fixed status codes. No note text | Only if you install the `telemetry` extra and set `AXIOM_TOKEN` |
+| Search results | The text of the notes a search returns | Goes to the agent that asked, which may send it to its model provider |
+
+Commands that fetch something for you, such as YouTube indexing, also use the network.
+
+**The two backups are on in the settings file that `brainlayer setup` writes.** They upload nothing
+until the jobs are installed (`brainlayer setup --launchd`) and Drive access exists. If you already
+use the Google Drive MCP server, BrainLayer copies its saved sign-in once and does not ask again.
+BrainLayer does not encrypt the files itself before it uploads them.
+
+To keep the backups off, set these lines in `~/.config/brainlayer/brainlayer.env` before you install
+the jobs. The first one also turns off the job's local database snapshots:
+
+```bash
+BRAINLAYER_LAUNCHD_BACKUP_DAILY_ENABLED=0
+BRAINLAYER_LAUNCHD_JSONL_BACKUP_ENABLED=0
 ```
 
 ## Quick Start
@@ -177,7 +206,7 @@ graph LR
     BB -->|MCP socket protocol| B
 ```
 
-Memory indexing, search, and the local knowledge graph run on-device. Axiom telemetry and Drive backups remain optional network integrations.
+Memory indexing, search, and the local knowledge graph run on-device. For the parts that use the network, see [what can leave your Mac](#what-stays-on-your-mac-and-what-can-leave-it).
 
 | Layer | Implementation |
 |-------|---------------|
@@ -336,7 +365,7 @@ ruff check src/ && ruff format src/     # Lint + format
 |----------|---------|-------------|
 | `BRAINLAYER_DB` | `~/.local/share/brainlayer/brainlayer.db` | Database file path |
 | `AXIOM_TOKEN` | (unset) | Axiom telemetry token (optional) |
-| `BRAINLAYER_SANITIZE_EXTRA_NAMES` | (empty) | Names to redact from indexed content |
+| `BRAINLAYER_SANITIZE_EXTRA_NAMES` | (empty) | Names for the Python `Sanitizer` helper to redact. Indexed notes and backups keep them |
 
 See [full configuration reference](https://etanhey.github.io/brainlayer/configuration/) for all options.
 

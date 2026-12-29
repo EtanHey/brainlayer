@@ -26,7 +26,11 @@ brainlayer init
 ```
 
 On macOS, add `--launchd` to the `brainlayer setup` command to install the
-packaged launchd agents.
+packaged launchd agents. That is all of them, including two nightly backups:
+the database, and the raw sessions of the agent tools on this Mac. Both upload to
+Google Drive once Drive is authorized, without client-side encryption. To keep them off, set
+`BRAINLAYER_LAUNCHD_BACKUP_DAILY_ENABLED=0` and `BRAINLAYER_LAUNCHD_JSONL_BACKUP_ENABLED=0`
+in `~/.config/brainlayer/brainlayer.env` before you add `--launchd`.
 
 For existing installed hotlane jobs, retain the 1Password-backed `GOOGLE_API_KEY`
 and `BRAINLAYER_REQUIRE_GOOGLE_API_KEY` gate until the release re-renders their plists.

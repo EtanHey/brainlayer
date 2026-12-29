@@ -9,7 +9,7 @@ BrainLayer fixes this. It's a **local-first memory layer** that gives any MCP-co
 ## Key Features
 
 - **16 MCP tools** — served by BrainBar on `/tmp/brainbar.sock`; a session boots into a core palette of 5 (`brain_search`, `brain_store`, `brain_recall`, `brain_expand`, `expand_palette`) and `expand_palette` exposes the rest
-- **Local-first** — SQLite + sqlite-vec, single file, no cloud, no Docker
+- **Local-first** — SQLite + sqlite-vec, single file, no Docker. Indexing and search run on your Mac. [What can leave it](https://github.com/EtanHey/brainlayer#what-stays-on-your-mac-and-what-can-leave-it): Drive backups once you authorize them, update checks, model downloads, telemetry if you set it up, and the notes a search returns to your agent
 - **Hybrid search** — semantic vectors + keyword, merged with Reciprocal Rank Fusion
 - **Local knowledge graph** — entities, relations, co-occurrence extraction, and person lookup
 - **Multi-source** — Claude Code (batch + real-time watcher), Codex CLI, T3 threads, YouTube, manual

@@ -179,8 +179,11 @@ without active-cycle CPU/wall timing, it cannot certify a pass or an overrun.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `BRAINLAYER_SANITIZE_EXTRA_NAMES` | (empty) | Comma-separated names to redact from indexed content |
-| `BRAINLAYER_SANITIZE_USE_SPACY` | `true` | Use spaCy NER for PII detection during indexing |
+| `BRAINLAYER_SANITIZE_EXTRA_NAMES` | (empty) | Comma-separated names for the `Sanitizer` helper to redact |
+| `BRAINLAYER_SANITIZE_USE_SPACY` | `true` | Let the `Sanitizer` helper find names with spaCy NER |
+
+These two settings only affect Python code that calls `Sanitizer.from_env()`. Indexing does not call
+it, so names stay in the memory index and in the backups.
 
 ## Database Location
 
@@ -423,10 +426,17 @@ BrainLayer includes launchd plist templates for automated operation:
 | `com.brainlayer.decay` | Weekly | Refresh decay metadata |
 | `com.brainlayer.repair-fts` | Weekly | Read-only FTS row-count check |
 | `com.brainlayer.wal-checkpoint` | Daily 09:30 | Checkpoint the WAL |
-| `com.brainlayer.backup-daily` | Daily | Backup the BrainLayer DB |
-| `com.brainlayer.jsonl-backup` | Daily | Backup Claude JSONL files |
+| `com.brainlayer.backup-daily` | Daily | Snapshot the BrainLayer DB and upload it to Google Drive |
+| `com.brainlayer.jsonl-backup` | Daily | Upload the raw sessions of all supported agent tools to Google Drive |
 | `com.brainlayer.maintenance-nightly` | Nightly | Light maintenance |
 | `com.brainlayer.maintenance-weekly` | Weekly | Full maintenance |
+
+The transcript job covers more than Claude: Codex and Cursor sessions, Cursor plans, Antigravity
+databases, images and video, and the other tools listed in
+[Backup Strategy](backup-strategy.md#agent-transcripts-which-sessions-are-backed-up). It does not use
+the indexing filters, so it also uploads sessions that are not indexed. Both backup jobs are on by
+default and need Drive access before they can upload. Setting `BRAINLAYER_JSONL_BACKUP_ICLOUD_DIR`
+adds a copy of each transcript archive in that folder, made before the Drive upload.
 
 Backup admission settings, including all `BRAINLAYER_BACKUP_HEAVY_*` knobs and the
 private `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` and `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH`, are documented in
@@ -505,7 +515,10 @@ admission, only a marked consumed raw with the matching inode is deleted. Unmark
 raws, links, foreign files and archives are retained. A failed consuming attempt needs a fresh
 snapshot; legacy failures retain their untouched raw.
 
-Verified Drive uploads are removed locally (removal requires matching recorded local/Drive MD5s; older archives also need matching name/size receipts); weekly pins expire after their date, unreadable pins protect only today's archives, and explicit removal opt-out is honored.
+An M1 keeps its newest three verified compressed snapshots and an M4 keeps one; any other Mac keeps all of them. An older archive is
+removed only when Drive is shown to hold that same file, with matching name, size and MD5. A weekly pin
+protects its snapshot until the pin is removed or replaced. A pin that cannot be read stops the cleanup.
+An explicit removal opt-out is honored. The full rule is in [Backup Strategy](backup-strategy.md).
 
 Snapshots use `YYYY-MM-DD.db.zst` by default. `BRAINLAYER_BACKUP_COMPRESSOR=gzip` selects
 `.db.gz`; any other value is refused. The zstd binary is resolved from
@@ -514,11 +527,10 @@ Snapshots use `YYYY-MM-DD.db.zst` by default. `BRAINLAYER_BACKUP_COMPRESSOR=gzip
 `PATH=/usr/bin:/bin`. If zstd is absent, gzip is selected and `compressor_fallback` is recorded.
 Standard zstd/gzip decoders accept the concatenated frames/members. Every reader (verify,
 restore, raw cleanup, resume, retention, observability, the weekly gate and BrainBar's local-copy
-listing) accepts both formats. Drive retention keeps the newest verified copy of each
-format; a verified local archive may be removed by the job. For opt-in Drive retention,
+listing) accepts both formats. Database backups on Drive are never removed for you: retention there
+only reports which copies a rule would keep, and no setting turns removal on. In that report
 "verified" means the exact Drive file ID's latest backup-log receipt says `uploaded` and
-`verified` (no `verification_error` or MD5 mismatch); a format with
-no such object has nothing trashed, and an unreadable log trashes nothing. Each zstd chunk child
+`verified` (no `verification_error` or MD5 mismatch). Each zstd chunk child
 runs in the backup's process group, so the calendar's process-group stop reaches it. A child
 failure stops consumption and cleans the attempt; the legacy streaming child is also killed and
 reaped on timeout, stop or free-space floor breach.
@@ -580,8 +592,8 @@ and never signals a dead, reused or previous-boot PID. A hold is refused when it
 be read. Escalation state sits beside the journal, so a supervisor restart does not grant a fresh TERM
 cycle. On each tick the supervisor restores a hold whose owner has died.
 
-Older pending copies of the same DB become reclaimable only after a newer copy is offsite-verified;
-capacity errors list retained archives. Weekly maintenance holds the archive lock across quiesce/VACUUM
+An older copy that never reached Drive stays on disk. A newer upload does not release it, so it can hold
+up the next backup when space is short; capacity errors list retained archives. Weekly maintenance holds the archive lock across quiesce/VACUUM
 and pins its exact snapshot for the rest of that local date. Missing or changed pending copies become
 terminal `abandoned` receipts with `local_verified: false` and one durable alert; later runs can progress.
 An empty upload drain exits successfully without appending a receipt or clearing the snapshot alert.
