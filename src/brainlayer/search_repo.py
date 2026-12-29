@@ -49,6 +49,10 @@ _HYBRID_CACHE_TTL = 60.0  # seconds
 _HYBRID_CACHE_MAX = 128  # max entries (LRU eviction)
 RRF_VECTOR_ALPHA = 0.25
 _MMR_CANDIDATE_LIMIT = 50
+# Keep exact-word hits for short searches and give longer questions room for meaning-only matches.
+_RERANK_MERGED = 20
+_RERANK_CLOSEST = 10
+_RERANK_MIN_WORDS = 5
 _RERANK_COPY_COSINE = 0.95
 _DEFAULT_MMR_LAMBDA = 0.7
 try:
@@ -1074,6 +1078,7 @@ class SearchMixin:
         n_results: int,
         known_vectors: Optional[Dict[str, np.ndarray]] = None,
         near_copies: dict[str, set[str]] | None = None,
+        copy_only: tuple[tuple[float, str, str, Dict[str, Any], Any], ...] = (),
     ) -> List[tuple[float, str, str, Dict[str, Any], Any]]:
         """Diversify the top candidate pool with MMR while preserving overall recall."""
         if len(scored) < 2:
@@ -1087,12 +1092,13 @@ class SearchMixin:
 
         # The exact distance stage has just read most of these. Each read walks a 4 MB block.
         raw_embeddings_by_id = dict(known_vectors or {})
-        missing = [candidate[1] for candidate in top_candidates if candidate[1] not in raw_embeddings_by_id]
+        vector_pool = [*top_candidates, *copy_only] if copy_only else top_candidates
+        missing = [candidate[1] for candidate in vector_pool if candidate[1] not in raw_embeddings_by_id]
         raw_embeddings_by_id.update(self._load_chunk_embeddings(missing))
         candidate_vectors: list[tuple[tuple[float, str, str, Dict[str, Any], Any], np.ndarray]] = []
         shape_counts: dict[tuple[int, ...], int] = {}
         shape_first_index: dict[tuple[int, ...], int] = {}
-        for candidate_index, candidate in enumerate(top_candidates):
+        for candidate_index, candidate in enumerate(vector_pool):
             embedding = raw_embeddings_by_id.get(candidate[1])
             if embedding is None:
                 continue
@@ -1101,7 +1107,8 @@ class SearchMixin:
                 continue
             shape = vector.shape
             candidate_vectors.append((candidate, vector))
-            shape_counts[shape] = shape_counts.get(shape, 0) + 1
+            # Tail vectors must never change the shape chosen by MMR.
+            shape_counts[shape] = shape_counts.get(shape, 0) + int(candidate_index < candidate_limit)
             shape_first_index.setdefault(shape, candidate_index)
 
         if not shape_counts:
@@ -1112,16 +1119,14 @@ class SearchMixin:
             candidate[1]: vector for candidate, vector in candidate_vectors if vector.shape == expected_shape
         }
 
-        mmr_candidates = [candidate for candidate in top_candidates if candidate[1] in embeddings_by_id]
+        mmr_candidates = [candidate for candidate in vector_pool if candidate[1] in embeddings_by_id]
         if len(mmr_candidates) < 2:
             return scored
 
-        relevance = np.array([candidate[0] for candidate in mmr_candidates], dtype=np.float32)
-        rel_max = float(relevance.max())
-        if rel_max > 0.0:
-            normalized_relevance = relevance / rel_max
-        else:
-            normalized_relevance = np.ones_like(relevance)
+        pool_size = sum(row[1] in embeddings_by_id for row in top_candidates)
+        relevance = np.array([row[0] for row in mmr_candidates[:pool_size]], dtype=np.float32)
+        rel_max = float(relevance.max()) if relevance.size else 0.0
+        normalized_relevance = relevance / rel_max if rel_max > 0.0 else np.ones_like(relevance)
 
         matrix = np.stack([embeddings_by_id[candidate[1]] for candidate in mmr_candidates]).astype(
             np.float64, copy=False
@@ -1132,7 +1137,8 @@ class SearchMixin:
             mmr_candidates = [candidate for candidate, usable in zip(mmr_candidates, usable_rows) if usable]
             matrix = matrix[usable_rows]
             norms = norms[usable_rows]
-            normalized_relevance = normalized_relevance[usable_rows]
+            normalized_relevance = normalized_relevance[usable_rows[: len(relevance)]]
+
         if len(mmr_candidates) < 2:
             return scored
 
@@ -1150,6 +1156,12 @@ class SearchMixin:
                 near_copies.setdefault(mmr_candidates[i][1], set()).add(mmr_candidates[j][1])
         if _MMR_LAMBDA >= 1.0:
             return scored
+
+        if copy_only:
+            mmr_candidates = mmr_candidates[: len(normalized_relevance)]
+            if len(mmr_candidates) < 2:
+                return scored
+            cosine = cosine[: len(mmr_candidates), : len(mmr_candidates)]
 
         selected: list[int] = [int(np.argmax(normalized_relevance))]
         remaining = set(range(len(mmr_candidates))) - set(selected)
@@ -3102,19 +3114,49 @@ class SearchMixin:
         scored.sort(key=lambda x: x[0], reverse=True)
         # A stored profile explicitly chooses different weights. Keep its ordering.
         reranking = scorer is not None and agent_profile is None and not profile_read_failed and len(scored) > 1
+        closest = {}
+        copy_only = ()
+        if (
+            reranking
+            and not semantic_degraded
+            and not semantic.get("degraded")
+            and semantic_by_id
+            and len(scored) > _RERANK_MERGED
+            and len(query_text.split()) >= _RERANK_MIN_WORDS
+        ):
+            eligible = {row[1]: row for row in scored}
+            # semantic_by_id retains first occurrence order. At most 20 can overlap the merged head.
+            for cid in semantic_by_id:
+                if cid in eligible:
+                    closest[cid] = eligible[cid]
+                    if len(closest) == _RERANK_MERGED + _RERANK_CLOSEST:
+                        break
+            # MMR only permutes its first 50. At most ten rows outside it can enter the head.
+            pool = {row[1] for row in scored[:_MMR_CANDIDATE_LIMIT]}
+            copy_only = tuple(row for cid, row in closest.items() if cid not in pool)[:_RERANK_CLOSEST]
+
         near_copies = {}
         scored = self._mmr_rerank_scored_results(
             scored,
-            n_results=max(20, n_results) if reranking else n_results,
+            n_results=max(_RERANK_MERGED, n_results) if reranking else n_results,
             known_vectors=semantic.get("vectors"),
-            **({"near_copies": near_copies} if reranking else {}),
+            **({"near_copies": near_copies, "copy_only": copy_only} if reranking else {}),
         )
         search_profile.emit(profile_scope, "rank", profile_query_id, search_profile.dur_ms(rank_started))
         rerank_failed = False
         if reranking:
             started = search_profile.now()
             try:
-                head = scored[:20]
+                head = scored[:_RERANK_MERGED]
+                added = set()
+                if closest:
+                    merged = {row[1] for row in head}
+                    for cid, row in closest.items():
+                        if cid not in merged:
+                            head.append(row)
+                            added.add(cid)
+                            if len(added) == _RERANK_CLOSEST:
+                                break
                 scores = scorer(query_text, [row[2] for row in head])
                 if len(scores) != len(head) or not all(map(math.isfinite, scores)):
                     raise ValueError("Invalid reranker scores")
@@ -3126,15 +3168,16 @@ class SearchMixin:
 
                 # Preserve the exact opening's position within its group.
                 order = sorted(range(len(head)), key=priority)
+                placed = set()
                 for index, row in enumerate(head):
                     if row[1] == opening_id:
+                        placed.add(opening_id)
                         noise = priority(index)[0]
                         start = sum(priority(j)[0] < noise for j in order)
                         offset = sum(priority(j)[0] == noise for j in range(index))
                         order.remove(index)
                         order.insert(start + offset, index)
                         break
-                placed = set()
                 deferred = set()
                 for j in order:
                     cid = head[j][1]
@@ -3148,7 +3191,8 @@ class SearchMixin:
                         (j for j in order if head[j][1] != opening_id), key=lambda j: (priority(j)[0], j in deferred)
                     )
                 )
-                scored[:20] = [head[j] if head[j][1] == opening_id else head[next(movable)] for j in order]
+                ranked = [head[j] if head[j][1] == opening_id else head[next(movable)] for j in order]
+                scored = ranked + [row for row in scored[_RERANK_MERGED:] if row[1] not in added]
             except Exception:
                 # The helper records the cause once. Never cache a failed attempt.
                 rerank_failed = True

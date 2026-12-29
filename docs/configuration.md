@@ -1332,6 +1332,9 @@ helper keeps the last setting and reports `settings_error` in its reranker statu
 
 With the model installed, the helper reads each of the first 20 notes alongside the
 question (256 tokens per pair) before cutting the list to the requested length.
+For questions of five or more words, it also reads up to ten more eligible notes
+closest in meaning. It uses the first 2,048 characters of the question for passage
+selection and scoring.
 It selects a passage by matching distinct question words, giving rare words more
 weight. For notes over 32,768 characters it examines the first and last 16,384
 characters. Near copies move behind other matches in their group. Later
