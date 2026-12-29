@@ -926,6 +926,21 @@ def test_closest_leaves_quarantined_notes_behind_ordinary_tail(orchard):
     assert result[0] == "meaning1" and len(result) == 62
 
 
+@pytest.mark.parametrize("include_checkpoints", [False, True])
+def test_closest_adds_checkpoints_only_when_asked(orchard, include_checkpoints):
+    orchard.conn.execute("UPDATE chunks SET tags='[\"quarantined\"]' WHERE id='meaning0'")
+    orchard.conn.execute("UPDATE chunks SET tags='[\"precompact\"]' WHERE id='meaning1'")
+    seen = []
+
+    def tied(q, texts):
+        seen.extend(texts)
+        return [0] * len(texts)
+
+    ask(orchard, tied, n=70, include_checkpoints=include_checkpoints)
+    first = 1 if include_checkpoints else 2
+    assert seen[20:] == [f"sunny groves {i}" for i in range(first, first + 10)]
+
+
 def test_late_question_word_selects_passage():
     from types import SimpleNamespace
 
