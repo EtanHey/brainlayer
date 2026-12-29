@@ -39,7 +39,7 @@ BASELINE_LOCAL_ANSWERS = {"n06", "t01", "t04"}
 ABSENT_TAG_CONTROLS = {"x01", "x02", "x03", "x04", "x05", "x06"}
 REQUIRED = "wekvfrhgput"
 # Every letter a reply may carry. A dropped one breaks the sum check on t.
-STAGES = REQUIRED + "lcosqn"
+STAGES = REQUIRED + "lcosqnx"
 FLAT_STATES = ("load", "reuse", "fallback")
 
 

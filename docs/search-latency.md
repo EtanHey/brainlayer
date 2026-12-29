@@ -288,7 +288,8 @@ MCP serialization). Omitted stages were unavailable or skipped.
 | k | Binary KNN or direct float vector search |
 | v | Float rerank after binary KNN |
 | f | FTS merge |
-| r | Fusion and ranking through MMR and result assembly |
+| r | Fusion and ranking through MMR |
+| x | Local reranking of up to 20 notes, including first load and failed attempts |
 | n | Reading the summaries of the found notes' sessions |
 | h | Other helper work, including cache lookup, retries and event loop teardown |
 | g | Entity detection, SQL facts and local KG section |

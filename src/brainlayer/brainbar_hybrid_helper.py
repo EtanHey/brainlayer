@@ -26,7 +26,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
-from . import date_range, search_profile
+from . import date_range, rerank, search_profile
 from .question_record import QuestionRecord, failed_lookup, lookups_of_one_answer
 
 # A profile id is only ever the shape search_profile.new_query_id() (and BrainBar's
@@ -395,6 +395,26 @@ class TieredEmbedder:
         self._last_active_use = clock()
         self.serving_canary = False
         self.presence = presence
+        self.reranker = rerank.Resident(clock, _PROMOTE_RETRY_BACKOFF_S)
+        self._rerank_pending = False
+
+    def _rerank_device(self):
+        if (
+            self.reranker.mps is not None
+            and self.active is not self.idle
+            and self.active.loaded
+            and getattr(self.active, "resolved_device", "mps") == "mps"
+            and self._mps_allowed()
+        ):
+            return "mps"
+        return "cpu"
+
+    def search_scorer(self):
+        return self.score if self.reranker.available(self._rerank_device()) else None
+
+    def score(self, question: str, texts: list[str]) -> list[float]:
+        with self._lock:
+            return self.reranker.score(self._rerank_device(), question, texts)
 
     def _mps_allowed(self) -> bool:
         return self.active is self.idle or self.presence is None or self.presence.mps_allowed()
@@ -407,6 +427,8 @@ class TieredEmbedder:
         if self.presence is not None:
             self.presence.refresh()
         self.idle.embed_query("brainbar hybrid helper warmup")
+        with self._lock:
+            self.reranker.warm("cpu")
 
     def embed_query(self, query: str) -> list[float]:
         with self._lock:
@@ -417,6 +439,7 @@ class TieredEmbedder:
             vector = model.embed_query(query)
             if allowed and not canary:
                 if use_active:
+                    self._rerank_pending = self.reranker.mps is None
                     self._last_active_use = self._clock()
                 elif self.active is not self.idle:
                     self._promote_pending = True
@@ -461,6 +484,10 @@ class TieredEmbedder:
         next query.
         """
         with self._lock:
+            if self._rerank_pending:
+                self._rerank_pending = False
+                if self.active.loaded and self._mps_allowed():
+                    self._warm_active_reranker()
             if not self._promote_pending:
                 return False
             self._promote_pending = False
@@ -480,10 +507,15 @@ class TieredEmbedder:
                 )
                 return False
             self._last_active_use = self._clock()
+            self._warm_active_reranker()
             LOGGER.info(
                 "hybrid helper promoted embedder to its active tier in %.0f ms", (time.monotonic() - started) * 1000
             )
             return True
+
+    def _warm_active_reranker(self):
+        if self.active is not self.idle and getattr(self.active, "resolved_device", "mps") == "mps":
+            self.reranker.warm("mps")
 
     def release_if_away(self) -> bool:
         """Drop a loaded MPS copy once nobody is at the keyboard, using the cached presence reading.
@@ -495,6 +527,7 @@ class TieredEmbedder:
         with self._lock:
             if self.active is self.idle or not self.active.loaded or self._mps_allowed():
                 return False
+            self.reranker.mps = None
             self.active.unload()
             LOGGER.info("hybrid helper released active embedder weights: nobody is at the keyboard")
             return True
@@ -508,6 +541,7 @@ class TieredEmbedder:
             idle_for = self._clock() - self._last_active_use
             if idle_for < self.idle_unload_s:
                 return False
+            self.reranker.mps = None
             self.active.unload()
             LOGGER.info("hybrid helper released active embedder weights after %.0f s idle", idle_for)
             return True
@@ -967,7 +1001,12 @@ class HybridSearchHelper:
 
     def _handle_request(self, request: dict[str, Any]) -> dict[str, Any]:
         if request.get("method") == "status":
-            return {"ok": True, "ready": self._ready}
+            resident = getattr(self._embedder, "reranker", None)
+            return {
+                "ok": True,
+                "ready": self._ready,
+                "rerank": resident.status() if resident else rerank.availability(),
+            }
         if request.get("method") in ("embed_passages", "embed_query"):
             return self._handle_embed(request)
         if request.get("method") != "brain_search":
@@ -1047,7 +1086,7 @@ class HybridSearchHelper:
 
     async def _search_inner(self, arguments: dict[str, Any]) -> tuple[str, dict[str, Any] | None, bool]:
         from brainlayer.mcp._shared import plain_results
-        from brainlayer.mcp.search_handler import _brain_search
+        from brainlayer.mcp.search_handler import _brain_search, helper_scorer
 
         query_id = self._accepted_profile_query_id(arguments.get("_profile_query_id"))
         if search_profile.enabled() and query_id is None:
@@ -1082,8 +1121,13 @@ class HybridSearchHelper:
             search_kwargs["profile_query_id"] = query_id
             search_kwargs["profile_scope"] = "search.helper"
 
-        with plain_results():
-            result = await _brain_search(**search_kwargs)
+        scorer = self._embedder.search_scorer() if isinstance(self._embedder, TieredEmbedder) else None
+        token = helper_scorer.set(scorer)
+        try:
+            with plain_results():
+                result = await _brain_search(**search_kwargs)
+        finally:
+            helper_scorer.reset(token)
 
         if isinstance(result, tuple):
             content, structured = result

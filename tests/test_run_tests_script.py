@@ -3039,6 +3039,7 @@ def test_changed_only_includes_nested_imports_and_patches(tmp_path):
                     "phase2",
                 ),
             ),
+            ("rerank", ("rerank", "helper_tiered_embedder", "brainbar_hybrid_helper")),
             ("phonetic", ("hebrew_alias", "prompt_hook_work")),
             ("mcp/_shared", ("vector_store_readonly", "mcp_format", "search_routing", "normalize_project", "phase5")),
             ("pipeline/correction_detection", ("correction_detection_gate", "watcher_bridge")),

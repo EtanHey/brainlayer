@@ -857,6 +857,10 @@ def _combined_answer(first: Any, notes: Any, missing_first: str):
     return [*notes, _text_content(f"{missing_first} Try again for the full answer.")]
 
 
+# Only the helper binds this for the duration of one request, including nested routes.
+helper_scorer: contextvars.ContextVar = contextvars.ContextVar("helper_scorer", default=None)
+
+
 async def _brain_search(
     query: str,
     project: str | None = None,
@@ -2084,6 +2088,7 @@ async def _search(
                             query_text=query,
                             fts_query_override=fts_query_override,
                             n_results=hybrid_n_results,
+                            scorer=helper_scorer.get() if order == "relevance" else None,
                             project_filter=normalized_project,
                             content_type_filter=content_type,
                             source_filter=source_filter,

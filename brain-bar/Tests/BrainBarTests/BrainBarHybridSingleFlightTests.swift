@@ -113,15 +113,16 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
         try checkTiming(["ms": ms])
     }
 
-    func testProjectNameAndSessionStagesReachTheReply() throws {
+    func testNewHelperStagesReachTheReply() throws {
         let timing = SearchTiming()
         timing.waitMS = 12
-        timing.helper = ["t": 10, "s": 1, "q": 2, "e": 3, "n": 1.5]
+        timing.helper = ["t": 10, "s": 1, "q": 2, "e": 3, "x": 0.5, "n": 1.5]
         let ms = timing.wire(totalMS: 13)
         XCTAssertEqual(ms["s"], 1)
         XCTAssertEqual(ms["q"], 2)
+        XCTAssertEqual(ms["x"], 0.5)
         XCTAssertEqual(ms["n"], 1.5)
-        XCTAssertEqual(ms["h"], 2.5)
+        XCTAssertEqual(ms["h"], 2)
         XCTAssertNil(ms["o"])
         try checkTiming(["ms": ms])
     }

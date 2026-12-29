@@ -1474,6 +1474,16 @@
         "target": "saved_session.get"
       }
     },
+    "2da1592128e832fb5e440e4db0bf6b5b65e3f416342e9c6b2bc999c2db6c0eb5": {
+      "non_cloud_purpose": "Explicit rerank-model --fetch retrieves pinned public files for local inference. No notes, questions or credentials are sent.",
+      "site": {
+        "call_sha256": "493674fb591f6453c47c215784852b1aba86956db0666c21d495eddcdecefb29",
+        "kind": "transport_call",
+        "owner": "<module>.check",
+        "path": "src/brainlayer/rerank.py",
+        "target": "huggingface_hub.hf_hub_download"
+      }
+    },
     "2df98a842c0139a5733568c0f508b667e391b0f97e36df9c708ab23a6a01bdbb": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/mine_frustrations.py <module>.main",
       "site": {
@@ -5964,6 +5974,16 @@
         "target": "socket.socket"
       }
     },
+    "b01bef2d456884d82f3bd43075f1aa2a33d6c241e62207e2bd42fcfe70be8bf8": {
+      "non_cloud_purpose": "Explicit rerank-model --fetch retries one corrupt pinned public file once. No credentials or user content sent.",
+      "site": {
+        "call_sha256": "b2e0ba74ad44e929afcf383537f1ee446c0a87344a141b0012bfd8cc82f790ce",
+        "kind": "transport_call",
+        "owner": "<module>.check",
+        "path": "src/brainlayer/rerank.py",
+        "target": "huggingface_hub.hf_hub_download"
+      }
+    },
     "b01f941f773c592d9c51561ca7deb43c5c18d73a127815c50e8195030b26c29d": {
       "non_cloud_purpose": "Retained module dependency binding: src/brainlayer/config.py <module>",
       "site": {
@@ -7490,6 +7510,16 @@
         "owner": "<module>.backup_upload_thread_policy",
         "path": "src/brainlayer/supervisor_child.py",
         "target": "ctypes.POINTER"
+      }
+    },
+    "df5254cd6a0a4a79040a38e635cec764390cf1f7f20c10b336e988d04fc75b6f": {
+      "non_cloud_purpose": "Load the public file downloader only for the explicit rerank-model --fetch command.",
+      "site": {
+        "call_sha256": "36aad997c7ad2e0025253329202bc6a2054a101a0ce242ead3e3b430b53ed1bb",
+        "kind": "import_binding",
+        "owner": "<module>.check",
+        "path": "src/brainlayer/rerank.py",
+        "target": "from huggingface_hub import hf_hub_download"
       }
     },
     "e027a7091fb7fc6753f1abc3d5049a1b64ee1802a690235a4b142819a8b8dff3": {

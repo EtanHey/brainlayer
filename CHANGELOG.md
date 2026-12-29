@@ -19,7 +19,6 @@
 - Groq rate limiter for enrichment backend (#68)
 
 ### Fixed
-- `brainlayer doctor` gives old notes time to get a new search vector after a late import or a watcher merge.
 - BrainBar's backup busy rejection now carries a structured `error.data.brainlayer_error_code = "backup_snapshot_busy"` (`admitted: false`). The backup client treats that code, the legacy message, or an `isError` tool result that wraps either as busy, so a wrapped rejection no longer unlinks a still-running earlier VACUUM INTO target. `initialize` reports `serverInfo.backupSnapshotInProgress`. An aged, unmarked attempt from the current writer epoch is reclaimed only when BrainBar positively reports no snapshot in progress in that same epoch. A missing, unknown or restarted status keeps the attempt (Refs #1413).
 - `brain_graph.py`: replaced correlated subquery with literal `'claude_code'` — eliminates N+1 subquery on large DBs (PR #62)
 - Removed `tree-sitter>=0.21.0` from core dependencies
@@ -33,7 +32,6 @@
 - Search validation hardened with backfill coverage (a108aff)
 
 ### Changed
-- On Apple silicon with supported PyTorch versions, the loaded embedding model uses about 780 MB less graphics memory.
 - Service JSON compatibility: doctor and drain-liveness alarm details retain retired `enrichment_backlog: null` for one release. Doctor code `queue_paused_enrichment` becomes `legacy_queue_held`; drain-health state `drain_paused` becomes `drain_legacy_queue_held`. Removed codes: `enrichment_unloaded`, `enrichment_idle_with_backlog`, `enrichment_backlog_count_failed`. Enrichment CLI options `--enrichment-label` and `--enrichment-plist-path` are removed; callers must stop passing them.
 - MCP tool count updated from 7 to 8 (brain_expand added)
 - Brain graph clustering documented as Leiden + UMAP (was incorrectly listed as HDBSCAN + UMAP)
@@ -41,6 +39,17 @@
 - `[kg]` optional extra documented in README and Optional Extras section
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
+
+## [1.6.49] - 2026-12-29
+
+### Added
+- BrainBar can put the best matching notes first. After `brainlayer rerank-model --fetch` installs an optional local model, it reads the passage of each of the first 20 results that fits the question, reorders them and moves near copies down. `BRAINLAYER_RERANK=off` in the settings file turns it off at the next search.
+
+### Changed
+- On Apple silicon with supported PyTorch versions, the loaded embedding model uses about 780 MB less graphics memory.
+
+### Fixed
+- `brainlayer doctor` gives old notes time to get a new search vector after a late import or a watcher merge.
 
 ## [1.6.48] - 2026-12-29
 

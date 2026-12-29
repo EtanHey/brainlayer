@@ -49,6 +49,7 @@ _HYBRID_CACHE_TTL = 60.0  # seconds
 _HYBRID_CACHE_MAX = 128  # max entries (LRU eviction)
 RRF_VECTOR_ALPHA = 0.25
 _MMR_CANDIDATE_LIMIT = 50
+_RERANK_COPY_COSINE = 0.95
 _DEFAULT_MMR_LAMBDA = 0.7
 try:
     _MMR_LAMBDA = float(os.environ.get("BRAINLAYER_MMR_LAMBDA", str(_DEFAULT_MMR_LAMBDA)))
@@ -1072,11 +1073,12 @@ class SearchMixin:
         scored: List[tuple[float, str, str, Dict[str, Any], Any]],
         n_results: int,
         known_vectors: Optional[Dict[str, np.ndarray]] = None,
+        near_copies: dict[str, set[str]] | None = None,
     ) -> List[tuple[float, str, str, Dict[str, Any], Any]]:
         """Diversify the top candidate pool with MMR while preserving overall recall."""
         if len(scored) < 2:
             return scored
-        if _MMR_LAMBDA >= 1.0:
+        if _MMR_LAMBDA >= 1.0 and near_copies is None:
             return scored
 
         candidate_limit = min(len(scored), _MMR_CANDIDATE_LIMIT)
@@ -1142,6 +1144,12 @@ class SearchMixin:
         cosine = np.nan_to_num(cosine, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
         cosine = np.clip(cosine, -1.0, 1.0)
         np.fill_diagonal(cosine, 0.0)
+        # Reuse this matrix after cross-encoding. No second vector lookup.
+        if near_copies is not None:
+            for i, j in zip(*np.nonzero(cosine >= _RERANK_COPY_COSINE)):
+                near_copies.setdefault(mmr_candidates[i][1], set()).add(mmr_candidates[j][1])
+        if _MMR_LAMBDA >= 1.0:
+            return scored
 
         selected: list[int] = [int(np.argmax(normalized_relevance))]
         remaining = set(range(len(mmr_candidates))) - set(selected)
@@ -2044,6 +2052,7 @@ class SearchMixin:
         importance_rerank: bool = False,
         warm_rrf: bool = False,
         flat_scan: bool = False,
+        scorer=None,
     ) -> Dict[str, List]:
         """Hybrid search combining semantic (vector) + keyword (FTS5) via Reciprocal Rank Fusion.
 
@@ -2069,6 +2078,8 @@ class SearchMixin:
         if consumer_scope is not None and consumer_scope.deny_all:
             return {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
 
+        if not query_text or not query_text.strip() or _has_recency_intent(query_text):
+            scorer = None
         # ── Cache lookup ─────────────────────────────────────────────────────
         store_key = os.fspath(getattr(self, "db_path", "<unknown-db>"))
         base_cache_key = _hybrid_cache_key(
@@ -2111,6 +2122,7 @@ class SearchMixin:
             consumer_scope.cache_key() if consumer_scope is not None else None,
             include_hidden_source_classes,
             flat_scan,
+            scorer is not None,
         )
         now = time.monotonic()
         reader_state_before_search = self._reader_cache_state()
@@ -2250,6 +2262,7 @@ class SearchMixin:
         # Wrap each term in double quotes to treat as literal strings.
         fts_query = fts_query_override or _escape_fts5_query(query_text)
         fts_results = []
+        opening_id = None
         trigram_fts_results = []
         primary_incomplete = False
         fts_incomplete = False
@@ -2692,6 +2705,7 @@ class SearchMixin:
                     opening = _fetch_opening(primary_deadline)
                     fts_incomplete = fts_incomplete or opening is None
             if opening and (not content_type_filter or opening[0][6] == content_type_filter):
+                opening_id = opening[0][0]
                 other_hits = [row for row in fts_results if row[0] != opening[0][0]]
                 fts_results = opening + other_hits[: candidate_fetch_count - 1]
             if include_operational:
@@ -3086,7 +3100,62 @@ class SearchMixin:
 
         # Sort by boosted RRF score descending
         scored.sort(key=lambda x: x[0], reverse=True)
-        scored = self._mmr_rerank_scored_results(scored, n_results=n_results, known_vectors=semantic.get("vectors"))
+        # A stored profile explicitly chooses different weights. Keep its ordering.
+        reranking = scorer is not None and agent_profile is None and not profile_read_failed and len(scored) > 1
+        near_copies = {}
+        scored = self._mmr_rerank_scored_results(
+            scored,
+            n_results=max(20, n_results) if reranking else n_results,
+            known_vectors=semantic.get("vectors"),
+            **({"near_copies": near_copies} if reranking else {}),
+        )
+        search_profile.emit(profile_scope, "rank", profile_query_id, search_profile.dur_ms(rank_started))
+        rerank_failed = False
+        if reranking:
+            started = search_profile.now()
+            try:
+                head = scored[:20]
+                scores = scorer(query_text, [row[2] for row in head])
+                if len(scores) != len(head) or not all(map(math.isfinite, scores)):
+                    raise ValueError("Invalid reranker scores")
+
+                def priority(index):
+                    _, _, doc, meta, _ = head[index]
+                    noise = _contains_precompact_or_quarantined_meta(meta, doc, include_checkpoints=include_checkpoints)
+                    return noise, -scores[index]
+
+                # Preserve the exact opening's position within its group.
+                order = sorted(range(len(head)), key=priority)
+                for index, row in enumerate(head):
+                    if row[1] == opening_id:
+                        noise = priority(index)[0]
+                        start = sum(priority(j)[0] < noise for j in order)
+                        offset = sum(priority(j)[0] == noise for j in range(index))
+                        order.remove(index)
+                        order.insert(start + offset, index)
+                        break
+                placed = set()
+                deferred = set()
+                for j in order:
+                    cid = head[j][1]
+                    if cid != opening_id and placed.intersection(near_copies.get(cid, ())):
+                        deferred.add(j)
+                    else:
+                        placed.add(cid)
+                # Stable partition within each noise class, leaving the opening slot fixed.
+                movable = iter(
+                    sorted(
+                        (j for j in order if head[j][1] != opening_id), key=lambda j: (priority(j)[0], j in deferred)
+                    )
+                )
+                scored[:20] = [head[j] if head[j][1] == opening_id else head[next(movable)] for j in order]
+            except Exception:
+                # The helper records the cause once. Never cache a failed attempt.
+                rerank_failed = True
+            finally:
+                search_profile.emit(
+                    profile_scope, "rerank", profile_query_id, search_profile.dur_ms(started), failed=rerank_failed
+                )
 
         ids = [s[1] for s in scored[:n_results]]
         documents = [s[2] for s in scored[:n_results]]
@@ -3100,7 +3169,6 @@ class SearchMixin:
             "distances": [distances],
         }
 
-        search_profile.emit(profile_scope, "rank", profile_query_id, search_profile.dur_ms(rank_started))
         self._queue_retrieval_strengthening(ids)
 
         # ── Cache store ──────────────────────────────────────────────────────
@@ -3111,6 +3179,7 @@ class SearchMixin:
         reader_state_after_search = self._reader_cache_state()
         if (
             not fts_incomplete
+            and not rerank_failed
             and not semantic_degraded
             and not profile_read_failed
             and not kg_boost_failed

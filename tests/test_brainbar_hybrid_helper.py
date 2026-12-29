@@ -42,11 +42,11 @@ def test_warm_preloads_embedding_without_running_hybrid_search(monkeypatch, tmp_
 def test_status_reports_helper_readiness(tmp_path):
     helper = HybridSearchHelper(socket_path=tmp_path / "helper.sock", db_path=tmp_path / "brain.db")
 
-    assert helper._handle_request({"method": "status"}) == {"ok": True, "ready": False}
+    assert helper._handle_request({"method": "status"}) == {"ok": True, "ready": False, "rerank": {"state": "absent"}}
 
     helper._ready = True
 
-    assert helper._handle_request({"method": "status"}) == {"ok": True, "ready": True}
+    assert helper._handle_request({"method": "status"}) == {"ok": True, "ready": True, "rerank": {"state": "absent"}}
 
 
 def test_helper_does_not_bind_socket_until_warm_finishes(tmp_path):
