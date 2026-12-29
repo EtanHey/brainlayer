@@ -123,17 +123,24 @@ def test_a_common_word_in_a_short_date_range_is_not_walked_outside_it(store):
         assert "ftsInterrupted" not in stages
         return ids, count
 
-    dated = [
-        (f"note-{i:04d}", "2026-12-20T10:00:00Z" if 300 <= i < 310 else "2026-01-05T10:00:00Z") for i in range(NOTES)
+    inside = range(300, 310)
+    rows = [
+        {
+            "id": f"note-{i:04d}",
+            "content": "timeout inside" if i in inside else "timeout before",
+            "created_at": "2026-12-20T10:00:00Z" if i in inside else "2026-01-05T10:00:00Z",
+            "tags": "[]",
+        }
+        for i in range(NOTES)
     ]
-    _add(store, [{"id": i, "content": f"timeout entry{i[-4:]}", "created_at": day, "tags": "[]"} for i, day in dated])
+    _add(store, rows)
     steps("warm")
 
     ids, common = steps("timeout")
-    one, rare = steps("entry0305")
+    same, rare = steps("inside")
 
-    assert sorted(ids) == [f"note-{i:04d}" for i in range(300, 310)] and one == ["note-0305"]
-    assert common - rare < 2 * NOTES
+    assert sorted(ids) == sorted(same) == [f"note-{i:04d}" for i in inside]
+    assert common - rare < NOTES
 
 
 def _spellings(char):
