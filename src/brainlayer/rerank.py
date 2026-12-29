@@ -81,6 +81,8 @@ def check(fetch: bool = False) -> Path:
 _WORD = re.compile(r"\w+")
 # Bound tokenizer and regex work even for pasted transcripts. Keep both ends.
 _EDGE_CHARS = 16384
+# Leave ample space for 256 tokens, but never tokenize a whole pasted transcript per pair.
+_QUESTION_CHARS = 2048
 
 
 def _best_start(offsets, hits, weights, room):
@@ -191,12 +193,16 @@ class Scorer:
         with torch.inference_mode():
             return self._forward(question, texts)
 
+    def _encode(self, question, texts):
+        texts = parts(self.plain, question, texts)
+        question = question[:_QUESTION_CHARS]
+        return self.tokenizer.encode_batch([(question, t) for t in texts])
+
     def _forward(self, question, texts):
         import torch
         from torch.nn import functional as F
 
-        texts = parts(self.plain, question, texts)
-        encoded = self.tokenizer.encode_batch([(question, t) for t in texts])
+        encoded = self._encode(question, texts)
         ids = torch.tensor([e.ids for e in encoded], device=self.device)
         valid = torch.tensor([e.attention_mask for e in encoded], device=self.device, dtype=torch.bool)[
             :, None, None, :
@@ -333,7 +339,9 @@ class Resident:
             return
         try:
             # Trigger first-use kernels before a real question reaches the helper.
-            self.score(device, "orchard", ["green tree " * 130] * 20, warming=True)
+            from .search_repo import _RERANK_CLOSEST, _RERANK_MERGED
+
+            self.score(device, "orchard", ["green tree " * 130] * (_RERANK_MERGED + _RERANK_CLOSEST), warming=True)
         except Exception:
             # score recorded the failure. Embedding must remain available.
             return

@@ -7,8 +7,13 @@ from brainlayer.vector_store import VectorStore
 from tests.test_helper_tiered_embedder import _tiers
 
 
+@pytest.fixture(autouse=True)
+def _clear_rerank_switch(monkeypatch):
+    monkeypatch.delenv("BRAINLAYER_RERANK", raising=False)
+
+
 @pytest.mark.embedding_model
-def test_reference():
+def test_reference(monkeypatch):
     from brainlayer import rerank
 
     if not rerank.folder().exists():
@@ -37,6 +42,11 @@ def test_reference():
             errors.append(max(abs(np.array(actual) - expected)))
             assert np.argsort(actual).tolist() == np.argsort(expected).tolist(), errors
             assert direct.score(query, [texts[1]])[0] == pytest.approx(actual[1], abs=0.0001)
+        question = "איפה העץ? " + "print(tree) " * 200
+        assert len(question) > rerank._QUESTION_CHARS
+        bounded = direct.score(question, texts[:3])
+        monkeypatch.setattr(rerank, "_QUESTION_CHARS", 32768)
+        assert direct.score(question, texts[:3]) == bounded
         print("220 pairs max absolute difference", max(errors))
         assert max(errors) < 0.0001
     finally:
@@ -667,3 +677,276 @@ def test_late_passage_reaches_model():
     chosen = rerank.parts(model.plain, q, [text])[0]
     assert len(chosen) < len(text) and chosen.endswith("orchard")
     assert model.score(q, [text]) == pytest.approx(model.score(q, [chosen]), abs=1e-5)
+
+
+QUESTION = "where do citrus trees grow"
+
+
+@pytest.fixture
+def orchard(tmp_path):
+    from tests.test_hybrid_search import _insert_chunk
+
+    db = VectorStore(tmp_path / "orchard.db")
+    db._binary_index_available = False
+    try:
+        for i in range(50):
+            vector = [0.0] * 1024
+            vector[i + 1] = 1.0
+            _insert_chunk(db, chunk_id=f"word{i}", content=f"row {QUESTION} {i}", embedding=vector)
+        for i in range(12):
+            vector = [1.0, i / 100] + [0.0] * 1022
+            _insert_chunk(db, chunk_id=f"meaning{i}", content=f"sunny groves {i}", embedding=vector)
+        yield db
+    finally:
+        db.close()
+
+
+def ask(db, scorer=None, query=QUESTION, n=5, **kwargs):
+    return db.hybrid_search(
+        query_text=query, query_embedding=[1.0] + [0.0] * 1023, n_results=n, warm_rrf=True, scorer=scorer, **kwargs
+    )["ids"][0]
+
+
+def test_closest_five_words(orchard):
+    seen = []
+
+    def prefer_groves(q, texts):
+        seen.extend(texts)
+        return [int(t.startswith("sunny")) for t in texts]
+
+    assert "meaning0" not in ask(orchard)
+    result = ask(orchard, prefer_groves)
+    assert result[0] == "meaning0", result
+    assert seen[20:] == [f"sunny groves {i}" for i in range(10)]
+    assert len(set(seen)) == 30
+    assert all(cid.startswith("word") for cid in result[1:])
+
+
+def test_reserve_opening_before_copy(notes, monkeypatch):
+    opening = store_memory(notes, None, "orchard opening", "note")["id"]
+    copy = store_memory(notes, None, "row orchard twin", "note")["id"]
+    other = store_memory(notes, None, "row orchard other", "note")["id"]
+    monkeypatch.setattr(notes, "_load_chunk_embeddings", lambda keys: {opening: [1, 0], copy: [1, 0]})
+    original = notes._mmr_rerank_scored_results
+
+    def with_leader(*args, **kwargs):
+        rows = original(*args, **kwargs)
+        return sorted(rows, key=lambda row: row[1] != other)
+
+    monkeypatch.setattr(notes, "_mmr_rerank_scored_results", with_leader)
+    result = search(notes, lambda q, texts: [int("twin" in t) for t in texts])
+    assert result[1] == opening
+    assert copy not in result
+
+
+def test_closest_filters(orchard):
+    orchard.conn.execute("UPDATE chunks SET project='other' WHERE id='meaning0'")
+    orchard.conn.execute("UPDATE chunks SET source_class='desktop' WHERE id='meaning1'")
+    orchard.conn.execute("UPDATE chunks SET archived_at='2026-01-01' WHERE id='meaning2'")
+    seen = []
+
+    def tied(q, texts):
+        seen.extend(texts)
+        return [0] * len(texts)
+
+    result = ask(orchard, tied, n=70, project_filter="hybrid-test")
+    assert seen[20:29] == [f"sunny groves {i}" for i in range(3, 12)]
+    assert seen[29].startswith("row ") and len(set(seen)) == 30
+    assert len(result) == len(set(result)) == 59
+    assert not {"meaning0", "meaning1", "meaning2"}.intersection(result)
+
+
+@pytest.mark.parametrize("invalid", ["raise", "nan", "short"])
+def test_failed_expansion_keeps_tail(orchard, invalid):
+    calls = []
+
+    def fail(q, texts):
+        calls.append(len(texts))
+        if invalid == "raise":
+            raise ValueError
+        return [float("nan")] * len(texts) if invalid == "nan" else [0] * 20
+
+    assert ask(orchard, fail, n=70) == ask(orchard, n=70)
+    assert calls == [30]
+
+
+@pytest.mark.parametrize("mode", ["short", "degraded", "empty", "profile"])
+def test_no_expansion(orchard, monkeypatch, mode):
+    options = {}
+    if mode == "short":
+        options["query"] = "where do citrus trees"
+    elif mode == "profile":
+        monkeypatch.setattr(orchard, "_read_agent_profile", lambda _: ({"profile": {}}, False))
+        options["agent_id"] = "writer"
+    elif mode == "empty":
+        monkeypatch.setattr(
+            orchard, "search", lambda **kw: {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
+        )
+    else:
+        original = orchard.search
+        monkeypatch.setattr(orchard, "search", lambda **kw: dict(original(**kw), degraded=True))
+    calls = []
+
+    def reverse(q, texts):
+        calls.append(len(texts))
+        return list(range(len(texts)))
+
+    baseline = ask(orchard, n=70, **options)
+    result = ask(orchard, reverse, n=70, **options)
+    assert calls == ([] if mode == "profile" else [20])
+    assert result == (baseline if mode == "profile" else baseline[:20][::-1] + baseline[20:])
+
+
+def test_small_semantic_pool(orchard):
+    seen = []
+
+    def tied(q, texts):
+        seen.extend(texts)
+        return [0] * len(texts)
+
+    orchard.conn.execute("UPDATE chunks SET project='other' WHERE id LIKE 'word%'")
+    result = ask(orchard, tied, n=20, project_filter="hybrid-test")
+    assert len(seen) == len(set(seen)) == len(result) == 12
+
+
+def test_closest_reuses_vectors(orchard, monkeypatch):
+    original = orchard.search
+    load = orchard._load_chunk_embeddings
+    calls = []
+
+    def semantic(**kwargs):
+        rows = original(**kwargs)
+        rows["vectors"] = load(["meaning0", "meaning1"])
+        return rows
+
+    def read(ids):
+        calls.append(ids)
+        return load(ids)
+
+    monkeypatch.setattr(orchard, "search", semantic)
+    monkeypatch.setattr(orchard, "_load_chunk_embeddings", read)
+    result = ask(orchard, lambda q, texts: [int(t.startswith("sunny")) for t in texts])
+    assert len(calls) == 1
+    assert len(calls[0]) == len(set(calls[0]))
+    assert "meaning2" in calls[0] and not {"meaning0", "meaning1"}.intersection(calls[0])
+    assert result[0] == "meaning0" and result[1].startswith("word")
+
+
+@pytest.mark.parametrize("prefix", ["איפה גדלים עצי הדר בארץ ", "if (value != null) return value; "])
+def test_separate_question_limits_for_passage_and_pairs(prefix):
+    from types import SimpleNamespace
+
+    model = object.__new__(rerank.Scorer)
+    model.plain = Words()
+    model.tokenizer = SimpleNamespace(encode_batch=lambda pairs: pairs)
+    texts = ["unrelated"] * 30
+    question = (prefix * 2000)[:32768]
+    for length in (2047, 32768):
+        model.plain.work = 0
+        pairs = model._encode(question[:length], texts)
+        assert pairs == [(question[: min(length, 2048)], "unrelated")] * 30
+        assert model.plain.work == min(length, 16384)
+
+
+def test_partial_semantic_list_with_overlap(orchard, monkeypatch):
+    original = orchard.search
+    seen = []
+
+    def limited(**kwargs):
+        rows = original(**kwargs)
+        indices = [rows["ids"][0].index("word0"), 0, 1]
+        return {key: [[rows[key][0][i] for i in indices]] for key in ("ids", "documents", "metadatas", "distances")}
+
+    def tied(q, texts):
+        seen.extend(texts)
+        return [0] * len(texts)
+
+    monkeypatch.setattr(orchard, "search", limited)
+    result = ask(orchard, tied, n=70)
+    assert len(seen) == len(set(seen)) == 22
+    assert seen[20:] == ["sunny groves 0", "sunny groves 1"]
+    assert result.count("word0") == 1
+
+
+@pytest.mark.asyncio
+async def test_file_route_skips_scorer(monkeypatch):
+    from brainlayer.mcp import search_handler
+
+    async def timeline(**kwargs):
+        return ["timeline"]
+
+    async def recall(**kwargs):
+        return ["related"]
+
+    monkeypatch.setattr(search_handler, "_file_timeline", timeline)
+    monkeypatch.setattr(search_handler, "_recall", recall)
+    token = search_handler.helper_scorer.set(lambda *_: pytest.fail("file route called scorer"))
+    try:
+        result = await search_handler._brain_search(
+            QUESTION, file_path="orchard.py", project="trees", allow_helper_route=False
+        )
+        assert result == ["timeline", "related"]
+    finally:
+        search_handler.helper_scorer.reset(token)
+
+
+def test_closest_excludes_meta_noise_after_semantic_search(orchard, monkeypatch):
+    orchard.conn.execute("UPDATE chunks SET content='sunny groves brain_search( 0' WHERE id='meaning0'")
+    original = orchard.search
+    semantic_ids = []
+    seen = []
+
+    def record(**kwargs):
+        rows = original(**kwargs)
+        semantic_ids.extend(rows["ids"][0])
+        return rows
+
+    def tied(q, texts):
+        seen.extend(texts)
+        return [0] * len(texts)
+
+    monkeypatch.setattr(orchard, "search", record)
+    result = ask(orchard, tied, n=70)
+    assert semantic_ids[0] == "meaning0"
+    assert len(seen) == 30 and all("brain_search(" not in text for text in seen)
+    assert "meaning0" not in result
+
+
+def test_closest_leaves_quarantined_notes_behind_ordinary_tail(orchard):
+    orchard.conn.execute("UPDATE chunks SET tags='[\"quarantined\"]' WHERE id='meaning0'")
+    seen = []
+
+    def prefer_groves(q, texts):
+        seen.extend(texts)
+        return [int(t.startswith("sunny")) for t in texts]
+
+    result = ask(orchard, prefer_groves, n=70)
+    assert result[-1] == ask(orchard, n=70)[-1] == "meaning0"
+    assert seen[20:] == [f"sunny groves {i}" for i in range(1, 11)]
+    assert result[0] == "meaning1" and len(result) == 62
+
+
+@pytest.mark.parametrize("include_checkpoints", [False, True])
+def test_closest_adds_checkpoints_only_when_asked(orchard, include_checkpoints):
+    orchard.conn.execute("UPDATE chunks SET tags='[\"quarantined\"]' WHERE id='meaning0'")
+    orchard.conn.execute("UPDATE chunks SET tags='[\"precompact\"]' WHERE id='meaning1'")
+    seen = []
+
+    def tied(q, texts):
+        seen.extend(texts)
+        return [0] * len(texts)
+
+    ask(orchard, tied, n=70, include_checkpoints=include_checkpoints)
+    first = 1 if include_checkpoints else 2
+    assert seen[20:] == [f"sunny groves {i}" for i in range(first, first + 10)]
+
+
+def test_late_question_word_selects_passage():
+    from types import SimpleNamespace
+
+    model = object.__new__(rerank.Scorer)
+    model.plain = Words()
+    model.tokenizer = SimpleNamespace(encode_batch=lambda pairs: pairs)
+    question = "paste " * 665 + "orchard"
+    note = "leaf " * 500 + "orchard"
+    assert model._encode(question, [note]) == [(question[:2048], "leaf " * 63 + "orchard")]

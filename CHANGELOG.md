@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- For questions of five words or more, local reranking also reads up to ten notes that match the meaning even when the wording differs.
+
 ### Added
 - `brain_expand` MCP tool — expand a chunk_id with N surrounding chunks for full context retrieval
 - Groq enrichment backend support (`GROQ_API_KEY`, `BRAINLAYER_GROQ_URL`, `BRAINLAYER_GROQ_MODEL`)
