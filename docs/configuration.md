@@ -1308,9 +1308,10 @@ index and for all-CPU against all-MPS. A passage fallback still encodes on MPS w
 fraction of the recommended working set. A batch that hits the cap is split in half and retried,
 and the MPS cache is emptied after every batch. `0` disables the cap.
 
-On supported PyTorch builds, BrainLayer gives MPS allocations of 10 MiB or more their own
-heaps to reduce unused graphics memory. Your `mps_large_alloc_threshold_mb` value in
-`PYTORCH_ALLOC_CONF` takes precedence, and other allocator settings are preserved.
+PyTorch packs large MPS tensors into shared 1 GiB blocks of graphics memory. On supported builds,
+BrainLayer gives each tensor of 10 MiB or more a block of its own size, so less stays unused.
+Your `mps_large_alloc_threshold_mb` value in `PYTORCH_ALLOC_CONF` takes precedence, and other
+allocator settings are preserved.
 
 ### Vectors from another model (`brainlayer repair-vectors`)
 
