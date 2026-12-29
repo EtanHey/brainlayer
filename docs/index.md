@@ -54,7 +54,7 @@ Your agent now has persistent memory. Ask it:
 
 - *"What approach did I use for auth last month?"* → `brain_search`
 - *"Open this result in full"* → `brain_expand`
-- *"What was I working on yesterday?"* → `brain_recall`
+- *"What was I working on yesterday?"* → `brain_search`, with dates
 - *"Remember this for later"* → `brain_store`
 
 ## Architecture Overview

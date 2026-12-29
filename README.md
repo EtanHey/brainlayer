@@ -18,7 +18,7 @@ BrainLayer gives any MCP-compatible AI agent persistent memory across conversati
 ```text
 "What approach did I use for auth last month?"     →  brain_search
 "Remember this decision for later"                 →  brain_store
-"What was I working on yesterday?"                 →  brain_recall
+"What was I working on yesterday?"                 →  brain_search (with dates)
 "Ingest this meeting transcript"                   →  brain_digest
 "What do we know about this person?"               →  brain_get_person
 ```
@@ -147,26 +147,27 @@ See [docs/mcp-config.md](docs/mcp-config.md).
 
 ## MCP Tools (16)
 
-The agent-facing MCP server is **BrainBar** on `/tmp/brainbar.sock`. It defines 16 tools, and
-every definition carries [ToolAnnotations](https://modelcontextprotocol.io/specification/2025-03-26/server/tools#annotations)
-so agents know which calls are safe to run without confirmation.
+The agent-facing MCP server is **BrainBar** on `/tmp/brainbar.sock`. It defines 16 tools. In the full
+list each one carries [ToolAnnotations](https://modelcontextprotocol.io/specification/2025-03-26/server/tools#annotations),
+hints that say which calls only read. The short core list leaves them out.
 
 **Sessions boot into a core palette of 5.** By default `tools/list` returns `brain_search`,
 `brain_store`, `brain_recall`, `brain_expand`, and `expand_palette` — with short descriptions, to
-keep the boot payload small. Call `expand_palette` (or set `BRAINLAYER_MCP_PROFILE=full` on the
-server) to get all 16 with their full descriptions. Calling a gated tool before expanding returns
-an error that tells you to expand.
+keep the boot payload small. To get all 16, call `expand_palette`, which answers with names only, then
+`tools/list` again on the same connection. `BRAINLAYER_MCP_PROFILE=full` on the server gives all 16 from
+the start. Calling a gated tool before expanding returns an error that tells you to expand, except for
+`brain_backup_vacuum_into`, which always works.
 
 | Tool | Type | Core | What it does |
 |------|------|:----:|-------------|
 | `brain_search` | read | ● | Semantic + keyword hybrid search across all memories. Lifecycle-aware, MMR-deduped. |
-| `brain_store` | write | ● | Persist decisions, corrections, bug causes, learnings. Auto-importance scoring. |
-| `brain_recall` | read | ● | Session-level context — current work, recent sessions, one session's detail, or stats. |
+| `brain_store` | write | ● | Persist decisions, corrections, bug causes, learnings. Importance is 5 unless you give one. |
+| `brain_recall` | read | ● | Statistics by default, one session's context (needs its `session_id`), or injection events. |
 | `brain_expand` | read | ● | Open one search result in full, with the chunks around it. |
 | `brain_entity` | read | | Look up a person, project, company, or tool in the knowledge graph and its relations. |
 | `brain_get_person` | read | | One person's profile, relations, and linked memories in a single call. |
 | `brain_tags` | read | | List tags in use with counts; filter by substring. |
-| `brain_digest` | write | | Digest a large raw block (transcript, doc, article) into a searchable chunk and connect its entities into the KG. |
+| `brain_digest` | write | | Store a large raw block (transcript, doc, article) as one searchable chunk and link the entities the KG already knows. |
 | `brain_update` | write | | Change an existing chunk's importance or tags. Does not edit content. |
 | `brain_subscribe` | write | | Subscribe an agent to live notifications for given tags. |
 | `brain_unsubscribe` | write | | Remove some or all of an agent's tag subscriptions. |
