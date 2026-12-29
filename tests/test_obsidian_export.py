@@ -718,27 +718,27 @@ def test_formerly_shared_title(tmp_path, export_store, force, project):
     assert f"[[{hashed.stem}]]" in (vault / "Plans/shared.md").read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("force", [False, True])
-def test_redirected_plan_leaves_ownerless_note(tmp_path, export_store, force):
+def test_redirected_plan_with_edited_header_keeps_its_note(tmp_path, export_store):
     from brainlayer.pipeline.obsidian_export import _hashed_stem, _note_name, export_obsidian
 
     vault = tmp_path / "vault"
     literal = _note_name("a?b")
     export_store.store_session_context("first", "demo", plan_name="a?b")
     export_obsidian(export_store, str(vault))
-    mine = vault / "Plans" / f"{_hashed_stem(literal, literal)}.md"
-    mine.write_text("my notes", encoding="utf-8")
     export_store.store_session_context("second", "demo", plan_name=literal)
-    for _ in range(2):
-        export_obsidian(export_store, str(vault), force=force)
-    assert mine.read_text(encoding="utf-8") == "my notes"
-    plans = {
-        note: frontmatter(note.read_text(encoding="utf-8"))["plan"] for note in vault.glob("Plans/*.md") if note != mine
-    }
-    assert sorted(plans.values()) == sorted(["a?b", literal])
-    target = next(note.stem for note, plan in plans.items() if plan == literal)
+    export_obsidian(export_store, str(vault))
+    note = vault / "Plans" / f"{_hashed_stem(literal, literal)}.md"
+    assert frontmatter(note.read_text(encoding="utf-8"))["plan"] == literal
+    notes = sorted(vault.rglob("*.md"))
+    note.write_text("my notes", encoding="utf-8")
+    export_obsidian(export_store, str(vault))
+    assert note.read_text(encoding="utf-8") == "my notes"
+    assert sorted(vault.rglob("*.md")) == notes
     session = next((vault / "Sessions").glob("*(second).md")).read_text(encoding="utf-8")
-    assert f"[[{target}]]" in session
+    assert f"[[{note.stem}]]" in session
+    export_obsidian(export_store, str(vault), force=True)  # "Overwrite existing notes"
+    assert frontmatter(note.read_text(encoding="utf-8"))["plan"] == literal
+    assert sorted(vault.rglob("*.md")) == notes
 
 
 @pytest.mark.parametrize("edit", ["'{}'", '"{}" # remark', "'{}' # remark"])

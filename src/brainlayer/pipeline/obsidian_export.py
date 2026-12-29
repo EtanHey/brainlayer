@@ -123,12 +123,9 @@ def _reserve_name(name: str, identity: str, used: set[str], directory: Path, fie
 
     candidate = name
     serial = 0
-    while True:
-        if _name_key(candidate) not in used:
-            exists, previous = _note_owner(directory / f"{candidate}.md", field)
-            # A note without an owner is taken over only under its own plain name.
-            if not exists or previous == owner or (previous is None and serial == 0):
-                break
+    # A fallback name carries the hash of its full ID: a note there without an owner is that
+    # export's own note with the header edited out, so it keeps its place and gets no second copy.
+    while _name_key(candidate) in used or _note_owner(directory / f"{candidate}.md", field)[1] not in (None, owner):
         candidate = _hashed_stem(name, identity, serial)
         serial += 1
     used.add(_name_key(candidate))
