@@ -362,6 +362,8 @@ Contributions welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup, tes
 
 ## License
 
+The optional [Ettin reranker](https://huggingface.co/cross-encoder/ettin-reranker-32m-v1) is licensed under Apache 2.0 and downloaded separately.
+
 Apache 2.0 — see [LICENSE](LICENSE).
 
 ## Part of Golems

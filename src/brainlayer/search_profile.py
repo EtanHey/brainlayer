@@ -26,6 +26,7 @@ _KEYS = {
     "float_rerank": "v",
     "fts_merge": "f",
     "rank": "r",
+    "rerank": "x",
     "session": "n",
     "kg": "g",
     "format": "p",

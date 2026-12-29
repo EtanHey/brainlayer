@@ -1313,6 +1313,31 @@ def _check_queue_drain(
         )
 
 
+def _check_reranker(result: DoctorResult) -> None:
+    from . import rerank
+
+    state = rerank.availability()["state"]
+    if state == "off":
+        result.issues.append(DoctorIssue("rerank_off", "info", "Local reranking is disabled"))
+    elif state == "absent":
+        result.issues.append(
+            DoctorIssue(
+                "rerank_absent", "info", "Optional local reranker absent. Install with brainlayer rerank-model --fetch"
+            )
+        )
+    else:
+        try:
+            rerank.Resident().score("cpu", "orchard", ["an apple tree"])
+        except Exception as exc:
+            result.warning(
+                "rerank_failed",
+                "Local reranker failed its CPU check. Run brainlayer rerank-model --check",
+                cause=type(exc).__name__,
+            )
+        else:
+            result.issues.append(DoctorIssue("rerank_ready", "info", "Local reranker passed its CPU check"))
+
+
 def run_doctor(
     config: DoctorConfig,
     *,
@@ -1323,6 +1348,7 @@ def run_doctor(
     now = now_fn()
     result = DoctorResult(checked_at=now.isoformat(), ok=True, exit_code=0)
 
+    _check_reranker(result)
     _check_cli_path_shadow(result)
     _check_personal_number_mask(result, command_runner)
 

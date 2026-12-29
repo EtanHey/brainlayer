@@ -380,7 +380,7 @@ def test_away_release_runs_between_continuous_requests_through_the_real_serve_lo
         assert active.unloads == 1
         assert unloads_during_request == [False], "never released while a request holds the embedder"
         status = call({"method": "status"})
-        assert status == {"ok": True, "ready": True}
+        assert status == {"ok": True, "ready": True, "rerank": {"state": "absent"}}
         assert reads == [5, 3600], "requests read only the cached presence, never the system probe"
     finally:
         helper.stop()

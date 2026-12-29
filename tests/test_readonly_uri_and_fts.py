@@ -151,6 +151,7 @@ def test_doctor_explains_operational_orphan(tmp_path, monkeypatch):
         "_check_fast_search_limit",
         "_check_services",
         "_check_queue_drain",
+        "_check_reranker",
     ):
         monkeypatch.setattr(doctor, name, lambda *args: None)
     result = doctor.run_doctor(config)

@@ -1313,6 +1313,39 @@ BrainLayer gives each tensor of 10 MiB or more a block of its own size, so less 
 Your `mps_large_alloc_threshold_mb` value in `PYTORCH_ALLOC_CONF` takes precedence, and other
 allocator settings are preserved.
 
+### Optional local reranking
+
+Run `brainlayer rerank-model --fetch` to download the pinned public
+[cross-encoder/ettin-reranker-32m-v1](https://huggingface.co/cross-encoder/ettin-reranker-32m-v1)
+(Apache 2.0, about 127 MB of weights) into the Hugging Face cache without a token.
+`brainlayer rerank-model --check` verifies the files offline. The helper never downloads
+anything. To disable reranking, put this line in `~/.config/brainlayer/brainlayer.env`
+(or the file named by `BRAINLAYER_ENV_FILE`).
+
+```sh
+BRAINLAYER_RERANK=off
+```
+
+The change takes effect at the next search. Set the value to `on` to re-enable it.
+The file wins over the process environment. If the file becomes unreadable, the
+helper keeps the last setting and reports `settings_error` in its reranker status.
+
+With the model installed, the helper reads each of the first 20 notes alongside the
+question (256 tokens per pair) before cutting the list to the requested length.
+It selects a passage by matching distinct question words, giving rare words more
+weight. For notes over 32,768 characters it examines the first and last 16,384
+characters. Near copies move behind other matches in their group. Later
+notes keep their order. The helper preserves exact opening placement, keeps quarantined
+notes behind ordinary notes and skips this step for recency questions, origin order and
+stored agent ranking profiles. Command-line searches keep their existing order.
+
+The helper warms a CPU copy at startup and keeps it when it loads an MPS copy
+between requests. It drops the MPS copy when the embedder goes idle. A failed
+device waits five minutes before retrying. If MPS fails, the same search can use
+the CPU copy. Without a working model, search keeps its original order.
+The helper's `status` reports the serving device and failures under `rerank`. `brainlayer doctor` checks
+the local files and runs a small CPU example when the model is enabled and present.
+
 ### Vectors from another model (`brainlayer repair-vectors`)
 
 Vector search compares vectors, so every stored vector must come from the indexing model. Another

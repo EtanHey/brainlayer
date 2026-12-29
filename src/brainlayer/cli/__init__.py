@@ -1895,6 +1895,29 @@ def _run_status_doctor_cli(config, *, timeout_seconds: float | None = None):
     return _status_doctor_result_from_payload(payload)
 
 
+@app.command("rerank-model")
+def rerank_model_command(
+    check: bool = typer.Option(False, "--check", help="Verify the cached files offline."),
+    fetch: bool = typer.Option(False, "--fetch", help="Download and verify the pinned public model."),
+) -> None:
+    """Check or fetch the optional local search reranker."""
+    from .. import rerank
+
+    if check == fetch:
+        raise typer.BadParameter("Choose either --check or --fetch")
+    try:
+        path = rerank.check(fetch=fetch)
+    except rerank.WrongHash as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    except Exception as exc:
+        typer.echo(
+            f"Reranker unavailable ({type(exc).__name__}). Run brainlayer rerank-model --fetch to install.", err=True
+        )
+        raise typer.Exit(1) from None
+    typer.echo(f"Verified {rerank.MODEL} at {path}")
+
+
 @app.command("doctor")
 def doctor_command(
     db: Optional[Path] = typer.Option(None, "--db", help="Path to brainlayer.db"),
