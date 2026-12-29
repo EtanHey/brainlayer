@@ -1,9 +1,11 @@
 """Exercise the writer start lock without opening any database connections."""
 
 import fcntl
+import linecache
 import multiprocessing
 import os
-from contextlib import ExitStack
+import sys
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -212,3 +214,326 @@ def test_sibling_release_preserves_first_claim(claimant, monkeypatch):
     assert claimant._PIDFILE_REFS[path] == 1
     assert os.path.samestat(original, path.stat())
     assert claimant._read_writer_pidfile(path) == os.getpid()
+
+
+# The code scan and the session finish write with sqlite3, without a VectorStore, under the same claim.
+
+DEAD_PID = 99_999_999  # above every pid the system hands out
+
+
+def scan_claim(database):
+    from brainlayer.pipeline.code_intelligence import _code_intelligence_writer_lock
+
+    return _code_intelligence_writer_lock(database, dry_run=False)
+
+
+@contextmanager
+def store_claim(module, database):
+    store = module.VectorStore.__new__(module.VectorStore)
+    store._initialize_instance_state(database, readonly=False, create_parent=False)
+    store._acquire_writer_pidfile()
+    try:
+        yield
+    finally:
+        store._release_writer_pidfile()
+
+
+def take(module, database, kind):
+    return scan_claim(database) if kind == "scan" else store_claim(module, database)
+
+
+def held_claim(module, database, path, pipe, kind, boundary):
+    """Claim once, stopping at `boundary` until the parent has run the other writer."""
+    real_open, real_kill = os.open, os.kill
+
+    def wait_here():
+        nonlocal boundary
+        boundary = None
+        pipe.send("paused")
+        assert receive(pipe) == "resume"
+
+    def create(name, flags, *args, **kwargs):
+        fd = real_open(name, flags, *args, **kwargs)
+        if boundary == "created" and name == path and flags & os.O_EXCL:
+            wait_here()
+        return fd
+
+    def probe(pid, signal):
+        if boundary == "stale" and pid == DEAD_PID:
+            wait_here()
+        real_kill(pid, signal)
+
+    with patch.object(os, "open", create), patch.object(os, "kill", probe):
+        try:
+            with take(module, database, kind):
+                pipe.send(True)
+                assert receive(pipe) == "release"
+        except RuntimeError as error:
+            assert "writer" in str(error)
+            pipe.send(False)
+            assert receive(pipe) == "release"
+
+
+@pytest.fixture
+def claim_file(synthetic_account, tmp_path):
+    database = tmp_path / "invented.db"
+    database.touch()
+    probe = synthetic_account.VectorStore.__new__(synthetic_account.VectorStore)
+    probe.db_path = database
+    path = probe._writer_pidfile_path()
+    path.parent.mkdir()
+    return database, path
+
+
+@pytest.mark.parametrize("boundary", ["created", "stale"])
+@pytest.mark.parametrize("first,second", [("scan", "store"), ("scan", "scan"), ("store", "scan")])
+def test_scan_and_store_never_both_claim(synthetic_account, claim_file, boundary, first, second):
+    ctx = multiprocessing.get_context("fork")
+    database, path = claim_file
+    if boundary == "stale":
+        path.write_text(f"{DEAD_PID}\n")
+    with ExitStack() as stack:
+
+        def start(kind, stop_at):
+            parent, child = ctx.Pipe()
+            process = ctx.Process(target=held_claim, args=(synthetic_account, database, path, child, kind, stop_at))
+            process.start()
+            child.close()
+            stack.callback(stop, process, parent)
+            return process, parent
+
+        a, pipe_a = start(first, boundary)
+        assert receive(pipe_a) == "paused"
+        b, pipe_b = start(second, None)
+        claimed_b = receive(pipe_b)
+        pipe_a.send("resume")
+        claimed_a = receive(pipe_a)
+        assert claimed_a + claimed_b == 1, f"{first} claimed={claimed_a}, {second} claimed={claimed_b}"
+        assert int(path.read_text().splitlines()[0]) == (a.pid if claimed_a else b.pid)
+    assert not path.exists()
+
+
+def race(module, database, path, kind, side, barrier, owned):
+    for turn in range(len(owned) // 2):
+        if side == 0:
+            # What an ended or interrupted writer can leave behind.
+            leftover = [None, "", f"{DEAD_PID}\n"][turn % 3]
+            if leftover is not None:
+                path.write_text(leftover)
+        barrier.wait(10)
+        try:
+            with take(module, database, kind):
+                owned[2 * turn + side] = 1
+                barrier.wait(10)  # hold it until the other one has its answer
+        except RuntimeError:
+            barrier.wait(10)
+        barrier.wait(10)
+
+
+@pytest.mark.parametrize("kinds", [("store", "scan"), ("scan", "scan")])
+def test_processes_starting_together_never_share_the_store(synthetic_account, claim_file, kinds):
+    ctx = multiprocessing.get_context("fork")
+    database, path = claim_file
+    turns = 150
+    barrier, owned = ctx.Barrier(2), ctx.Array("b", 2 * turns)
+    children = [
+        ctx.Process(target=race, args=(synthetic_account, database, path, kind, side, barrier, owned))
+        for side, kind in enumerate(kinds)
+    ]
+    for child in children:
+        child.start()
+    for child in children:
+        child.join(60)
+        if child.is_alive():
+            child.kill()
+            child.join()
+    assert [child.exitcode for child in children] == [0, 0]
+    owners = [owned[2 * turn] + owned[2 * turn + 1] for turn in range(turns)]
+    assert owners.count(2) == 0, f"two owners in {owners.count(2)} of {turns} starts"
+    assert owners.count(1) > turns / 2
+
+
+def test_scan_shares_its_claim_with_a_store_opened_inside(claimant):
+    path = claimant._writer_pidfile_path()
+    with scan_claim(claimant.db_path):
+        ours = path.stat()
+        claimant._acquire_writer_pidfile()
+        claimant._release_writer_pidfile()
+        assert os.path.samestat(ours, path.stat())
+        with pytest.raises(RuntimeError, match="another writer is using"):
+            with scan_claim(claimant.db_path):
+                pass
+        assert os.path.samestat(ours, path.stat())
+    assert not path.exists()
+    assert_unclaimed(claimant)
+
+
+def test_scan_refuses_while_this_process_has_the_store_open(claimant):
+    # sqlite3 and APSW do not see each other's locks in one process.
+    claimant._acquire_writer_pidfile()
+    path = claimant._writer_pidfile_path()
+    with pytest.raises(RuntimeError, match=f"another writer is using .*pid {os.getpid()}"):
+        with scan_claim(claimant.db_path):
+            pass
+    assert claimant._PIDFILE_REFS[path] == 1
+    assert claimant._read_writer_pidfile(path) == os.getpid()
+
+
+def test_scan_claim_opens_no_database(claimant, monkeypatch):
+    import sqlite3
+
+    import apsw
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the claim opened a database")
+
+    monkeypatch.setattr(sqlite3, "connect", refuse)
+    monkeypatch.setattr(apsw, "Connection", refuse)
+    with scan_claim(claimant.db_path):
+        assert claimant._writer_pidfile_path().exists()
+    assert not claimant.db_path.exists()
+
+
+@pytest.mark.parametrize("extra", ["", "start_time=then\n", "start_time=then\ndb_path={database}\n"])
+def test_scan_understands_claims_of_1_6_48(synthetic_account, claim_file, monkeypatch, extra):
+    database, path = claim_file
+    alive = os.getppid()
+    monkeypatch.setattr(synthetic_account.VectorStore, "_pid_start_time", staticmethod(lambda pid: "then"))
+    record = f"{alive}\n{extra.format(database=database.resolve())}"
+    path.write_text(record)
+    with pytest.raises(RuntimeError, match=f"another writer is using .*pid {alive}"):
+        with scan_claim(database):
+            pass
+    assert path.read_text() == record
+
+    path.write_text(record.replace(str(alive), str(DEAD_PID), 1))
+    with scan_claim(database):
+        # Line 1 the pid, then key=value lines: both 1.6.48 readers skip a key they do not know.
+        assert path.read_text().splitlines()[:2] == [str(os.getpid()), "start_time=then"]
+    assert not path.exists()
+
+
+def test_interrupt_anywhere_leaves_no_claim(synthetic_account, claimant):
+    """Ctrl-C at every single point where Python looks for one: a function's start, a C call's end."""
+    path = claimant._writer_pidfile_path()
+    source = synthetic_account.__file__
+    step = 0
+    while True:
+        step += 1
+        assert step < 1000
+        seen = 0
+        where = ""
+
+        def interrupt(frame, event, arg):
+            nonlocal seen, where
+            if frame.f_code.co_filename != source or event not in ("call", "c_return"):
+                return
+            seen += 1
+            if seen == step:
+                sys.setprofile(None)
+                where = f"{frame.f_code.co_name}:{frame.f_lineno} {event} {getattr(arg, '__name__', '')}"
+                raise KeyboardInterrupt
+
+        previous = sys.getprofile()
+        try:
+            sys.setprofile(interrupt)
+            with scan_claim(claimant.db_path):
+                pass
+        except KeyboardInterrupt:
+            pass
+        finally:
+            sys.setprofile(previous)
+        if not where:
+            break
+        # An empty file names nobody; the next writer clears it.
+        assert not path.exists() or path.read_bytes() == b"", where
+        assert path not in claimant._PIDFILE_REFS, where
+        with scan_claim(claimant.db_path):
+            assert claimant._read_writer_pidfile(path) == os.getpid()
+        assert not path.exists(), where
+    assert step > 50
+
+
+def test_interrupted_refusal_keeps_the_owners_claim(claim_file):
+    database, path = claim_file
+    path.write_text(f"{os.getppid()}\n")
+    ours = path.stat()
+    with patch.object(os, "kill", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+        with scan_claim(database):
+            pass
+    assert os.path.samestat(ours, path.stat())
+    assert path.read_text() == f"{os.getppid()}\n"
+
+
+RELEASE = {"_release_writer_pidfile", "_drop_pidfile_claim", "_settle_pidfile_claim", "_unlink_owned_writer_pidfile"}
+
+
+@pytest.mark.parametrize("points", ["signal", "line"])
+@pytest.mark.parametrize("kind", ["store", "scan"])
+def test_interrupted_release_keeps_a_siblings_claim(synthetic_account, claimant, points, kind):
+    """A repeated release gives one claim back once, wherever the first try stopped.
+
+    `signal` stops where Python looks for Ctrl-C, `line` before every line of the release.
+    """
+    path = claimant._writer_pidfile_path()
+    source = synthetic_account.__file__
+    step = 0
+    while True:
+        step += 1
+        assert step < 1000
+        seen = 0
+        where = ""
+
+        def stop(frame, what):
+            nonlocal seen, where
+            seen += 1
+            if seen == step:
+                sys.setprofile(None)
+                sys.settrace(None)
+                where = f"{frame.f_code.co_name}:{frame.f_lineno} {what}"
+                raise KeyboardInterrupt
+
+        def profiler(frame, event, arg):
+            if frame.f_code.co_filename == source and event in ("call", "c_return"):
+                stop(frame, event)
+
+        def tracer(frame, event, arg):
+            if frame.f_code.co_filename != source or frame.f_code.co_name not in RELEASE:
+                return None
+            # Leaving a `with` and the bare `try:` run nothing, and Python would skip the lock's release there.
+            # No signal lands on them.
+            if event == "line" and not linecache.getline(source, frame.f_lineno).lstrip().startswith(("with ", "try:")):
+                stop(frame, event)
+            return tracer
+
+        other = type(claimant).__new__(type(claimant))
+        other._initialize_instance_state(claimant.db_path, readonly=False, create_parent=False)
+        scan = scan_claim(claimant.db_path) if kind == "scan" else None
+        if scan is not None:
+            scan.__enter__()
+        claimant._acquire_writer_pidfile()
+        ours = path.stat()
+        previous = sys.getprofile(), sys.gettrace()
+        try:
+            if points == "signal":
+                sys.setprofile(profiler)
+            else:
+                sys.settrace(tracer)
+            if scan is not None:
+                scan.__exit__(None, None, None)
+            else:
+                other._acquire_writer_pidfile()
+                other._release_writer_pidfile()
+        except KeyboardInterrupt:
+            assert not claimant._PIDFILE_REFS_LOCK.locked(), where
+            other._release_writer_pidfile()  # as _guard_open and the exit list do
+        finally:
+            sys.setprofile(previous[0])
+            sys.settrace(previous[1])
+        assert path.exists() and os.path.samestat(ours, path.stat()), where
+        assert claimant._PIDFILE_REFS[path] == 1, where
+        claimant._release_writer_pidfile()
+        assert not path.exists(), where
+        if not where:
+            break
+    assert step > 10

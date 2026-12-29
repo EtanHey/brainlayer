@@ -1,12 +1,24 @@
 """Tests for code_intelligence.py — project entity extraction from repo metadata."""
 
+import fcntl
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+
+
+def _claimant(db_path: Path):
+    """The store's side of the one writer claim, with no database open."""
+    from brainlayer.vector_store import VectorStore
+
+    store = VectorStore.__new__(VectorStore)
+    store._initialize_instance_state(db_path, readonly=False, create_parent=False)
+    return store
 
 
 @pytest.fixture
@@ -211,8 +223,9 @@ class TestEnrichProjects:
     @pytest.mark.parametrize("existing_library", [False, True])
     def test_package_only_refreshes_library(self, tmp_path, tmp_db, monkeypatch, existing_library):
         from brainlayer.pipeline import code_intelligence as intel
+        from brainlayer.vector_store import VectorStore
 
-        monkeypatch.setattr(intel, "_pid_start_time", lambda pid: "fixture")
+        monkeypatch.setattr(VectorStore, "_pid_start_time", staticmethod(lambda pid: "fixture"))
         project = tmp_path / "sample"
         project.mkdir()
         (project / "package.json").write_text('{"name":"sample","dependencies":{"openai":"1.0"}}')
@@ -828,17 +841,14 @@ dependencies = [
 
     def test_writer_lock_rejects_existing_same_pid_owner(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """regression-guard: code-intelligence must not bypass another writer owned by this PID."""
-        from brainlayer.pipeline.code_intelligence import (
-            _code_intelligence_writer_lock,
-            _pidfile_payload,
-            _writer_pidfile_path,
-        )
+        from brainlayer.pipeline.code_intelligence import _code_intelligence_writer_lock
 
         monkeypatch.setenv("BRAINLAYER_WRITER_PIDFILE_DIR", str(tmp_path / "locks"))
         db_path = tmp_path / "same-pid.db"
-        pidfile = _writer_pidfile_path(db_path)
+        store = _claimant(db_path)
+        pidfile = store._writer_pidfile_path()
         pidfile.parent.mkdir(parents=True)
-        pidfile.write_bytes(_pidfile_payload(os.getpid()))
+        pidfile.write_bytes(store._writer_pidfile_payload(os.getpid()))
 
         with pytest.raises(RuntimeError, match="another writer is using"):
             with _code_intelligence_writer_lock(db_path, dry_run=False):
@@ -849,29 +859,35 @@ dependencies = [
     def test_writer_lock_cleanup_checks_pid_start_time(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """regression-guard: cleanup must not unlink a pidfile for a reused PID owner."""
         from brainlayer.pipeline import code_intelligence
+        from brainlayer.vector_store import VectorStore
 
         monkeypatch.setenv("BRAINLAYER_WRITER_PIDFILE_DIR", str(tmp_path / "locks"))
-        monkeypatch.setattr(code_intelligence, "_pid_start_time", lambda pid: "owner-start")
+        monkeypatch.setattr(VectorStore, "_pid_start_time", staticmethod(lambda pid: "owner-start"))
         db_path = tmp_path / "cleanup.db"
-        pidfile = code_intelligence._writer_pidfile_path(db_path)
+        pidfile = _claimant(db_path)._writer_pidfile_path()
 
         with code_intelligence._code_intelligence_writer_lock(db_path, dry_run=False):
             pidfile.write_text(f"{os.getpid()}\nstart_time=reused-start\n")
 
         assert pidfile.exists()
 
-    def test_writer_lock_allows_missing_fcntl(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """regression-guard: importing code-intelligence on non-Unix hosts must not require fcntl."""
-        from brainlayer.pipeline import code_intelligence
+    def test_scan_preview_allows_missing_fcntl(self, tmp_repos: Path, tmp_db: str) -> None:
+        """regression-guard: importing code-intelligence on non-Unix hosts must not require fcntl.
 
-        monkeypatch.setenv("BRAINLAYER_WRITER_PIDFILE_DIR", str(tmp_path / "locks"))
-        monkeypatch.setattr(code_intelligence, "fcntl", None)
-        db_path = tmp_path / "portable.db"
+        A preview still works there. Writing needs the store's file lock: without it the claim is a guess.
+        """
+        program = (
+            "import sys; sys.modules['fcntl'] = None\n"
+            "from pathlib import Path\n"
+            "from brainlayer.pipeline.code_intelligence import enrich_projects\n"
+            "print(enrich_projects(sys.argv[1], Path(sys.argv[2]), dry_run=True)['projects_scanned'])\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", program, tmp_db, str(tmp_repos)], capture_output=True, text=True, timeout=60
+        )
 
-        with code_intelligence._code_intelligence_writer_lock(db_path, dry_run=False):
-            assert code_intelligence._writer_pidfile_path(db_path).exists()
-
-        assert not code_intelligence._writer_pidfile_path(db_path).exists()
+        assert result.returncode == 0, result.stderr
+        assert int(result.stdout) > 0
 
     def test_code_intelligence_properties_do_not_write_none_sources(self) -> None:
         """regression-guard: source merge must not persist null provenance values."""
@@ -884,25 +900,31 @@ dependencies = [
     def test_writer_lock_preserves_unreadable_pidfile_race(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """regression-guard: empty pidfiles may be in-flight writers and must not be unlinked immediately."""
-        from brainlayer.pipeline.code_intelligence import _code_intelligence_writer_lock, _writer_pidfile_path
+        """regression-guard: an empty pidfile a writer is still filling in must not be unlinked.
+
+        Between its create and its lock test_writer_claim_interleaving.py holds the rule: its creator starts over.
+        """
+        from brainlayer.pipeline.code_intelligence import _code_intelligence_writer_lock
 
         monkeypatch.setenv("BRAINLAYER_WRITER_PIDFILE_DIR", str(tmp_path / "locks"))
         db_path = tmp_path / "race.db"
-        pidfile = _writer_pidfile_path(db_path)
+        pidfile = _claimant(db_path)._writer_pidfile_path()
         pidfile.parent.mkdir(parents=True)
-        pidfile.write_text("")
+        with pidfile.open("w") as in_flight:
+            fcntl.flock(in_flight, fcntl.LOCK_EX)
+            with pytest.raises(RuntimeError, match="writer pidfile is locked"):
+                with _code_intelligence_writer_lock(db_path, dry_run=False):
+                    pass
+            assert os.path.samestat(os.fstat(in_flight.fileno()), pidfile.stat())
 
-        with pytest.raises(RuntimeError, match="could not acquire writer pidfile"):
-            with _code_intelligence_writer_lock(db_path, dry_run=False):
-                pass
-
-        assert pidfile.exists()
+        with _code_intelligence_writer_lock(db_path, dry_run=False):
+            assert pidfile.read_text().startswith(f"{os.getpid()}\n")
+        assert not pidfile.exists()
 
     def test_linux_proc_stat_start_time_handles_process_names_with_spaces(self) -> None:
         """regression-guard: /proc pid stat parsing must account for spaces inside process names."""
-        from brainlayer.pipeline.code_intelligence import _linux_proc_stat_start_time
+        from brainlayer.process_start import linux_proc_stat_start_time
 
         stat_text = "1234 (python worker) S " + " ".join(str(idx) for idx in range(3, 21)) + " 987654 0"
 
-        assert _linux_proc_stat_start_time(stat_text) == "987654"
+        assert linux_proc_stat_start_time(stat_text) == "987654"

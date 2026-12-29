@@ -8,13 +8,10 @@ Usage:
     python -m brainlayer.pipeline.code_intelligence [--base-dir ~/Gits] [--dry-run]
 """
 
-import hashlib
 import json
 import logging
-import os
 import re
 import sqlite3
-import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -23,12 +20,6 @@ from typing import Any
 
 from ..kg_schema import KG_CURRENT_FACTS_SQL
 from ..number_mask import mask_metadata_for_storage, mask_value_for_storage
-from ..process_start import ps_start_time
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - exercised via monkeypatch on Unix CI
-    fcntl = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -117,124 +108,17 @@ def _code_intelligence_properties(properties: str | None = None) -> str:
     return json.dumps(loaded, sort_keys=True)
 
 
-def _writer_pidfile_path(db_path: str | Path) -> Path:
-    pidfile_dir = Path(os.environ.get("BRAINLAYER_WRITER_PIDFILE_DIR", "/tmp")).expanduser()
-    if not pidfile_dir.is_absolute():
-        pidfile_dir = Path("/tmp") / pidfile_dir
-    resolved_path = Path(db_path).expanduser().resolve()
-    path_hash = hashlib.sha256(str(resolved_path).encode("utf-8")).hexdigest()[:16]
-    return pidfile_dir.resolve() / f"brainlayer-writer-{path_hash}-{resolved_path.name}.pid"
-
-
-def _linux_proc_stat_start_time(stat_text: str) -> str | None:
-    end_comm = stat_text.rfind(")")
-    if end_comm == -1:
-        fields = stat_text.split()
-        return fields[21] if len(fields) > 21 else None
-    fields_after_comm = stat_text[end_comm + 2 :].split()
-    return fields_after_comm[19] if len(fields_after_comm) > 19 else None
-
-
-def _pid_start_time(pid: int) -> str | None:
-    try:
-        stat_path = Path("/proc") / str(pid) / "stat"
-        if stat_path.exists():
-            return _linux_proc_stat_start_time(stat_path.read_text(encoding="utf-8"))
-    except OSError:
-        pass
-    return ps_start_time(pid)
-
-
-def _pid_is_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def _pidfile_payload(pid: int) -> bytes:
-    start_time = _pid_start_time(pid)
-    if start_time:
-        return f"{pid}\nstart_time={start_time}\n".encode("utf-8")
-    return f"{pid}\n".encode("utf-8")
-
-
-def _read_pidfile_owner(pidfile: Path) -> tuple[int | None, str | None]:
-    try:
-        lines = pidfile.read_text(encoding="utf-8").splitlines()
-        if not lines:
-            return None, None
-        pid = int(lines[0].strip())
-        start_time = None
-        for line in lines[1:]:
-            if line.startswith("start_time="):
-                start_time = line.removeprefix("start_time=").strip() or None
-                break
-        return pid, start_time
-    except (OSError, ValueError):
-        return None, None
-
-
-def _pidfile_owner_matches(pid: int, start_time: str | None) -> bool:
-    if not _pid_is_alive(pid):
-        return False
-    if not start_time:
-        return True
-    current_start_time = _pid_start_time(pid)
-    return current_start_time is None or current_start_time == start_time
-
-
 @contextmanager
 def _code_intelligence_writer_lock(db_path: str | Path, dry_run: bool):
+    """Be the store's only writer for this block. A dry run writes nothing and claims nothing."""
     if dry_run:
         yield
         return
+    # Here, not at the top: a dry run needs no store, and the claim opens no database.
+    from ..vector_store import sole_writer_claim
 
-    pidfile = _writer_pidfile_path(db_path)
-    pidfile.parent.mkdir(parents=True, exist_ok=True)
-    pid = os.getpid()
-    acquired = False
-
-    for attempt in range(4):
-        try:
-            fd = os.open(pidfile, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            try:
-                if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_EX)
-                os.write(fd, _pidfile_payload(pid))
-            finally:
-                os.close(fd)
-            acquired = True
-            break
-        except FileExistsError:
-            owner_pid, owner_start_time = _read_pidfile_owner(pidfile)
-            if owner_pid is None:
-                time.sleep(0.01 * (attempt + 1))
-                continue
-            if _pidfile_owner_matches(owner_pid, owner_start_time):
-                raise RuntimeError(f"another writer is using {db_path} (pid {owner_pid})")
-            try:
-                pidfile.unlink()
-            except FileNotFoundError:
-                pass
-            time.sleep(0.01 * (attempt + 1))
-
-    if not acquired:
-        raise RuntimeError(f"could not acquire writer pidfile for {db_path}")
-
-    try:
+    with sole_writer_claim(db_path):
         yield
-    finally:
-        owner_pid, owner_start_time = _read_pidfile_owner(pidfile)
-        current_start_time = _pid_start_time(pid)
-        if owner_pid == pid and (owner_start_time is None or owner_start_time == current_start_time):
-            try:
-                pidfile.unlink()
-            except FileNotFoundError:
-                pass
 
 
 def _ensure_reconciliation_schema(conn: sqlite3.Connection) -> None:

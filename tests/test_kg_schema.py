@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from brainlayer.vector_store import VectorStore
+from brainlayer.vector_store import VectorStore, serialize_f32
 
 # ── Fixtures ────────────────────────────────────────────────────
 
@@ -294,6 +294,8 @@ class TestEntityCRUD:
 
         entity = store.get_entity("person-1")
         assert entity is not None
+        vectors = store.conn.execute("SELECT embedding FROM kg_vec_entities WHERE entity_id = ?", ("person-1",))
+        assert list(vectors) == [(serialize_f32(emb),)]
 
 
 # ── Relation Tests ────────────────────────────────────────

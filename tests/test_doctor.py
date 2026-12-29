@@ -1764,7 +1764,7 @@ def test_run_doctor_uses_sample_time_for_post_sample_drain_liveness(tmp_path, mo
     config.drain_liveness_stale_seconds = 300
     (config.queue_dir / "pending.jsonl").write_text('{"kind":"watcher_chunk"}\n', encoding="utf-8")
     drain_reads = 0
-    now_reads = 0
+    post_sample_clock_reads = 0
     original_load_json = doctor._load_json
 
     def fake_load_json(path: Path) -> dict:
@@ -1779,9 +1779,11 @@ def test_run_doctor_uses_sample_time_for_post_sample_drain_liveness(tmp_path, mo
         return original_load_json(path)
 
     def fake_now() -> datetime:
-        nonlocal now_reads
-        now_reads += 1
-        return NOW if now_reads == 1 else NOW + timedelta(seconds=2)
+        nonlocal post_sample_clock_reads
+        if drain_reads < 2:
+            return NOW
+        post_sample_clock_reads += 1
+        return NOW + timedelta(seconds=2)
 
     monkeypatch.setattr(doctor, "_load_json", fake_load_json)
 
@@ -1795,7 +1797,7 @@ def test_run_doctor_uses_sample_time_for_post_sample_drain_liveness(tmp_path, mo
     issue = next(issue for issue in result.issues if issue.code == "drain_liveness_stalled")
     assert result.exit_code == 1
     assert drain_reads == 2
-    assert now_reads == 2
+    assert post_sample_clock_reads == 1
     assert issue.details["heartbeat_age_seconds"] == 301.0
 
 
@@ -2557,6 +2559,46 @@ def test_vector_coverage_keeps_counts_when_age_check_fails(tmp_path):
         ),
         ("vector_parity_failed", "fatal", "could not check vector parity: Invalid isoformat string: 'invalid'"),
     ]
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+@pytest.mark.parametrize("future_seconds", [0, 1])
+def test_vector_grace_during_doctor_startup(tmp_path, monkeypatch, read_only, future_seconds):
+    from brainlayer import doctor, drain
+
+    path = tmp_path / "late.db"
+    config = _doctor_config(tmp_path, path)
+    config.read_only = read_only
+    config.roundtrip_probe_enabled = False
+    config.embedding_grace_hours = 6
+    clock = NOW
+    with VectorStore(path) as writer:
+        drain._ensure_watcher_liveness_schema(writer.conn)
+
+        def import_during_rerank(_result):
+            nonlocal clock
+            clock += timedelta(seconds=1)
+            patch_clock(monkeypatch, drain, time=(clock + timedelta(seconds=future_seconds)).timestamp)
+            drain._apply_watcher(
+                writer.conn,
+                {
+                    "chunk_id": "late",
+                    "content": "late orchard import",
+                    "created_at": (NOW - timedelta(hours=20)).isoformat(),
+                },
+            )
+
+        monkeypatch.setattr(doctor, "_check_reranker", import_during_rerank)
+        result = doctor.run_doctor(
+            config, ps_output_fn=_hotlane_ps, command_runner=_loaded_launchctl, now_fn=lambda: clock
+        )
+    assert result.checked_at == NOW.isoformat()
+    issues = {issue.code: issue for issue in result.issues}
+    for code in ("recent_unvectored_chunks", "vector_parity_gap"):
+        assert issues[code].severity == ("fatal" if future_seconds else "warning")
+        if not future_seconds:
+            assert issues[code].details["oldest_age_hours"] == 0
+    assert result.exit_code == int(bool(future_seconds))
 
 
 def test_vector_grace_after_watcher_merge(tmp_path, monkeypatch):

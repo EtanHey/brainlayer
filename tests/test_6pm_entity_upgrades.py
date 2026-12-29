@@ -436,6 +436,17 @@ class TestBrainGetPersonLogic:
             assert chunk["relevance"] == 1.0
             assert chunk["content"] is not None
 
+        for chunk_id, score in zip(chunk_ids, (0.5, 1.0, 0.25, 0.75), strict=True):
+            store.link_entity_chunk(entity_id, chunk_id, relevance=score)
+
+        ranked = store.get_entity_chunks(entity_id, limit=10)
+        assert [(chunk["chunk_id"], chunk["relevance"]) for chunk in ranked] == [
+            (chunk_ids[1], 1.0),
+            (chunk_ids[3], 0.75),
+            (chunk_ids[0], 0.5),
+            (chunk_ids[2], 0.25),
+        ]
+
     def test_get_entity_chunks_with_content(self, store, mock_embed, person_with_chunks):
         """get_entity_chunks returns full chunk content."""
         entity_id, chunk_ids = person_with_chunks

@@ -82,6 +82,23 @@ def test_a_note_asked_for_by_id_obeys_the_dates(store, midnight, ask):
         assert (ask(f"note-{i}", date_from=DAY, date_to=DAY) == {f"note-{i}"}) == case["inside"], case
 
 
+@pytest.mark.parametrize("start", ["2026-11-29T01:30", "2026-11-28T22:00:00.000000001Z"])
+def test_fan_out_does_not_widen_start_at_local_midnight(store, ask, monkeypatch, start):
+    from datetime import UTC, datetime
+    from functools import partial
+
+    from brainlayer.mcp import search_handler
+
+    now = datetime(2026, 12, 29, 12, tzinfo=UTC)
+    monkeypatch.setattr(search_handler, "run_fan_out", partial(search_handler.run_fan_out, now=now))
+    with store.conn:
+        # The recent scope starts at Nov 29 midnight in Jerusalem (22:00 UTC).
+        add(store, "early", created_at="2026-11-28T22:00:00Z")
+        add(store, "inside", created_at="2026-11-28T23:30:00Z")
+        store.build_binary_index()
+    assert ask("synthetic", project="hybrid-test", date_from=start, fan_out=True) == {"inside"}
+
+
 def test_one_end_only_and_no_date(store, midnight, ask):
     assert ask("synthetic", date_from="2026-12-21") | ask("synthetic", date_to="2026-12-19") | midnight == ask(
         "synthetic"

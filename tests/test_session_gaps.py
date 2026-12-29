@@ -182,7 +182,7 @@ def test_denied_parent_does_not_stop_the_night(home, job, monkeypatch, tmp_path)
 @pytest.mark.parametrize("tool", [".config", ".other"])
 def test_shared_denials_and_depth_limits_count_for_three_nights(home, job, night, tool):
     folder = home / tool
-    below = "sub/" * (session_coverage.MAX_DEPTH + 1) if tool == ".other" else "agent/"
+    below = "s/" * (session_coverage.MAX_DEPTH + 1) if tool == ".other" else "agent/"
     put(home, f"{tool}/{below}sessions/a.jsonl")
     if tool != ".other":
         folder.chmod(0)
@@ -590,7 +590,7 @@ def test_an_unlisted_apps_own_format_is_a_note_and_red_only_below_a_folder_of_se
 
 @pytest.mark.parametrize("end", ["listed and archived", "gone", "excepted", "nothing"])
 def test_a_known_gap_ends_with_its_file_although_the_tool_is_never_searched_to_the_end(home, tmp_path, end):
-    (home / ".newagent" / "/".join("d" * 20)).mkdir(parents=True)
+    (home / ".newagent" / "/".join("d" * (session_coverage.MAX_DEPTH + 1))).mkdir(parents=True)
     path = put(home, ".newagent/sessions/a.jsonl")
     memory = tmp_path / "memory.json"
     known = ["not in the backup: .newagent 1"]

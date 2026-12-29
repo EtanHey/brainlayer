@@ -752,7 +752,7 @@ if isinstance(value, (int, float)) and value >= 0:
         return 1
     fi
     if ! enable_error="$(launchctl enable "gui/$UID/$label" 2>&1)"; then
-        if printf "%s" "$enable_error" | grep -qi "could not find service"; then
+        if grep -qi "could not find service" <<<"$enable_error"; then
             echo "WARN: launchctl enable could not find $label before bootstrap; retrying after bootstrap" >&2
             retry_enable_after_bootstrap=1
         else
@@ -893,7 +893,7 @@ verify_hotlane_runtime() {
             esac
         fi
 
-        if printf '%s\n' "$output" | grep -Eq '^[[:space:]]*state = running$' \
+        if grep -Eq '^[[:space:]]*state = running$' <<<"$output" \
             && [ -n "$pid" ] \
             && [ "$process_matches" -eq 1 ]; then
             if [ "$pid" = "$previous_pid" ]; then
@@ -1367,12 +1367,19 @@ if marker.exists() or marker.is_symlink():
             if marker.is_symlink():
                 raise ValueError
             owner = json.loads(marker.read_text())
-            pid, start = owner["pid"], owner["pid_start_time"]
+            kernel_start = owner.get("pid_kernel_start")
+            pid, start = owner["pid"], kernel_start or owner["pid_start_time"]
             if type(pid) is not int or pid <= 0 or not isinstance(start, str) or not start:
                 raise ValueError
             # Match maintenance's owner identity, including PID reuse.
             proc = Path(f"/proc/{pid}/stat")
-            if proc.exists():
+            if kernel_start:
+                # process_start.kernel_start_time: no time zone, no language.
+                import ctypes, struct
+                info = ctypes.create_string_buffer(136)
+                size = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo(pid, 3, 0, info, 136)
+                current = "kernel:%d:%d" % struct.unpack_from("QQ", info.raw, 120) if size == 136 else ""
+            elif proc.exists():
                 current = proc.read_text().rsplit(")", 1)[1].split()[19]
             else:
                 result = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)],

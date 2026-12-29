@@ -121,7 +121,9 @@ FTS5 full-text search on chunk content. Catches exact matches that semantic sear
 
 Both result sets are merged using weighted RRF. With the default weights, a result scores
 `0.25 / (60 + semantic rank) + 0.75 / (60 + keyword rank)`. A result that only one search found gets
-only that part. `BRAINLAYER_RRF_ALPHA` sets the semantic share. Other adjustments follow the merge.
+only that part. In the search agents use, `BRAINLAYER_RRF_ALPHA` sets the semantic share. The command
+`brainlayer search` keeps the default share and also adds matches on parts of words (trigrams). Other
+adjustments follow the merge.
 
 ## Storage
 

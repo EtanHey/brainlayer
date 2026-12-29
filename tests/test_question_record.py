@@ -1030,7 +1030,7 @@ def test_a_number_that_is_not_known_is_never_a_zero(answer, expected, db_path, s
 
 
 # Every route of the search, through the helper as BrainBar asks it. The answers below are written down as
-# the code before the recorder gave them, so the first test must pass there too. The second must not.
+# expected on the wire, independently of the outcomes recorded for each lookup.
 
 FOUND = [
     {
@@ -1100,7 +1100,7 @@ def says(text, found=None, error=False):
 LINES = f"- [2026-12-20] (demo) **{NOTE_TEXT}**", f"- (demo) {NOTE_TEXT}"
 RECALL, THINK, CONTEXT = "history of harbour", "how did i build the harbour", "where was i with the harbour"
 FILE, BROKEN, RANKED = "harbour.py", "harbour.py broken", "harbour plan"
-NO_FILE, NO_CONTEXT = "No interactions found for 'harbour.py'.", "No recent session context available."
+NO_CONTEXT = "No recent session context available."
 NO_RECALL, NO_THINK = "No recall data found for '{}'.", "No relevant memories found."
 FACT = {"relation": "has", "source": "Harbour", "target": "a plan", "description": "", "score": 0.5}
 FACTS = '## Search results for "harbour plan" - 0 of 0 shown\n\n### KG Facts for Harbour\n- Harbour has a plan'
@@ -1238,11 +1238,11 @@ ROUTES = {
         says("Current context error: disk is full", error=True),
         FAILED,
     ),
-    "file and recall": (FILE, 2, {}, says(f"{NO_FILE}\n{recalled(FILE)}"), ALL),
-    "file and recall, no notes": (FILE, 0, {}, says(f"{NO_FILE}\n{NO_RECALL.format(FILE)}"), NONE),
+    "file and recall": (FILE, 2, {}, says(recalled(FILE)), ALL),
+    "file and recall, no notes": (FILE, 0, {}, says(NO_RECALL.format(FILE)), NONE),
     "file failed, recall": (FILE, 2, {"timeline": FULL}, says(f"{recalled(FILE)}\n{NO_HISTORY}"), FAILED),
-    "file, recall failed": (FILE, 2, {"hybrid_search": FULL}, says(f"{NO_FILE}\n{NO_NOTES}"), FAILED),
-    "file, recall stopped": (FILE, 2, {"hybrid_search": STOPPED}, says(f"{NO_FILE}\n{NO_NOTES}"), TIMED_OUT),
+    "file, recall failed": (FILE, 2, {"hybrid_search": FULL}, says(NO_NOTES), FAILED),
+    "file, recall stopped": (FILE, 2, {"hybrid_search": STOPPED}, says(NO_NOTES), TIMED_OUT),
     "file and recall failed": (
         FILE,
         2,
@@ -1250,8 +1250,8 @@ ROUTES = {
         says("File timeline error: disk is full", error=True),
         FAILED,
     ),
-    "regression and recall": (BROKEN, 2, {}, says(f"{NO_FILE}\n{recalled(FILE)}"), ALL),
-    "regression and recall, no notes": (BROKEN, 0, {}, says(f"{NO_FILE}\n{NO_RECALL.format(FILE)}"), NONE),
+    "regression and recall": (BROKEN, 2, {}, says(recalled(FILE)), ALL),
+    "regression and recall, no notes": (BROKEN, 0, {}, says(NO_RECALL.format(FILE)), NONE),
     "regression failed, recall": (
         BROKEN,
         2,
@@ -1259,7 +1259,7 @@ ROUTES = {
         says(f"{recalled(FILE)}\n{NO_REGRESSION}"),
         FAILED,
     ),
-    "regression, recall failed": (BROKEN, 2, {"model": NO_MODEL}, says(f"{NO_FILE}\n{NO_NOTES}"), FAILED),
+    "regression, recall failed": (BROKEN, 2, {"model": NO_MODEL}, says(NO_NOTES), FAILED),
     "regression and recall failed": (
         BROKEN,
         2,
@@ -1365,6 +1365,34 @@ def ask_route(tmp_path, db_path, switched_on, monkeypatch):
         return re.sub(rb'"ms":\{[^{}]*\}', b'"ms":{}', reply), row
 
     return ask_one
+
+
+def test_file_history_still_precedes_related_notes(ask_route, monkeypatch):
+    edit = {"action": "edit", "timestamp": "2026-12-20", "project": "demo"}
+    monkeypatch.setattr(NotesStore, "get_file_timeline", lambda *_, **__: [edit])
+    expected = (
+        "## File Timeline: harbour.py\n\nFound 1 interactions:\n\n"
+        "1. **edit** `harbour.py` at 2026-12-20 (session: ?, project: demo)\n"
+        "## Recall: harbour.py\n\n### File History\n- **edit** at 2026-12-20 (session: ?)\n"
+        f"\n### Related Knowledge\n{LINES[0]}\n{LINES[1]}"
+    )
+    assert ask_route(FILE, 2, {})[0] == says(expected)
+
+
+def test_what_broke_starts_with_notes_when_regression_history_is_empty(monkeypatch):
+    from brainlayer.mcp import search_handler
+
+    store = NotesStore(2, {})
+    model = SimpleNamespace(embed_query=lambda text: [0.0])
+    monkeypatch.setattr(search_handler, "_get_vector_store", lambda: store)
+    monkeypatch.setattr(search_handler, "_get_embedding_model", lambda: model)
+    # Longer queries require an explicit path to select file search.
+    answer = asyncio.run(
+        search_handler._brain_search(
+            query="what broke in harbour.py", file_path=FILE, consumer="orchestrator", allow_helper_route=False
+        )
+    )
+    assert [part.text for part in answer] == [recalled(FILE)]
 
 
 @pytest.mark.parametrize("route", ROUTES)

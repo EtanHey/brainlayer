@@ -166,9 +166,6 @@ def run_temporal_chains(
         Dict with counts: files_analyzed, chains_created
     """
     project = project or None
-    if force:
-        vector_store.clear_topic_chains(project)
-
     cursor = vector_store.conn.cursor()
     scope_query = "SELECT 1 FROM topic_chains WHERE project IS ? LIMIT 1"
     if not force and cursor.execute(scope_query, (project,)).fetchone():
@@ -201,11 +198,15 @@ def run_temporal_chains(
             return {"files_analyzed": 0, "chains_created": 0}
     logger.info("Found %d topic chains", len(chains))
 
-    # Store
-    if chains:
-        count = vector_store.store_topic_chains(chains)
-    else:
-        count = 0
+    # A single published row marks the scope complete. Clear and publish together,
+    # after the file history and links have been built outside the write transaction.
+    count = 0
+    if force or chains:
+        with vector_store.conn:
+            if force:
+                vector_store.clear_topic_chains(project)
+            if chains:
+                count = vector_store.store_topic_chains(chains)
 
     return {
         "files_analyzed": len(file_map),

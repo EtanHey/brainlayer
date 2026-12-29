@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable
 
+from .date_range import resolve as resolve_dates
 from .scoping import ConsumerScope
 from .tag_normalization import valid_taxonomy_tags
 
@@ -34,6 +35,13 @@ def _matching_tag(query: str, known_tags: Iterable[str]) -> str | None:
     return min(matches, key=lambda item: (-item[0], item[1]))[1] if matches else None
 
 
+def _start_key(value: str) -> tuple[str, str]:
+    instant, _ = resolve_dates(value, None)
+    assert instant is not None
+    # Drop the final Z so a fraction sorts after its whole second. Keep the old spelling on ties.
+    return instant[:-1], value
+
+
 def plan_fan_out_scopes(
     *,
     query: str,
@@ -49,7 +57,9 @@ def plan_fan_out_scopes(
     scopes = [FanOutScope("raw", {"project": None})]
     if project:
         scopes.append(FanOutScope("project", {"project": project}))
-    scopes.append(FanOutScope("recent", {"project": project, "date_from": max(date_from or "", recent_from)}))
+    if date_from:
+        recent_from = max(date_from, recent_from, key=_start_key)
+    scopes.append(FanOutScope("recent", {"project": project, "date_from": recent_from}))
     if tag is None and (matched_tag := _matching_tag(query, known_tags or valid_taxonomy_tags())):
         scopes.append(FanOutScope(f"tag:{matched_tag}", {"project": project, "tag": matched_tag}))
     return scopes[:_MAX_SCOPES]

@@ -319,7 +319,7 @@ def test_flush_keeps_source_file_guard(store, tmp_path):
     from brainlayer.held_queue import held_queue_issue
 
     body = "judge_agent_name " + QUOTE
-    item = {"content": body, "metadata": {"source_file": "/subagents/agent-a771.jsonl"}}
+    item = {"content": body, "chunk_id": "manual-test", "metadata": {"source_file": "/subagents/agent-a771.jsonl"}}
     (tmp_path / "pending-stores.jsonl").write_text(json.dumps(item) + "\n")
     flush(pending_only=True)
     run_drain(tmp_path)

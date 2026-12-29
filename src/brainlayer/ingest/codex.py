@@ -195,7 +195,7 @@ def parse_codex_session(file_path: Path) -> Generator[dict, None, bool]:
             # session_meta — capture session-level metadata
             # ------------------------------------------------------------------
             if line_type == "session_meta":
-                session_id = payload.get("id")
+                session_id = "0" if type(raw_id := payload.get("id")) is int and raw_id == 0 else raw_id
                 session_timestamp = payload.get("timestamp") or line_ts
                 previous_time = session_timestamp if _valid_timestamp(session_timestamp) else None
                 if project is None and (cwd := payload.get("cwd")):
@@ -436,21 +436,31 @@ class _Resume:
     def stored(self):
         # Both ranges use primary keys. Ignore longer filenames sharing the prefix.
         return self.store._read_cursor().execute(
-            """SELECT id, content FROM chunks WHERE id >= ?1 AND id < ?2
+            """SELECT id, content, 0, seen_count FROM chunks WHERE id >= ?1 AND id < ?2
                UNION ALL
-               SELECT a.old_chunk_id, c.content FROM chunk_id_alias a
+               SELECT a.old_chunk_id, c.content, 1, c.seen_count FROM chunk_id_alias a
                LEFT JOIN chunks c ON c.id = a.canonical_chunk_id
                WHERE a.old_chunk_id >= ?1 AND a.old_chunk_id < ?2""",
             (self.prefix, self.prefix[:-1] + ";"),
         )
 
     def __call__(self, rows):
+        from ..dedupe import _MERGED_MARKER, _merged_content
+
         expected = {row["id"]: row["content"] for row in rows}
         existing = set()
-        for key, content in self.stored():
+        for key, content, alias, seen in self.stored():
             if not key[len(self.prefix) :].isdigit():
                 continue
-            if content is None or expected.get(key) != content:
+            original = expected.get(key)
+            # A merge can change both the alias target and the first position's
+            # own body. Ask whether the writer already has this whole original.
+            # Ordinary positions still require byte equality.
+            matches = content is not None and original == content
+            if not matches and content is not None and original is not None:
+                if alias or ((seen or 0) > 1 and content.startswith(_MERGED_MARKER)):
+                    matches = _merged_content(content, original) == content
+            if not matches:
                 self.blocked = [key[len(self.prefix) :], _digest(json.dumps(content))]
                 raise ValueError(_MISMATCH)
             existing.add(key)
@@ -472,10 +482,14 @@ class _Resume:
         self.header_only = yield from parse_codex_session(path)
 
 
+def _source_identity(source):
+    return [source.st_dev, source.st_ino, source.st_ctime_ns]
+
+
 def _header_receipt(source, database):
     # A null position distinguishes a header from an indexed session. There is
     # no chunk or context to validate, so bind it to the exact file identities.
-    identity = [source.st_dev, source.st_ino, source.st_ctime_ns, database.st_dev]
+    identity = [*_source_identity(source), database.st_dev]
     return [source.st_size, source.st_mtime_ns, None, identity, database.st_ino]
 
 
@@ -650,6 +664,8 @@ def ingest_codex_dir(
     since_days: Optional[int] = None,
     dry_run: bool = False,
     verbose: bool = False,
+    *,
+    failed_files: list[Path] | None = None,
 ) -> tuple[int, int]:
     """Ingest all Codex session files under sessions_dir.
 
@@ -660,6 +676,7 @@ def ingest_codex_dir(
         since_days: Only ingest sessions from the last N days.
         dry_run: Parse and count but do not write to DB.
         verbose: Print each entry as it's classified.
+        failed_files: If supplied, append each failed or still-blocked path once.
 
     Returns:
         (files_processed, total_chunks)
@@ -670,11 +687,23 @@ def ingest_codex_dir(
     if not sessions_dir.exists():
         raise FileNotFoundError(f"Codex sessions directory not found: {sessions_dir}")
 
+    def record_failure(path: Path, error: Exception | str) -> None:
+        logger.warning("Failed to ingest %s: %s", path.name, error)
+        if failed_files is not None:
+            failed_files.append(path)
+
     jsonl_files = sorted(sessions_dir.rglob("*.jsonl"))
 
     if since_days is not None:
         cutoff = datetime.now(timezone.utc).timestamp() - since_days * 86400
-        jsonl_files = [f for f in jsonl_files if f.stat().st_mtime >= cutoff]
+        recent = []
+        for f in jsonl_files:
+            try:
+                if f.stat().st_mtime >= cutoff:
+                    recent.append(f)
+            except OSError as exc:
+                record_failure(f, exc)
+        jsonl_files = recent
 
     if not jsonl_files:
         logger.info("No Codex session files found in %s", sessions_dir)
@@ -712,21 +741,24 @@ def ingest_codex_dir(
                     key = _digest(resume.prefix)
                     before = f.stat()
                     stamp = [before.st_size, before.st_mtime_ns]
+                    identity = _source_identity(before)
                     prior = receipts.get(key)
-                    block_stamp = [*stamp, before.st_ino, before.st_ctime_ns, store_inode, __version__, mask_enabled]
+                    block_stamp = [*stamp, identity, database.st_dev, store_inode, __version__, mask_enabled]
                     if (
                         isinstance(prior, dict)
                         and prior.get("stamp") == block_stamp
                         and resume.still_blocked(prior.get("blocked"))
                     ):
-                        logger.warning("Failed to ingest %s: %s", f.name, _MISMATCH)
+                        record_failure(f, _MISMATCH)
                         continue
-                    # Legacy three-field receipts need one pass to discover the session.
+                    # Older receipts need one pass to bind the source, even if
+                    # a replacement preserved both size and modification time.
                     if (
                         isinstance(prior, list)
-                        and len(prior) == 5
+                        and len(prior) == 6
                         and prior[4] == store_inode
                         and prior[:2] == stamp
+                        and prior[5] == identity
                         and isinstance(prior[2], int)
                         and resume.present(prior[2])
                         and resume.context_present(prior[3])
@@ -762,17 +794,17 @@ def ingest_codex_dir(
                         resume.last is not None
                         and n == resume.pending
                         and stamp == [after.st_size, after.st_mtime_ns]
-                        and before.st_ino == after.st_ino
+                        and identity == _source_identity(after)
                         and resume.present(resume.last)
                     ):
-                        receipts[key] = [*stamp, resume.last, resume.context_receipt(), store_inode]
+                        receipts[key] = [*stamp, resume.last, resume.context_receipt(), store_inode, identity]
                         changed = True
                 files_processed += 1
                 total_chunks += n
                 if verbose and resume is not None:
                     print(f"Indexed {n} new chunks from {f.name}")
             except Exception as exc:
-                logger.warning("Failed to ingest %s: %s", f.name, exc)
+                record_failure(f, exc)
                 if resume is not None and resume.blocked is not None:
                     receipts[key] = {"stamp": block_stamp, "blocked": resume.blocked}
                     changed = True
@@ -820,6 +852,7 @@ if __name__ == "__main__":
         print(f"Indexed {n} chunks from {target.name}")
     else:
         sessions_root = target if target else None
+        failed_files = []
         files, chunks = ingest_codex_dir(
             sessions_dir=sessions_root,
             db_path=db,
@@ -827,5 +860,9 @@ if __name__ == "__main__":
             since_days=args.since_days,
             dry_run=args.dry_run,
             verbose=args.verbose,
+            failed_files=failed_files,
         )
+        if failed_files:
+            print(f"Incomplete — {files} files processed, {len(failed_files)} failed, {chunks} chunks")
+            raise SystemExit(1)
         print(f"Processed {files} session files, {chunks} chunks indexed")

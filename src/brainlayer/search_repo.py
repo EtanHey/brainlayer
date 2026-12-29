@@ -208,6 +208,29 @@ def _has_recency_intent(query_text: str) -> bool:
     return bool(_RECENCY_SINGLE_TERM_RE.search(query_text) or _RECENCY_THIS_WEEK_RE.search(query_text))
 
 
+def _page_opening_id(connection: apsw.Connection, query_text: str, rows: list[tuple]) -> str | None:
+    """Match the same initial phrase as chunks_fts (default unicode61) without another scan."""
+    tokenize = connection.fts5_tokenizer("unicode61")
+
+    def tokens(text, mode):
+        return tokenize(text.encode(), mode, None, include_offsets=False, include_colocated=False)
+
+    phrase = tokens(query_text.replace('"', ""), apsw.FTS5_TOKENIZE_QUERY)
+    if not phrase:
+        return None
+    for cid, _, content, *_ in rows:
+        # Read past the last requested token so a clipped word cannot look like an exact hit.
+        end = max(256, 2 * len(query_text))
+        while True:
+            prefix = tokens(content[:end], apsw.FTS5_TOKENIZE_DOCUMENT)
+            if len(prefix) > len(phrase) or end >= len(content):
+                if prefix[: len(phrase)] == phrase:
+                    return cid
+                break
+            end *= 2
+    return None
+
+
 def _normalize_entity_surface(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", value.casefold())
 
@@ -2720,6 +2743,10 @@ class SearchMixin:
                 opening_id = opening[0][0]
                 other_hits = [row for row in fts_results if row[0] != opening[0][0]]
                 fts_results = opening + other_hits[: candidate_fetch_count - 1]
+            elif scorer is not None and opening_enabled and 0 < len(fts_results) <= n_results:
+                # Even a single lexical hit can lose its slot to meaning-only matches.
+                # Reserve its position for scoring without changing the original fusion ranks.
+                opening_id = _page_opening_id(self._get_read_conn(), query_text, fts_results)
             if include_operational:
                 operational_deadline = (
                     _fts_deadline(_BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS) if brainbar_helper_fast_profile else None
@@ -3165,17 +3192,15 @@ class SearchMixin:
                     raise ValueError("Invalid reranker scores")
 
                 def priority(index):
-                    _, _, doc, meta, _ = head[index]
-                    noise = _contains_precompact_or_quarantined_meta(meta, doc, include_checkpoints=include_checkpoints)
-                    return noise, -scores[index]
+                    return head[index][1] in noisy, -scores[index]
 
                 # Preserve the exact opening's position within its group.
                 order = sorted(range(len(head)), key=priority)
-                placed = set()
+                placed = {False: set(), True: set()}
                 for index, row in enumerate(head):
                     if row[1] == opening_id:
-                        placed.add(opening_id)
                         noise = priority(index)[0]
+                        placed[noise].add(opening_id)
                         start = sum(priority(j)[0] < noise for j in order)
                         offset = sum(priority(j)[0] == noise for j in range(index))
                         order.remove(index)
@@ -3184,10 +3209,11 @@ class SearchMixin:
                 deferred = set()
                 for j in order:
                     cid = head[j][1]
-                    if cid != opening_id and placed.intersection(near_copies.get(cid, ())):
+                    group = placed[cid in noisy]
+                    if cid != opening_id and not group.isdisjoint(near_copies.get(cid, ())):
                         deferred.add(j)
                     else:
-                        placed.add(cid)
+                        group.add(cid)
                 # Stable partition within each noise class, leaving the opening slot fixed.
                 movable = iter(
                     sorted(

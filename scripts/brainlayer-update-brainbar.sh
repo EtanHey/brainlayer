@@ -253,13 +253,16 @@ signing_identity() {
     printf '%s;%s\n' "$team" "$identifier"
 }
 
+# No pipe here: `grep -q` stops at its first hit, and pipefail would then turn "found" into "not found".
+has_line() { [[ $'\n'"$1"$'\n' == *$'\n'"$2"$'\n'* ]]; }
+
 snapshot_approval() {
     local attributes value flags
     [[ -d "$APP_PATH" ]] || return 0
     OLD_IDENTITY="$(signing_identity || true)"
     # A failed read is unknown, never evidence that quarantine is absent.
     if attributes="$("$XATTR_BIN" "$APP_PATH" 2>/dev/null)"; then
-        if ! printf '%s\n' "$attributes" | grep -Fxq "$QUARANTINE_ATTRIBUTE"; then
+        if ! has_line "$attributes" "$QUARANTINE_ATTRIBUTE"; then
             OLD_APPROVED=1
         elif value="$("$XATTR_BIN" -p "$QUARANTINE_ATTRIBUTE" "$APP_PATH" 2>/dev/null)" &&
              [[ "$value" =~ ^[[:xdigit:]]{1,8}\; ]]; then
@@ -285,8 +288,8 @@ verify_app_security() {
         err "Gatekeeper verification failed: $assessment"
         return 6
     fi
-    if ! printf '%s\n' "$assessment" | grep -Fxq "$APP_PATH: accepted" ||
-       ! printf '%s\n' "$assessment" | grep -Fxq 'source=Notarized Developer ID'; then
+    if ! has_line "$assessment" "$APP_PATH: accepted" ||
+       ! has_line "$assessment" 'source=Notarized Developer ID'; then
         err "Gatekeeper did not report accepted as Notarized Developer ID"
         return 6
     fi
@@ -304,7 +307,7 @@ carry_approval() {
     fi
     # Confirm absence by listing attributes; a failed read remains unknown.
     if attributes="$("$XATTR_BIN" "$APP_PATH" 2>/dev/null)" &&
-       ! printf '%s\n' "$attributes" | grep -Fxq "$QUARANTINE_ATTRIBUTE"; then
+       ! has_line "$attributes" "$QUARANTINE_ATTRIBUTE"; then
         log "New app has no quarantine attribute; no approval transfer is needed."
         return 0
     fi

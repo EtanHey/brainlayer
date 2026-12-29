@@ -1355,11 +1355,19 @@ For questions of five or more words, it also reads up to ten more eligible notes
 closest in meaning. It uses the first 16,384 characters of the question to choose
 a passage and sends the first 2,048 characters with each passage to the model.
 It selects a passage by matching distinct question words, giving rare words more
-weight. For notes over 32,768 characters it examines the first and last 16,384
-characters. Near copies move behind other matches in their group. Later
-notes keep their order. The helper preserves exact opening placement, keeps quarantined
-notes behind ordinary notes and skips this step for recency questions, origin order and
-stored agent ranking profiles. Command-line searches keep their existing order.
+weight. A passage can start at a match if that improves the score. Ties keep the
+previous choice with its surrounding context. For notes over 32,768 characters
+it examines the first and last 16,384 characters.
+
+An exact opening keeps its position within its group even when only one note
+matches the words. Near copies move back only within the same group. The helper
+places quarantined notes behind ordinary notes. It treats checkpoints the same
+way unless you explicitly request them. Later notes keep their order.
+
+The helper skips reranking for origin order, stored agent ranking profiles and
+recency questions. It recognizes the whole words and phrases `current`, `latest`, `recent`,
+`today` and `this week`. They also trigger the same seven-day search and scoring rules when
+recency ranking is enabled. Command-line searches skip the local model.
 
 The helper warms a CPU copy at startup and keeps it when it loads an MPS copy
 between requests. It drops the MPS copy when the embedder goes idle. A failed

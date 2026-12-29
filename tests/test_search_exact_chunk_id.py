@@ -401,6 +401,21 @@ async def test_exact_search_keeps_hidden_classes_out(note_store, note):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path,expected", [("unrelated.py", 0), ("a_b_.py", 0), ("a%.py", 0), (r"DIR\a_b%", 1)])
+async def test_dated_exact_search_filters_literal_file(note_store, path, expected):
+    note_store.conn.execute("UPDATE chunks SET source_file = ? WHERE id = 'public-note'", (r"dir\a_b%.py",))
+    _, answer = await _brain_search(
+        query="public-note",
+        consumer="orchestrator",
+        file_path=path,
+        date_from="2025-12-19",
+        date_to="2025-12-21",
+        allow_helper_route=False,
+    )
+    assert [item["chunk_id"] for item in answer["results"]] == ["public-note"] * expected
+
+
+@pytest.mark.asyncio
 async def test_exact_search_requires_literal_tag_membership(note_store):
     for note, count in [("public-note", 1), ("decoy-note", 0)]:
         _, answer = await _brain_search(query=note, consumer="orchestrator", tag="a_b", allow_helper_route=False)

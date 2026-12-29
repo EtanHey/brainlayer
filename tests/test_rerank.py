@@ -630,7 +630,7 @@ def test_device_failure(failed, monkeypatch):
     assert status[failed + "_failure"]["cause"] == "score RuntimeError"
 
 
-def test_unreleased_line():
+def test_changelog_names_the_model_command():
     from pathlib import Path
 
     text = (Path(__file__).parents[1] / "CHANGELOG.md").read_text()

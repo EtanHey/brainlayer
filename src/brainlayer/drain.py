@@ -1315,6 +1315,16 @@ def _apply_store(conn: apsw.Connection, event: dict[str, Any], probe: _Duplicate
     # Content findings merge last: the quarantine count describes the chunk body.
     for found in (metadata_findings, tag_findings, scrub_metadata):
         metadata = merge_scrub_metadata(metadata, found)
+    # A --pending-only publication may outlive either queue's cleanup. Bind a
+    # merge to its original reservation in the same transaction as the merge.
+    pending_key = metadata.get("brainbar_queue_id") if event.get("source") == "pending" else None
+    if pending_key:
+        from . import pending_store
+
+        if prior := pending_store.delivered(conn.cursor(), pending_key):
+            if not pending_store.matches_reservation(conn.cursor(), pending_key, chunk_id, prior):
+                raise ValueError("pending delivery belongs to another reservation")
+            return ApplyResult(chunk_id=prior)
     supersedes = event.get("supersedes") or metadata.get("supersedes")
     explicit_chunk_origin = event.get("chunk_origin") or metadata.get("chunk_origin")
     conversation_id = event.get("conversation_id") or metadata.get("conversation_id")
@@ -1377,6 +1387,8 @@ def _apply_store(conn: apsw.Connection, event: dict[str, Any], probe: _Duplicate
         },
         probe,
     )
+    if pending_key and stored_chunk_id != chunk_id:
+        pending_store.link_receipt(conn.cursor(), pending_key, chunk_id, stored_chunk_id)
     _apply_store_supersedes(conn, supersedes, stored_chunk_id)
     entity_id = event.get("entity_id") or metadata.get("entity_id")
     if entity_id and {"kg_entities", "kg_entity_chunks"}.issubset(_table_names(conn)):
