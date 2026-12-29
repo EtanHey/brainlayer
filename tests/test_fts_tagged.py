@@ -103,6 +103,39 @@ def test_a_tag_nobody_uses_reads_no_note(store):
     assert visits < NOTES / 4
 
 
+def test_a_common_word_in_a_short_date_range_is_not_walked_outside_it(store):
+    """Counts work, not time: the same ten notes cost about the same however many older notes hold the word."""
+
+    def steps(query):
+        count = 0
+
+        def tick():
+            nonlocal count
+            count += 1
+            return False
+
+        reader = store._get_read_conn()
+        reader.set_progress_handler(tick, 1, id="test-steps")
+        try:
+            ids, stages = _search(store, query, None, n_results=20, date_from="2026-12-20", date_to="2026-12-21")
+        finally:
+            reader.set_progress_handler(None, id="test-steps")
+        assert "ftsInterrupted" not in stages
+        return ids, count
+
+    dated = [
+        (f"note-{i:04d}", "2026-12-20T10:00:00Z" if 300 <= i < 310 else "2026-01-05T10:00:00Z") for i in range(NOTES)
+    ]
+    _add(store, [{"id": i, "content": f"timeout entry{i[-4:]}", "created_at": day, "tags": "[]"} for i, day in dated])
+    steps("warm")
+
+    ids, common = steps("timeout")
+    one, rare = steps("entry0305")
+
+    assert sorted(ids) == [f"note-{i:04d}" for i in range(300, 310)] and one == ["note-0305"]
+    assert common - rare < 2 * NOTES
+
+
 def _spellings(char):
     """Every way JSON may write this character."""
     pairs = char.encode("utf-16-be")
