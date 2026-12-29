@@ -170,6 +170,48 @@ def synthetic_embeddings(chunks):
     return [SimpleNamespace(chunk=chunk, embedding=[0.5] * 1024) for chunk in chunks]
 
 
+def test_replace_rechecks_repeated_chapters_and_rolls_back_aliases(video):
+    import apsw
+
+    from brainlayer.dedupe import write_alias
+    from brainlayer.vector_store import VectorStore
+
+    script, db, _ = video
+    script.embed_chunks.side_effect = synthetic_embeddings
+    script.extract_video_info.return_value["chapters"] = [
+        {"title": str(i), "start_time": 10 * i, "end_time": 10 * (i + 1)} for i in range(3)
+    ]
+    repeated = "This show is brought to you by the local garden society."
+    segments = [{"text": repeated, "start": i * 10, "duration": 4} for i in range(3)]
+    script.get_transcript_via_api.return_value = segments
+    first, second, third = (f"youtube:invented123:{i}" for i in range(3))
+    with VectorStore(db) as store:
+        script.index_single_video(sys.argv[1], store)
+        assert store.resolve_chunk_id(second) == store.resolve_chunk_id(third) == first
+        write_alias(store.conn, old_chunk_id="another-source", canonical_chunk_id=first)
+        segments.pop()
+        segments[0]["text"] = "Tomatoes grow best when the overnight temperatures stay warm."
+        segments[1]["text"] = "Blue whales migrate between feeding grounds and warmer waters."
+        store.conn.execute("""
+            CREATE TEMP TRIGGER fail_after_clear BEFORE INSERT ON chunks
+            BEGIN SELECT RAISE(ABORT, 'interrupted replacement'); END
+        """)
+        with pytest.raises(apsw.ConstraintError, match="interrupted replacement"):
+            script.index_single_video(sys.argv[1], store, replace=True)
+        assert store.resolve_chunk_id(second) == store.resolve_chunk_id(third) == first
+        assert store.get_chunk(first)["content"] == repeated
+        store.conn.execute("DROP TRIGGER fail_after_clear")
+
+        assert script.index_single_video(sys.argv[1], store, replace=True) == 2
+        assert list(store.conn.execute("SELECT id, content FROM chunks ORDER BY position")) == [
+            (first, segments[0]["text"]),
+            (second, segments[1]["text"]),
+        ]
+        assert set(store.conn.execute("SELECT chunk_id FROM chunk_vectors")) == {(first,), (second,)}
+        assert store.get_chunk(third) is None
+        assert store.resolve_chunk_id("another-source") == first
+
+
 def test_replace_second_write_failure_rolls_back_entire_video(existing_videos, monkeypatch):
     import apsw
 
@@ -378,13 +420,17 @@ def test_replace_skips_foreign_near_note(near_note, caplog, diarized, all_skippe
     assert "lanterns" not in caplog.text
 
 
-def test_replace_foreign_alias_still_aborts_after_near_match(near_note):
+@pytest.mark.parametrize("different_project", [False, True])
+def test_replace_foreign_alias_still_aborts_after_near_match(near_note, different_project):
     from brainlayer.dedupe import write_alias
     from brainlayer.vector_store import VectorStore
 
     script, db, _, before, original = near_note
     with VectorStore(db) as store:
         write_alias(store.conn, old_chunk_id="youtube:invented123:1", canonical_chunk_id="note")
+    if different_project:
+        # A new project bypasses text dedupe but must not shadow an existing alias.
+        sys.argv[-1] = "different-project"
     script.get_transcript_via_api.return_value = [
         {"text": NEAR_TEXT, "start": 0, "duration": 1},
         {"text": DISTINCT_TEXT, "start": 1, "duration": 1},
@@ -394,4 +440,5 @@ def test_replace_foreign_alias_still_aborts_after_near_match(near_note):
         script.main()
     assert replacement_snapshot(db) == before
     with VectorStore(db, readonly=True) as reader:
+        assert reader.get_chunk("youtube:invented123:1")["id"] == "note"
         assert reader.conn.execute("SELECT * FROM chunks WHERE id = 'note'").fetchone() == original

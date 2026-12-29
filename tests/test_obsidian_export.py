@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import apsw
@@ -45,12 +46,12 @@ def test_distinct_file_histories(tmp_path, isolate_brainlayer_runtime_paths, for
     notes = list((tmp_path / "Files").glob("*.md"))
     assert (counts["files"], len(notes)) == (2, 2)
     for i, path in enumerate(paths):
-        (note,) = [n for n in notes if f"Full path: `{path}`" in n.read_text()]
-        assert f"| edited {path} |" in note.read_text()
-        session = (tmp_path / "Sessions" / f"unknown session (sample{i}).md").read_text()
+        (note,) = [n for n in notes if f"Full path: `{path}`" in n.read_text(encoding="utf-8")]
+        assert f"| edited {path} |" in note.read_text(encoding="utf-8")
+        session = (tmp_path / "Sessions" / f"unknown session (sample{i}).md").read_text(encoding="utf-8")
         assert f"[[Files/{note.stem}]]" in session
         assert f'file_paths: ["{path}"]' in session
-        assert f'WHERE contains(file_paths, "{path}")' in note.read_text()
+        assert f'WHERE contains(file_paths, "{path}")' in note.read_text(encoding="utf-8")
 
 
 def test_stable_sanitized_names_and_incremental_edits(tmp_path, isolate_brainlayer_runtime_paths):
@@ -64,17 +65,17 @@ def test_stable_sanitized_names_and_incremental_edits(tmp_path, isolate_brainlay
         assert export_obsidian(store, str(vault), project="demo")["files"] == len(paths)
         notes = list((vault / "Files").glob("*.md"))
         assert len(notes) == len(paths)
-        destinations.append({n.read_text(): n.name for n in notes})
+        destinations.append({n.read_text(encoding="utf-8"): n.name for n in notes})
         assert (vault / "Files/single.md").is_file()
         for note in notes:
             note.write_text("invented user edit")
         legacy = vault / "Files/index.md"
         legacy.write_text("legacy edit")
         assert export_obsidian(store, str(vault))["files"] == 0
-        assert all(note.read_text() == "invented user edit" for note in notes)
+        assert all(note.read_text(encoding="utf-8") == "invented user edit" for note in notes)
         assert export_obsidian(store, str(vault), force=True)["files"] == len(paths)
-        assert legacy.read_text() == "legacy edit"
-        assert {n.read_text(): n.name for n in notes} == destinations[-1]
+        assert legacy.read_text(encoding="utf-8") == "legacy edit"
+        assert {n.read_text(encoding="utf-8"): n.name for n in notes} == destinations[-1]
     assert destinations[0] == destinations[1]
 
 
@@ -123,9 +124,9 @@ def test_literal_timeline(tmp_path, export_store, path, other):
     assert {i["file_path"] for i in export_store.get_file_timeline(path)} == found
     vault = tmp_path / "vault"
     export_obsidian(export_store, str(vault), project="demo")
-    (note,) = [n for n in (vault / "Files").glob("*.md") if f"Full path: `{path}`" in n.read_text()]
-    assert "| mine |" in note.read_text()
-    assert "| foreign |" not in note.read_text()
+    (note,) = [n for n in (vault / "Files").glob("*.md") if f"Full path: `{path}`" in n.read_text(encoding="utf-8")]
+    assert "| mine |" in note.read_text(encoding="utf-8")
+    assert "| foreign |" not in note.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("force", [False, True])
@@ -136,16 +137,18 @@ def test_top_100_keeps_suffix(tmp_path, export_store, force):
     path = "api/index.ts"
     record(export_store, "first", [path, "web/index.ts"])
     export_obsidian(export_store, str(vault))
-    (note,) = [n for n in (vault / "Files").glob("index-*.md") if f"Full path: `{path}`" in n.read_text()]
-    note.write_text(note.read_text() + "my remarks")
+    (note,) = [
+        n for n in (vault / "Files").glob("index-*.md") if f"Full path: `{path}`" in n.read_text(encoding="utf-8")
+    ]
+    note.write_text(note.read_text(encoding="utf-8") + "my remarks")
     record(export_store, "new", [path])
     record(export_store, "filler", [f"other/{i}.ts" for i in range(99)] * 2)
     counts = export_obsidian(export_store, str(vault), force=force)
-    session = (vault / "Sessions/unknown session (new).md").read_text()
+    session = (vault / "Sessions/unknown session (new).md").read_text(encoding="utf-8")
     assert f"[[Files/{note.stem}]]" in session
     assert not (vault / "Files/index.md").exists()
     assert counts["files"] == (100 if force else 99)
-    assert ("my remarks" in note.read_text()) is not force
+    assert ("my remarks" in note.read_text(encoding="utf-8")) is not force
 
 
 def linked_stems(session):
@@ -167,7 +170,7 @@ def test_export3_wiki_targets(tmp_path, export_store):
     record(export_store, "symbols", paths)
     vault = tmp_path / "vault"
     counts = export_obsidian(export_store, str(vault))
-    session = (vault / "Sessions/unknown session (symbols).md").read_text()
+    session = (vault / "Sessions/unknown session (symbols).md").read_text(encoding="utf-8")
     stems = linked_stems(session)
     assert counts["files"] == len(set(stems)) == len(paths)
     broken = [s for s in stems if set(s) & set("#[]^") or not (vault / "Files" / f"{s}.md").is_file()]
@@ -175,17 +178,17 @@ def test_export3_wiki_targets(tmp_path, export_store):
     assert "safe" in stems
     assert set(frontmatter(session)["file_paths"]) == set(paths)
     for path, stem in zip(frontmatter(session)["file_paths"], stems, strict=True):
-        note = (vault / "Files" / f"{stem}.md").read_text()
+        note = (vault / "Files" / f"{stem}.md").read_text(encoding="utf-8")
         assert frontmatter(note)["file"] == path
         if stem != "safe":
             assert f'WHERE contains(file_paths, "{path}")' in note
     edited = vault / "Files" / f"{stems[0]}.md"
     edited.write_text("keep this remark")
     assert export_obsidian(export_store, str(vault))["files"] == 0
-    assert edited.read_text() == "keep this remark"
+    assert edited.read_text(encoding="utf-8") == "keep this remark"
     assert export_obsidian(export_store, str(vault), force=True)["files"] == len(paths)
-    assert linked_stems((vault / "Sessions/unknown session (symbols).md").read_text()) == stems
-    assert frontmatter(edited.read_text())["file"] == frontmatter(session)["file_paths"][0]
+    assert linked_stems((vault / "Sessions/unknown session (symbols).md").read_text(encoding="utf-8")) == stems
+    assert frontmatter(edited.read_text(encoding="utf-8"))["file"] == frontmatter(session)["file_paths"][0]
 
 
 def test_export3_quoted_frontmatter(tmp_path, export_store):
@@ -195,9 +198,9 @@ def test_export3_quoted_frontmatter(tmp_path, export_store):
     record(export_store, "quoted", [path])
     vault = tmp_path / "vault"
     export_obsidian(export_store, str(vault))
-    session = (vault / "Sessions/unknown session (quoted).md").read_text()
+    session = (vault / "Sessions/unknown session (quoted).md").read_text(encoding="utf-8")
     (stem,) = linked_stems(session)
-    assert frontmatter((vault / "Files" / f"{stem}.md").read_text())["file"] == path
+    assert frontmatter((vault / "Files" / f"{stem}.md").read_text(encoding="utf-8"))["file"] == path
     assert frontmatter(session)["files"] == [path]
     assert frontmatter(session)["file_paths"] == [path]
 
@@ -209,10 +212,10 @@ def test_export3_path_limit(tmp_path, export_store):
     record(export_store, "many", paths)
     vault = tmp_path / "vault"
     assert export_obsidian(export_store, str(vault))["files"] == 31
-    session = (vault / "Sessions/unknown session (many).md").read_text()
+    session = (vault / "Sessions/unknown session (many).md").read_text(encoding="utf-8")
     stems = linked_stems(session)
     assert len(stems) == len(set(stems)) == 30
-    notes = [(vault / "Files" / f"{stem}.md").read_text() for stem in stems]
+    notes = [(vault / "Files" / f"{stem}.md").read_text(encoding="utf-8") for stem in stems]
     linked = [frontmatter(note)["file"] for note in notes]
     listed = frontmatter(session)["file_paths"]
     missing = set(linked) - set(listed)
@@ -323,18 +326,20 @@ def test_mixed_export(tmp_path, isolate_brainlayer_runtime_paths):
     assert any(value.startswith("file:") for value in ids)
     assert any(value.startswith("plan:") for value in ids)
     assert "private" not in str(result)
-    sessions = {frontmatter(note.read_text())["session_id"]: note for note in (vault / "Sessions").glob("*.md")}
+    sessions = {
+        frontmatter(note.read_text(encoding="utf-8"))["session_id"]: note for note in (vault / "Sessions").glob("*.md")
+    }
     assert set(sessions) == {"sample0", "sample1", "sample2"}
-    assert frontmatter(sessions["sample0"].read_text())["branch"] == control
-    assert frontmatter(sessions["sample1"].read_text())["phase"] == control
-    assert "private\ufffd" in sessions["sample0"].read_text()
+    assert frontmatter(sessions["sample0"].read_text(encoding="utf-8"))["branch"] == control
+    assert frontmatter(sessions["sample1"].read_text(encoding="utf-8"))["phase"] == control
+    assert "private\ufffd" in sessions["sample0"].read_text(encoding="utf-8")
     plan = next((vault / "Plans").glob("*.md"))
-    assert frontmatter(plan.read_text())["plan"] == "private\ufffd"
-    assert f"[[{sessions['sample1'].stem}]]" in plan.read_text()
-    assert f"[[{plan.stem}]]" in sessions["sample1"].read_text()
+    assert frontmatter(plan.read_text(encoding="utf-8"))["plan"] == "private\ufffd"
+    assert f"[[{sessions['sample1'].stem}]]" in plan.read_text(encoding="utf-8")
+    assert f"[[{plan.stem}]]" in sessions["sample1"].read_text(encoding="utf-8")
     for i, path in enumerate(paths):
-        (stem,) = linked_stems(sessions[f"sample{i}"].read_text())
-        note = (vault / "Files" / f"{stem}.md").read_text()
+        (stem,) = linked_stems(sessions[f"sample{i}"].read_text(encoding="utf-8"))
+        note = (vault / "Files" / f"{stem}.md").read_text(encoding="utf-8")
         assert frontmatter(note)["file"] == path
         if i == 0:
             assert "private\ufffd" in note
@@ -352,16 +357,16 @@ def test_line_break_destinations(tmp_path, export_store):
     export_store.store_session_context("controls", "demo", branch=control, plan_name=control, plan_phase=control)
     vault = tmp_path / "vault"
     result = export_obsidian(export_store, str(vault))
-    session = (vault / "Sessions/unknown session (ordinary).md").read_text()
+    session = (vault / "Sessions/unknown session (ordinary).md").read_text(encoding="utf-8")
     stems = linked_stems(session)
     assert len(set(stems)) == result["files"] == len(paths)
     assert "good" in stems
-    linked = [frontmatter((vault / "Files" / f"{stem}.md").read_text())["file"] for stem in stems]
+    linked = [frontmatter((vault / "Files" / f"{stem}.md").read_text(encoding="utf-8"))["file"] for stem in stems]
     assert linked == frontmatter(session)["file_paths"]
     assert set(linked) == set(paths)
-    meta = frontmatter(next((vault / "Sessions").glob("*(controls).md")).read_text())
+    meta = frontmatter(next((vault / "Sessions").glob("*(controls).md")).read_text(encoding="utf-8"))
     assert meta["branch"] == meta["plan"] == meta["phase"] == control
-    assert frontmatter(next((vault / "Plans").glob("*.md")).read_text())["plan"] == control
+    assert frontmatter(next((vault / "Plans").glob("*.md")).read_text(encoding="utf-8"))["plan"] == control
 
 
 @pytest.mark.parametrize("case", ["slash", "long", "session", "links"])
@@ -413,11 +418,11 @@ def test_export_destinations(tmp_path, isolate_brainlayer_runtime_paths, case):
         assert (tmp_path / "Plans/ordinary.md").is_file()
         assert (tmp_path / "Sessions/unknown ordinary (sameid00).md").is_file()
         for note in (tmp_path / "Plans").glob("*.md"):
-            plan = frontmatter(note.read_text())["plan"]
+            plan = frontmatter(note.read_text(encoding="utf-8"))["plan"]
             assert plan in plans
-            assert f"WHERE plan = {json.dumps(plan, ensure_ascii=False)}\n" in note.read_text()
-            session = note.read_text().split("[[", 1)[1].split("]]", 1)[0]
-            text = (tmp_path / "Sessions" / f"{session}.md").read_text()
+            assert f"WHERE plan = {json.dumps(plan, ensure_ascii=False)}\n" in note.read_text(encoding="utf-8")
+            session = note.read_text(encoding="utf-8").split("[[", 1)[1].split("]]", 1)[0]
+            text = (tmp_path / "Sessions" / f"{session}.md").read_text(encoding="utf-8")
             assert frontmatter(text)["plan"] == plan
             assert f"[[{note.stem}]]" in text
             assert not set("#[]|^") & set(note.stem + session)
@@ -441,8 +446,29 @@ def test_bad_destination(tmp_path, isolate_brainlayer_runtime_paths, force):
     assert "sample0" not in str(result)
     assert result["sessions"] == 1 and result["dashboards"] == 3
     assert result["files"] == 1 + force
-    assert (edited.read_text() == "edited") is (not force)
+    assert (edited.read_text(encoding="utf-8") == "edited") is (not force)
     assert blocked.is_dir()
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_project_export_keeps_other_plan_notes(tmp_path, export_store, force):
+    from brainlayer.pipeline.obsidian_export import export_obsidian
+
+    for project in ("red", "blue"):
+        export_store.store_session_context(project, project, plan_name=project + "plan")
+    other = tmp_path / "Plans/blueplan.md"
+    if force:
+        export_obsidian(export_store, str(tmp_path))
+        original = other.read_bytes()
+        assert b"blue" in original
+
+    result = export_obsidian(export_store, str(tmp_path), project="red", force=force)
+    assert result["plans"] == 1
+    assert (tmp_path / "Plans/redplan.md").is_file()
+    if force:
+        assert other.read_bytes() == original
+    else:
+        assert not other.exists()
 
 
 def test_shared_session_titles(tmp_path, export_store):
@@ -467,7 +493,7 @@ def test_shared_session_titles(tmp_path, export_store):
     for project, expected in [(None, [early, late]), ("one", [early]), ("two", [late])]:
         fresh = tmp_path / str(project)
         assert export_obsidian(export_store, str(fresh), project=project)["sessions"] == len(expected)
-        plan = (fresh / "Plans/shared.md").read_text()
+        plan = (fresh / "Plans/shared.md").read_text(encoding="utf-8")
         for sid in (early, late):
             stem = f"{title}-{_note_id(sid)}"
             assert (f"[[{stem}]]" in plan) == (sid in expected)
@@ -475,8 +501,8 @@ def test_shared_session_titles(tmp_path, export_store):
             assert note.exists() == (sid in expected)
             if sid in expected:
                 assert note.read_bytes() == (vault / "Sessions" / note.name).read_bytes()
-                assert frontmatter(note.read_text())["pr"] == (1 if sid == early else 2)
-                assert "[[shared]]" in note.read_text()
+                assert frontmatter(note.read_text(encoding="utf-8"))["pr"] == (1 if sid == early else 2)
+                assert "[[shared]]" in note.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("failure", ["partial", "short", "rename", "permission"])
@@ -532,10 +558,10 @@ def test_publish_note(tmp_path, isolate_brainlayer_runtime_paths, monkeypatch, f
         result = export_obsidian(store, str(tmp_path), force=True)
     if failure == "permission":
         assert len(attempts) == 2
-        assert frontmatter(existing.read_text())["session_id"] == "sample0"
+        assert frontmatter(existing.read_text(encoding="utf-8"))["session_id"] == "sample0"
         failed = ["sample1"]
     else:
-        assert existing.read_text() == "original"
+        assert existing.read_text(encoding="utf-8") == "original"
         failed = ["sample0", "sample1"]
     assert result["failed_ids"] == ["session:" + _note_id(sid) for sid in failed]
     assert result["sessions"] == 3 - len(failed) and result["dashboards"] == 3
@@ -544,8 +570,30 @@ def test_publish_note(tmp_path, isolate_brainlayer_runtime_paths, monkeypatch, f
     assert all(link.is_symlink() for link in links)
     assert export_obsidian(store, str(tmp_path), force=True)["sessions"] == 3
     assert existing.stat().st_mode & 0o777 == 0o640
-    assert frontmatter(new.read_text())["session_id"] == "sample1"
+    assert frontmatter(new.read_text(encoding="utf-8"))["session_id"] == "sample1"
     assert all(link.is_symlink() for link in links)
+
+
+@pytest.mark.parametrize(
+    "kind,key,relative",
+    [
+        ("session", "sample0", "Sessions/unknown session (sample0).md"),
+        ("file", "bad.ts", "Files/bad.md"),
+        ("dashboard", "Recent Sessions", "Dashboards/Recent Sessions.md"),
+    ],
+)
+def test_loop_fails_one_note_and_keeps_exporting(tmp_path, isolate_brainlayer_runtime_paths, kind, key, relative):
+    from brainlayer.pipeline.obsidian_export import _note_id, export_obsidian
+
+    store = InventedStore(["bad.ts", "later.ts"])
+    link = tmp_path / relative
+    link.parent.mkdir()
+    link.symlink_to(link.name)
+    result = export_obsidian(store, str(tmp_path))
+    assert result["failed"] == 1
+    assert result["failed_ids"] == [f"{kind}:{_note_id(key)}"]
+    assert link.is_symlink()
+    assert (tmp_path / "Dashboards/Plans Overview.md").is_file()
 
 
 def test_linked_folder(tmp_path, isolate_brainlayer_runtime_paths):
@@ -558,7 +606,7 @@ def test_linked_folder(tmp_path, isolate_brainlayer_runtime_paths):
     result = export_obsidian(InventedStore(["demo.ts"]), str(tmp_path))
     assert result["sessions"] == 1 and not result.get("failed")
     assert folder.is_symlink()
-    assert frontmatter((target / "unknown session (sample0).md").read_text())["session_id"] == "sample0"
+    assert frontmatter((target / "unknown session (sample0).md").read_text(encoding="utf-8"))["session_id"] == "sample0"
 
 
 def test_linked_notes(tmp_path, isolate_brainlayer_runtime_paths):
@@ -576,16 +624,16 @@ def test_linked_notes(tmp_path, isolate_brainlayer_runtime_paths):
         link.symlink_to(target)
 
     result = export_obsidian(store, str(tmp_path))
-    assert existing.read_text() == "user edit"
+    assert existing.read_text(encoding="utf-8") == "user edit"
     assert result["failed_ids"] == ["session:" + _note_id("sample2")]
     assert result["failed"] == 1 and result["sessions"] == 2 and result["dashboards"] == 3
-    assert frontmatter(new.read_text())["session_id"] == "sample1"
+    assert frontmatter(new.read_text(encoding="utf-8"))["session_id"] == "sample1"
     assert (folder / "unknown session (sample3).md").is_file()
     assert all(link.is_symlink() for link in links)
 
     forced = export_obsidian(store, str(tmp_path), force=True)
     assert forced["sessions"] == 3 and forced["failed_ids"] == result["failed_ids"]
-    assert frontmatter(existing.read_text())["session_id"] == "sample0"
+    assert frontmatter(existing.read_text(encoding="utf-8"))["session_id"] == "sample0"
     assert not missing.parent.exists()
     assert all(link.is_symlink() for link in links)
 
@@ -618,3 +666,248 @@ def test_export_cli(tmp_path, isolate_brainlayer_runtime_paths, monkeypatch, blo
     if blocked:
         assert "file:" + _note_id("private.ts") in result.output
     assert len(list((tmp_path / "Dashboards").glob("*.md"))) == 3
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_late_literal_plan(tmp_path, export_store, force):
+    from brainlayer.pipeline.obsidian_export import _note_name, export_obsidian
+
+    vault = tmp_path / "vault"
+    original = "a?b"
+    literal = _note_name(original)
+    assert literal < original
+    export_store.store_session_context("first", "demo", plan_name=original)
+    export_obsidian(export_store, str(vault))
+    existing = vault / "Plans" / f"{literal}.md"
+    before = existing.read_bytes()
+    export_store.store_session_context("second", "demo", plan_name=literal)
+    result = export_obsidian(export_store, str(vault), force=force)
+    assert existing.read_bytes() == before
+    assert result["plans"] == 1 + force
+    assert len(list((vault / "Plans").glob("*.md"))) == 2
+    for note in (vault / "Plans").glob("*.md"):
+        text = note.read_text(encoding="utf-8")
+        target = text.split("[[", 1)[1].split("]]", 1)[0]
+        session = (vault / "Sessions" / f"{target}.md").read_text(encoding="utf-8")
+        assert frontmatter(session)["plan"] == frontmatter(text)["plan"]
+        assert f"[[{note.stem}]]" in session
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("project", [None, "demo"])
+def test_formerly_shared_title(tmp_path, export_store, force, project):
+    from brainlayer.pipeline.obsidian_export import _note_id, export_obsidian
+
+    vault = tmp_path / "vault"
+    keep, moved = "same-id1-keep", "same-id1-moved"
+    for sid, group in [(keep, "demo"), (moved, "other")]:
+        export_store.store_session_context(sid, group, plan_name="shared", pr_number=1, started_at="2026-12-29")
+    export_obsidian(export_store, str(vault), project=project)
+    title = "2026-12-29 shared (same-id1)"
+    hashed = vault / "Sessions" / f"{title}-{_note_id(keep)}.md"
+    before = hashed.read_bytes()
+    short = vault / "Sessions" / f"{title}.md"
+    short.write_text("older note", encoding="utf-8")
+    export_store.conn.execute("UPDATE session_context SET plan_name='moved' WHERE session_id=?", (moved,))
+    export_store.conn.execute("UPDATE session_context SET pr_number=2 WHERE session_id=?", (keep,))
+    (vault / "Plans/shared.md").unlink()
+    export_obsidian(export_store, str(vault), project=project, force=force)
+    assert short.read_text(encoding="utf-8") == "older note"
+    assert (hashed.read_bytes() == before) is not force
+    assert frontmatter(hashed.read_text(encoding="utf-8"))["pr"] == (2 if force else 1)
+    assert f"[[{hashed.stem}]]" in (vault / "Plans/shared.md").read_text(encoding="utf-8")
+
+
+def test_redirected_plan_with_edited_header_keeps_its_note(tmp_path, export_store):
+    from brainlayer.pipeline.obsidian_export import _hashed_stem, _note_name, export_obsidian
+
+    vault = tmp_path / "vault"
+    literal = _note_name("a?b")
+    export_store.store_session_context("first", "demo", plan_name="a?b")
+    export_obsidian(export_store, str(vault))
+    export_store.store_session_context("second", "demo", plan_name=literal)
+    export_obsidian(export_store, str(vault))
+    note = vault / "Plans" / f"{_hashed_stem(literal, literal)}.md"
+    assert frontmatter(note.read_text(encoding="utf-8"))["plan"] == literal
+    notes = sorted(vault.rglob("*.md"))
+    note.write_text("my notes", encoding="utf-8")
+    export_obsidian(export_store, str(vault))
+    assert note.read_text(encoding="utf-8") == "my notes"
+    assert sorted(vault.rglob("*.md")) == notes
+    session = next((vault / "Sessions").glob("*(second).md")).read_text(encoding="utf-8")
+    assert f"[[{note.stem}]]" in session
+    export_obsidian(export_store, str(vault), force=True)  # "Overwrite existing notes"
+    assert frontmatter(note.read_text(encoding="utf-8"))["plan"] == literal
+    assert sorted(vault.rglob("*.md")) == notes
+
+
+@pytest.mark.parametrize("edit", ["'{}'", '"{}" # remark', "'{}' # remark"])
+def test_requoted_owner_keeps_its_note(tmp_path, export_store, edit):
+    from brainlayer.pipeline.obsidian_export import export_obsidian
+
+    vault = tmp_path / "vault"
+    record(export_store, "demo", ["src/a.py"])
+    export_store.conn.execute("UPDATE session_context SET plan_name='plain'")
+    export_obsidian(export_store, str(vault))
+    notes = sorted(vault.rglob("*.md"))
+    changed = 0
+    for note in notes:
+        text = note.read_text(encoding="utf-8")
+        for field, value in (("session_id", "demo"), ("plan", "plain"), ("file", "src/a.py")):
+            text, count = re.subn(f'(?m)^{field}: "{value}"$', f"{field}: " + edit.format(value), text)
+            changed += count
+        note.write_text(text, encoding="utf-8")
+    assert changed >= 3
+    result = export_obsidian(export_store, str(vault), force=True)
+    assert result.get("failed_ids", []) == []
+    assert sorted(vault.rglob("*.md")) == notes
+
+
+def test_first_export_bytes(tmp_path, export_store):
+    import hashlib
+
+    from brainlayer.pipeline.obsidian_export import export_obsidian
+
+    vault = tmp_path / "vault"
+    for sid in ("same-id1-a", "same-id1-b"):
+        record(export_store, sid, ["demo/שלום\nשם.ts"])
+    export_store.conn.execute("UPDATE session_context SET plan_name=?, started_at='2026-12-29'", ("תכנית\nא",))
+    export_obsidian(export_store, str(vault))
+    # Paths and contents captured from cea05f1a9 on the same invented store.
+    digest = hashlib.sha256()
+    for path in sorted(vault.rglob("*.md")):
+        digest.update(str(path.relative_to(vault)).encode() + b"\0" + path.read_bytes() + b"\0")
+    assert digest.hexdigest() == "a84576dc08116610cef7b6c45e5f0a0542369254edf02fb43d0a948be5b54b32"
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("kind", ["plan", "session"])
+def test_unreadable_candidate(tmp_path, export_store, monkeypatch, force, kind):
+    from brainlayer.pipeline.obsidian_export import _note_id, export_obsidian
+
+    vault = tmp_path / "vault"
+    export_store.store_session_context("demo", "demo", plan_name="plain")
+    export_obsidian(export_store, str(vault))
+    target = vault / ("Plans/plain.md" if kind == "plan" else "Sessions/unknown plain (demo).md")
+    before = target.read_bytes()
+    real_open = Path.open
+
+    def deny(path, *args, **kwargs):
+        if path == target:
+            raise PermissionError("synthetic read failure")
+        return real_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", deny)
+        result = export_obsidian(export_store, str(vault), force=force)
+    assert result["failed_ids"] == [kind + ":" + _note_id("plain" if kind == "plan" else "demo")]
+    assert result[kind + "s"] == 0
+    assert target.read_bytes() == before
+
+
+def test_preserve_edited_hashed_session(tmp_path, export_store):
+    from brainlayer.pipeline.obsidian_export import _note_id, export_obsidian
+
+    vault = tmp_path / "vault"
+    for sid in ("same-id1-a", "same-id1-b"):
+        export_store.store_session_context(sid, "demo", plan_name="shared")
+    export_obsidian(export_store, str(vault))
+    hashed = next((vault / "Sessions").glob(f"*-{_note_id('same-id1-a')}.md"))
+    hashed.write_text("my notes", encoding="utf-8")
+    export_store.conn.execute("DELETE FROM session_context WHERE session_id='same-id1-b'")
+    assert export_obsidian(export_store, str(vault))["sessions"] == 0
+    assert hashed.read_text(encoding="utf-8") == "my notes"
+    assert len(list((vault / "Sessions").glob("*.md"))) == 2
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_separate_project_exports_keep_file_owners(tmp_path, export_store, force):
+    from brainlayer.pipeline.obsidian_export import export_obsidian
+
+    for project in ("api", "web"):
+        export_store.store_session_context(project, project)
+        export_store.store_file_interactions(
+            [
+                dict(
+                    session_id=project,
+                    project=project,
+                    file_path=f"{project}/index.ts",
+                    action="Edit",
+                    timestamp="2026-01-01",
+                )
+            ]
+        )
+        export_obsidian(export_store, str(tmp_path), project=project, force=force)
+    for project in ("api", "web"):
+        session = (tmp_path / f"Sessions/unknown session ({project}).md").read_text()
+        (stem,) = linked_stems(session)
+        note = (tmp_path / f"Files/{stem}.md").read_text()
+        assert frontmatter(note)["file"] == f"{project}/index.ts"
+
+
+def test_absent_plan_still_owns_note(tmp_path, export_store):
+    from brainlayer.pipeline.obsidian_export import _note_name, export_obsidian
+
+    vault = tmp_path / "vault"
+    original = "שאלה?\nשם"
+    literal = _note_name(original)
+    export_store.store_session_context("first", "demo", plan_name=original)
+    export_obsidian(export_store, str(vault))
+    export_store.conn.execute("UPDATE session_context SET plan_name=?", (literal,))
+    export_obsidian(export_store, str(vault), force=True)
+    existing = vault / "Plans" / f"{literal}.md"
+    assert frontmatter(existing.read_text(encoding="utf-8"))["plan"] == original
+    (new,) = [note for note in (vault / "Plans").glob("*.md") if note != existing]
+    assert frontmatter(new.read_text(encoding="utf-8"))["plan"] == literal
+
+
+def test_unreserved_session_plain_title(tmp_path, export_store):
+    from brainlayer.pipeline.obsidian_export import _note_id, export_obsidian
+
+    vault = tmp_path / "vault"
+    first, second = "dddd0000-a", "dddd0000-b"
+    for sid in (first, second):
+        export_store.store_session_context(sid, "demo", plan_name="Q", started_at="2026-12-29")
+    export_obsidian(export_store, str(vault))
+    title = "2026-12-29 Q (dddd0000)"
+    (vault / "Sessions" / f"{title}-{_note_id(first)}.md").write_bytes(b"---\nsession_id: \xff\n---\n")
+    (vault / "Sessions" / f"{title}.md").write_text("personal", encoding="utf-8")
+    plan = vault / "Plans/Q.md"
+    plan.unlink()
+    assert export_obsidian(export_store, str(vault))["failed_ids"] == [f"session:{_note_id(first)}"]
+    text = plan.read_text(encoding="utf-8")
+    assert f"| {title} |" in text
+    assert f"[[{title}]]" not in text
+    assert f"[[{title}-{_note_id(second)}]]" in text
+
+
+def test_unreserved_plan_plain_title(tmp_path, export_store):
+    from brainlayer.pipeline.obsidian_export import _hashed_stem, _note_id, _note_name, export_obsidian
+
+    vault = tmp_path / "vault"
+    export_store.store_session_context("first", "demo", plan_name="a:b")
+    export_obsidian(export_store, str(vault))
+    literal = _note_name("a:b")
+    export_store.store_session_context("second", "demo", plan_name=literal)
+    (vault / "Plans" / f"{_hashed_stem(literal, literal)}.md").mkdir()
+    assert export_obsidian(export_store, str(vault))["failed_ids"] == [f"plan:{_note_id(literal)}"]
+    session = next((vault / "Sessions").glob("*(second).md")).read_text(encoding="utf-8")
+    assert f"- {literal}\n" in session
+    assert f"[[{literal}]]" not in session
+
+
+@pytest.mark.parametrize("prefix", [b"", b"---\nplan: ", b"---\n" + b"other: 1\n" * 10000])
+def test_bounded_note_header(tmp_path, prefix):
+    from brainlayer.pipeline.obsidian_export import _note_owner
+
+    path = tmp_path / "large.md"
+    path.write_bytes(prefix + b"x" * 1000000 + b"\xff\nplan: other\n---\n")
+    assert _note_owner(path, "plan") == (True, None)
+
+
+def test_omitted_name_maps_keep_links():
+    from brainlayer.pipeline.obsidian_export import generate_plan_note, generate_session_note
+
+    ctx = {"session_id": "demo", "plan_name": "Q"}
+    assert "[[Q]]" in generate_session_note(ctx, [], [])
+    assert "[[unknown Q (demo)]]" in generate_plan_note("Q", [ctx])

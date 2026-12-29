@@ -34,6 +34,28 @@ def links(store):
     return list(store.conn.execute("SELECT file_path, session_a, session_b, project FROM topic_chains ORDER BY id"))
 
 
+@pytest.mark.parametrize("force", [False, True])
+def test_failed_build_preserves_previous_chains_and_can_retry(store, force):
+    import apsw
+
+    touch(store, "A", "one.py", "a1", "a2", "a3")
+    if force:
+        store.store_topic_chains([dict(file_path="old.py", session_a="a1", session_b="a2", project="A")])
+    before = links(store)
+    store.conn.execute("""
+        CREATE TEMP TRIGGER fail_second BEFORE INSERT ON topic_chains WHEN NEW.session_a = 'a2'
+        BEGIN SELECT RAISE(ABORT, 'second link failed'); END
+    """)
+    with pytest.raises(apsw.ConstraintError, match="second link failed"):
+        run_temporal_chains(store, "A", force=force)
+    assert not store.conn.in_transaction
+    assert links(store) == before
+
+    store.conn.execute("DROP TRIGGER fail_second")
+    assert run_temporal_chains(store, "A", force=force)["chains_created"] == 2
+    assert links(store) == [("one.py", "a1", "a2", "A"), ("one.py", "a2", "a3", "A")]
+
+
 def test_project_does_not_block_another(store):
     touch(store, "A", "one.py", "a1", "a2")
     touch(store, "B", "two.py", "b1", "b2")

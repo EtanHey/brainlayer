@@ -791,19 +791,31 @@ def _schedule_pending_store_replay() -> None:
 _HELD = object()
 
 
-def _replay_pending_item(store, embed_fn, item, key):
-    from ..held_queue import hold_pending_store
-    from ..ingest_guard import deliberate_refusal
-    from ..store import store_memory
+def _store_unavailable(exc: BaseException) -> bool:
+    """The store refused, not this note. By type only: an error about one note can carry any words."""
+    from ..runtime_store import SchemaFingerprintMismatch
+    from ..vector_store import WriterInUseError
 
+    return isinstance(
+        exc,
+        (
+            apsw.BusyError,
+            apsw.LockedError,
+            apsw.IOError,
+            apsw.FullError,
+            apsw.CantOpenError,
+            apsw.ReadOnlyError,
+            OSError,
+            SchemaFingerprintMismatch,
+            WriterInUseError,
+        ),
+    )
+
+
+def _pending_store_fields(item, key):
+    """The same note and reservation go to both store_memory and enqueue_store."""
     item_metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-    if refusal := deliberate_refusal(item["content"], item):
-        held = hold_pending_store(item, key)
-        logger.warning("%s held: %s", held.name, refusal)
-        return _HELD
-    store_memory(
-        store=store,
-        embed_fn=embed_fn,
+    return dict(
         content=item["content"],
         memory_type=item.get("memory_type", "note"),
         project=item.get("project"),
@@ -820,18 +832,38 @@ def _replay_pending_item(store, embed_fn, item, key):
         function_name=item.get("function_name"),
         line_number=item.get("line_number"),
         chunk_id=pending_store.reservation_id(item, key),
-        pending_queue_id=key,
-        pending_supersedes=item.get("supersedes"),
-        pending_distinct=not item.get("conversation_id") and not item.get("chunk_id"),
         created_at=_reservation_created_at(item),
         chunk_origin=item.get("chunk_origin") or item_metadata.get("chunk_origin"),
         secret_scrub_redactions=item.get("secret_scrub_redactions") or item_metadata.get("secret_scrub_redactions"),
         conversation_id=item.get("conversation_id"),
     )
+
+
+def _replay_pending_item(store, embed_fn, item, key):
+    from ..held_queue import hold_pending_store
+    from ..ingest_guard import deliberate_refusal
+    from ..store import store_memory
+
+    if refusal := deliberate_refusal(item["content"], item):
+        held = hold_pending_store(item, key)
+        logger.warning("%s held: %s", held.name, refusal)
+        return _HELD
+    result = store_memory(
+        store=store,
+        embed_fn=embed_fn,
+        **_pending_store_fields(item, key),
+        pending_queue_id=key,
+        pending_supersedes=item.get("supersedes"),
+        pending_distinct=not item.get("conversation_id") and not item.get("chunk_id"),
+    )
+    if result.get("outcome") == "duplicate" and item.get("chunk_id"):
+        return pending_store.matches_reservation(store.conn.cursor(), key, item["chunk_id"], result["id"])
     return True
 
 
-def _consume_pending_stores(path, consume, *, failures: list[Exception] | None = None) -> tuple[int, int, int]:
+def _consume_pending_stores(
+    path, consume, *, failures: list[Exception] | None = None, pending_only: bool = False
+) -> tuple[int, int, int]:
     """Both Python readers use BrainBar's LF framing, ordinals and delivery IDs."""
     with _pending_store_file_lock(path):
         try:
@@ -854,24 +886,37 @@ def _consume_pending_stores(path, consume, *, failures: list[Exception] | None =
         remaining = []
         flushed = index = skipped = held = 0
         keep_snapshot = False
-        for line in lines:
+        blocked = None
+
+        def decode(line):
+            nonlocal keep_snapshot
+            try:
+                return json.loads(line.decode("utf-8-sig"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return None
+            except (ValueError, RecursionError):
+                # A decoder limit (e.g. huge integers) does not prove Swift
+                # cannot read the line and assign it a positional identity.
+                keep_snapshot = True
+
+        items = map(decode, lines)
+        if pending_only:
+            # Separate queue files can drain in either order. Look ahead under
+            # the same lock so even the first note in a chain stays in place.
+            from collections import Counter
+
+            items = list(items)
+            targets = {i["supersedes"] for i in items if isinstance(i, dict) and isinstance(i.get("supersedes"), str)}
+            sessions = Counter(
+                i["conversation_id"] for i in items if isinstance(i, dict) and isinstance(i.get("conversation_id"), str)
+            )
+
+        for line, item in zip(lines, items):
             if line in (b"\n", b"\r\n", b"\r"):
                 remaining.append(line)
                 continue
             position = index
             index += 1
-            try:
-                item = json.loads(line.decode("utf-8-sig"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                remaining.append(line)
-                skipped += 1
-                continue
-            except (ValueError, RecursionError):
-                # A decoder limit (e.g. huge integers) does not prove Swift
-                # cannot read the line and assign it a positional identity.
-                keep_snapshot = True
-                skipped += 1
-                continue
 
             key = None
             try:
@@ -880,7 +925,14 @@ def _consume_pending_stores(path, consume, *, failures: list[Exception] | None =
                     skipped += 1
                     continue
                 key = pending_store.queue_id(item, position)
-                result = consume(item, key)
+                ordered = pending_only and (
+                    item.get("supersedes") is not None
+                    or pending_store.reservation_id(item, key) in targets
+                    or sessions[item.get("conversation_id")] > 1
+                )
+                if blocked is not None:
+                    raise blocked
+                result = not ordered and consume(item, key)
                 if result is _HELD:
                     held += 1
                     continue
@@ -890,7 +942,12 @@ def _consume_pending_stores(path, consume, *, failures: list[Exception] | None =
             except Exception as exc:
                 if failures is not None and key is not None:
                     failures.append(exc)
-                logger.warning("Failed to flush pending store item: %s", exc)
+                if exc is not blocked:
+                    logger.warning("Failed to flush pending store item: %s", exc)
+                if _store_unavailable(exc):
+                    # Every later note waits too: a replacement must never be stored before
+                    # the note it replaces.
+                    blocked = exc
 
             skipped += 1
             if flushed or held:

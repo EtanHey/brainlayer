@@ -345,6 +345,9 @@ class TestHealthScoring:
 
     def test_score_module_importable(self):
         """The scoring module should be importable."""
+        from scripts import score_entity_health
+
+        assert callable(score_entity_health.score_entity)
 
     def test_load_contracts(self, contracts_path):
         from scripts.score_entity_health import load_contracts

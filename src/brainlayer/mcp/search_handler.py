@@ -557,6 +557,7 @@ def _exact_chunk_lookup_result(
     intent: str | None = None,
     sentiment: str | None = None,
     source_filter: str | None = None,
+    source_file_filter_like: str | None = None,
     correction_category: str | None = None,
     include_checkpoints: bool = False,
     include_audit: bool = False,
@@ -611,11 +612,14 @@ def _exact_chunk_lookup_result(
         chunk_importance = chunk.get("importance")
         if not isinstance(chunk_importance, (int, float)) or float(chunk_importance) < float(importance_min):
             return _empty_exact_chunk_lookup_result(query)
-    created_clauses, created_params = created_between("created_at", date_from, date_to)
-    if created_clauses:
-        # SQLite decides here too, so this route and the search agree on every stored format.
-        inside = f"SELECT 1 FROM (SELECT ? AS created_at) WHERE {' AND '.join(created_clauses)}"
-        if not list(store._read_cursor().execute(inside, [chunk.get("created_at"), *created_params])):
+    clauses, params = created_between("created_at", date_from, date_to)
+    if source_file_filter_like:
+        clauses.append("source_file LIKE ? ESCAPE '\\'")
+        params.append(source_file_filter_like)
+    if clauses:
+        # Let SQLite apply the same date and literal file rules as ordinary search.
+        inside = f"SELECT 1 FROM (SELECT ? AS created_at, ? AS source_file) WHERE {' AND '.join(clauses)}"
+        if not list(store._read_cursor().execute(inside, [chunk.get("created_at"), chunk.get("source_file"), *params])):
             return _empty_exact_chunk_lookup_result(query)
 
     item = {
@@ -1183,7 +1187,9 @@ async def _brain_search_dispatch(
     origin_file_path = file_path if order == "origin" or has_note_filter else None
 
     if allow_file_route and file_path is not None and _query_has_regression_signal(query):
-        regression_result = await _regression(file_path=file_path, project=project, consumer_scope=consumer_scope)
+        regression_result = await _regression(
+            file_path=file_path, project=project, consumer_scope=consumer_scope, omit_empty=True
+        )
         recall_result = await _recall(
             file_path=file_path,
             project=project,
@@ -1196,7 +1202,9 @@ async def _brain_search_dispatch(
         return _combined_answer(regression_result, recall_result, "Could not check the file for regressions.")
 
     if allow_file_route and file_path is not None:
-        timeline = await _file_timeline(file_path=file_path, project=project, limit=50, consumer_scope=consumer_scope)
+        timeline = await _file_timeline(
+            file_path=file_path, project=project, limit=50, consumer_scope=consumer_scope, omit_empty=True
+        )
         recall_result = await _recall(
             file_path=file_path,
             project=project,
@@ -1278,6 +1286,7 @@ async def _brain_search_dispatch(
         )
 
     effective_source = None if source == "all" else source
+    source_file_filter_like = _source_file_like_pattern(origin_file_path)
     with search_profile.measure("expand"), _vector_store_checkout() as store:
         exact_chunk_hit = _exact_chunk_lookup_result(
             query,
@@ -1293,6 +1302,7 @@ async def _brain_search_dispatch(
             intent=intent,
             sentiment=sentiment,
             source_filter=source_filter,
+            source_file_filter_like=source_file_filter_like,
             correction_category=correction_category,
             include_checkpoints=include_checkpoints,
             include_audit=include_audit,
@@ -1303,7 +1313,6 @@ async def _brain_search_dispatch(
         if exact_chunk_hit is not None:
             return exact_chunk_hit
         fts_query_override = _expanded_fts_query(query, store)
-    source_file_filter_like = _source_file_like_pattern(origin_file_path)
 
     if fan_out:
         return await _fan_out_search(
@@ -2404,6 +2413,8 @@ async def _file_timeline(
     project: str | None = None,
     limit: int = 50,
     consumer_scope: Any | None = None,
+    *,
+    omit_empty: bool = False,
 ) -> list[TextContent]:
     """Get interaction timeline for a file."""
     try:
@@ -2412,7 +2423,7 @@ async def _file_timeline(
             interactions = store.get_file_timeline(file_path, project=prefilter_project, limit=limit)
         interactions = _filter_rows_for_consumer_scope(interactions, project, consumer_scope)
         if not interactions:
-            return [_text_content(f"No interactions found for '{file_path}'.")]
+            return [] if omit_empty else [_text_content(f"No interactions found for '{file_path}'.")]
         output_parts = [f"## File Timeline: {file_path}\n", f"Found {len(interactions)} interactions:\n"]
         for i, row in enumerate(interactions):
             ts = row.get("timestamp", "?")
@@ -2450,6 +2461,8 @@ async def _regression(
     file_path: str,
     project: str | None = None,
     consumer_scope: Any | None = None,
+    *,
+    omit_empty: bool = False,
 ) -> list[TextContent]:
     """Analyze a file for regressions."""
     try:
@@ -2458,7 +2471,7 @@ async def _regression(
             result = store.get_file_regression(file_path, project=prefilter_project)
         result = _filter_regression_for_consumer_scope(result, project, consumer_scope)
         if not result["timeline"]:
-            return [_text_content(f"No interactions found for '{file_path}'.")]
+            return [] if omit_empty else [_text_content(f"No interactions found for '{file_path}'.")]
         parts = [f"## Regression Analysis: {file_path}\n", f"Timeline: {len(result['timeline'])} interactions\n"]
         if result["last_success"]:
             ls = result["last_success"]

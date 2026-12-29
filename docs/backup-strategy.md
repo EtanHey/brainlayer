@@ -268,7 +268,10 @@ state file. The health sweep compares that report with the nightly log. `brainla
   - the last Drive listing that worked is more than three nights old, or there never was one;
   - a finished archive has waited three nights for Drive, one was set aside because it failed its own
     check, or three runs in a row moved none of the waiting old files;
-  - three nights in a row did not finish a search, including an unreadable shared folder or a depth limit;
+  - a search is still incomplete at least 42 hours after the first incomplete check (three nights with
+    six hours of scheduling leeway). Repeated runs on the same night do not advance the clock. A complete
+    search clears it. An unreadable shared folder, a path too long to list or open, the 120-second scan
+    deadline or a folder beyond 256 levels below the tool root can leave a search incomplete;
   - the measurement failed, is older than 54 hours, or is missing for the latest completed nightly run.
     A timeout (exit 124) publishes no report. The check keeps the last completed run's verdict
     and its original 54-hour clock. "Not measured yet" exists only before the first such run.

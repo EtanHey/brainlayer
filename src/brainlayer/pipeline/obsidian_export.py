@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 DEFAULT_VAULT = Path.home() / ".brainlayer-brain" / "BrainLayer"
+_HEADER_LIMIT = 64 * 1024
 _WIKI_LINK_REPLACEMENTS = str.maketrans("#[]^", "----")
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _LINE_BREAK = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
@@ -68,10 +69,63 @@ def _name_key(name: str) -> str:
     return unicodedata.normalize("NFC", name.casefold())
 
 
-def _reserve_name(name: str, identity: str, used: set[str]) -> str:
+def _header_text(value: str) -> str:
+    """The exporter writes JSON strings; an editor may leave the same text as other quoted YAML."""
+    if value[:1] not in ('"', "'"):
+        return value
+    try:
+        return json.loads(value)
+    except ValueError:
+        import yaml
+
+        try:
+            return str(yaml.safe_load(value))
+        except yaml.YAMLError as exc:
+            raise ValueError("unreadable note header") from exc
+
+
+def _note_owner(path: Path, field: str) -> tuple[bool, str | None]:
+    """Distinguish a missing note from an existing note with its header edited out."""
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        return False, None
+    if not stat.S_ISREG(mode):
+        raise OSError("not a regular note")
+    # Bound the search even when the first line or the header never ends.
+    with path.open("rb") as stream:
+        remaining = _HEADER_LIMIT
+        while remaining:
+            raw = stream.readline(remaining + 1)
+            if not raw or len(raw) > remaining:
+                break
+            line = raw.decode("utf-8").rstrip()
+            if remaining == _HEADER_LIMIT:
+                if line != "---":
+                    break
+            elif line == "---":
+                break
+            elif line.startswith(field + ":"):
+                return True, _header_text(line.partition(":")[2].strip())
+            remaining -= len(raw)
+    return True, None
+
+
+def _reserve_name(name: str, identity: str, used: set[str], directory: Path, field: str) -> str:
+    # Legacy session headers have just eight characters. The suffix uses the full ID.
+    owner = _path_text(identity[:8] if field == "session_id" else identity)
+    hashed = _hashed_stem(name, identity)
+    if _name_key(hashed) not in used:
+        exists, previous = _note_owner(directory / f"{hashed}.md", field)
+        if exists and (previous == owner or (field == "session_id" and previous is None)):
+            used.add(_name_key(hashed))
+            return hashed
+
     candidate = name
     serial = 0
-    while _name_key(candidate) in used:
+    # A fallback name carries the hash of its full ID: a note there without an owner is that
+    # export's own note with the header edited out, so it keeps its place and gets no second copy.
+    while _name_key(candidate) in used or _note_owner(directory / f"{candidate}.md", field)[1] not in (None, owner):
         candidate = _hashed_stem(name, identity, serial)
         serial += 1
     used.add(_name_key(candidate))
@@ -107,7 +161,7 @@ def _sanitize_filename(name: str) -> str:
     return name or "unnamed"
 
 
-def _file_note_names(paths: List[str], directory: Path) -> dict[str, str]:
+def _file_note_names(paths: List[str], directory: Path) -> dict[str, str | None]:
     """Reserve original names first, then disambiguate all members of each collision."""
 
     names = {
@@ -115,26 +169,33 @@ def _file_note_names(paths: List[str], directory: Path) -> dict[str, str]:
     }
     counts = Counter(_name_key(name) for name in names.values())
     reserved = set(counts)
+    destinations: dict[str, str | None] = dict(names)
     for path in sorted(names):
         base = names[path]
+        owner = _path_text(path)
         suffix = _note_id(path)
         stem = base.encode()[:230].decode(errors="ignore")
         candidate = f"{stem}-{suffix}"
         serial = 1
-        while _name_key(candidate) in reserved:
-            candidate = f"{stem}-{suffix}-{serial}"
-            serial += 1
-        # A former collision can disappear when the top 100 changes. Keep its links intact.
-        if len(base.encode()) <= 252 and counts[_name_key(base)] == 1:
-            try:
-                if not (directory / f"{candidate}.md").is_file():
+        try:
+            # A previous export can own either name, even outside this project's top 100.
+            while True:
+                if _name_key(candidate) not in reserved:
+                    exists, previous = _note_owner(directory / f"{candidate}.md", "file")
+                    if previous in (None, owner):
+                        break
+                candidate = f"{stem}-{suffix}-{serial}"
+                serial += 1
+            # Keep a former collision's suffix when the top 100 changes.
+            if not exists and len(base.encode()) <= 252 and counts[_name_key(base)] == 1:
+                if _note_owner(directory / f"{base}.md", "file")[1] in (None, owner):
                     continue
-            except OSError:
-                # Let the normal destination check account for an inaccessible directory.
-                continue
-        names[path] = candidate
+        except (OSError, ValueError):
+            destinations[path] = None
+            continue
+        destinations[path] = candidate
         reserved.add(_name_key(candidate))
-    return names
+    return destinations
 
 
 def _format_date(ts: Optional[str]) -> str:
@@ -169,8 +230,8 @@ def generate_session_note(
     ctx: Dict[str, Any],
     operations: List[Dict[str, Any]],
     files: List[str],
-    file_notes: Optional[dict[str, str]] = None,
-    plan_notes: Optional[dict[str, str]] = None,
+    file_notes: Optional[dict[str, str | None]] = None,
+    plan_notes: Optional[dict[str, str | None]] = None,
 ) -> str:
     """Generate a session note with YAML frontmatter."""
     date = _format_date(ctx.get("started_at"))
@@ -259,6 +320,9 @@ def generate_session_note(
         lines.append("## Files Touched")
         lines.append("")
         for f in linked_files:
+            if file_notes and f in file_notes and file_notes[f] is None:
+                lines.append(f"- {_path_text(f)}")
+                continue
             fname = f"Files/{file_notes[f]}" if file_notes and f in file_notes else f.split("/")[-1]
             lines.append(f"- [[{_path_text(fname)}]]")
         lines.append("")
@@ -270,7 +334,7 @@ def generate_session_note(
         lines.append(f"- [[PR-{pr}]]")
     if plan:
         target = plan_notes[plan] if plan_notes and plan in plan_notes else _note_name(plan)
-        lines.append(f"- [[{target}]]")
+        lines.append(f"- [[{target}]]" if target is not None else f"- {_note_name(plan)}")
     lines.append("")
 
     return "\n".join(lines)
@@ -340,7 +404,7 @@ def generate_file_note(
 def generate_plan_note(
     plan_name: str,
     sessions: List[Dict[str, Any]],
-    session_notes: Optional[dict[str, str]] = None,
+    session_notes: Optional[dict[str, str | None]] = None,
 ) -> str:
     """Generate a plan note."""
     lines = [
@@ -361,8 +425,10 @@ def generate_plan_note(
         date = _format_date(s.get("started_at"))
         phase = s.get("plan_phase") or ""
         branch = s.get("branch") or ""
-        title = (session_notes or {}).get(s.get("session_id")) or _session_title(s)
-        lines.append(f"| {date} | {phase} | {branch} | [[{title}]] |")
+        sid = s.get("session_id")
+        title = session_notes[sid] if session_notes and sid in session_notes else _session_title(s)
+        reference = f"[[{title}]]" if title is not None else _session_title(s)
+        lines.append(f"| {date} | {phase} | {branch} | {reference} |")
 
     lines.append("")
 
@@ -440,7 +506,11 @@ def generate_dashboard(dashboard_type: str) -> str:
 
 def _publish_note(path: Path, data: bytes) -> None:
     """Replace the resolved note only after the sibling has been written and closed."""
-    target = path.resolve()
+    try:
+        target = path.resolve()
+    except RuntimeError as exc:
+        # Before Python 3.13, resolve() raises RuntimeError on a symlink loop.
+        raise OSError("cannot resolve note destination") from exc
     try:
         mode = target.stat().st_mode
     except FileNotFoundError:
@@ -543,7 +613,14 @@ def export_obsidian(
     file_notes = _file_note_names([row[0] for row in cursor.execute(file_query, file_params)], vault / "Files")
     plans = vector_store.get_plan_linking_stats().get("plans", {})
     used_plans: set[str] = set()
-    plan_notes = {plan: _reserve_name(_note_name(plan), plan, used_plans) for plan in sorted(plans)}
+    # An explicit None means reservation failed. Never guess a link for that identity.
+    plan_notes: dict[str, str | None] = {}
+    for plan in sorted(plans):
+        try:
+            plan_notes[plan] = _reserve_name(_note_name(plan), plan, used_plans, vault / "Plans", "plan")
+        except (OSError, ValueError):
+            plan_notes[plan] = None
+            failed_ids.append(f"plan:{_note_id(plan)}")
     # Count titles across projects, but only load the full context for selected sessions.
     fields = ("session_id", "started_at", "branch", "plan_name", "plan_phase")
     titles: dict[str, str] = {}
@@ -571,14 +648,24 @@ def export_obsidian(
 
     shared = Counter(_name_key(title) for title in titles.values())
     used = set(shared)
-    session_notes = {}
+    session_notes: dict[str, str | None] = {}
     for sid, title in sorted(titles.items()):
+        if sid not in contexts:
+            continue
         if shared[_name_key(title)] > 1:
-            title = _reserve_name(_hashed_stem(title, sid), sid, used)
-        session_notes[sid] = title
+            title = _hashed_stem(title, sid)
+        else:
+            used.remove(_name_key(title))
+        try:
+            session_notes[sid] = _reserve_name(title, sid, used, vault / "Sessions", "session_id")
+        except (OSError, ValueError):
+            session_notes[sid] = None
+            failed_ids.append(f"session:{_note_id(sid)}")
 
     # 1. Export session notes
     for sid, ctx in contexts.items():
+        if session_notes[sid] is None:
+            continue
         note_path = vault / "Sessions" / f"{session_notes[sid]}.md"
         if not should_write(note_path, "session", sid):
             continue
@@ -601,6 +688,9 @@ def export_obsidian(
     # 2. Export file notes (top 100 most-interacted files)
     logger.info("Exporting %d file notes", len(file_notes))
     for fp, fname in file_notes.items():
+        if fname is None:
+            failed_ids.append(f"file:{_note_id(fp)}")
+            continue
         note_path = vault / "Files" / f"{fname}.md"
         if not should_write(note_path, "file", fp):
             continue
@@ -612,11 +702,15 @@ def export_obsidian(
 
     # 3. Export plan notes
     for plan_name, stem in plan_notes.items():
+        if stem is None:
+            continue
         note_path = vault / "Plans" / f"{stem}.md"
         if not should_write(note_path, "plan", plan_name):
             continue
 
         sessions = vector_store.get_sessions_by_plan(plan_name=plan_name, project=project)
+        if project and not sessions:
+            continue
         content = generate_plan_note(plan_name, sessions, session_notes)
         write_note(note_path, content, "plan", plan_name)
 

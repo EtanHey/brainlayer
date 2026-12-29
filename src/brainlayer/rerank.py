@@ -11,6 +11,7 @@ import threading
 import time
 from bisect import bisect_right
 from collections import Counter
+from heapq import merge
 from itertools import chain
 from pathlib import Path
 
@@ -85,22 +86,33 @@ _EDGE_CHARS = 16384
 _QUESTION_CHARS = 2048
 
 
+def _window_starts(positions, room, last):
+    # Both streams are sorted. Visit each start once, preferring the old window on ties.
+    context = ((max(0, min(pos - room // 4, last)), False) for pos, _ in positions)
+    aligned = ((min(pos, last), True) for pos, _ in positions)
+    previous = -1
+    for start, extra in merge(chain([(0, False)], context), aligned):
+        if start != previous:
+            yield start, extra
+            previous = start
+
+
+def _better_passage(weight, extra, best, best_extra):
+    return weight > best + 1e-9 or (best_extra and not extra and abs(weight - best) <= 1e-9)
+
+
 def _best_start(offsets, hits, weights, room):
     """Sweep candidate windows left to right. Each hit enters and leaves once."""
     if len(offsets) <= room:
-        return math.fsum(weights[w] for w in dict.fromkeys(w for _, w in hits)), 0
+        return math.fsum(weights[w] for w in dict.fromkeys(w for _, w in hits)), 0, False
     starts = [a for a, _ in offsets]
     positions = [(max(0, bisect_right(starts, char) - 1), word) for char, word in hits]
     counts = Counter()
     left = right = at = 0
     score = 0.0
     best = -1.0
-    previous = -1
-    for position, _ in chain([(0, "")], positions):
-        start = max(0, min(position - room // 4, len(starts) - room))
-        if start == previous:
-            continue
-        previous = start
+    best_extra = False
+    for start, extra in _window_starts(positions, room, len(starts) - room):
         while right < len(positions) and positions[right][0] < start + room:
             word = positions[right][1]
             if not counts[word]:
@@ -113,9 +125,9 @@ def _best_start(offsets, hits, weights, room):
             if not counts[word]:
                 score -= weights[word]
             left += 1
-        if score > best + 1e-9:
-            best, at = score, start
-    return best, starts[at] if at else 0
+        if _better_passage(score, extra, best, best_extra):
+            best, at, best_extra = score, start, extra
+    return best, starts[at] if at else 0, best_extra
 
 
 def parts(tokenizer, question, texts):
@@ -138,12 +150,12 @@ def parts(tokenizer, question, texts):
     weights = {w: math.log1p(len(texts) / count) for w, count in frequency.items()}
     encoded = iter(tokenizer.encode_batch([question] + [chunk for _, chunk, _ in regions], add_special_tokens=False))
     room = max(64, 253 - len(next(encoded).offsets))
-    best = [-1.0] * len(texts)
+    best = [(-1.0, False)] * len(texts)
     for (index, chunk, hits), encoding in zip(regions, encoded):
-        weight, offset = _best_start(encoding.offsets, hits, weights, room)
-        if weight > best[index] + 1e-9:
+        weight, offset, extra = _best_start(encoding.offsets, hits, weights, room)
+        if _better_passage(weight, extra, *best[index]):
             selected[index] = chunk[offset:]
-            best[index] = weight
+            best[index] = weight, extra
     return selected
 
 

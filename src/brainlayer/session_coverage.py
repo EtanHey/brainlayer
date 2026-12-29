@@ -15,6 +15,7 @@ a gap that is already known.
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -65,7 +66,8 @@ GAP_CODE = "session_coverage_gap"
 # A tool nobody used for a month is not losing sessions tonight.
 RECENT_SECONDS = 30 * 24 * 60 * 60
 MAX_SCAN_SECONDS = 120.0
-MAX_DEPTH = 16
+# Last resort for pathological trees. The deadline and visited real paths bound normal walks.
+MAX_DEPTH = 256
 PEEK_BYTES = 64 * 1024
 # Files opened per tool and night. What a night does not reach, the next one does.
 MAX_PEEKS_PER_TOOL = 500
@@ -78,7 +80,9 @@ WAITING_SHARE = 0.5
 # Runs in a row that upload none of the waiting old files before that is a fault.
 STUCK_RUNS = 3
 # The same three nights for one store, one archive or one search, whatever the exact hour of each run.
-THREE_NIGHTS_SECONDS = 2 * 24 * 60 * 60 - 6 * 60 * 60
+DAY_SECONDS = 24 * 60 * 60
+NIGHT_TOLERANCE_SECONDS = 6 * 60 * 60
+THREE_NIGHTS_SECONDS = 2 * DAY_SECONDS - NIGHT_TOLERANCE_SECONDS
 # What Drive held may be counted from a listing this old, and no older: three nights, and the hours between.
 OLDEST_LISTING_SECONDS = 3 * 24 * 60 * 60 + 6 * 60 * 60
 # The job may run two hours; a first measurement still "running" after this never finished.
@@ -324,6 +328,7 @@ class _Memory:
     broken: dict[str, list[Any]] = field(default_factory=dict)  # path: [fingerprint, reason]
     unarchived: dict[str, float] = field(default_factory=dict)  # listed file: since when no archive has it
     unfinished: dict[str, int] = field(default_factory=dict)  # tool: nights in a row not searched to the end
+    unfinished_since: dict[str, float] = field(default_factory=dict)  # tool: first incomplete search
     gaps: dict[str, list[str]] = field(default_factory=dict)  # file nothing backs up: [tool, path in its folder]
 
     @classmethod
@@ -388,7 +393,36 @@ class _Search:
             if self.excepted(tool.relative_to(self.home).as_posix()):
                 continue
             self._walk(tool, f"t3 provider {tool.name}" if tool.parent == providers else tool.name, deadline)
+        self._recheck_sources(deadline)
         self._look_into_files(deadline)
+
+    def _recheck_sources(self, deadline: float) -> None:
+        """A session may have started between the table listing and the walk."""
+        if not (self.gaps or self.to_read) or time.monotonic() >= deadline:
+            return
+        candidates = set(self.gaps)
+        candidates.update(item.path for item in self.to_read)
+        matched = set()
+        skipped = Skipped()
+        try:
+            for source in iter_source_files(self.roots, skipped):
+                if time.monotonic() >= deadline:
+                    return
+                path = str(source.resolved)
+                if path in candidates:
+                    matched.add(path)
+        except BackupTimeoutError:
+            raise  # The backup job's own hard stop.
+        except OSError:
+            return
+        # Never use a partial listing, even if its last glob yielded no files.
+        if skipped.unreadable_roots or time.monotonic() >= deadline:
+            return
+        matched.update(candidates.intersection(skipped.paths))
+        self.covered.update(matched)  # Also retire matching gaps remembered from earlier nights.
+        for path in matched:
+            self.gaps.pop(path, None)
+        self.to_read = [item for item in self.to_read if item.path not in matched]
 
     def _walk(self, tool: Path, name: str, deadline: float) -> None:
         stack = [(str(tool), 0, names_sessions(tool.name))]
@@ -405,8 +439,11 @@ class _Search:
                 entries = [e for e in os.scandir(folder) if not self.excepted(e.path[self.home_prefix :])]
             except FileNotFoundError:
                 continue
-            except OSError:
-                self._hidden(Path(folder), name, in_sessions)
+            except OSError as exc:
+                if exc.errno == errno.ENAMETOOLONG:
+                    self.partial.add(name)
+                else:
+                    self._hidden(Path(folder), name, in_sessions)
                 continue
             for entry in entries:
                 try:
@@ -422,8 +459,10 @@ class _Search:
                 except PermissionError:  # A folder that shows its names and nothing more.
                     self._hidden(Path(folder), name, in_sessions)
                     break
-                except OSError:
-                    continue  # Gone since the listing.
+                except OSError as exc:
+                    if exc.errno == errno.ENAMETOOLONG:
+                        self.partial.add(name)
+                    # Otherwise assume the entry vanished since the listing.
 
     def _hidden(self, folder: Path, name: str, in_sessions: bool) -> None:
         """A folder that cannot be listed: red when a listed row or its own name says it can hold sessions."""
@@ -487,7 +526,9 @@ class _Search:
                 marks[item.path] = _fingerprint(Path(item.path))
             except FileNotFoundError:
                 continue
-            except OSError:
+            except OSError as exc:
+                if exc.errno == errno.ENAMETOOLONG:
+                    self.partial.add(item.tool)
                 self.unchecked[item.tool] += 1
                 continue
             known = self.memory.looked.get(item.path)
@@ -513,6 +554,8 @@ class _Search:
             except FileNotFoundError:
                 continue
             except (LeftOut, OSError) as exc:
+                if isinstance(exc, OSError) and exc.errno == errno.ENAMETOOLONG:
+                    self.partial.add(item.tool)
                 later = isinstance(exc, LeftOut) and str(exc) not in _UNCHECKED
                 (self.unread if later else self.unchecked)[item.tool] += 1
                 waiting[item.path] = since
@@ -553,7 +596,14 @@ class _Search:
             if path not in self.gaps and self._still_a_gap(path, seen_as):
                 self.gaps[path] = [tool, seen_as]
         memory.gaps = self.gaps
-        memory.unfinished = {tool: memory.unfinished.get(tool, 0) + 1 for tool in self.partial}
+        # Old run counts still give the search order, but cannot tell us when a search first fell short.
+        memory.unfinished_since = {
+            tool: min(self.now, memory.unfinished_since.get(tool, self.now)) for tool in self.partial
+        }
+        memory.unfinished = {
+            tool: 1 + int((self.now - since + NIGHT_TOLERANCE_SECONDS) // DAY_SECONDS)
+            for tool, since in memory.unfinished_since.items()
+        }
         return {
             "uncovered": dict(Counter(tool for tool, _ in self.gaps.values())),
             "unchecked": dict(+self.unchecked),
@@ -996,7 +1046,7 @@ def judge(document: Mapping[str, Any] | None, *, now: datetime, due: bool = Fals
             red.append(f"archives set aside because they failed their own check: {backlog['archives_failed']}")
         for name, reason in sorted(document["decision_pending"].items()):
             notes.append(f"not covered, decision pending: {name} ({reason})")
-        unfinished = {tool for tool, nights in document["nights_unfinished"].items() if nights >= STUCK_RUNS}
+        unfinished = {tool for tool, nights in document["nights_unfinished"].items() if nights >= 3}
         if unfinished:
             red.append("not searched to the end for three nights: " + ", ".join(sorted(unfinished)))
         if incomplete := sorted(set(document["incomplete"]) - unfinished):

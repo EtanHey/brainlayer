@@ -222,7 +222,7 @@ def test_cli_commit_before_queue_removal(waiting, reserved):
     from brainlayer.drain import drain_once
 
     store, path = waiting
-    item = {"content": "orchid"}
+    item = {"content": "orchid", "conversation_id": "garden"}
     if reserved:
         item["chunk_id"] = "manual-fixed"
     path.write_text(json.dumps(item) + "\n")
@@ -246,3 +246,221 @@ def test_cli_commit_before_queue_removal(waiting, reserved):
     store_handler._flush_pending_stores(store, None)
     assert not path.exists()
     assert store.conn.execute("SELECT content FROM chunks").fetchall() == [("orchid",)]
+
+
+def test_flush_waiting_replays_in_order_and_leaves_active_note_for_embedding(waiting, capsys):
+    from brainlayer.cli import flush
+    from brainlayer.queue_io import enqueue_store
+    from scripts.hotlane_brainbar_daemon import _run_split_cycle
+
+    store, path = waiting
+    first = dict(content="Ship the package to Lisbon", memory_type="decision", chunk_id="manual-a", queue_id="a")
+    second = dict(first, content="Cancel the shipment", chunk_id="manual-b", queue_id="b", supersedes="manual-a")
+    path.write_text("".join(json.dumps(dict(item, conversation_id="trip")) + "\n" for item in (first, second)))
+    enqueue_store(content="Unrelated queue item", chunk_id="manual-c")
+    flush()
+    assert store.conn.execute(
+        "SELECT id,status,superseded_by,conversation_id,position FROM chunks ORDER BY id"
+    ).fetchall() == [
+        ("manual-a", "superseded", "manual-b", "trip", 0),
+        ("manual-b", "active", None, "trip", 1),
+        ("manual-c", "active", None, None, None),
+    ]
+    assert not path.exists()
+    assert "Processed 2 pending store(s); drained 1" in " ".join(capsys.readouterr().out.split())
+    assert not store.conn.execute("SELECT chunk_id FROM chunk_vectors").fetchall()
+    cycle = _run_split_cycle(
+        db_path=Path(store.db_path),
+        vector_store_cls=VectorStore,
+        embed_fn=lambda _: [0.125] * 1024,
+        recent_limit=0,
+        backlog_batch=4,
+        enrich_limit=0,
+        enrich_since_hours=0,
+    )
+    assert cycle.embedded == 2
+    assert store.conn.execute("SELECT chunk_id FROM chunk_vectors ORDER BY chunk_id").fetchall() == [
+        ("manual-b",),
+        ("manual-c",),
+    ]
+
+
+@pytest.mark.parametrize("route", ["flush", "replay"])
+@pytest.mark.parametrize("refusal", ["writer", "io", "disk"])
+def test_waiting_replacement_stays_behind_a_note_the_store_refused(waiting, monkeypatch, capsys, route, refusal):
+    import apsw
+    import typer
+
+    from brainlayer import runtime_store
+    from brainlayer import store as store_module
+    from brainlayer.cli import flush
+    from brainlayer.vector_store import WriterInUseError
+
+    store, path = waiting
+    first = dict(content="Paint the fence green", memory_type="decision", chunk_id="manual-a")
+    items = [first, dict(first, content="Leave the fence bare", chunk_id="manual-b", supersedes="manual-a")]
+    data = "".join(json.dumps(dict(item, conversation_id="fence")) + "\n" for item in items)
+    path.write_text(data)
+
+    module, name = (runtime_store, "open_writer_store") if route == "flush" else (store_module, "store_memory")
+    real, calls = getattr(module, name), []
+
+    def refuse_first(*args, **kwargs):
+        calls.append(name)
+        if len(calls) == 1:
+            raise {
+                "writer": WriterInUseError("another writer is using the store"),
+                "io": apsw.IOError("disk I/O error"),
+                "disk": OSError(28, "No space left on device"),
+            }[refusal]
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, refuse_first)
+    if route == "flush":
+        with pytest.raises(typer.Exit):
+            flush()
+        assert "2 pending store(s) retained" in " ".join(capsys.readouterr().out.split())
+        flush_again = flush
+    else:
+        assert store_handler._flush_pending_stores(store, None) == 0
+
+        def flush_again():
+            assert store_handler._flush_pending_stores(store, None) == 2
+
+    assert path.read_text() == data
+    assert not store.conn.execute("SELECT id FROM chunks").fetchall()
+    flush_again()
+    assert not path.exists()
+    assert store.conn.execute("SELECT id,status,superseded_by,position FROM chunks ORDER BY id").fetchall() == [
+        ("manual-a", "superseded", "manual-b", 0),
+        ("manual-b", "active", None, 1),
+    ]
+
+
+@pytest.mark.parametrize("words", ["auto-tag-blocked", "database is locked", "busy", "sqlite prepare failed"])
+def test_waiting_note_with_a_fault_of_its_own_holds_nothing_back(waiting, words):
+    store, path = waiting
+    items = [
+        dict(content="Water the lemon tree", chunk_id="manual-a", entity_id=words),
+        dict(content="Prune the fig tree", chunk_id="manual-b"),
+    ]
+    path.write_text("".join(json.dumps(item) + "\n" for item in items))
+    assert store_handler._flush_pending_stores(store, None) == 1
+    assert store.conn.execute("SELECT id FROM chunks").fetchall() == [("manual-b",)]
+    assert [json.loads(line)["chunk_id"] for line in path.read_text().splitlines()] == ["manual-a"]
+
+
+@pytest.mark.parametrize("pending_only", [False, True])
+def test_flush_waiting_session(waiting, pending_only):
+    from brainlayer.cli import flush
+
+    store, path = waiting
+    path.write_text('{"content":"cobalt","chunk_id":"manual-a","conversation_id":"palette"}\n')
+    flush(pending_only=pending_only)
+    assert not path.exists()
+    if pending_only:
+        assert not store.conn.execute("SELECT id FROM chunks").fetchall()
+        (queued,) = (path.parent / "queue").glob("pending-*.jsonl")
+        assert json.loads(queued.read_text())["conversation_id"] == "palette"
+        flush()
+    assert store.conn.execute("SELECT conversation_id,position FROM chunks").fetchall() == [("palette", 0)]
+
+
+@pytest.mark.parametrize("route", ["replay", "flush", "pending-only"])
+@pytest.mark.parametrize("folded", [False, True])
+def test_flush_waiting_conflicting_legacy_reservation(waiting, route, folded, capsys):
+    from brainlayer.cli import flush
+    from brainlayer.pending_store import queue_id
+
+    store, path = waiting
+    first = dict(content="Use the central warehouse", memory_type="decision", project="lemon", chunk_id="manual-a")
+    other = dict(first, chunk_id="manual-b", project="lime")
+    assert queue_id(first, 0) == queue_id(other, 0)
+    if folded:
+        store_memory(store, None, **dict(first, chunk_id="manual-kept"))
+    path.write_text(json.dumps(first) + "\n")
+    assert store_handler._flush_pending_stores(store, None) == 1
+    # A retry of the actual delivery, including a receipt for a merge, is safe.
+    path.write_text(json.dumps(first) + "\n")
+    assert store_handler._flush_pending_stores(store, None) == 1
+    assert not path.exists()
+    data = (json.dumps(other) + "\r\n").encode()
+    path.write_bytes(data)
+    if route == "replay":
+        assert store_handler._flush_pending_stores(store, None) == 0
+    else:
+        flush(pending_only=route == "pending-only")
+        output = " ".join(capsys.readouterr().out.split())
+        assert "Processed 0" in output and "skipped 1" in output
+    assert path.read_bytes() == data
+    assert not list((path.parent / "queue").glob("*.jsonl"))
+    assert store.conn.execute("SELECT project,seen_count FROM chunks").fetchall() == [("lemon", 2 if folded else 1)]
+
+
+@pytest.mark.parametrize("pending_only", [False, True])
+def test_flush_waiting_duplicate_survives_interrupted_cleanup(waiting, pending_only):
+    from brainlayer.cli import flush
+    from brainlayer.pending_store import delivered
+
+    store, path = waiting
+    store_memory(store, None, "Orchard gate", "decision", chunk_id="manual-kept")
+    line = '{"content":"Orchard gate","memory_type":"decision","chunk_id":"manual-a","queue_id":"delivery"}\n'
+    path.write_text(line)
+    flush(pending_only=pending_only)
+    if pending_only:
+        (queued,) = (path.parent / "queue").glob("pending-*.jsonl")
+        event = queued.read_bytes()
+        flush()
+        queued.write_bytes(event)  # Queue cleanup interrupted after the merge committed.
+    assert not path.exists()
+    path.write_text(line)  # Pending-file cleanup interrupted after delivery.
+    flush()
+    path.write_text('{"content":"Northern dock","chunk_id":"manual-b","supersedes":"manual-a"}\n')
+    flush()
+    assert delivered(store.conn.cursor(), "delivery") == "manual-kept"
+    assert store.conn.execute("SELECT id,seen_count,superseded_by FROM chunks ORDER BY id").fetchall() == [
+        ("manual-b", 1, None),
+        ("manual-kept", 2, "manual-b"),
+    ]
+
+
+def test_flush_waiting_distinct_legacy_lines(waiting):
+    from brainlayer.cli import flush
+
+    store, path = waiting
+    data = b'{"content":"orchid"}\n' * 2
+    path.write_bytes(data)
+    with VectorStore(path.with_name("control.db")) as control:
+        assert store_handler._flush_pending_stores(control, None) == 2
+        query = "SELECT id,seen_count,status FROM chunks ORDER BY id"
+        expected = control.conn.execute(query).fetchall()
+        assert len(expected) == 2
+    path.write_bytes(data)
+    flush()
+    assert store.conn.execute(query).fetchall() == expected
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "pair",
+    [
+        [{"content": "orchid"}, {"content": "orchid"}],
+        [
+            {"content": "left", "chunk_id": "manual-a"},
+            {"content": "right", "supersedes": "manual-a", "chunk_id": "manual-b"},
+        ],
+        [{"content": "left", "conversation_id": "pair"}, {"content": "right", "conversation_id": "pair"}],
+    ],
+)
+def test_flush_waiting_migration_keeps_related_lines_together(waiting, pair, capsys):
+    from brainlayer.cli import flush
+
+    _, path = waiting
+    original = "".join(json.dumps(item) + "\n" for item in pair)
+    path.write_text(original + '{"content":"independent","chunk_id":"manual-c"}\n')
+    flush(pending_only=True)
+    assert path.read_text() == original
+    (queued,) = (path.parent / "queue").glob("pending-*.jsonl")
+    assert json.loads(queued.read_text())["chunk_id"] == "manual-c"
+    output = " ".join(capsys.readouterr().out.split())
+    assert "brainlayer flush" in output and "skipped 2" in output

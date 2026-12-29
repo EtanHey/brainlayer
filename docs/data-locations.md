@@ -86,7 +86,8 @@ The job records a digest of each file as it bundles it, and checks the bundle be
 transcript is compared with the file on disk; one that only grew since then still matches. The saved
 digest is used for a transcript that was edited (`rewritten`) or removed (`vanished`) since then, for
 SQLite copies, and for a bundle resumed from an earlier run. An edited or removed file does not stop the
-upload if the bundle still matches the digest. One mismatch fails the whole bundle.
+upload if the bundle still matches the digest. One mismatch fails the whole bundle. A waiting bundle made
+by an older version has no saved digests; there the check only shows that the bundle can be read as it is now.
 
 ## Backups (Manual)
 

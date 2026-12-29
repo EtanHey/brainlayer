@@ -987,7 +987,8 @@ case "$1" in
       echo approval >> {events}; exit "${{XATTR_WRITE_EXIT:-0}}" ;;
   -p) [[ -n "$value" ]] || exit 1; printf '%s\\n' "$value" ;;
   *) [[ "${{XATTR_READ_EXIT:-0}}" = 0 ]] || exit 1
-     [[ -z "$value" ]] || echo com.apple.quarantine ;;
+     [[ -z "$value" ]] || echo com.apple.quarantine
+     [[ -z "${{MORE_LINES:-}}" ]] || printf '%s\\n' "$MORE_LINES" ;;
 esac
 """,
     )
@@ -1012,6 +1013,7 @@ printf 'TeamIdentifier=%s\\nIdentifier=%s\\n' "$team" "$identifier" >&2
         f"""#!/usr/bin/env bash
 echo "spctl $*" >> {events}
 printf '%s: %s\\nsource=%s\\n' "$BRAINLAYER_UPDATE_BRAINBAR_APP" "${{ASSESSMENT:-accepted}}" "${{ASSESSMENT_SOURCE:-Notarized Developer ID}}" >&2
+[[ -z "${{MORE_LINES:-}}" ]] || printf '%s\\n' "$MORE_LINES" >&2
 exit "${{SPCTL_EXIT:-0}}"
 """,
     )
@@ -1062,6 +1064,16 @@ def test_approval_is_not_granted_without_every_gate(tmp_path: Path, extra: dict[
     else:
         assert "first launch will prompt" in result.stderr
         assert "approved by a human" in result.stderr
+
+
+def test_long_system_output_never_hides_a_line_that_is_there(tmp_path: Path) -> None:
+    """A search that stops at its first hit closes the pipe; under pipefail that read as "not found"."""
+    h = _approval_harness(tmp_path)
+    result = h.run(OLD_QUARANTINE="0181;old;Homebrew Cask;old-uuid", MORE_LINES="x" * 79 + ("\n" + "x" * 79) * 1000)
+    assert result.returncode == 0, result.stderr[-600:]
+    assert "not user-approved" in result.stderr
+    assert "no quarantine" not in result.stdout
+    assert not (tmp_path / "written-quarantine").exists()
 
 
 @pytest.mark.parametrize("dry_run", [False, True])

@@ -66,7 +66,7 @@ from .kg_repo import KGMixin
 from .kg_schema import KG_CURRENT_FACTS_SQL
 from .number_mask import mask_for_storage
 from .paths import mkdir_runtime_directory
-from .process_start import ps_start_time
+from .process_start import kernel_start_time, pid_start_time
 from .schema_ddl_ledger import RuntimeDDLAudit, atomic_ddl_step
 from .search_repo import SearchMixin
 from .session_repo import SessionMixin
@@ -419,6 +419,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
     _PIDFILE_REF_PIDS: dict[Path, int] = {}
     _PIDFILE_REFS_LOCK = threading.Lock()
     _PIDFILE_ACQUIRE_LOCK = threading.Lock()
+    _sole_writer = False  # True refuses a claim this process already holds (sole_writer_claim)
     _INIT_DB_LOCKS: dict[Path, threading.Lock] = {}
     _INIT_DB_LOCKS_LOCK = threading.Lock()
 
@@ -517,6 +518,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                     if ref_pid is not None and ref_pid != pid:
                         self._PIDFILE_REFS.pop(pidfile, None)
                         self._PIDFILE_REF_PIDS.pop(pidfile, None)
+                    elif self._sole_writer:
+                        raise WriterInUseError(f"another writer is using {self.db_path} (pid {pid})")
                     else:
                         owner_pid, owner_start_time = self._read_writer_pidfile_owner(pidfile)
                         if owner_pid != pid or not self._pidfile_owner_matches(owner_pid, owner_start_time):
@@ -547,10 +550,16 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                     if not os.path.samestat(os.fstat(fd), current):
                         continue
                     os.write(fd, self._writer_pidfile_payload(pid))
+                    with self._PIDFILE_REFS_LOCK:
+                        self._claim_writer_pidfile_locked(pidfile, pid)
+                except BaseException:
+                    # Written but not yet counted: nobody would ever give this claim up.
+                    if not self._writer_pidfile_acquired:
+                        with _open_cleanup_step():
+                            self._unlink_owned_writer_pidfile(pidfile)
+                    raise
                 finally:
                     os.close(fd)
-                with self._PIDFILE_REFS_LOCK:
-                    self._claim_writer_pidfile_locked(pidfile, pid)
                 self._release_pidfile_at_exit()
                 return
             raise WriterInUseError(
@@ -637,7 +646,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                     return False
                 raise WriterInUseError(f"writer pidfile is locked for {self.db_path}") from exc
             other_pid, other_start_time = self._read_writer_pidfile_owner_fd(fd)
-            if other_pid == pid and self._pidfile_owner_matches(other_pid, other_start_time):
+            if other_pid == pid and not self._sole_writer and self._pidfile_owner_matches(other_pid, other_start_time):
                 with self._PIDFILE_REFS_LOCK:
                     self._claim_writer_pidfile_locked(pidfile, pid)
                 self._release_pidfile_at_exit()
@@ -707,7 +716,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
     def _read_writer_pidfile_record_fd(fd: int) -> tuple[int | None, str | None, str | None]:
         try:
             os.lseek(fd, 0, os.SEEK_SET)
-            return VectorStore._parse_writer_pidfile_lines(os.read(fd, 512).decode("utf-8").splitlines())
+            return VectorStore._parse_writer_pidfile_lines(os.read(fd, 4096).decode("utf-8").splitlines())
         except (OSError, ValueError):
             return None, None, None
 
@@ -723,7 +732,9 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             if not separator:
                 continue
             if key == "start_time":
-                start_time = value.strip() or None
+                start_time = start_time or value.strip() or None
+            elif key == "kernel_start":  # says it surely; start_time depends on its writer's zone and language
+                start_time = value.strip() or start_time
             elif key == "db_path":
                 db_path = value.strip() or None
         return pid, start_time, db_path
@@ -734,6 +745,9 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         if start_time:
             lines.append(f"start_time={start_time}")
         lines.append(f"db_path={self.db_path.resolve()}")
+        # Last: 1.6.49 reads 512 bytes, which stay the ones it knows.
+        if kernel_start := kernel_start_time(pid):
+            lines.append(f"kernel_start={kernel_start}")
         return ("\n".join(lines) + "\n").encode("utf-8")
 
     def _pidfile_owner_matches(self, pid: int, start_time: str | None) -> bool:
@@ -741,7 +755,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             return False
         if not start_time:
             return True
-        current_start_time = self._pid_start_time(pid)
+        current_start_time = kernel_start_time(pid) if start_time.startswith("kernel:") else self._pid_start_time(pid)
         return current_start_time is None or current_start_time == start_time
 
     def _pidfile_db_path_matches(self, db_path: str) -> bool:
@@ -752,15 +766,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
 
     @staticmethod
     def _pid_start_time(pid: int) -> str | None:
-        try:
-            stat_path = Path("/proc") / str(pid) / "stat"
-            if stat_path.exists():
-                fields = stat_path.read_text(encoding="utf-8").split()
-                if len(fields) > 21:
-                    return fields[21]
-        except OSError:
-            pass
-        return ps_start_time(pid)
+        return pid_start_time(pid)
 
     @staticmethod
     def _pid_is_alive(pid: int) -> bool:
@@ -787,27 +793,43 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         atexit.unregister(getattr(self, "_pidfile_exit_release", None))
 
     @classmethod
-    def _unlink_owned_writer_pidfile(cls, pidfile: Path) -> None:
+    def _unlink_owned_writer_pidfile(cls, pidfile: Path, start_time: str | None = None) -> None:
         if cls._read_writer_pidfile(pidfile) == os.getpid():
+            # A sole claim also knows its start time: another one is a reused pid's claim.
+            if start_time and cls._read_writer_pidfile_owner(pidfile)[1] not in (None, start_time):
+                return
             try:
                 pidfile.unlink()
             except FileNotFoundError:
                 pass
 
     @classmethod
-    def _drop_pidfile_claim(cls, claim: list[Path]) -> None:
+    def _drop_pidfile_claim(cls, claim: list[Any]) -> None:
         with cls._PIDFILE_REFS_LOCK:
             if not claim:
                 return
             pidfile = claim[0]
             refs = cls._PIDFILE_REFS.get(pidfile, 0)
             if refs <= 1:
-                cls._unlink_owned_writer_pidfile(pidfile)
-                cls._PIDFILE_REFS.pop(pidfile, None)
-                cls._PIDFILE_REF_PIDS.pop(pidfile, None)
-            else:
-                cls._PIDFILE_REFS[pidfile] = refs - 1
-            claim.clear()  # last, so a release that failed can be repeated
+                # First: a file that could not go leaves the claim whole, so the release can be repeated.
+                cls._unlink_owned_writer_pidfile(*claim)
+            try:
+                cls._settle_pidfile_claim(claim, pidfile, refs - 1)
+            except BaseException:
+                # Stopped halfway. Under this lock the same values can be set again.
+                cls._settle_pidfile_claim(claim, pidfile, refs - 1)
+                raise
+
+    @classmethod
+    def _settle_pidfile_claim(cls, claim: list[Any], pidfile: Path, left: int) -> None:
+        # The claim goes first. A stop after that can leave the count too high, which keeps the file
+        # until the process ends; the other way round a repeat would take a sibling's claim.
+        claim.clear()
+        if left > 0:
+            cls._PIDFILE_REFS[pidfile] = left
+        else:
+            cls._PIDFILE_REFS.pop(pidfile, None)
+            cls._PIDFILE_REF_PIDS.pop(pidfile, None)
 
     def _init_readonly_db(self) -> None:
         """Open an existing DB in readonly mode without running migrations."""
@@ -2849,10 +2871,33 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                     transaction_started = True
                     if replace_source_file is not None:
                         skipped_duplicates = 0
-                        old_ids = list(
-                            cursor.execute("SELECT id FROM chunks WHERE source_file = ?", (replace_source_file,))
-                        )
-                        for (old_id,) in old_ids:
+                        old_ids = {
+                            row[0]
+                            for row in cursor.execute(
+                                "SELECT id FROM chunks WHERE source_file = ?", (replace_source_file,)
+                            )
+                        }
+                        if replace_source_file.startswith("youtube:"):
+                            # Positions are reused even when chapters change. Look up this video's
+                            # numeric IDs by primary key range (':' immediately follows '9').
+                            prefix = replace_source_file + ":"
+                            aliases = list(
+                                cursor.execute(
+                                    "SELECT old_chunk_id, canonical_chunk_id FROM chunk_id_alias "
+                                    "WHERE old_chunk_id >= ? AND old_chunk_id < ?",
+                                    (prefix + "0", prefix + ":"),
+                                )
+                            )
+                            incoming = {chunk["id"] for chunk, _ in sub_batch}
+                            for alias, target in aliases:
+                                if not alias[len(prefix) :].isdecimal():
+                                    continue
+                                if target in old_ids:
+                                    cursor.execute("DELETE FROM chunk_id_alias WHERE old_chunk_id = ?", (alias,))
+                                elif alias in incoming:
+                                    # A project change can bypass dedupe. Never shadow a foreign note.
+                                    skip_foreign_match(cursor, target)
+                        for old_id in old_ids:
                             self._delete_chunk_vector(cursor, old_id)
                         cursor.execute("DELETE FROM chunks WHERE source_file = ?", (replace_source_file,))
                     for chunk, embedding in sub_batch:
@@ -3395,3 +3440,28 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()
+
+
+@contextmanager
+def sole_writer_claim(db_path: str | Path):
+    """Hold the store's writer claim for a block that writes without a VectorStore.
+
+    Opens no database. Refused with WriterInUseError while anybody writes, this process
+    included: the block may use sqlite3, which must not meet an open APSW store. A store
+    opened inside the block shares the claim, and closing it leaves the claim in place.
+    """
+    claimant = VectorStore.__new__(VectorStore)
+    claimant._initialize_instance_state(Path(db_path).expanduser(), readonly=False, create_parent=False)
+    claimant._sole_writer = True
+    try:
+        claimant._acquire_writer_pidfile()
+        start_time = claimant._read_writer_pidfile_owner(claimant._writer_pidfile_path())[1]
+        claimant._writer_pidfile_claim.append(start_time)
+        yield
+    finally:
+        try:
+            claimant._release_writer_pidfile()
+        except BaseException:
+            # Ctrl-C during the release: finish it, or a living process keeps the claim.
+            claimant._release_writer_pidfile()
+            raise

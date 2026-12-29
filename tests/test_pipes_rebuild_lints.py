@@ -58,8 +58,24 @@ def vector_sites(source):
 
 SOURCE_REPLACEMENT = """
 skipped_duplicates = 0
-old_ids = list(cursor.execute("SELECT id FROM chunks WHERE source_file = ?", (replace_source_file,)))
-for (old_id,) in old_ids:
+old_ids = {row[0] for row in cursor.execute("SELECT id FROM chunks WHERE source_file = ?", (replace_source_file,))}
+if replace_source_file.startswith("youtube:"):
+    prefix = replace_source_file + ":"
+    aliases = list(
+        cursor.execute(
+            "SELECT old_chunk_id, canonical_chunk_id FROM chunk_id_alias WHERE old_chunk_id >= ? AND old_chunk_id < ?",
+            (prefix + "0", prefix + ":"),
+        )
+    )
+    incoming = {chunk["id"] for chunk, _ in sub_batch}
+    for alias, target in aliases:
+        if not alias[len(prefix) :].isdecimal():
+            continue
+        if target in old_ids:
+            cursor.execute("DELETE FROM chunk_id_alias WHERE old_chunk_id = ?", (alias,))
+        elif alias in incoming:
+            skip_foreign_match(cursor, target)
+for old_id in old_ids:
     self._delete_chunk_vector(cursor, old_id)
 cursor.execute("DELETE FROM chunks WHERE source_file = ?", (replace_source_file,))
 """
@@ -228,7 +244,7 @@ def test_planted_violations_are_rejected(rule, sources):
                 "source replacement guard",
             ),
             "replace-id": ("vector_store.py", "_delete_chunk_vector(cursor, old_id)", "source replacement guard"),
-            "replace-source": ("vector_store.py", "old_ids = list(", "source replacement guard"),
+            "replace-source": ("vector_store.py", "old_ids = {", "source replacement guard"),
             "repair": ("vector_repair.py", "if self.look(chunk_id) != seen:", "repair guard"),
             "masking": ("mask_at_rest.py", "if _embedding_changed(at, new):", "masking must compare"),
             "undo": ("mask_at_rest.py", 'if "vectors" in at.row:', "masking must compare"),
@@ -237,7 +253,7 @@ def test_planted_violations_are_rejected(rule, sources):
         planted = {
             "replace": "pass",
             "replace-id": "_delete_chunk_vector(cursor, chunk_id)",
-            "replace-source": "replace_source_file = 'other'; old_ids = list(",
+            "replace-source": "replace_source_file = 'other'; old_ids = {",
             "repair": "if False:",
         }
         changed[path] = sources[path].replace(guard, planted.get(rule, "if True:"))

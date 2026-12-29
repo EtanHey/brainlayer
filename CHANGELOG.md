@@ -2,8 +2,6 @@
 
 ## [Unreleased]
 
-- For questions of five words or more, local reranking also reads up to ten notes that match the meaning even when the wording differs.
-
 ### Added
 - `brain_expand` MCP tool — expand a chunk_id with N surrounding chunks for full context retrieval
 - Groq enrichment backend support (`GROQ_API_KEY`, `BRAINLAYER_GROQ_URL`, `BRAINLAYER_GROQ_MODEL`)
@@ -41,6 +39,38 @@
 - `[kg]` optional extra documented in README and Optional Extras section
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
+
+## [1.6.50] - 2026-12-30
+
+### Changed
+- For questions of five words or more, local reranking also reads up to ten notes that match the meaning even when the wording differs.
+- For a very long question, local reranking now picks each note's passage by the words of the whole question (its first 16,384 characters), not only its beginning.
+
+### Fixed
+- Local reranking preserves rare exact openings, keeps near copies within their groups and fits more question words into long-note passages.
+- Codex folder imports now pick up new messages after a repeated message was merged with an earlier one.
+- Restoring a Codex transcript with the same size and modification time now triggers a fresh check on the next import.
+- Codex folder imports finish the other files, report how many failed or stayed blocked, and exit with an error if any did.
+- Codex sessions with the numeric ID zero now keep their session context.
+- `brainlayer flush` replays waiting notes in order, so replacements retire the right note, sessions keep their history and separate notes with identical text stay separate. While the store is busy, held by another BrainLayer program or cannot be written, the refused note and every later one stay in the file for the next run.
+- An old waiting note stays in its file if the delivery record belongs to a different reserved ID.
+- If a waiting note moved by `flush --pending-only` matches an existing note, its receipt now works for retries and later replacements.
+- `flush --pending-only` keeps session links and leaves notes that need to stay in order or remain separate for a full flush.
+- File searches now show related notes first when there's no recorded history and give one message when nothing was found.
+- Doctor gives notes imported during startup the usual time to get their search vectors.
+- Searching by note ID with a date and file filter now returns the note only if the file matches.
+- Fan-out searches keep the requested start time even when local midnight falls on a different UTC day.
+- Interrupted topic chain builds leave the previous links intact and can be retried safely.
+- Replacing a YouTube transcript compares the new chapters afresh and preserves links to notes from other sources.
+- Exporting one project to Obsidian leaves other projects' plan notes alone.
+- Obsidian exports report a note with a looping link as failed and continue with the remaining notes.
+- Separate project exports to one Obsidian vault keep distinct histories for files with the same name.
+- Obsidian exports keep session links working after titles stop matching and prevent new plans from taking another plan's note.
+- The nightly backup check no longer flags a session that starts during the check if the next backup will include it.
+- The nightly backup check searches folders down to 256 levels, and calls a search unfinished only after three real nights. Before, a folder 17 levels deep and three runs on one day were enough to turn the menu bar red.
+- `brainlayer code-intel` and the session finish now use the same writer claim as the rest of BrainLayer. Before, one of them and another writer that started at the same moment could both write to the store.
+- A program that is writing to the store keeps its claim when the Mac changes its time zone, or when another program runs in a different zone or language. Before, it could be taken for one that had ended, and a second program could start writing.
+- On a busy Mac the BrainBar updater could overlook a line in the system's answer. It then refused a good app, or took an app you had not yet approved for approved. It now reads the whole answer.
 
 ## [1.6.49] - 2026-12-29
 

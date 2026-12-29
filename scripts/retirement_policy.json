@@ -706,6 +706,16 @@
         "target": "self._queue.put"
       }
     },
+    "17e421fa1866fb79025d8a0f163f27db63a99df73dba82e4d9a5617d3bb2898d": {
+      "non_cloud_purpose": "Load macOS libproc to read a local process's start time from the kernel.",
+      "site": {
+        "call_sha256": "f0039d7e1aecd275445d53ccb4f04939a5dc089d35d5757dc3eb6953a0057f65",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>.kernel_start_time",
+        "path": "src/brainlayer/process_start.py",
+        "target": "ctypes.CDLL"
+      }
+    },
     "184717a76320ccc9d6d5d40d57fa0452cf280ebfe99356d0a09fcb12ad05dab1": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/maintenance.py <module>.run_command subprocess.CompletedProcess.",
       "site": {
@@ -2120,6 +2130,16 @@
         "target": "import subprocess"
       }
     },
+    "3d9c8abeb3acfff7f0e8d13fac126b45b435dc4397cbc3e7da7c2ccebe970b70": {
+      "non_cloud_purpose": "Local buffer for the kernel's process record; no transport.",
+      "site": {
+        "call_sha256": "aef6bf10a9f68d6a6b540186fa5be44d785ebc76c1384de6389197a9d0b9cf88",
+        "kind": "transport_call",
+        "owner": "<module>.kernel_start_time",
+        "path": "src/brainlayer/process_start.py",
+        "target": "ctypes.create_string_buffer"
+      }
+    },
     "3db4b980af152e35cc74df1f0f9d8046ffa4676fd204831bc5a8bd0f5e03b630": {
       "non_cloud_purpose": "Health relay declares the local macOS kern.waketime timeval microseconds field with ctypes.c_int; no network, model or sender.",
       "site": {
@@ -2716,16 +2736,6 @@
         "owner": "<module>._default_command_runner",
         "path": "src/brainlayer/health_check.py",
         "target": "subprocess.TimeoutExpired"
-      }
-    },
-    "51207c935d285ddb8928eecb14feeabbb22062e3200f227bb8379723b9f0f487": {
-      "non_cloud_purpose": "In-memory dictionary lookup of a session's exported note name while writing a local Obsidian plan note; no network or cloud/model sender.",
-      "site": {
-        "call_sha256": "449b4f0892683613032407f00c50838a7d31d4b060a8ca4b943953366e53f50c",
-        "kind": "generic_send",
-        "owner": "<module>.generate_plan_note",
-        "path": "src/brainlayer/pipeline/obsidian_export.py",
-        "target": "session_notes or {}.get"
       }
     },
     "5156aa55851345d0016c5c52eb324f24852cc1e788d6ce3496fb60404f7813d7": {
@@ -6282,6 +6292,16 @@
         "owner": "<module>._icloud_item_state",
         "path": "src/brainlayer/jsonl_backup.py",
         "target": "subprocess.CalledProcessError"
+      }
+    },
+    "b6b58356110018f34d81db032b4efe83b81552e912e3b1809d9d4c1e674f9ba5": {
+      "non_cloud_purpose": "Import ctypes for the local process start-time read by maintenance and writer locks.",
+      "site": {
+        "call_sha256": "669c8db7bfb9b4e64a7aa5f9239cbd229a5c460f228936e83d225f5ab2176b82",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/process_start.py",
+        "target": "import ctypes"
       }
     },
     "b6bcbea418b7fed44b98ccd247ec0a8ffb2364ddc0a48a955bf77c99f9f956cd": {

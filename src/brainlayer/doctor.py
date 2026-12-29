@@ -561,6 +561,7 @@ def _unvectored_stats(
     window_hours: int | None = None,
     *,
     snapshot: apsw.Connection | None = None,
+    ingested_through: datetime | None = None,
 ) -> _UnvectoredStats:
     """Count and age the same missing rows without retaining their timestamps."""
     # EXCEPT bounds all-time content reads to missing IDs; a LEFT JOIN scans all content.
@@ -585,7 +586,8 @@ def _unvectored_stats(
             ((now - timedelta(hours=window_hours)).isoformat(),) if window_hours is not None else (),
         )
         stats = _UnvectoredStats()
-        now_seconds = now.timestamp()
+        # Keep ages and the recent window relative to checked_at, even for a long startup.
+        now_seconds = (ingested_through or now).timestamp()
         for created_at, ingested_at in rows:
             stats.count += 1
             if stats.age_error is not None:
@@ -929,10 +931,18 @@ def _check_brainbar_version_consistency(
 
 
 def _check_vector_coverage(
-    config: DoctorConfig, result: DoctorResult, now: datetime, snapshot: apsw.Connection | None
+    config: DoctorConfig,
+    result: DoctorResult,
+    now: datetime,
+    snapshot: apsw.Connection | None,
+    now_fn: Callable[[], datetime] | None = None,
 ) -> None:
+    # The snapshot is pinned by now. Without one, each read can see newer imports.
+    cutoff = now_fn() if now_fn else now
     try:
-        recent = _unvectored_stats(config.db_path, now, config.recent_window_hours, snapshot=snapshot)
+        recent = _unvectored_stats(
+            config.db_path, now, config.recent_window_hours, snapshot=snapshot, ingested_through=cutoff
+        )
         result.recent_unvectored_chunks = recent.count
         if recent.age_error is not None:
             result.fatal("recent_vector_coverage_failed", f"could not check recent vector coverage: {recent.age_error}")
@@ -951,7 +961,9 @@ def _check_vector_coverage(
         result.fatal("recent_vector_coverage_failed", f"could not check recent vector coverage: {exc}")
 
     try:
-        overall = _unvectored_stats(config.db_path, now, snapshot=snapshot)
+        if snapshot is None and now_fn:
+            cutoff = now_fn()
+        overall = _unvectored_stats(config.db_path, now, snapshot=snapshot, ingested_through=cutoff)
         result.missing_vectors = overall.count
         if overall.age_error is not None:
             result.fatal("vector_parity_failed", f"could not check vector parity: {overall.age_error}")
@@ -1072,6 +1084,7 @@ def _check_database(
     config: DoctorConfig,
     result: DoctorResult,
     now: datetime,
+    now_fn: Callable[[], datetime],
     *,
     snapshot: apsw.Connection | None = None,
 ) -> None:
@@ -1108,7 +1121,7 @@ def _check_database(
             store.close()
 
     if result.chunk_count and result.chunk_count > 0:
-        _check_vector_coverage(config, result, now, snapshot)
+        _check_vector_coverage(config, result, now, snapshot, now_fn)
         _check_vector_model(config, result, snapshot)
         _check_fast_search_limit(config, result, snapshot)
         if config.index_completeness_enabled:
@@ -1391,7 +1404,7 @@ def run_doctor(
     if config.read_only:
         try:
             with _doctor_db_snapshot(config.db_path) as snapshot:
-                _check_database(config, result, now, snapshot=snapshot)
+                _check_database(config, result, now, now_fn, snapshot=snapshot)
         except (apsw.Error, OSError, RuntimeError) as exc:
             if result.chunk_count is None:
                 result.fatal(
@@ -1404,7 +1417,7 @@ def run_doctor(
                     "read_only_db_snapshot_failed", f"Read-only SQLite snapshot failed: {exc}", reason=str(exc)
                 )
     else:
-        _check_database(config, result, now)
+        _check_database(config, result, now, now_fn)
 
     drain_loaded = _check_services(config, result, command_runner, ps_output_fn)
     _check_queue_drain(config, result, drain_loaded, now, now_fn)
