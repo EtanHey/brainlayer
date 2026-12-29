@@ -76,8 +76,22 @@ def _mps_memory_cap_bytes() -> int | None:
     return int(value * 1024**3)
 
 
+def _configure_mps_allocator(torch_module) -> None:
+    # Large weights would otherwise share 1 GiB heaps with substantial unused space.
+    key = "mps_large_alloc_threshold_mb"
+    config = os.environ.get("PYTORCH_ALLOC_CONF", "").strip().rstrip(",")
+    if any(item.partition(":")[0].strip() == key for item in config.split(",")):
+        return
+    # The setter replaces the entire configuration. Keep other keys and leave child processes alone.
+    settings = f"{config}," if config else ""
+    try:
+        torch_module._C._accelerator_setAllocatorSettings(f"{settings}{key}:10")
+    except Exception as exc:
+        logger.warning("Could not set %s (%s); continuing with the existing allocator", key, type(exc).__name__)
+
+
 def apply_mps_memory_cap(torch_module=None) -> float | None:
-    """Set the per-process MPS ceiling once, before the first MPS allocation.
+    """Configure the MPS allocator and optional ceiling once, before the first MPS allocation.
 
     Returns the fraction applied, or None when no cap applies (cap disabled, or the torch build
     lacks the API). Only the first call in a process acts.
@@ -87,12 +101,13 @@ def apply_mps_memory_cap(torch_module=None) -> float | None:
         if _mps_cap_applied:
             return None
         _mps_cap_applied = True
+        if torch_module is None:
+            import torch as torch_module
+        _configure_mps_allocator(torch_module)
         cap = _mps_memory_cap_bytes()
         if cap is None:
             logger.info("MPS memory cap disabled (%s)", MPS_MEMORY_CAP_ENV)
             return None
-        if torch_module is None:
-            import torch as torch_module
         mps = getattr(torch_module, "mps", None)
         recommended = getattr(mps, "recommended_max_memory", None)
         set_fraction = getattr(mps, "set_per_process_memory_fraction", None)
