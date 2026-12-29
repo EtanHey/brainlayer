@@ -566,9 +566,11 @@ def _unvectored_stats(
     # EXCEPT bounds all-time content reads to missing IDs; a LEFT JOIN scans all content.
     # The recent path can instead use the created_at index.
     with nullcontext(snapshot) if snapshot is not None else closing(_ro_conn(db_path)) as conn:
+        has_ingested = any(row[1] == "ingested_at" for row in conn.execute("PRAGMA table_info(chunks)"))
+        ingestion = "c.ingested_at" if has_ingested else "NULL"
         rows = conn.execute(
-            """
-            SELECT c.created_at FROM chunks c
+            f"""
+            SELECT c.created_at, {ingestion} FROM chunks c
             """
             + (
                 "LEFT JOIN chunk_vectors_rowids r ON r.id = c.id WHERE r.id IS NULL AND "
@@ -583,18 +585,26 @@ def _unvectored_stats(
             ((now - timedelta(hours=window_hours)).isoformat(),) if window_hours is not None else (),
         )
         stats = _UnvectoredStats()
-        for (created_at,) in rows:
+        now_seconds = now.timestamp()
+        for created_at, ingested_at in rows:
             stats.count += 1
             if stats.age_error is not None:
                 continue
-            if created_at is None:
-                stats.unknown_age_count += 1
-                continue
             try:
-                created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-                if created.tzinfo is None:
-                    created = created.replace(tzinfo=UTC)
-                stats.oldest_age = max(stats.oldest_age, (now - created).total_seconds() / 3600)
+                waiting_since = None
+                if created_at is not None:
+                    waiting_since = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+                    if waiting_since.tzinfo is None:
+                        waiting_since = waiting_since.replace(tzinfo=UTC)
+                # Late imports and watcher merges can need a new vector long after creation.
+                if isinstance(ingested_at, int) and 0 <= ingested_at <= now_seconds:
+                    ingested = datetime.fromtimestamp(ingested_at, UTC)
+                    if waiting_since is None or ingested > waiting_since:
+                        waiting_since = ingested
+                if waiting_since is None:
+                    stats.unknown_age_count += 1
+                    continue
+                stats.oldest_age = max(stats.oldest_age, (now - waiting_since).total_seconds() / 3600)
             except (AttributeError, TypeError, ValueError, OverflowError) as exc:
                 # The former count query succeeded even when the age check failed.
                 # Finish counting and report the first malformed timestamp as before.
