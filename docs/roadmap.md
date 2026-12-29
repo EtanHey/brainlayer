@@ -7,9 +7,6 @@ Planned features and improvements for BrainLayer.
 ### Boot Context Loading
 Load relevant memories automatically when a new Claude Code session starts, replacing manual CLAUDE.md context with dynamically retrieved knowledge.
 
-### Compact Search
-Optimized search mode that returns condensed results for context-constrained environments (e.g., during conversation compaction).
-
 ### Pinned Memories
 Allow users to pin critical memories (architectural decisions, conventions, preferences) so they always surface in context retrieval regardless of age or decay.
 

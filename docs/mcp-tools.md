@@ -48,6 +48,7 @@ History: [retirement details](enrichment.md).
 ## brain_search
 
 Semantic and keyword search. `query` is always required; the other parameters narrow or change the view.
+By default it leaves out archived and replaced notes, and sources that are hidden from normal search.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

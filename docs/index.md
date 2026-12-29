@@ -1,6 +1,6 @@
 # BrainLayer
 
-> Persistent memory for AI agents. Search, think, recall — across every conversation you've ever had.
+> Persistent memory for AI agents. Search and recall what was said in the conversations it has indexed.
 
 **Your AI agent forgets everything between sessions.** Every architecture decision, every debugging session, every preference you've expressed — gone.
 

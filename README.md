@@ -8,7 +8,7 @@
 [![CI](https://github.com/EtanHey/brainlayer/actions/workflows/ci.yml/badge.svg)](https://github.com/EtanHey/brainlayer/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-16%20tools-green.svg)](https://modelcontextprotocol.io)
-[![Tests](https://img.shields.io/badge/tests-4%2C386%20Python%20%2B%20890%20Swift-brightgreen.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-Python%20%2B%20Swift-brightgreen.svg)](#testing)
 [![Website](https://img.shields.io/badge/site-brainlayer.etanheyman.com-d4956a.svg)](https://brainlayer.etanheyman.com)
 
 Every architecture decision, every debugging session, every preference you've expressed — **gone between sessions.** You repeat yourself constantly. Your agents rediscover bugs they already fixed, and re-make choices the team already reasoned through.
@@ -160,7 +160,7 @@ the start. Calling a gated tool before expanding returns an error that tells you
 
 | Tool | Type | Core | What it does |
 |------|------|:----:|-------------|
-| `brain_search` | read | ● | Semantic + keyword hybrid search across all memories. Lifecycle-aware, MMR-deduped. |
+| `brain_search` | read | ● | Semantic + keyword hybrid search across the indexed memories. Lifecycle-aware, MMR-deduped. |
 | `brain_store` | write | ● | Persist decisions, corrections, bug causes, learnings. Importance is 5 unless you give one. |
 | `brain_recall` | read | ● | Statistics by default, one session's context (needs its `session_id`), or injection events. |
 | `brain_expand` | read | ● | Open one search result in full, with the chunks around it. |
@@ -249,11 +249,11 @@ BrainBar is the native Swift app that serves BrainLayer to agents. MCP needs its
 ```mermaid
 flowchart LR
     UI["BrainBar<br/>LSUIElement UI"] -->|"watch-brain-bus + commands<br/>/tmp/brainbar.sock"| D["BrainBarDaemon<br/>headless MCP server"]
-    D -->|"single writer queue + reads"| DB["SQLite WAL<br/>~/.local/share/brainlayer/brainlayer.db"]
+    D -->|"reads + writes"| DB["SQLite WAL<br/>~/.local/share/brainlayer/brainlayer.db"]
     D -->|"helper subprocess IPC"| H["Hybrid search helper"]
 ```
 
-`BrainBarDaemon` owns the MCP server, `/tmp/brainbar.sock`, the single-writer path, the `watch-brain-bus` stream, and helper subprocess lifecycle. `BrainBar` owns only the `NSStatusItem`, transient `NSPopover`, SwiftUI surfaces, hotkey routing, and a reconnecting socket subscriber. Killing the UI does not stop the daemon socket.
+`BrainBarDaemon` owns the MCP server, `/tmp/brainbar.sock`, its own database writes, the `watch-brain-bus` stream, and helper subprocess lifecycle. `BrainBar` owns only the `NSStatusItem`, transient `NSPopover`, SwiftUI surfaces, hotkey routing, and a reconnecting socket subscriber. Killing the UI does not stop the daemon socket.
 
 ```bash
 bash brain-bar/build-app.sh    # Build, sign, install LaunchAgent
@@ -263,7 +263,7 @@ The build script builds both `BrainBar` and `BrainBarDaemon`, embeds both binari
 
 ## Writer Arbitration
 
-Background producers run with `BRAINLAYER_ARBITRATED=1` and append writes to `~/.brainlayer/queue/`; `com.brainlayer.drain.plist` drains that queue every 500ms (sooner, for at most five rounds, while a clean backlog waits) as the single writer. Trigram FTS maintenance is explicit via `brainlayer repair-fts` and the weekly `com.brainlayer.repair-fts.plist`, not synchronous startup work. See [docs/arbitration.md](docs/arbitration.md).
+Background producers run with `BRAINLAYER_ARBITRATED=1` and append writes to `~/.brainlayer/queue/`; `com.brainlayer.drain.plist` drains that queue every 500ms (sooner, for at most five rounds, while a clean backlog waits). BrainBar also writes to the database: it stores an agent's note directly, or queues it when it cannot. The weekly `com.brainlayer.repair-fts.plist` and a bare `brainlayer repair-fts` only compare the counts of the word-search index. `brainlayer repair-fts COPY.db` rebuilds it in an offline copy. See [docs/arbitration.md](docs/arbitration.md).
 
 ## Recent Hardening (2026-04-15 → 2026-05-17)
 
@@ -326,8 +326,8 @@ Enrichment work listed here is retired; history: [CHANGELOG](CHANGELOG.md).
 | YouTube | In a source checkout: `pip install '.[youtube]'`, then `python scripts/index_youtube.py VIDEO_URL --project NAME` |
 | Manual | `brain_store` / `brain_digest` MCP tools |
 
-`index` takes a source *directory* as a positional argument — there is no `--source` flag. `watch`
-does have one.
+`index` takes a source *directory* as a positional argument. Only `watch` has a
+`--source` flag.
 Claude Desktop, WhatsApp, and Markdown have extractors in `src/brainlayer/pipeline/`
 (`extract_claude_desktop.py`, `extract_whatsapp.py`, `extract_markdown.py`) but no CLI subcommand
 wired to them yet.
@@ -373,11 +373,11 @@ brainlayer dashboard          # Interactive TUI (source checkout only)
 ```bash
 pip install -e ".[dev]"
 git config core.hooksPath .githooks     # install repo pre-push hook once per clone
-pytest tests/                           # 4,386 Python tests
+pytest tests/                           # Python tests (--collect-only -q counts them)
 # Without the tests that need a real store, a live setup or a real model:
 pytest tests/ -m "not integration and not live and not embedding_model"
 ruff check src/ && ruff format src/     # Lint + format
-# BrainBar: 890 Swift tests (cd brain-bar && swift test)
+# BrainBar's Swift tests: cd brain-bar && swift test
 ```
 
 <details>

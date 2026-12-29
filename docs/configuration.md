@@ -215,7 +215,6 @@ BrainLayer reads from these locations by default:
 | Codex sessions (`watch`) | `~/.codex/sessions/` |
 | Cursor sessions and agent transcripts (`watch`) | `~/.cursor/sessions/` and `~/.cursor/projects/` |
 | Antigravity transcripts (`watch`) | `~/.gemini/antigravity-cli/brain/` |
-| Deduplicated system prompts | `~/.local/share/brainlayer/prompts/` |
 | Daemon socket | `/tmp/brainbar.sock` |
 | Historical enrichment lock | `/tmp/brainlayer-enrichment.lock` (legacy safety/cleanup only) |
 
@@ -278,16 +277,15 @@ or health selection so the loaded importer and scheduled consumer agree.
 
 The optional interval accepts 60–86400 seconds; unset restores 300 seconds.
 `RunAtLoad` remains enabled. launchd runs one instance of this label, and the existing DB writer arbitration still
-applies. Freshness is the interval plus import runtime, model startup, and any
+applies. Freshness is the interval plus import runtime and any
 writer contention, so five minutes is a scheduling target rather than a hard
-searchability guarantee. Writer contention exits cleanly for the next interval
-and records alerting `writer_busy` health. A short writer preflight checks IDs
-before embedding, then releases the writer for model loading/embedding. The
-importer reacquires it and rechecks IDs before upserting precomputed vectors;
-content already persisted by another writer is skipped. Other indexing failures
-still fail. Indexed chunks with unchanged scrubbed content skip both embedding
-and upsert, so repeat runs do not increment seen counts or add dedupe audit rows.
-Each run embeds at most 200 changed chunks across both source files. Within each
+searchability guarantee. Semantic search finds new text only after the hotlane has
+embedded it. Writer contention exits cleanly for the next interval
+and records alerting `writer_busy` health. The importer checks for changes and writes
+them in one hold of the writer. Other indexing failures
+still fail. Indexed chunks with unchanged scrubbed content are not written again,
+so repeat runs do not increment seen counts or add dedupe audit rows.
+Each run writes at most 200 changed chunks across both source files. Within each
 source, changed chunks are ordered newest first before applying the cap; V2
 remains the preferred source. CLI output
 and health report `chunks_deferred` for the remainder, which later intervals
@@ -430,7 +428,7 @@ BrainLayer includes launchd plist templates for automated operation:
 |---------|----------|-------------|
 | `com.brainlayer.index` | Nightly | Incremental indexing of new conversations |
 | `com.brainlayer.watch` | KeepAlive watcher | Watch and queue new conversation writes |
-| `com.brainlayer.drain` | Queue/WatchPaths trigger | Drain queued writes as the single writer |
+| `com.brainlayer.drain` | Starts at load, stays alive | Apply queued writes to the database. BrainBar also writes directly |
 | `com.brainlayer.decay` | Weekly | Refresh decay metadata |
 | `com.brainlayer.repair-fts` | Weekly | Read-only FTS row-count check |
 | `com.brainlayer.wal-checkpoint` | Daily 09:30 | Checkpoint the WAL |

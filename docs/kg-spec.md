@@ -13,6 +13,7 @@ BrainLayer's knowledge graph (KG) stores structured entities and relations extra
 | `meeting` | Meetings and appointments |
 | `location` | Physical or virtual locations |
 | `organization` | Companies, teams, groups |
+| `source` | Where information came from |
 
 ## Relation Types
 
