@@ -270,6 +270,16 @@
         "target": "import ctypes"
       }
     },
+    "0b5ba5a379fb5a672b3f4153bf3b0d80d9743a768a1797f3f9c9290ef35b594b": {
+      "non_cloud_purpose": "Start the isolated pytest workers of the opt-in hosted Python 3.13 pair in bubblewrap without network; no cloud or model sender.",
+      "site": {
+        "call_sha256": "e1c1671cb6ef7fcc5a424c97b9b25db40cdfd60f9fd2575db0ba9d17328b0f70",
+        "kind": "child_process",
+        "owner": "<module>.main",
+        "path": "scripts/ci/suite_pair.py",
+        "target": "subprocess.Popen"
+      }
+    },
     "0c654e2294ed2d641f58f0c5af693badb1b7490cb29c6460d5fb42945b5eac3c": {
       "non_cloud_purpose": "Private retirement guard/probe: capture original callables or blocked controls, local package metadata, and synthetic SQLite only; no candidate send admitted. Site: scripts/retirement_probe.py <module>.controls requests.Session().send.",
       "site": {
@@ -526,6 +536,26 @@
         "owner": "<module>.run",
         "path": "scripts/harness_probe_aqua.py",
         "target": "subprocess.run"
+      }
+    },
+    "13483d9a85d030d16f43b03fa62c40b70c151c614dc43a1ec2bd950ec02b2eef": {
+      "non_cloud_purpose": "Replace the pair wrapper with the local pytest process for one suite part; no cloud or model sender.",
+      "site": {
+        "call_sha256": "d530af21e4ba9d45e0c1040bf286d8d4e87b6a80b46f0889d16d3d670502e48f",
+        "kind": "child_process",
+        "owner": "<module>.run_pytest",
+        "path": "scripts/ci/suite_pair.py",
+        "target": "os.execv"
+      }
+    },
+    "134cf79e9f6317ef3bda7e4da87de56c26dc7d02da7db3fc793b0d028e2a9df0": {
+      "non_cloud_purpose": "Compare in-memory test group weights while splitting one suite part into two; no process or network.",
+      "site": {
+        "call_sha256": "57d54d0e5b33c88c3c2eae7afd14a107175914850121f0ee7ce4c061b9066e0e",
+        "kind": "callable_reference",
+        "owner": "<module>.pair_groups",
+        "path": "scripts/ci/suite_parts.py",
+        "target": "loads.get"
       }
     },
     "1369b298af6a67e105056ccfaa15f4c6f08f076b994336af9e6feb899c550f4d": {
@@ -2220,6 +2250,16 @@
         "owner": "<module>._close_socket",
         "path": "src/brainlayer/mcp_stdio_bridge.py",
         "target": "socket.socket().close"
+      }
+    },
+    "41ba49d5aa4639304a33b68aebf229316039581adcdf0df1e5339490b7fba90f": {
+      "non_cloud_purpose": "Import the process module used to start the isolated local pytest workers; the import does not send.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "scripts/ci/suite_pair.py",
+        "target": "import subprocess"
       }
     },
     "425f5e8e0ab9fe226b78cc7f2f0346a17eb531905d1dee4128aaaac46d3ac691": {
@@ -6216,16 +6256,6 @@
         "target": "subprocess.run"
       }
     },
-    "b651e3b276660a581a152ad71874178f724e5405ec060b2c7dd0e70e31b3733b": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/ci/run_with_deadline.py <module>._run",
-      "site": {
-        "call_sha256": "54673820a88319d8d6c261ba8467b7faa5d642ef1936b173f3c4ca4da269ee8c",
-        "kind": "child_process",
-        "owner": "<module>._run",
-        "path": "scripts/ci/run_with_deadline.py",
-        "target": "subprocess.Popen"
-      }
-    },
     "b684440ab14ebfa5e14721c84779c561498f5f7e62e1659a3e383dbbbb12a86a": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/jsonl_backup.py <module>._icloud_item_state subprocess.CalledProcessError.",
       "site": {
@@ -8326,6 +8356,16 @@
         "owner": "<module>.check_mcp",
         "path": "scripts/sprint_gate.py",
         "target": "socket.gethostname"
+      }
+    },
+    "f637065644565299a10e5827a64364f03843ec0f28d0c85fd9eea17b97e90ffc": {
+      "non_cloud_purpose": "Run the local CI test command under a deadline that owns its process group; no cloud or model sender.",
+      "site": {
+        "call_sha256": "e0229c0daa5e10b8b05b6ef82efbd7edfaf2f8eb45f703c46c51f1e4d330eada",
+        "kind": "child_process",
+        "owner": "<module>._run_command",
+        "path": "scripts/ci/run_with_deadline.py",
+        "target": "subprocess.Popen"
       }
     },
     "f6b256370e3dfcdba9dff17270a0583dd9e3d0783cb8052fe0846cd4c71b23c3": {
