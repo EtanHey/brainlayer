@@ -3083,8 +3083,21 @@ final class SocketIntegrationTests: XCTestCase {
     // MARK: - C1: Write retry cap
 
     func testServerDisconnectsStalledClient() throws {
-        // Connect but never read — server should disconnect after max retries (10),
-        // not block the serial queue forever.
+        // Connect but never read — server should disconnect after its write retries
+        // run out, not block the serial queue forever.
+        // A fresh server, so its callbacks are set before it starts. Its database
+        // callback comes after listen(), so no probe connection is needed and the
+        // stalled client is the first one accepted.
+        server.stop()
+        server = BrainBarServer(socketPath: testSocketPath, dbPath: tempDBPath, database: db)
+        let lifecycle = ClientLifecycleCapture()
+        let ready = DispatchSemaphore(value: 0)
+        server.onClientAccepted = { lifecycle.recordAccepted($0) }
+        server.onClientDescriptorClosed = { lifecycle.recordClosed($0) }
+        server.onDatabaseReady = { _ in ready.signal() }
+        server.start()
+        XCTAssertEqual(ready.wait(timeout: .now() + 5), .success)
+
         let clientFD = socket(AF_UNIX, SOCK_STREAM, 0)
         guard clientFD >= 0 else { throw NSError(domain: "test", code: 1) }
         defer { close(clientFD) }
@@ -3102,26 +3115,47 @@ final class SocketIntegrationTests: XCTestCase {
             }
         }
         XCTAssertEqual(connectResult, 0, "Should connect")
+        let stalledServerFD = try XCTUnwrap(lifecycle.waitForAccepted(at: 0))
 
         // Set tiny receive buffer to force EAGAIN on server-side writes
         var bufSize: Int32 = 1
         setsockopt(clientFD, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
 
-        // Send an initialize request
-        let json = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"stall","version":"1"}}}"#
-        let header = "Content-Length: \(json.utf8.count)\r\n\r\n"
-        var frame = Data(header.utf8)
-        frame.append(Data(json.utf8))
+        // Send an initialize request, then tools/list: its full answer is larger than
+        // the socket buffer, so the server cannot finish writing it.
+        var frame = Data()
+        for json in [
+            #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"stall","version":"1"}}}"#,
+            #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        ] {
+            frame.append(Data("Content-Length: \(json.utf8.count)\r\n\r\n\(json)".utf8))
+        }
         frame.withUnsafeBytes { ptr in
             _ = write(clientFD, ptr.baseAddress!, frame.count)
         }
 
-        // After the write stalls (tiny rcvbuf), server should disconnect within ~20ms (10 retries * 1ms + overhead)
-        // If it hangs > 200ms, the retry cap is broken.
+        // This client stays open until the test returns, so only the server can close
+        // the accepted descriptor here.
+        if lifecycle.waitForClosed(stalledServerFD) {
+            // What did arrive must stop inside the tools/list answer: the write stalled.
+            var received = MCPFraming()
+            var buffer = [UInt8](repeating: 0, count: 65_536)
+            while true {
+                let count = read(clientFD, &buffer, buffer.count)
+                guard count > 0 else { break }
+                received.append(Data(buffer[0..<count]))
+            }
+            XCTAssertFalse(
+                received.extractMessages().contains { $0["id"] as? Int == 2 },
+                "The tools/list answer arrived whole, so no write stalled"
+            )
+            XCTAssertGreaterThan(received.bufferCount, 0, "The answer must be cut off, not missing")
+        } else {
+            XCTFail("Server must drop the client whose write stalled")
+        }
+
         // A second client should still be able to connect and get a response,
         // proving the serial queue wasn't blocked.
-        Thread.sleep(forTimeInterval: 0.2)
-
         let secondResponse = try sendMCPRequest([
             "jsonrpc": "2.0", "id": 99, "method": "initialize",
             "params": ["protocolVersion": "2024-11-05", "capabilities": [:] as [String: Any],
@@ -3252,8 +3286,15 @@ final class SocketIntegrationTests: XCTestCase {
     // MARK: - C2: Socket path length validation
 
     func testRejectsOverlongSocketPath() throws {
-        // sockaddr_un.sun_path is 104 bytes on macOS. A path > 104 should not crash.
-        let longPath = "/tmp/" + String(repeating: "x", count: 200) + ".sock"
+        // sockaddr_un.sun_path is 104 bytes on macOS, NUL included. A longer path must be
+        // refused, not bound under a shortened name. The folder's own path is short, so
+        // a shortened name would still land inside it.
+        let folder = URL(fileURLWithPath: testSocketPath).deletingLastPathComponent()
+            .appendingPathComponent("bb-long-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let longName = String(repeating: "x", count: 200) + ".sock"
+        let longPath = folder.appendingPathComponent(longName).path
         let longDBPath = storeDirectory.appendingPathComponent("long.db").path
         let longDB = BrainDatabase(path: longDBPath)
         defer {
@@ -3261,22 +3302,45 @@ final class SocketIntegrationTests: XCTestCase {
             removeBrainBarTestDatabase(longDBPath)
         }
         let longServer = BrainBarServer(socketPath: longPath, dbPath: longDBPath, database: longDB)
-        longServer.start()
-        Thread.sleep(forTimeInterval: 0.2)
-
-        // Server should have refused to bind — connecting should fail.
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else {
-            XCTFail("socket() failed with errno \(errno)")
-            return
+        defer { longServer.stop() }
+        let refused = expectation(description: "start refused because the socket path is too long")
+        let expectedReason = "socket path is \(longPath.utf8.count) bytes long, the limit is 103: \(longPath)"
+        longServer.onStartRejected = { reason in
+            XCTAssertEqual(reason, expectedReason)
+            refused.fulfill()
         }
-        defer { close(fd) }
+        longServer.start()
+        wait(for: [refused], timeout: 5)
 
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        // Can't even set the long path in sockaddr_un, so connect would fail.
-        // The key assertion: the server didn't crash during start().
-        longServer.stop()
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: folder.path),
+            [longName + ".lock"],
+            "Only the instance lock may exist: no socket under a shortened name"
+        )
+    }
+
+    func testRejectsSocketPathItCannotBind() throws {
+        let root = URL(fileURLWithPath: testSocketPath).deletingLastPathComponent()
+            .appendingPathComponent("bb-bind-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        // A folder stands where the socket belongs: unlink() cannot clear it, so bind() fails.
+        let blocker = root.appendingPathComponent("s.sock", isDirectory: true)
+        try FileManager.default.createDirectory(at: blocker, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("kept".utf8).write(to: blocker.appendingPathComponent("keep"))
+
+        let blockedServer = BrainBarServer(socketPath: blocker.path, dbPath: tempDBPath, database: db)
+        defer { blockedServer.stop() }
+        let refused = expectation(description: "start refused because bind() failed")
+        let expectedReason = "bind() failed with errno \(EADDRINUSE) "
+            + "(\(String(cString: strerror(EADDRINUSE)))): \(blocker.path)"
+        blockedServer.onStartRejected = { reason in
+            XCTAssertEqual(reason, expectedReason)
+            refused.fulfill()
+        }
+        blockedServer.start()
+        wait(for: [refused], timeout: 5)
+
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blocker.path), ["keep"])
     }
 
     // MARK: - Helper

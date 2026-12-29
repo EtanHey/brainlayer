@@ -11,8 +11,11 @@ Usage:
 import hashlib
 import json
 import logging
+import os
 import re
+import stat
 import unicodedata
+import uuid
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -22,6 +25,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_VAULT = Path.home() / ".brainlayer-brain" / "BrainLayer"
 _WIKI_LINK_REPLACEMENTS = str.maketrans("#[]^", "----")
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
+_LINE_BREAK = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 _YAML_ESCAPES = {code: f"\\u{code:04x}" for code in (*range(0x7F, 0xA0), 0x2028, 0x2029, 0xFFFE, 0xFFFF)}
 
 
@@ -32,9 +36,46 @@ def _path_text(path: str) -> str:
     return path.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
 
 
-def _yaml_paths(value: str | list[str]) -> str:
+def _yaml_value(value: str | list[str]) -> str:
     # YAML rejects raw DEL and folds a raw NEXT LINE into a space, even inside quotes.
     return json.dumps(value, ensure_ascii=False).translate(_YAML_ESCAPES)
+
+
+def _yaml_date(date: str) -> str:
+    # Leave ISO dates unquoted so Dataview still sees dates.
+    return date if re.fullmatch(r"\d{4}-\d{2}-\d{2}|unknown", date) else _yaml_value(date)
+
+
+def _note_id(value: str) -> str:
+    return hashlib.sha256(value.encode(errors="surrogatepass")).hexdigest()[:12]
+
+
+def _note_name(value: str) -> str:
+    """Keep ordinary stems intact and reserve room for .md and a distinguishing hash."""
+    safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", _path_text(value)).translate(_WIKI_LINK_REPLACEMENTS)
+    safe = _LINE_BREAK.sub("-", safe).strip(". ") or "unnamed"
+    if safe == value and len(safe.encode()) <= 252:
+        return safe
+    return _hashed_stem(safe, value)
+
+
+def _hashed_stem(stem: str, identity: str, serial: int = 0) -> str:
+    suffix = "-" + _note_id(identity) + (f"-{serial}" if serial else "")
+    return stem.encode()[: 252 - len(suffix)].decode(errors="ignore") + suffix
+
+
+def _name_key(name: str) -> str:
+    return unicodedata.normalize("NFC", name.casefold())
+
+
+def _reserve_name(name: str, identity: str, used: set[str]) -> str:
+    candidate = name
+    serial = 0
+    while _name_key(candidate) in used:
+        candidate = _hashed_stem(name, identity, serial)
+        serial += 1
+    used.add(_name_key(candidate))
+    return candidate
 
 
 def _sanitize_filename(name: str) -> str:
@@ -59,7 +100,7 @@ def _sanitize_filename(name: str) -> str:
     bad = '<>:"/\\|?*'
     for c in bad:
         name = name.replace(c, "-")
-    name = name.strip(". ")
+    name = _LINE_BREAK.sub("-", name).replace("\x00", "-").strip(". ")
     # Clean up ugly directory names
     if name == "__tests__":
         name = "tests"
@@ -69,28 +110,30 @@ def _sanitize_filename(name: str) -> str:
 def _file_note_names(paths: List[str], directory: Path) -> dict[str, str]:
     """Reserve original names first, then disambiguate all members of each collision."""
 
-    def key(name: str) -> str:
-        return unicodedata.normalize("NFC", name.casefold())
-
     names = {
         path: _sanitize_filename(_path_text(path.split("/")[-1])).translate(_WIKI_LINK_REPLACEMENTS) for path in paths
     }
-    counts = Counter(key(name) for name in names.values())
+    counts = Counter(_name_key(name) for name in names.values())
     reserved = set(counts)
     for path in sorted(names):
         base = names[path]
-        suffix = hashlib.sha256(path.encode(errors="surrogatepass")).hexdigest()[:12]
+        suffix = _note_id(path)
         stem = base.encode()[:230].decode(errors="ignore")
         candidate = f"{stem}-{suffix}"
         serial = 1
-        while key(candidate) in reserved:
+        while _name_key(candidate) in reserved:
             candidate = f"{stem}-{suffix}-{serial}"
             serial += 1
         # A former collision can disappear when the top 100 changes. Keep its links intact.
-        if counts[key(base)] == 1 and not (directory / f"{candidate}.md").is_file():
-            continue
+        if len(base.encode()) <= 252 and counts[_name_key(base)] == 1:
+            try:
+                if not (directory / f"{candidate}.md").is_file():
+                    continue
+            except OSError:
+                # Let the normal destination check account for an inaccessible directory.
+                continue
         names[path] = candidate
-        reserved.add(key(candidate))
+        reserved.add(_name_key(candidate))
     return names
 
 
@@ -118,8 +161,8 @@ def _session_title(ctx: Dict[str, Any]) -> str:
         label = branch.replace("feature/", "").replace("llm-", "").replace("componentize-", "")
 
     if label:
-        return f"{date} {_sanitize_filename(label)} ({sid})"
-    return f"{date} session ({sid})"
+        return _note_name(f"{date} {_sanitize_filename(label)} ({sid})")
+    return _note_name(f"{date} session ({sid})")
 
 
 def generate_session_note(
@@ -127,6 +170,7 @@ def generate_session_note(
     operations: List[Dict[str, Any]],
     files: List[str],
     file_notes: Optional[dict[str, str]] = None,
+    plan_notes: Optional[dict[str, str]] = None,
 ) -> str:
     """Generate a session note with YAML frontmatter."""
     date = _format_date(ctx.get("started_at"))
@@ -142,27 +186,26 @@ def generate_session_note(
     # YAML frontmatter
     lines = [
         "---",
-        f"date: {date}",
-        f"session_id: {sid}",
+        f"date: {_yaml_date(date)}",
+        f"session_id: {_yaml_value(sid)}",
     ]
     if branch:
-        lines.append(f"branch: {branch}")
+        lines.append(f"branch: {_yaml_value(branch)}")
     if pr:
-        lines.append(f"pr: {pr}")
+        lines.append(f"pr: {_yaml_value(pr) if isinstance(pr, str) else pr}")
     if plan:
-        lines.append(f"plan: {plan}")
+        lines.append(f"plan: {_yaml_value(plan)}")
     if phase:
-        lines.append(f"phase: {phase}")
+        lines.append(f"phase: {_yaml_value(phase)}")
     linked_files = files[:30]
     if linked_files:
         paths = [_path_text(f) for f in linked_files]
         file_list = [f.split("/")[-1] for f in paths]
-        lines.append(f"files: {_yaml_paths(file_list)}")
+        lines.append(f"files: {_yaml_value(file_list)}")
         if file_notes:
-            lines.append(f"file_paths: {_yaml_paths(paths)}")
+            lines.append(f"file_paths: {_yaml_value(paths)}")
     if op_types:
-        tags = ", ".join(op_types)
-        lines.append(f"tags: [{tags}]")
+        lines.append(f"tags: {_yaml_value(op_types)}")
     lines.append(f"operations: {len(operations)}")
     lines.append("---")
     lines.append("")
@@ -226,7 +269,8 @@ def generate_session_note(
     if pr:
         lines.append(f"- [[PR-{pr}]]")
     if plan:
-        lines.append(f"- [[{plan}]]")
+        target = plan_notes[plan] if plan_notes and plan in plan_notes else _note_name(plan)
+        lines.append(f"- [[{target}]]")
     lines.append("")
 
     return "\n".join(lines)
@@ -247,9 +291,9 @@ def generate_file_note(
 
     lines = [
         "---",
-        f"file: {_yaml_paths(file_path)}",
+        f"file: {_yaml_value(file_path)}",
         f"interactions: {len(interactions)}",
-        f"last_modified: {last_ts}",
+        f"last_modified: {_yaml_date(last_ts) if last_ts else ''}",
         "---",
         "",
         f"# {fname}",
@@ -296,11 +340,12 @@ def generate_file_note(
 def generate_plan_note(
     plan_name: str,
     sessions: List[Dict[str, Any]],
+    session_notes: Optional[dict[str, str]] = None,
 ) -> str:
     """Generate a plan note."""
     lines = [
         "---",
-        f"plan: {plan_name}",
+        f"plan: {_yaml_value(plan_name)}",
         f"sessions: {len(sessions)}",
         "---",
         "",
@@ -316,7 +361,7 @@ def generate_plan_note(
         date = _format_date(s.get("started_at"))
         phase = s.get("plan_phase") or ""
         branch = s.get("branch") or ""
-        title = _session_title(s)
+        title = (session_notes or {}).get(s.get("session_id")) or _session_title(s)
         lines.append(f"| {date} | {phase} | {branch} | [[{title}]] |")
 
     lines.append("")
@@ -327,7 +372,7 @@ def generate_plan_note(
     lines.append("```dataview")
     lines.append("TABLE date, phase, branch, tags")
     lines.append('FROM "Sessions"')
-    lines.append(f'WHERE plan = "{plan_name}"')
+    lines.append(f"WHERE plan = {_yaml_value(plan_name)}")
     lines.append("SORT date ASC")
     lines.append("```")
     lines.append("")
@@ -393,12 +438,45 @@ def generate_dashboard(dashboard_type: str) -> str:
     return ""
 
 
+def _publish_note(path: Path, data: bytes) -> None:
+    """Replace the resolved note only after the sibling has been written and closed."""
+    target = path.resolve()
+    try:
+        mode = target.stat().st_mode
+    except FileNotFoundError:
+        mode = None
+    if mode is not None and (not stat.S_ISREG(mode) or not os.access(target, os.W_OK)):
+        raise PermissionError
+
+    sibling = target.with_name(f".brainlayer-{uuid.uuid4().hex}.tmp")
+    try:
+        stream = sibling.open("xb")
+    except PermissionError:
+        # A writable note in a directory denying new siblings can only be updated in place.
+        if mode is None:
+            raise
+        if target.write_bytes(data) != len(data):
+            raise OSError("short note write")
+        return
+
+    try:
+        with stream:
+            if mode is not None:
+                os.fchmod(stream.fileno(), mode & 0o777)
+            if stream.write(data) != len(data):
+                raise OSError("short note write")
+        os.replace(sibling, target)
+    except BaseException:
+        sibling.unlink(missing_ok=True)
+        raise
+
+
 def export_obsidian(
     vector_store: Any,
     vault_path: Optional[str] = None,
     project: Optional[str] = None,
     force: bool = False,
-) -> Dict[str, int]:
+) -> Dict[str, int | list[str]]:
     """Export BrainLayer data to Obsidian vault.
 
     Args:
@@ -408,9 +486,36 @@ def export_obsidian(
         force: Overwrite existing notes
 
     Returns:
-        Dict with counts of generated notes
+        Generated counts, plus optional repair and failure counts and IDs.
+        Failed destinations are identified only by kind and hash.
     """
     vault = Path(vault_path) if vault_path else DEFAULT_VAULT
+    repaired_ids: list[str] = []
+    failed_ids: list[str] = []
+
+    def should_write(path: Path, kind: str, key: str) -> bool:
+        try:
+            if not path.exists():
+                return True
+            if path.is_file():
+                return force
+        except OSError:
+            pass
+        failed_ids.append(f"{kind}:{_note_id(key)}")
+        return False
+
+    def write_note(path: Path, content: str, kind: str, key: str) -> None:
+        repair = _SURROGATE.search(content) or _SURROGATE.search(key)
+        try:
+            _publish_note(path, (_path_text(content) if repair else content).encode("utf-8"))
+        except OSError:
+            failed_ids.append(f"{kind}:{_note_id(key)}")
+            return
+        counts[kind + "s"] += 1
+        if repair:
+            identifier = key if kind == "session" and not _SURROGATE.search(key) else _note_id(key)
+            repaired_ids.append(f"{kind}:{identifier}")
+
     counts = {
         "sessions": 0,
         "files": 0,
@@ -421,7 +526,11 @@ def export_obsidian(
     # Create directory structure
     dirs = ["Sessions", "Files", "Plans", "Dashboards"]
     for d in dirs:
-        (vault / d).mkdir(parents=True, exist_ok=True)
+        try:
+            (vault / d).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            # Account for each affected destination below, then continue with other folders.
+            continue
 
     # Plan the top 100 destinations once so session links and writes agree.
     cursor = vector_store.conn.cursor()
@@ -432,26 +541,46 @@ def export_obsidian(
         file_params.append(project)
     file_query += " GROUP BY file_path ORDER BY cnt DESC, file_path LIMIT 100"
     file_notes = _file_note_names([row[0] for row in cursor.execute(file_query, file_params)], vault / "Files")
-
-    # 1. Export session notes
+    plans = vector_store.get_plan_linking_stats().get("plans", {})
+    used_plans: set[str] = set()
+    plan_notes = {plan: _reserve_name(_note_name(plan), plan, used_plans) for plan in sorted(plans)}
+    # Count titles across projects, but only load the full context for selected sessions.
+    fields = ("session_id", "started_at", "branch", "plan_name", "plan_phase")
+    titles: dict[str, str] = {}
     query = "SELECT session_id FROM session_context"
     params: list = []
     if project:
+        others = (
+            "SELECT session_id, started_at, branch, plan_name, plan_phase FROM session_context WHERE project IS NOT ?"
+        )
+        for row in cursor.execute(others, (project,)):
+            titles[row[0]] = _session_title(dict(zip(fields, row, strict=True)))
         query += " WHERE project = ?"
         params.append(project)
-    query += " ORDER BY started_at ASC"
+    query += " ORDER BY started_at ASC, session_id"
 
     session_ids = [r[0] for r in cursor.execute(query, params)]
     logger.info("Exporting %d sessions", len(session_ids))
 
+    contexts = {}
     for sid in session_ids:
         ctx = vector_store.get_session_context(sid)
-        if not ctx:
-            continue
+        if ctx:
+            titles[sid] = _session_title(ctx)
+            contexts[sid] = {field: ctx.get(field) for field in (*fields, "pr_number")}
 
-        title = _session_title(ctx)
-        note_path = vault / "Sessions" / f"{title}.md"
-        if note_path.exists() and not force:
+    shared = Counter(_name_key(title) for title in titles.values())
+    used = set(shared)
+    session_notes = {}
+    for sid, title in sorted(titles.items()):
+        if shared[_name_key(title)] > 1:
+            title = _reserve_name(_hashed_stem(title, sid), sid, used)
+        session_notes[sid] = title
+
+    # 1. Export session notes
+    for sid, ctx in contexts.items():
+        note_path = vault / "Sessions" / f"{session_notes[sid]}.md"
+        if not should_write(note_path, "session", sid):
             continue
 
         # Get operations for this session
@@ -466,33 +595,30 @@ def export_obsidian(
         )
         files = [r[0] for r in file_interactions]
 
-        content = generate_session_note(ctx, ops, files, file_notes)
-        note_path.write_text(content)
-        counts["sessions"] += 1
+        content = generate_session_note(ctx, ops, files, file_notes, plan_notes)
+        write_note(note_path, content, "session", sid)
 
     # 2. Export file notes (top 100 most-interacted files)
     logger.info("Exporting %d file notes", len(file_notes))
     for fp, fname in file_notes.items():
         note_path = vault / "Files" / f"{fname}.md"
-        if note_path.exists() and not force:
+        if not should_write(note_path, "file", fp):
             continue
 
         timeline = vector_store.get_file_timeline(fp, project=project, limit=50, exact=True)
-        content = generate_file_note(fp, timeline, disambiguated=fname != _sanitize_filename(fp.split("/")[-1]))
-        note_path.write_text(content)
-        counts["files"] += 1
+        disambiguated = fname != _sanitize_filename(fp.split("/")[-1]) or bool(_LINE_BREAK.search(fp))
+        content = generate_file_note(fp, timeline, disambiguated=disambiguated)
+        write_note(note_path, content, "file", fp)
 
     # 3. Export plan notes
-    plan_stats = vector_store.get_plan_linking_stats()
-    for plan_name in plan_stats.get("plans", {}):
-        note_path = vault / "Plans" / f"{plan_name}.md"
-        if note_path.exists() and not force:
+    for plan_name, stem in plan_notes.items():
+        note_path = vault / "Plans" / f"{stem}.md"
+        if not should_write(note_path, "plan", plan_name):
             continue
 
         sessions = vector_store.get_sessions_by_plan(plan_name=plan_name, project=project)
-        content = generate_plan_note(plan_name, sessions)
-        note_path.write_text(content)
-        counts["plans"] += 1
+        content = generate_plan_note(plan_name, sessions, session_notes)
+        write_note(note_path, content, "plan", plan_name)
 
     # 4. Generate dashboards
     dashboards = {
@@ -502,11 +628,15 @@ def export_obsidian(
     }
     for name, dtype in dashboards.items():
         note_path = vault / "Dashboards" / f"{name}.md"
-        if note_path.exists() and not force:
+        if not should_write(note_path, "dashboard", name):
             continue
         content = generate_dashboard(dtype)
         if content:
-            note_path.write_text(content)
-            counts["dashboards"] += 1
+            write_note(note_path, content, "dashboard", name)
 
-    return counts
+    result: Dict[str, int | list[str]] = dict(counts)
+    if repaired_ids:
+        result.update(repaired=len(repaired_ids), repaired_ids=repaired_ids)
+    if failed_ids:
+        result.update(failed=len(failed_ids), failed_ids=failed_ids)
+    return result

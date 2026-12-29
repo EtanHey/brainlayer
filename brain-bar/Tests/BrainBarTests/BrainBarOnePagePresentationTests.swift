@@ -479,6 +479,7 @@ enum BrainBarOnePageTestFixture {
 
     private enum FixtureError: Error {
         case expectedUnreadableGeneratedAt
+        case bundledDocumentUnreadable(String)
     }
 
     static let now = Date(timeIntervalSince1970: 1_789_387_200) // 2026-09-14 12:00:00Z
@@ -594,8 +595,10 @@ enum BrainBarOnePageTestFixture {
             withExtension: "json",
             subdirectory: "Fixtures"
         ))
-        guard case let .readable(base) = ObservabilityReader.read(url: url) else {
-            throw XCTSkip("observability fixture was unreadable")
+        let base: ObservabilityDocument
+        switch ObservabilityReader.read(url: url) {
+        case let .readable(document): base = document
+        case let .unreadable(reason): throw FixtureError.bundledDocumentUnreadable(reason)
         }
         return ObservabilityDocument(
             schemaVersion: base.schemaVersion,

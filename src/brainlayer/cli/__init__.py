@@ -3797,10 +3797,16 @@ def git_overlay(
             force=force,
             max_sessions=max_sessions,
         )
+        unfinished = result.get("sessions_unfinished", 0)
+        label = "[yellow]Incomplete[/]" if unfinished else "[green]Done![/]"
         console.print(
-            f"[green]Done![/] Sessions: {result['sessions_processed']}, "
-            f"File interactions: {result['file_interactions_added']}"
+            f"{label} Sessions: {result['sessions_processed']}, File interactions: {result['file_interactions_added']}"
         )
+        if unfinished:
+            console.print(f"Unfinished sessions: {unfinished}. Rerun with --force to retry.")
+            raise typer.Exit(1)
+    except typer.Exit:
+        raise
     except Exception as e:
         rprint(f"[bold red]Error:[/] {e}")
         raise typer.Exit(1)
@@ -4180,13 +4186,16 @@ def export_obsidian(
             project=project,
             force=force,
         )
+        status = "[red]Incomplete[/]" if result.get("failed") else "[green]Done![/]"
         console.print(
-            f"[green]Done![/]"
-            f" Sessions: {result['sessions']},"
+            f"{status} Sessions: {result['sessions']},"
             f" Files: {result['files']},"
             f" Plans: {result['plans']},"
             f" Dashboards: {result['dashboards']}"
         )
+        console.print(f"Repaired: {result.get('repaired', 0)}, Failed: {result.get('failed', 0)}")
+        for identifier in result.get("failed_ids", []):
+            console.print(f"Could not write {identifier}")
         vault = vault_path or str(Path.home() / ".brainlayer-brain" / "BrainLayer")
         console.print(f"[dim]Vault: {vault}[/]")
     except Exception as e:
@@ -4194,6 +4203,8 @@ def export_obsidian(
         raise typer.Exit(1)
     finally:
         store.close()
+    if result.get("failed"):
+        raise typer.Exit(1)
 
 
 class _RewindArchiveBatcher:

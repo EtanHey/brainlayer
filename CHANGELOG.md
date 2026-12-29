@@ -40,6 +40,16 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.48] - 2026-12-29
+
+### Fixed
+- Obsidian export repairs invalid Unicode, preserves YAML controls and links, shortens unsafe or oversized note names and gives sessions with the same title names that stay the same. It reports repairs and write failures, finishes the remaining notes, and exits nonzero if any write failed. Notes under earlier names remain in the vault.
+- Codex folder imports restore missing session context and warn about unchanged conflicting passages without parsing the file again. They retry conflicts after upgrades or number mask changes and count sessions with numeric IDs.
+- Codex folder imports now let SQLite recover interrupted rollback-journal writes before scanning sessions.
+- Codex folder imports skip unchanged session headers and explain how to retry read-only journal recovery.
+- `git-overlay --force` retries busy sessions, finishes the remaining sessions and exits nonzero with an unfinished count if any still need a rerun.
+- BrainBar's daemon exits with the reason when it cannot open its socket: the path is longer than macOS allows, or creating, binding or listening on the socket fails. launchd then starts it again. Before, it logged the failure and stayed up without a socket, so no agent could reach it.
+
 ## [1.6.47] - 2026-12-29
 
 ### Fixed

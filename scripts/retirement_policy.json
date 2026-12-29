@@ -2092,6 +2092,14 @@
         "target": "sqlite3.connect"
       }
     },
+    "3d1a1eaa8e35522a605402a8526f9cf2120d8d1d19c286ccd3a5808510844117": {
+      "non_cloud_purpose": "Local Unix-domain MCP server counts unanswered requests and reports aggregate wait times. No cloud endpoint or model sender.",
+      "site": {
+        "body_sha256": "d357021c2acd594b0982115e2200bc84a9c0f0d64a6750f7c81c734a72f97368",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/BrainBarServer.swift"
+      }
+    },
     "3d4cb5c1c43edc9d75ecc75d0dceedd7483a23de930feb6ac3d931c53e2b63b1": {
       "non_cloud_purpose": "Retained module dependency binding: scripts/observability_eval.py <module>",
       "site": {
@@ -2698,6 +2706,16 @@
         "owner": "<module>._default_command_runner",
         "path": "src/brainlayer/health_check.py",
         "target": "subprocess.TimeoutExpired"
+      }
+    },
+    "51207c935d285ddb8928eecb14feeabbb22062e3200f227bb8379723b9f0f487": {
+      "non_cloud_purpose": "In-memory dictionary lookup of a session's exported note name while writing a local Obsidian plan note; no network or cloud/model sender.",
+      "site": {
+        "call_sha256": "449b4f0892683613032407f00c50838a7d31d4b060a8ca4b943953366e53f50c",
+        "kind": "generic_send",
+        "owner": "<module>.generate_plan_note",
+        "path": "src/brainlayer/pipeline/obsidian_export.py",
+        "target": "session_notes or {}.get"
       }
     },
     "5156aa55851345d0016c5c52eb324f24852cc1e788d6ce3496fb60404f7813d7": {
@@ -7514,14 +7532,6 @@
         "target": "requests.Session()"
       }
     },
-    "e12b535ff09595848bf8cb9aab4db4d5a4300a18364cb34440557667f2b3c430": {
-      "non_cloud_purpose": "Local Unix-domain MCP server counts unanswered requests and reports aggregate wait times. No cloud endpoint or model sender.",
-      "site": {
-        "body_sha256": "2c0e3ac5130c44bfc1958556892cf7bcc0651f88d8398f641cb7abf2294c75a6",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
-      }
-    },
     "e166442f20795ea6079885cdcdb3fa3072d5853d6bf100f0ee6fcc3a152285ed": {
       "non_cloud_purpose": "Stdlib-only best-effort Darwin current-process thread scheduling observation: resolve symbols from the current process with ctypes.CDLL(None), read QoS, thread ID and curpri via libSystem APIs, and build ctypes structs and pointers; no library path, model, cloud or network sender.",
       "site": {
@@ -7812,6 +7822,14 @@
         "target": "sqlite3.connect"
       }
     },
+    "ea246caa345bf57f9006740263210eb742d4d9bf83e1fb372d386ed9b95fea48": {
+      "non_cloud_purpose": "Local Unix-domain MCP server counts unanswered requests and reports aggregate wait times. No cloud endpoint or model sender.",
+      "site": {
+        "body_sha256": "d357021c2acd594b0982115e2200bc84a9c0f0d64a6750f7c81c734a72f97368",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
+      }
+    },
     "ea3cbe84ff24dcca1786ba995ba3edb62eb4002c5c159c1f489ea1f4e5c412a1": {
       "non_cloud_purpose": "Local measurement script: runs macOS /usr/bin/footprint -p on its own pid to read memory; no network, no model endpoint. Site: scripts/embed_unload_latency.py <module>.footprint_mb subprocess.run.",
       "site": {
@@ -7898,14 +7916,6 @@
         "owner": "<module>._performance_cores",
         "path": "src/brainlayer/hotlane_budget.py",
         "target": "subprocess.check_output"
-      }
-    },
-    "ec6e0750f260430b3b10553203880c08f0dc6ecc4b9689f750457d1e177dc7b0": {
-      "non_cloud_purpose": "Local Unix-domain MCP server counts unanswered requests and reports aggregate wait times. No cloud endpoint or model sender.",
-      "site": {
-        "body_sha256": "2c0e3ac5130c44bfc1958556892cf7bcc0651f88d8398f641cb7abf2294c75a6",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/BrainBarServer.swift"
       }
     },
     "ed06b0fdd77c73399e8838c3b10e3249bffe2ed7c46aa4931386820000f2b7b8": {

@@ -185,6 +185,88 @@ def receipt(db):
     return db.with_name(db.name + ".codex-import.json")
 
 
+def test_header_receipt(transcript, monkeypatch, caplog):
+    from brainlayer.ingest import codex
+    from brainlayer.runtime_store import ReadonlyStore
+    from brainlayer.vector_store import VectorStore
+
+    path, db, batches = transcript
+    header = path.read_text().splitlines()[0] + "\n"
+    path.write_text(header)
+    parses = []
+    parse = codex.parse_codex_session
+    monkeypatch.setattr(codex, "parse_codex_session", lambda p: parses.append(p) or parse(p))
+    run = codex.ingest_codex_dir
+    first = run(path.parent, db)
+    saved = receipt(db).read_bytes() if receipt(db).exists() else None
+    repeat = run(path.parent, db)
+    with ReadonlyStore(db) as reader:
+        assert reader.get_session_context("invented") is None
+        assert reader.conn.execute("SELECT count(*) FROM chunks").fetchone() == (0,)
+    append_message(path, FIRST, START)
+    added = run(path.parent, db)
+    again = run(path.parent, db)
+    print(first, repeat, added, again, "parses", len(parses), "batches", len(batches))
+    assert (first, repeat, added, again) == ((1, 0), (0, 0), (1, 1), (0, 0))
+    assert saved and parses == [path, path] and batches == [[FIRST]]
+    path.write_text(header)
+    assert run(path.parent, db) == (0, 0)
+    assert "stored Codex position" in caplog.text
+    replacement = db.with_name("other.db")
+    VectorStore(replacement).close()
+    receipt(replacement).write_bytes(saved)
+    assert run(path.parent, replacement) == (1, 0)
+    assert run(path.parent, replacement) == (0, 0)
+    assert len(parses) == 4
+
+
+def test_header_rejects_invalid_or_unstable_input(transcript, monkeypatch):
+    from brainlayer.ingest import codex
+
+    path, db, batches = transcript
+    header = path.read_text().splitlines()[0] + "\n"
+    run = codex.ingest_codex_dir
+    path.write_text(header)
+    assert run(path.parent, db, dry_run=True) == (1, 0)
+    for invalid in ("", "{}", '{"type":"session_meta"}', header + "{", header + header):
+        path.write_text(invalid)
+        assert run(path.parent, db) == (1, 0)
+        assert not receipt(db).exists()
+    path.write_text(header)
+    parse = codex.parse_codex_session
+
+    def changing(p):
+        result = yield from parse(p)
+        append_message(p, FIRST, START)
+        return result
+
+    monkeypatch.setattr(codex, "parse_codex_session", changing)
+    assert run(path.parent, db) == (1, 0)
+    assert not receipt(db).exists() and not batches
+
+
+def test_header_rechecks_replaced_store(transcript, monkeypatch):
+    from brainlayer.ingest import codex
+    from brainlayer.vector_store import VectorStore
+
+    path, db, batches = transcript
+    path.write_text(path.read_text().splitlines()[0] + "\n")
+    run = codex.ingest_codex_dir
+    assert run(path.parent, db) == (1, 0)
+    replacement = db.with_name("other.db")
+    VectorStore(replacement).close()
+    receipt(replacement).write_bytes(receipt(db).read_bytes())
+    parse = codex.parse_codex_session
+
+    def failed(p):
+        yield from parse(p)
+        raise OSError("interrupted read")
+
+    monkeypatch.setattr(codex, "parse_codex_session", failed)
+    assert run(path.parent, replacement) == (0, 0)
+    assert json.loads(receipt(replacement).read_text()) == {} and not batches
+
+
 @pytest.mark.parametrize("fail_again", [False, True])
 def test_retry_missing_context(transcript, monkeypatch, fail_again):
     from brainlayer.ingest.codex import ingest_codex_dir
@@ -238,7 +320,7 @@ def test_existing_context_needs_no_writer(transcript, monkeypatch):
 
     monkeypatch.setattr(VectorStore, "_acquire_writer_pidfile", lambda self: pytest.fail("unexpected writer"))
     assert ingest_codex_dir(path.parent, db) == (1, 0)
-    assert ingest_codex_dir(path.parent, db) == (0, 0)
+    assert ingest_codex_dir(path.parent, db, project_override="changed") == (0, 0)
     with ReadonlyStore(db) as reader:
         assert reader.get_session_context("invented") == original
     assert batches == [[FIRST]]
@@ -280,7 +362,7 @@ def test_changed_prefix(transcript, caplog, truncate):
     assert "piano" not in caplog.text and FIRST not in caplog.text
     assert snapshot(db) == original
     assert batches == [[FIRST, SECOND]]
-    assert not json.loads(receipt(db).read_text())
+    assert "blocked" in next(iter(json.loads(receipt(db).read_text()).values()))
 
 
 def test_rejected_position_and_stale_receipt(transcript):
@@ -363,3 +445,146 @@ def test_merged_sighting_is_not_replayed(transcript):
     assert ingest_codex_dir(path.parent, db) == (1, 1)
     assert snapshot(db)[:1] == original
     assert batches == [[FIRST, FIRST], [SECOND]]
+
+
+def test_receipt_context_repair(transcript, monkeypatch):
+    from brainlayer.ingest import codex
+    from brainlayer.runtime_store import WriterRuntimeStore
+    from brainlayer.vector_store import VectorStore
+
+    path, db, batches = transcript
+    run = codex.ingest_codex_dir
+    assert run(path.parent, db) == (1, 1)
+    original = snapshot(db)
+    # Simulate a receipt from before context validation.
+    data = json.loads(receipt(db).read_text())
+    receipt(db).write_text(json.dumps({k: v[:3] for k, v in data.items()}))
+    with VectorStore(db) as store:
+        store.conn.execute("DELETE FROM session_context")
+    parses, writes = [], []
+    parse = codex.parse_codex_session
+    write = VectorStore.store_session_context
+
+    def attempt(self, **kwargs):
+        writes.append(kwargs["session_id"])
+        if len(writes) == 1:
+            raise RuntimeError("interruption")
+        return write(self, **kwargs)
+
+    monkeypatch.setattr(codex, "parse_codex_session", lambda p: parses.append(p) or parse(p))
+    monkeypatch.setattr(VectorStore, "store_session_context", attempt)
+    monkeypatch.setattr(WriterRuntimeStore, "upsert_chunks", lambda *a, **kw: pytest.fail("replayed chunks"))
+    results = [run(path.parent, db), run(path.parent, db), run(path.parent, db)]
+    print("repair", results, len(parses), len(writes), len(batches))
+    assert results == [(0, 0), (1, 0), (0, 0)]
+    assert parses == [path, path] and writes == ["invented", "invented"]
+    with VectorStore(db) as store:
+        assert store.get_session_context("invented")["started_at"] == START
+        store.conn.execute("DELETE FROM session_context")
+    assert run(path.parent, db) == (1, 0)
+    assert run(path.parent, db) == (0, 0)
+    assert len(parses) == len(writes) == 3
+    assert snapshot(db) == original and batches == [[FIRST]]
+
+
+def test_blocked_receipt(transcript, monkeypatch, caplog):
+    from brainlayer.ingest import codex
+    from brainlayer.vector_store import VectorStore
+
+    path, db, batches = transcript
+    run = codex.ingest_codex_dir
+    assert run(path.parent, db) == (1, 1)
+    receipt(db).unlink()
+    with VectorStore(db) as store:
+        store.conn.execute("UPDATE chunks SET content = ?", (FIRST + " ",))
+    parses = []
+    parse = codex.parse_codex_session
+    monkeypatch.setattr(codex, "parse_codex_session", lambda p: parses.append(p) or parse(p))
+    monkeypatch.setattr(VectorStore, "store_session_context", lambda *a, **kw: pytest.fail("replaced context"))
+    assert run(path.parent, db) == (0, 0)
+    caplog.clear()
+    assert run(path.parent, db) == (0, 0)
+    assert "stored Codex position" in caplog.text
+    print("blocked", len(parses), len(batches))
+    assert parses == [path]
+    raw = receipt(db).read_text()
+    assert "blocked" in raw and FIRST not in raw and str(path) not in raw
+    append_message(path, SECOND, LATER)
+    assert run(path.parent, db) == (0, 0)
+    assert parses == [path, path]
+    with VectorStore(db) as store:
+        store.conn.execute("UPDATE chunks SET content = ?", (FIRST,))
+    assert run(path.parent, db, project_override="other") == (1, 1)
+    assert run(path.parent, db) == (0, 0)
+    assert parses == [path] * 3 and batches == [[FIRST], [SECOND]]
+
+
+def test_blocked_neighbor_and_replaced_store(transcript, caplog):
+    from brainlayer.ingest.codex import ingest_codex_dir
+    from brainlayer.vector_store import VectorStore
+
+    path, db, batches = transcript
+    assert ingest_codex_dir(path.parent, db) == (1, 1)
+    path.write_text(path.read_text().replace(FIRST, SECOND))
+    assert ingest_codex_dir(path.parent, db) == (0, 0)
+    neighbor = path.with_name("neighbor.jsonl")
+    append_message(neighbor, FIRST + " Include examples.", START)
+    caplog.clear()
+    assert ingest_codex_dir(path.parent, db) == (1, 1)
+    assert "stored Codex position" in caplog.text
+    assert ingest_codex_dir(path.parent, db) == (0, 0)
+    replacement = db.with_name("replacement.db")
+    VectorStore(replacement).close()
+    receipt(replacement).write_bytes(receipt(db).read_bytes())
+    assert ingest_codex_dir(path.parent, replacement) == (2, 2)
+    assert batches == [[FIRST], [FIRST + " Include examples."], [SECOND], [FIRST + " Include examples."]]
+
+
+@pytest.mark.parametrize("change", ["version", "mask", "legacy"])
+def test_blocked_stamp_change(transcript, monkeypatch, caplog, change):
+    import brainlayer
+    from brainlayer import number_mask
+    from brainlayer.ingest import codex
+    from brainlayer.vector_store import VectorStore
+
+    path, db, batches = transcript
+    monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(db.parent / "missing"))
+    monkeypatch.setenv(number_mask.SETTING, "off")
+    run = codex.ingest_codex_dir
+    assert run(path.parent, db) == (1, 1)
+    receipt(db).unlink()
+    with VectorStore(db) as store:
+        store.conn.execute("UPDATE chunks SET content = ?", (SECOND,))
+    parses = []
+    parse = codex.parse_codex_session
+    monkeypatch.setattr(codex, "parse_codex_session", lambda p: parses.append(p) or parse(p))
+    assert run(path.parent, db) == (0, 0)
+    if change == "version":
+        monkeypatch.setattr(brainlayer, "__version__", "99.0.0")
+    elif change == "mask":
+        monkeypatch.setenv(number_mask.SETTING, "labelled")
+    else:
+        data = json.loads(receipt(db).read_text())
+        del next(iter(data.values()))["stamp"][5:]
+        receipt(db).write_text(json.dumps(data))
+    assert run(path.parent, db) == (0, 0)
+    assert parses == [path, path]
+    caplog.clear()
+    assert run(path.parent, db) == (0, 0)
+    assert "stored Codex position" in caplog.text
+    assert parses == [path, path] and batches == [[FIRST]]
+    stamp = next(iter(json.loads(receipt(db).read_text()).values()))["stamp"]
+    assert stamp[5:] == [brainlayer.__version__, change == "mask"]
+
+
+def test_numeric_session_receipt(transcript, monkeypatch):
+    from brainlayer.ingest import codex
+
+    path, db, batches = transcript
+    path.write_text(path.read_text().replace('"invented"', "12345"))
+    assert codex.ingest_codex_dir(path.parent, db) == (1, 1)
+    saved = next(iter(json.loads(receipt(db).read_text()).values()))
+    assert isinstance(saved, list) and saved[3][1] == codex._digest("12345")
+    monkeypatch.setattr(codex, "parse_codex_session", lambda _: pytest.fail("reparsed numeric session"))
+    assert codex.ingest_codex_dir(path.parent, db) == (0, 0)
+    assert batches == [[FIRST]]

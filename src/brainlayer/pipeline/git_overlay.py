@@ -13,7 +13,10 @@ import logging
 import re
 import subprocess
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Any, Dict, List, Optional, Tuple
+
+import apsw
 
 logger = logging.getLogger(__name__)
 
@@ -206,6 +209,24 @@ def get_git_context(
     return context
 
 
+def _force_session(store: Any, context: Dict[str, Any], actions: List[Dict[str, Any]]) -> Optional[int]:
+    """Retry both writes from a fresh snapshot. None means contention persisted."""
+    # Don't multiply the connection's own long busy timeout for a held writer.
+    deadline = monotonic() + 1.0
+    for attempt in range(3):
+        try:
+            with store.conn:
+                store.store_session_context(**context)
+                return store.top_up_file_interactions(context["session_id"], actions)
+        except apsw.BusyError:
+            if not store.conn.getautocommit():
+                raise
+            delay = 0.05 * (2**attempt)
+            if attempt == 2 or monotonic() + delay >= deadline:
+                return None
+            sleep(delay)
+
+
 def run_git_overlay(
     vector_store: Any,
     project: Optional[str] = None,
@@ -221,7 +242,7 @@ def run_git_overlay(
         max_sessions: Limit number of sessions (0 = all)
 
     Returns:
-        Dict with counts: sessions_processed, file_interactions_added
+        Counts of completed sessions and added interactions, plus sessions_unfinished on contention.
     """
     projects_dir = Path.home() / ".claude" / "projects"
     if not projects_dir.exists():
@@ -269,8 +290,7 @@ def run_git_overlay(
             if has_git and repo_path:
                 git_ctx = get_git_context(repo_path, start_ts, end_ts)
 
-            # Store session context
-            vector_store.store_session_context(
+            context = dict(
                 session_id=session_id,
                 project=display_name,
                 branch=git_ctx.get("branch"),
@@ -281,14 +301,18 @@ def run_git_overlay(
                 ended_at=end_ts,
             )
 
-            # Store file interactions
+            processed += 1
             if force:
-                count = vector_store.top_up_file_interactions(session_id, file_actions)
+                count = _force_session(vector_store, context, file_actions)
+                if count is None:
+                    stats["sessions_unfinished"] = stats.get("sessions_unfinished", 0) + 1
+                    logger.warning("Session %s unfinished because the database is busy", session_id[:8])
+                    continue
             else:
+                vector_store.store_session_context(**context)
                 count = vector_store.store_file_interactions(file_actions)
             stats["file_interactions_added"] += count
             stats["sessions_processed"] += 1
-            processed += 1
 
             logger.info(
                 "Session %s: %s files, %d interactions, branch=%s",
