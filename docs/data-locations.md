@@ -79,10 +79,14 @@ BrainLayer resolves the database path in this order (see `src/brainlayer/paths.p
 ## Natural-state transcript backup contract
 
 Each `claude-jsonl-YYYY-MM-DD.tar.gz` bundle stores every selected transcript as a regular raw file
-under `source-{root-index}/<source-relative-path>` outside the BrainLayer database, and verification
-must stream-compare every tar member byte-for-byte with the source before the bundle counts as a
-natural-state copy; an exact match or a strict prefix of a source that only grew after bundling is
-valid, while any divergence within the archived bytes fails the entire bundle before upload.
+under `source-{root-index}/<source-relative-path>`, outside the BrainLayer database. The SQLite
+session stores of some tools go in as cleaned copies instead of raw files.
+
+The job records a digest of each file as it bundles it. Before upload, every file in the bundle must
+match its recorded digest; one mismatch fails the whole bundle. The job also compares the bundle with
+the files on disk. A transcript that only grew since then still matches. One that was edited since then
+is marked `rewritten`, and one that was removed is marked `vanished`. Neither stops the upload: the
+bundle holds the file as it was when it was bundled.
 
 ## Backups (Manual)
 

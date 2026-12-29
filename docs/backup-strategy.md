@@ -4,15 +4,20 @@ Status: implemented for daily database snapshots.
 
 ## Decision
 
-Use SQLite's online backup API, gzip the resulting snapshot, and upload it directly to Google Drive using the existing `~/.config/google-drive-mcp` OAuth credentials.
+Take a consistent snapshot of the database: an APFS clone where the disk supports it, otherwise SQLite's `VACUUM INTO`. Compress it with zstd, or with gzip if you choose gzip or zstd is missing. Upload it to Google Drive through the Drive API with BrainLayer's own sign-in, `~/.config/brainlayer/drive-tokens.json`.
 
-Target folder:
+`brainlayer backup auth` creates that sign-in. It needs the client file of a Google desktop OAuth app: `~/.config/google-drive-mcp/gcp-oauth.keys.json`, or the path in `BRAINLAYER_DRIVE_CLIENT_PATH`. If BrainLayer has no sign-in yet and that folder holds one from the Google Drive MCP server, a backup copies it once.
 
-`Brain Drive/06_ARCHIVE/backups/brainlayer-db/YYYY-MM-DD.db.gz`
+Target folder, under `Brain Drive/06_ARCHIVE/backups/`:
+
+- `brainlayer-db/` for the Mac whose machine id is `MacBook-Pro`
+- `brainlayer-db-<machine-id>/` for any other Mac
+
+`BRAINLAYER_BACKUP_DRIVE_FOLDER` names another folder. The file is `YYYY-MM-DD.db.zst`, or `YYYY-MM-DD.db.gz` for gzip.
 
 Encryption posture:
 
-BrainLayer does not encrypt backups itself. They are encrypted in transit by HTTPS and at rest by Google's infrastructure. Google holds the provider-side encryption keys. The database can contain user messages, code snippets, file paths, and agent memory, so client-side encryption should be added before upload if the threat model requires protection from the Drive account/provider layer. Recommended upgrade path: encrypt the gzip with `age` or GPG using a key stored in 1Password, then upload `YYYY-MM-DD.db.gz.age` and document the recovery key location.
+BrainLayer does not encrypt backups itself. They are encrypted in transit by HTTPS and at rest by Google's infrastructure. Google holds the provider-side encryption keys. The database can contain user messages, code snippets, file paths, and agent memory, so client-side encryption should be added before upload if the threat model requires protection from the Drive account/provider layer. Recommended upgrade path: encrypt the compressed snapshot with `age` or GPG using a key stored in 1Password, then upload it with an added `.age` or `.gpg` ending and document the recovery key location.
 
 Schedule:
 
@@ -74,9 +79,10 @@ pruning entrypoints do nothing: filenames cannot establish a live verified Drive
 A newer day's upload never authorizes deleting an unverified older day.
 
 Drive policy comparisons are **read-only reports**, not cleanup plans with authority.
-`backup_retention.drive_retention_report` reports counts, bytes and date ranges for
-keeping seven daily objects, and for keeping those plus the latest daily from each of
-the previous three completed calendar months. Historical dated raw `.db` files can
+`backup_retention.drive_retention_report` reports counts, bytes and date ranges for two
+rules. `keep_7_plus_monthly` keeps seven daily objects plus the latest daily from each of
+the previous three completed calendar months. `configured` uses the settings in the next
+section. To preview seven daily objects alone, set daily keep to 7 and monthly keep to 0. Historical dated raw `.db` files can
 appear in that report, but local cleanup covers only exact compressed daily names
 (`YYYY-MM-DD.db.gz` or `YYYY-MM-DD.db.zst`). The report has no service or mutation API.
 The configured preview below still needs the owner's explicit instruction before
@@ -313,7 +319,7 @@ An install whose state file has no receipts yet uploads its files once more on i
 
 ## Why This Approach
 
-The database runs in WAL mode and has active writers from BrainBar, watch, and maintenance jobs. Copying `brainlayer.db` directly can miss WAL contents or capture an inconsistent file pair. SQLite's online backup API reads through SQLite itself, so the backup is a consistent snapshot without stopping the live services.
+The database runs in WAL mode and has active writers from BrainBar, watch, and maintenance jobs. Copying `brainlayer.db` directly can miss WAL contents or capture an inconsistent file pair. The job takes its APFS clone, or its `VACUUM INTO` copy, in a way that gives one consistent snapshot without stopping the live services.
 
 Direct Google Drive API upload is used because the post-repair machine no longer has Google Drive Desktop mounted at the old CloudStorage path. Historical DriveFS logs show the previous path was:
 
@@ -449,7 +455,7 @@ positive; invalid settings refuse admission.
 
 Repo files:
 
-- `src/brainlayer/backup_daily.py`: creates and verifies the SQLite backup, compresses it, uploads it to Drive, and applies the retention rule above.
+- `src/brainlayer/backup_daily.py`: creates and verifies the SQLite snapshot, compresses it, uploads it to Drive, and applies the retention rule above.
 - `src/brainlayer/backup_retention.py`: pure daily-name, receipt-MD5 and per-machine selection used by cleanup and read-only dry-runs.
 - `scripts/launchd/backup-daily.sh`: launchd wrapper installed to `~/.local/lib/brainlayer/backup-daily.sh`.
 - `scripts/launchd/com.brainlayer.backup-daily.plist`: LaunchAgent template.
@@ -457,8 +463,8 @@ Repo files:
 
 Local logs:
 
-- `~/.local/share/brainlayer/logs/backup-daily.log`
-- `~/.local/share/brainlayer/logs/backup-daily.err`
+- `~/.local/share/brainlayer/logs/backup-daily.log`: one JSON result per run
+- `~/Library/Logs/brainlayer/backup-daily.out.log` and `backup-daily.err.log`: what launchd captured
 
 Each JSONL result in `backup-daily.log` includes `backup_log_provenance`. Launchd/manual backup
 runs use `real`; pytest sets `BRAINLAYER_BACKUP_LOG_PATH` to a temporary file and
@@ -509,18 +515,27 @@ same action applies.
 
    `Brain Drive/06_ARCHIVE/backups/brainlayer-db/YYYY-MM-DD.db.zst`
 
-2. Download it to a local scratch path, for example:
+   That is the folder for the machine id `MacBook-Pro`. Any other Mac has its own folder,
+   `brainlayer-db-<machine-id>`. Check that you take the snapshot of the Mac you want to restore.
 
-   `/tmp/brainlayer-restore/YYYY-MM-DD.db.zst`
+2. Make a private folder first. The snapshot holds the whole store, and other users of the Mac
+   can read files in a shared temporary folder. Stop if this fails:
+
+   ```bash
+   umask 077
+   restore=$(mktemp -d) && echo "$restore"
+   ```
+
+   Download the snapshot into the folder it prints. Run the following steps in this same shell:
+   they use `$restore`.
 
 3. Decompress and verify integrity:
 
    ```bash
-   mkdir -p /tmp/brainlayer-restore
-   zstd -d -c /tmp/brainlayer-restore/YYYY-MM-DD.db.zst > /tmp/brainlayer-restore/brainlayer.db
-   # legacy gzip snapshot instead:
-   # gunzip -c /tmp/brainlayer-restore/YYYY-MM-DD.db.gz > /tmp/brainlayer-restore/brainlayer.db
-   sqlite3 /tmp/brainlayer-restore/brainlayer.db 'PRAGMA integrity_check; SELECT count(*) FROM chunks;'
+   zstd -d -c "${restore:?}/YYYY-MM-DD.db.zst" > "$restore/brainlayer.db"
+   # gzip snapshot instead:
+   # gunzip -c "${restore:?}/YYYY-MM-DD.db.gz" > "$restore/brainlayer.db"
+   sqlite3 "$restore/brainlayer.db" 'PRAGMA integrity_check; SELECT count(*) FROM chunks;'
    ```
 
 4. Stop everything that restarts jobs or writes to the store. First record what is loaded and
@@ -639,7 +654,7 @@ same action applies.
    **To restore**, leave the marker where it is and install the verified snapshot:
 
    ```bash
-   cp /tmp/brainlayer-restore/brainlayer.db ~/.local/share/brainlayer/brainlayer.db
+   cp "${restore:?}/brainlayer.db" ~/.local/share/brainlayer/brainlayer.db
    ```
 
 6. Verify the installed file before re-enabling services on either layout:
@@ -700,13 +715,17 @@ same action applies.
    brainlayer wal-checkpoint --mode TRUNCATE
    ```
 
+9. The private folder still holds a full copy of the store. Delete it when you no longer need it.
+
 ## Monthly Drill
 
 Once per month:
 
-1. Download the newest snapshot from Drive.
-2. Restore it into `/tmp/brainlayer-restore`.
+1. Make a private folder and download the newest snapshot from Drive into it, as in steps 1 and 2
+   of the restore drill.
+2. Decompress it there, as in step 3.
 3. Run `PRAGMA integrity_check` and `SELECT count(*) FROM chunks`.
 4. Record the snapshot date, chunk count, and command output in the maintenance log.
+5. Delete the private folder.
 
 Do not replace the live DB during a drill unless the live DB is actually corrupted.
