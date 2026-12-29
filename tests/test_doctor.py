@@ -2557,3 +2557,70 @@ def test_vector_coverage_keeps_counts_when_age_check_fails(tmp_path):
         ),
         ("vector_parity_failed", "fatal", "could not check vector parity: Invalid isoformat string: 'invalid'"),
     ]
+
+
+def test_vector_grace_after_watcher_merge(tmp_path, monkeypatch):
+    from brainlayer import doctor, drain
+
+    path = tmp_path / "merged.db"
+    old = NOW - timedelta(hours=20)
+    content = " ".join(f"word{i}" for i in range(250))
+    event = {"chunk_id": "original", "content": content, "created_at": old.isoformat()}
+    with VectorStore(path) as store:
+        conn = store.conn
+        drain._ensure_watcher_liveness_schema(conn)
+        patch_clock(monkeypatch, drain, time=old.timestamp)
+        drain._apply_watcher(conn, event)
+        _insert_vector(store, "original", 1.0)
+        assert list(conn.execute("SELECT id FROM chunk_vectors_rowids")) == [("original",)]
+        assert conn.execute("SELECT ingested_at FROM chunks").fetchone() == (int(old.timestamp()),)
+
+        patch_clock(monkeypatch, drain, time=NOW.timestamp)
+        drain._apply_watcher(conn, {**event, "chunk_id": "duplicate", "content": content + " amendment"})
+        assert list(conn.execute("SELECT created_at, ingested_at, instr(content, 'amendment') > 0 FROM chunks")) == [
+            (old.isoformat().replace("+00:00", "Z"), int(NOW.timestamp()), 1)
+        ]
+        assert not list(conn.execute("SELECT id FROM chunk_vectors_rowids"))
+        result = doctor.DoctorResult(NOW.isoformat(), True, 0)
+        doctor._check_vector_coverage(doctor.DoctorConfig(db_path=path, embedding_grace_hours=6), result, NOW, conn)
+    assert {issue.code: issue.severity for issue in result.issues} == {
+        "recent_unvectored_chunks": "warning",
+        "vector_parity_gap": "warning",
+    }
+
+
+@pytest.mark.parametrize(
+    "created_hours,ingested,expected_hours,unknown",
+    [
+        (20, int(NOW.timestamp()) - 60, 1 / 60, 0),
+        (25, int(NOW.timestamp()) - 60, 1 / 60, 0),
+        (20, int(NOW.timestamp()) - 7 * 3600, 7, 0),
+        (1, int(NOW.timestamp()) - 7 * 3600, 1, 0),
+        (20, None, 20, 0),
+        (20, "bad", 20, 0),
+        (20, NOW.timestamp() - 0.5, 20, 0),
+        (20, int(NOW.timestamp()) + 1, 20, 0),
+        (None, int(NOW.timestamp()) - 3600, 1, 0),
+        (None, "bad", 0, 1),
+        (None, int(NOW.timestamp()) + 1, 0, 1),
+    ],
+)
+def test_vector_wait_uses_later_valid_time(tmp_path, created_hours, ingested, expected_hours, unknown):
+    from brainlayer import doctor
+
+    path = tmp_path / "import.db"
+    created = (NOW - timedelta(hours=created_hours)).isoformat() if created_hours is not None else None
+    with VectorStore(path) as store:
+        _insert_chunk(store, "import")
+        store.conn.execute("UPDATE chunks SET created_at = ?, ingested_at = ?", (created, ingested))
+        result = doctor.DoctorResult(NOW.isoformat(), True, 0)
+        doctor._check_vector_coverage(
+            doctor.DoctorConfig(db_path=path, embedding_grace_hours=6), result, NOW, store.conn
+        )
+    issues = {issue.code: issue for issue in result.issues}
+    assert result.missing_vectors == 1
+    assert result.recent_unvectored_chunks == int(created_hours is not None and created_hours <= 24)
+    assert ("unvectored_age_unknown" in issues) == bool(unknown)
+    gap = issues["vector_parity_gap"]
+    assert gap.details["oldest_age_hours"] == pytest.approx(expected_hours)
+    assert gap.severity == ("fatal" if expected_hours > 6 else "warning")
