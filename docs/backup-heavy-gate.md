@@ -79,8 +79,9 @@ gave up too, so the gate also reads the age of this Mac's last verified backup f
 every try and once more under the lock. Past `BRAINLAYER_BACKUP_OVERDUE_HOURS` (26) snapshot/all
 ignore memory pressure and load at once, and `backup-overdue-deferral-alarm` shows until a newer
 backup is verified; [Backup Strategy](backup-strategy.md) has the rule and its fail direction. A long
-wait can therefore show two alarms: `<job>-deferral-alarm` for the length of the wait (6 hours or 144
-deferrals) and the overdue alarm for the age of the backup. **The disk reserve is never waived**: a disk shortage
+wait can therefore show two alarms: `<job>-deferral-alarm` for the length of the wait and the overdue
+alarm for the age of the backup. The first comes after 6 hours or 144 deferrals, whichever is sooner. A
+scheduled M1 snapshot counts only the 6 hours, unless `BRAINLAYER_BACKUP_DEFERRAL_ALARM_COUNT` is set. **The disk reserve is never waived**: a disk shortage
 continues to defer past the pressure window and alerts with "needs N GiB, has
 M GiB". The maintenance calendar takes a snapshot on every night before maintenance,
 then runs upload last as a separate phase. Snapshot/compression releases the fleet

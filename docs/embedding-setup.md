@@ -10,10 +10,18 @@ brainlayer analyze-evolution --use-embeddings
 
 ## Setup
 
-- **Install**: `sentence-transformers` (included in brainlayer deps)
+- **Install**: `pip install "brainlayer[style]"`. `sentence-transformers` is already in the base install; the `style` extra adds ChromaDB, which `--use-embeddings` needs
+- **Messages**: it loads WhatsApp messages from this Mac when it finds them, and the exports you name with `--claude-export`, `--instagram` or `--gemini`. Without a usable `--gemini` file it takes a Takeout ZIP from `data/google-takeout` in the checkout, if there is one. With no messages it stops
+- **Ollama**: the analysis itself runs on a local Ollama model
 - **First run**: Downloads `StyleDistance/mstyledistance` to `~/.cache/huggingface/` (~500MB)
 - **Auth**: None for public models. If rate limited: `huggingface-cli login` (same as ml-training-pipeline)
 - **Env**: `HF_TOKEN` used automatically if set
+
+## What it writes
+
+`--use-embeddings` clears its own ChromaDB collection and builds it again. It stores the first
+2,000 characters of each message and computes the embedding from up to 8,000. It does this before it asks you to confirm the Ollama analysis, so answering no does
+not undo it. The collection is separate from the memory store, which stays in SQLite.
 
 ## Hardware
 

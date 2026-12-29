@@ -1,14 +1,16 @@
 # BrainLayer Writer Arbitration
 
-BrainLayer uses a single-writer arbitration path for background producers that can otherwise fight over SQLite's write lock.
+Background producers would otherwise fight over SQLite's write lock. They write to a queue, and one job, the drain, applies it to the database.
+
+The drain is not the only process that writes. BrainBar stores an agent's note directly, or queues it when it cannot. The hotlane adds vectors, and scheduled jobs write too. Stop every writer, not only the drain, before you replace or repair database files.
 
 ## Operator Contract
 
 - `BRAINLAYER_ARBITRATED=1` makes producers enqueue writes instead of writing directly to the database. The current launchd templates set this for watch.
-- `BRAINLAYER_DRAIN_EMBED=0` disables post-drain embedding, mainly for tests or emergency operator debugging. Production should leave it enabled so queued `brain_store` chunks reach semantic search.
-- The unified durable queue lives at `~/.brainlayer/queue/`. Each event is one JSONL file named by source, timestamp, and UUID.
-- `com.brainlayer.drain.plist` runs `scripts/drain_daemon.py`, which drains the queue every 500ms under `BEGIN IMMEDIATE`. After a clean batch with more waiting it returns without the pause, for at most five rounds or 500ms.
-- The drain daemon opens SQLite with APSW, loads `sqlite-vec`, writes chunks and replays historical metadata updates, and embeds queued `brain_store` chunks into `chunk_vectors`/`chunk_vectors_binary` before removing their queue files.
+- The shipped drain job sets `BRAINLAYER_DRAIN_EMBED=0`, so the drain writes text without vectors and the hotlane adds the vectors. An empty queue therefore does not mean that semantic search can find everything yet. Keyword search can.
+- The unified durable queue lives at `~/.brainlayer/queue/`. Files are named by source, timestamp, and UUID. One JSONL file can hold several events, one per line, so count lines, not files.
+- `com.brainlayer.drain.plist` runs `brainlayer drain --daemon --batch-size 50`. It starts at load, stays alive, and drains the queue every 500ms under `BEGIN IMMEDIATE`. After a clean batch with more waiting it returns without the pause, for at most five rounds or 500ms.
+- The drain daemon opens SQLite with APSW, loads `sqlite-vec`, writes chunks and replays historical metadata updates. With `BRAINLAYER_DRAIN_EMBED` on, it also embeds queued `brain_store` chunks into `chunk_vectors`/`chunk_vectors_binary` before it removes their queue files.
 - Legacy `pending-stores.jsonl` is migrated by `brainlayer flush`; migration assigns stable chunk IDs so rerunning after a crash is `INSERT OR IGNORE` safe.
 
 ## Priority

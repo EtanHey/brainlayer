@@ -179,8 +179,11 @@ without active-cycle CPU/wall timing, it cannot certify a pass or an overrun.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `BRAINLAYER_SANITIZE_EXTRA_NAMES` | (empty) | Comma-separated names to redact from indexed content |
-| `BRAINLAYER_SANITIZE_USE_SPACY` | `true` | Use spaCy NER for PII detection during indexing |
+| `BRAINLAYER_SANITIZE_EXTRA_NAMES` | (empty) | Comma-separated names for the `Sanitizer` helper to redact |
+| `BRAINLAYER_SANITIZE_USE_SPACY` | `true` | Let the `Sanitizer` helper find names with spaCy NER |
+
+These two settings only affect Python code that calls `Sanitizer.from_env()`. Indexing does not call
+it, so names stay in the memory index and in the backups.
 
 ## Database Location
 
@@ -208,10 +211,15 @@ BrainLayer reads from these locations by default:
 
 | Source | Location |
 |--------|----------|
-| Claude Code conversations | `~/.claude/projects/` |
-| Deduplicated system prompts | `~/.local/share/brainlayer/prompts/` |
+| Claude Code conversations (`index` and `watch`) | `~/.claude/projects/` |
+| Codex sessions (`watch`) | `~/.codex/sessions/` |
+| Cursor sessions and agent transcripts (`watch`) | `~/.cursor/sessions/` and `~/.cursor/projects/` |
+| Antigravity transcripts (`watch`) | `~/.gemini/antigravity-cli/brain/` |
 | Daemon socket | `/tmp/brainbar.sock` |
 | Historical enrichment lock | `/tmp/brainlayer-enrichment.lock` (legacy safety/cleanup only) |
+
+`brainlayer watch` follows all of these. To limit it, name the folder yourself, for example
+`brainlayer watch --source ~/.claude/projects`. Repeat `--source` for more than one.
 
 ### T3 projection selection
 
@@ -269,16 +277,15 @@ or health selection so the loaded importer and scheduled consumer agree.
 
 The optional interval accepts 60–86400 seconds; unset restores 300 seconds.
 `RunAtLoad` remains enabled. launchd runs one instance of this label, and the existing DB writer arbitration still
-applies. Freshness is the interval plus import runtime, model startup, and any
+applies. Freshness is the interval plus import runtime and any
 writer contention, so five minutes is a scheduling target rather than a hard
-searchability guarantee. Writer contention exits cleanly for the next interval
-and records alerting `writer_busy` health. A short writer preflight checks IDs
-before embedding, then releases the writer for model loading/embedding. The
-importer reacquires it and rechecks IDs before upserting precomputed vectors;
-content already persisted by another writer is skipped. Other indexing failures
-still fail. Indexed chunks with unchanged scrubbed content skip both embedding
-and upsert, so repeat runs do not increment seen counts or add dedupe audit rows.
-Each run embeds at most 200 changed chunks across both source files. Within each
+searchability guarantee. Semantic search finds new text only after the hotlane has
+embedded it. Writer contention exits cleanly for the next interval
+and records alerting `writer_busy` health. For each source file the importer
+checks for changes and writes them in one hold of the writer. Other indexing failures
+still fail. Indexed chunks with unchanged scrubbed content are not written again,
+so repeat runs do not increment seen counts or add dedupe audit rows.
+Each run writes at most 200 changed chunks across both source files. Within each
 source, changed chunks are ordered newest first before applying the cap; V2
 remains the preferred source. CLI output
 and health report `chunks_deferred` for the remainder, which later intervals
@@ -292,11 +299,13 @@ the same automatic source selection and unions linked session IDs across files.
 
 ## Config File
 
-Create or update the config file with:
+Create the config file with:
 
 ```bash
-brainlayer init
+brainlayer setup
 ```
+
+An existing file is kept. `brainlayer init` does not write it.
 
 Secure 1Password-backed form:
 
@@ -419,14 +428,24 @@ BrainLayer includes launchd plist templates for automated operation:
 |---------|----------|-------------|
 | `com.brainlayer.index` | Nightly | Incremental indexing of new conversations |
 | `com.brainlayer.watch` | KeepAlive watcher | Watch and queue new conversation writes |
-| `com.brainlayer.drain` | Queue/WatchPaths trigger | Drain queued writes as the single writer |
+| `com.brainlayer.drain` | Starts at load, stays alive | Apply queued writes to the database. BrainBar also writes directly |
 | `com.brainlayer.decay` | Weekly | Refresh decay metadata |
 | `com.brainlayer.repair-fts` | Weekly | Read-only FTS row-count check |
 | `com.brainlayer.wal-checkpoint` | Daily 09:30 | Checkpoint the WAL |
-| `com.brainlayer.backup-daily` | Daily | Backup the BrainLayer DB |
-| `com.brainlayer.jsonl-backup` | Daily | Backup Claude JSONL files |
+| `com.brainlayer.backup-daily` | Daily | Snapshot the BrainLayer DB and upload it to Google Drive |
+| `com.brainlayer.jsonl-backup` | Daily | Upload the raw sessions of all supported agent tools to Google Drive |
 | `com.brainlayer.maintenance-nightly` | Nightly | Light maintenance |
 | `com.brainlayer.maintenance-weekly` | Weekly | Full maintenance |
+
+The transcript job covers more than Claude: Codex and Cursor sessions, Cursor plans, Antigravity
+databases, images and video, and the other tools listed in
+[Backup Strategy](backup-strategy.md#agent-transcripts-which-sessions-are-backed-up). It does not use
+the indexing filters, so it also uploads sessions that are not indexed. Both backup jobs are on by
+default. A Drive upload needs Drive access, which may already exist: a saved Google Drive MCP sign-in is
+copied once. Setting `BRAINLAYER_JSONL_BACKUP_ICLOUD_DIR` adds a copy of each transcript archive in that
+folder. It is made before the Drive step, so it needs no Google sign-in and stays if Drive fails.
+`BRAINLAYER_LAUNCHD_JSONL_BACKUP_ENABLED=0` turns off both, `BRAINLAYER_LAUNCHD_BACKUP_DAILY_ENABLED=0`
+the database backup.
 
 Backup admission settings, including all `BRAINLAYER_BACKUP_HEAVY_*` knobs and the
 private `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` and `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH`, are documented in
@@ -505,7 +524,10 @@ admission, only a marked consumed raw with the matching inode is deleted. Unmark
 raws, links, foreign files and archives are retained. A failed consuming attempt needs a fresh
 snapshot; legacy failures retain their untouched raw.
 
-Verified Drive uploads are removed locally (removal requires matching recorded local/Drive MD5s; older archives also need matching name/size receipts); weekly pins expire after their date, unreadable pins protect only today's archives, and explicit removal opt-out is honored.
+An M1 keeps its newest three verified compressed snapshots and an M4 keeps one; any other Mac keeps all of them. An older archive is
+removed only when Drive is shown to hold that same file, with matching name, size and MD5. A weekly pin
+protects its snapshot until the pin is removed or replaced. A pin that cannot be read stops the cleanup.
+An explicit removal opt-out is honored. The full rule is in [Backup Strategy](backup-strategy.md).
 
 Snapshots use `YYYY-MM-DD.db.zst` by default. `BRAINLAYER_BACKUP_COMPRESSOR=gzip` selects
 `.db.gz`; any other value is refused. The zstd binary is resolved from
@@ -514,11 +536,10 @@ Snapshots use `YYYY-MM-DD.db.zst` by default. `BRAINLAYER_BACKUP_COMPRESSOR=gzip
 `PATH=/usr/bin:/bin`. If zstd is absent, gzip is selected and `compressor_fallback` is recorded.
 Standard zstd/gzip decoders accept the concatenated frames/members. Every reader (verify,
 restore, raw cleanup, resume, retention, observability, the weekly gate and BrainBar's local-copy
-listing) accepts both formats. Drive retention keeps the newest verified copy of each
-format; a verified local archive may be removed by the job. For opt-in Drive retention,
+listing) accepts both formats. Database backups on Drive are never removed for you: retention there
+only reports which copies a rule would keep, and no setting turns removal on. In that report
 "verified" means the exact Drive file ID's latest backup-log receipt says `uploaded` and
-`verified` (no `verification_error` or MD5 mismatch); a format with
-no such object has nothing trashed, and an unreadable log trashes nothing. Each zstd chunk child
+`verified` (no `verification_error` or MD5 mismatch). Each zstd chunk child
 runs in the backup's process group, so the calendar's process-group stop reaches it. A child
 failure stops consumption and cleans the attempt; the legacy streaming child is also killed and
 reaped on timeout, stop or free-space floor breach.
@@ -580,8 +601,8 @@ and never signals a dead, reused or previous-boot PID. A hold is refused when it
 be read. Escalation state sits beside the journal, so a supervisor restart does not grant a fresh TERM
 cycle. On each tick the supervisor restores a hold whose owner has died.
 
-Older pending copies of the same DB become reclaimable only after a newer copy is offsite-verified;
-capacity errors list retained archives. Weekly maintenance holds the archive lock across quiesce/VACUUM
+An older copy that never reached Drive stays on disk. A newer upload does not release it, so it can hold
+up the next backup when space is short; capacity errors list retained archives. Weekly maintenance holds the archive lock across quiesce/VACUUM
 and pins its exact snapshot for the rest of that local date. Missing or changed pending copies become
 terminal `abandoned` receipts with `local_verified: false` and one durable alert; later runs can progress.
 An empty upload drain exits successfully without appending a receipt or clearing the snapshot alert.
@@ -620,12 +641,10 @@ timeout receipt is written before the calendar stops the process group. Both pha
 
 Scheduled FTS row-count checks use a read-only connection and do not acquire the maintenance writer lock. Full FTS rebuilds require an explicit offline database copy path.
 
-Install the remaining packaged agents with:
-
-```bash
-brainlayer setup
-brainlayer setup --launchd
-```
+`brainlayer setup --launchd` installs the remaining packaged agents. It needs `GOOGLE_API_KEY` or
+`GOOGLE_GENERATIVE_AI_API_KEY` in the settings file, a check kept for older installs, and stops without
+one. [Quick Start](quickstart.md#background-jobs) says what works without the jobs and how to install one
+job at a time.
 
 Keep existing Google key configuration until the release re-renders installed
 hotlane plists. Do not install, load, or resume the retired enrichment service.
@@ -647,8 +666,8 @@ left for the shell-based launchd env runner so plaintext secrets are never
 written to disk by BrainLayer.
 
 Migration for an existing hardcoded LaunchAgent: move the existing key value into
-`~/.config/brainlayer/brainlayer.env` using `brainlayer setup` or
-`brainlayer init`, preferably as a 1Password `op read` reference, then have the
+`~/.config/brainlayer/brainlayer.env` as a 1Password `op read` reference, using
+`brainlayer setup --google-api-key-op-ref 'op://VAULT/ITEM/FIELD'` with your own reference, then have the
 deployment lead reinstall the repo-generated plist. Do not paste the key into
 shell history, logs, PRs, or chat.
 
