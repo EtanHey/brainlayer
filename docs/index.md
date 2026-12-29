@@ -13,18 +13,25 @@ BrainLayer fixes this. It's a **local-first memory layer** that gives any MCP-co
 - **Hybrid search** — semantic vectors + keyword, merged with Reciprocal Rank Fusion
 - **Local knowledge graph** — entities, relations, co-occurrence extraction, and person lookup
 - **Multi-source** — Claude Code (batch + real-time watcher), Codex CLI, T3 threads, YouTube, manual
-- **Works everywhere** — Claude Code, Cursor, Zed, VS Code, any MCP client
+- **Works with** — Claude Code, Codex, Cursor, Zed, VS Code, any MCP client on a Mac that runs BrainBar
 
 The 14 old `brainlayer_*` names are still handled by the Python library handlers under
 `src/brainlayer/mcp/`, but BrainBar — the agent transport — does not serve them. Use `brain_*`.
 
 ## Quick Example
 
+On a new Mac with Homebrew:
+
 ```bash
-pip install brainlayer
-brainlayer init              # Interactive setup wizard
-brainlayer index             # Index your conversations
+brew install etanhey/layers/brainlayer         # the CLI, the background jobs and the MCP bridge
+brainlayer setup                               # write the settings file
+brainlayer bootstrap-db                        # create the memory store, only if there is none
+brainlayer index                               # index your Claude Code sessions (skip it if you have none)
+brew install --cask etanhey/layers/brainbar    # the app that serves MCP
+brainlayer brainbar activate                   # start BrainBar and check the MCP connection
 ```
+
+`pip install brainlayer` alone gives you the CLI and the Python library, not the MCP server.
 
 Add to Claude Code (`~/.claude.json`):
 ```json

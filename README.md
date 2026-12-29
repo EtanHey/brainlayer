@@ -13,7 +13,7 @@
 
 Every architecture decision, every debugging session, every preference you've expressed — **gone between sessions.** You repeat yourself constantly. Your agents rediscover bugs they already fixed, and re-make choices the team already reasoned through.
 
-BrainLayer gives any MCP-compatible AI agent persistent memory across conversations — and gives a whole **fleet** of agents a shared organizational memory: what one agent learns (a fix, a decision, what eroded and why) becomes experience the others inherit before they repeat the mistake. One SQLite file. No Docker. Indexing and search run on your Mac. Just `pip install`.
+BrainLayer gives any MCP-compatible AI agent persistent memory across conversations — and gives a whole **fleet** of agents a shared organizational memory: what one agent learns (a fix, a decision, what eroded and why) becomes experience the others inherit before they repeat the mistake. One SQLite file. No Docker. Indexing and search run on your Mac.
 
 ```text
 "What approach did I use for auth last month?"     →  brain_search
@@ -54,19 +54,33 @@ BRAINLAYER_LAUNCHD_JSONL_BACKUP_ENABLED=0
 
 ## Quick Start
 
-```bash
-pip install brainlayer
-```
-
-The PyPI package includes `brainlayer-mcp-stdio-bridge`. With BrainBar installed
-and running on macOS (owning `/tmp/brainbar.sock`), run it from your Python environment:
+Agents reach BrainLayer through **BrainBar**, its macOS app. On a new Mac with Homebrew, run these in
+order:
 
 ```bash
-brainlayer-mcp-stdio-bridge
+brew install etanhey/layers/brainlayer         # the CLI, the background jobs and the MCP bridge
+brainlayer setup                               # write the settings file
+brainlayer bootstrap-db                        # create the memory store, only if there is none
+brainlayer index                               # index your Claude Code sessions (skip it if you have none)
+brew install --cask etanhey/layers/brainbar    # the app that serves MCP
+brainlayer brainbar activate                   # start BrainBar and check the MCP connection
 ```
 
-The bridge forwards MCP stdio to BrainBar; `pip install` does not install or start
-BrainBar. Registry clients launch the package's `brainlayer` console script with
+Create the store before BrainBar first starts: `bootstrap-db` never replaces an existing file.
+The first `index` downloads the search model. `brainlayer index` reads old sessions; to follow new
+ones, install the background jobs with `brainlayer setup --launchd`. Read
+[what can leave your Mac](#what-stays-on-your-mac-and-what-can-leave-it) first, because that also
+installs the backups.
+
+If you already have BrainLayer MCP entries, `brainlayer setup` backs those files up and moves the old
+forms to the bridge. `brainlayer setup --no-migrate-mcp` leaves your client settings alone.
+
+**Without Homebrew,** `pip install brainlayer` gives you the CLI, the Python library and
+`brainlayer-mcp-stdio-bridge`. `setup`, `bootstrap-db`, `index` and `search` work. It does not install
+or start BrainBar, so agents get no MCP tools from it alone. Once BrainBar runs and owns
+`/tmp/brainbar.sock`, the bridge forwards MCP stdio to it.
+
+Registry clients launch the package's `brainlayer` console script with
 the fixed `mcp-stdio-bridge` subcommand: `uvx brainlayer==<version> mcp-stdio-bridge`.
 Set `BRAINLAYER_MCP_SOCKET` only when BrainBar uses a different socket.
 
@@ -85,7 +99,7 @@ Add to your MCP config (`~/.claude.json` for Claude Code):
 }
 ```
 
-That's it. Your agent now remembers everything. BrainBar must be running and
+Your agent can now search and store memories. BrainBar must be running and
 owning `/tmp/brainbar.sock`; `brainlayer-mcp-stdio-bridge` ships with the package,
 reconnects if BrainBar restarts, and uses an absolute path. Raw
 `socat` wiring, `{"command": "socat", "args": ["STDIO", "UNIX-CONNECT:/tmp/brainbar.sock"]}`
@@ -222,14 +236,14 @@ Memory indexing, search, and the local knowledge graph run on-device. For the pa
 |---|:---:|:---:|:---:|:---:|
 | **MCP tools** | 16 | 1 | 1 | 0 |
 | **Local-first** | SQLite | Cloud-first | Cloud-only | Docker+PG |
-| **Zero infra** | `pip install` | API key | API key | Docker |
+| **What it needs** | macOS app for MCP | API key | API key | Docker |
 | **Real-time indexing** | ≥30s poll interval | No | No | No |
 | **Knowledge lifecycle** | Supersede/archive | Auto-dedup | No | No |
 | **Open source** | Apache 2.0 | Apache 2.0 | Source-available | Apache 2.0 |
 
 ## BrainBar — macOS Companion
 
-Optional native Swift menu bar companion split into two launchd-managed processes:
+BrainBar is the native Swift app that serves BrainLayer to agents. MCP needs its daemon; the menu bar UI is optional. launchd manages the two processes:
 
 ```mermaid
 flowchart LR
@@ -305,13 +319,14 @@ Enrichment work listed here is retired; history: [CHANGELOG](CHANGELOG.md).
 | Source | Indexer |
 |--------|---------|
 | Claude Code | `brainlayer index [DIR]` (JSONL, defaults to `~/.claude/projects/`) |
-| Claude Code (real-time) | `brainlayer watch` LaunchAgent (≥30s poll interval, 4-layer filters) |
+| Claude Code, Codex, Cursor and Antigravity (real-time) | `brainlayer watch` LaunchAgent (≥30s poll interval, 4-layer filters). It follows all four; `--source DIR` limits it to one folder |
 | Codex CLI | `brainlayer ingest-codex` |
 | T3 threads | `brainlayer ingest-t3` |
-| YouTube | `python scripts/index_youtube.py` |
+| YouTube | In a source checkout: `pip install '.[youtube]'`, then `python scripts/index_youtube.py VIDEO_URL --project NAME` |
 | Manual | `brain_store` / `brain_digest` MCP tools |
 
-`index` takes a source *directory* as a positional argument — there is no `--source` flag.
+`index` takes a source *directory* as a positional argument — there is no `--source` flag. `watch`
+does have one.
 Claude Desktop, WhatsApp, and Markdown have extractors in `src/brainlayer/pipeline/`
 (`extract_claude_desktop.py`, `extract_whatsapp.py`, `extract_markdown.py`) but no CLI subcommand
 wired to them yet.
@@ -329,20 +344,25 @@ re-renders their plists; retain its configuration as described in [Configuration
 
 ### Backups
 
-Run `brainlayer backup auth` once to authorize BrainLayer's Drive backups in your browser.
+Run `brainlayer backup auth` once to authorize BrainLayer's Drive backups in your browser. It asks for
+full access to your Google Drive, and it needs the client file of a Google desktop OAuth app first: put it at
+`~/.config/google-drive-mcp/gcp-oauth.keys.json`, or name another path in `BRAINLAYER_DRIVE_CLIENT_PATH`.
+If that folder already holds a saved Google Drive MCP sign-in, a backup copies it once and uploads
+without asking you again.
 The private token lives at `~/.config/brainlayer/drive-tokens.json`; `BRAINLAYER_DRIVE_TOKEN_PATH` overrides it.
 BrainBar uses `brainlayer backup auth --status --json` to check and `brainlayer backup auth --json` to authorize.
 See [backup retention and recovery](docs/backup-strategy.md) for the local/Drive policy and configuration.
 
 ```bash
-brainlayer setup              # Create ~/.config/brainlayer/brainlayer.env
-brainlayer setup --launchd    # Create config and install launchd agents
-brainlayer init               # Interactive setup wizard
-brainlayer index              # Batch index conversations
+brainlayer setup              # Create ~/.config/brainlayer/brainlayer.env, move old MCP entries to the bridge
+brainlayer setup --launchd    # The same, and install all launchd agents (backups included)
+brainlayer init               # Show what is on this Mac (writes no settings file)
+brainlayer bootstrap-db       # Create the memory store on a new install
+brainlayer index              # Batch index Claude Code conversations
 brainlayer watch              # Real-time watcher (persistent, ≥30s poll interval)
 brainlayer search "query"     # Semantic + keyword search
 brainlayer stats              # Database statistics
-brainlayer brain-export       # Brain graph JSON for visualization
+brainlayer brain-export       # Brain graph JSON (needs pip install "brainlayer[brain]")
 brainlayer export-obsidian    # Export to Obsidian vault
 brainlayer dashboard          # Interactive TUI (source checkout only)
 ```
@@ -353,7 +373,8 @@ brainlayer dashboard          # Interactive TUI (source checkout only)
 pip install -e ".[dev]"
 git config core.hooksPath .githooks     # install repo pre-push hook once per clone
 pytest tests/                           # 4,386 Python tests
-pytest tests/ -m "not integration"      # Unit tests only (fast)
+# Without the tests that need a real store, a live setup or a real model:
+pytest tests/ -m "not integration and not live and not embedding_model"
 ruff check src/ && ruff format src/     # Lint + format
 # BrainBar: 890 Swift tests (cd brain-bar && swift test)
 ```

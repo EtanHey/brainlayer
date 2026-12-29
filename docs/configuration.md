@@ -211,10 +211,16 @@ BrainLayer reads from these locations by default:
 
 | Source | Location |
 |--------|----------|
-| Claude Code conversations | `~/.claude/projects/` |
+| Claude Code conversations (`index` and `watch`) | `~/.claude/projects/` |
+| Codex sessions (`watch`) | `~/.codex/sessions/` |
+| Cursor sessions and agent transcripts (`watch`) | `~/.cursor/sessions/` and `~/.cursor/projects/` |
+| Antigravity transcripts (`watch`) | `~/.gemini/antigravity-cli/brain/` |
 | Deduplicated system prompts | `~/.local/share/brainlayer/prompts/` |
 | Daemon socket | `/tmp/brainbar.sock` |
 | Historical enrichment lock | `/tmp/brainlayer-enrichment.lock` (legacy safety/cleanup only) |
+
+`brainlayer watch` follows all of these. To limit it, name the folder yourself, for example
+`brainlayer watch --source ~/.claude/projects`. Repeat `--source` for more than one.
 
 ### T3 projection selection
 
@@ -295,11 +301,13 @@ the same automatic source selection and unions linked session IDs across files.
 
 ## Config File
 
-Create or update the config file with:
+Create the config file with:
 
 ```bash
-brainlayer init
+brainlayer setup
 ```
+
+An existing file is kept. `brainlayer init` does not write it.
 
 Secure 1Password-backed form:
 
@@ -659,8 +667,8 @@ left for the shell-based launchd env runner so plaintext secrets are never
 written to disk by BrainLayer.
 
 Migration for an existing hardcoded LaunchAgent: move the existing key value into
-`~/.config/brainlayer/brainlayer.env` using `brainlayer setup` or
-`brainlayer init`, preferably as a 1Password `op read` reference, then have the
+`~/.config/brainlayer/brainlayer.env` as a 1Password `op read` reference, using
+`brainlayer setup --google-api-key-op-ref`, then have the
 deployment lead reinstall the repo-generated plist. Do not paste the key into
 shell history, logs, PRs, or chat.
 

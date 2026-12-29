@@ -13,7 +13,7 @@ Prerequisites:
 - BrainBar is running and owns `/tmp/brainbar.sock`.
 - `brainlayer-mcp-stdio-bridge` is installed at the stable Homebrew opt path (use `/usr/local/opt/brainlayer/bin/brainlayer-mcp-stdio-bridge` on Intel).
 
-Add this to Claude, Codex, Cursor, or Gemini MCP settings under `mcpServers`:
+Add this to Claude, Cursor, or Gemini MCP settings under `mcpServers`:
 
 ```json
 {
@@ -23,6 +23,13 @@ Add this to Claude, Codex, Cursor, or Gemini MCP settings under `mcpServers`:
     }
   }
 }
+```
+
+Codex reads TOML. Add this to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.brainlayer]
+command = "/opt/homebrew/opt/brainlayer/bin/brainlayer-mcp-stdio-bridge"
 ```
 
 Legacy raw-socket form (doctor reports its restart risk; migrate persistent agent clients):
@@ -38,7 +45,8 @@ Legacy raw-socket form (doctor reports its restart risk; migrate persistent agen
 }
 ```
 
-`brainlayer setup --migrate-mcp` backs up and upgrades owned legacy and raw-socat entries
+`brainlayer setup` does this migration by default; `--no-migrate-mcp` turns it off. It
+backs up and upgrades owned legacy and raw-socat entries
 to the absolute opt-path bridge shown above. Verification executes that same path. Setup refuses migration if the opt bridge is missing or
 does not resolve to an executable inside the BrainLayer keg; install it with Homebrew first.
 It preserves timeouts, disabled state, unrelated servers, and other environment variables.
@@ -53,14 +61,13 @@ transport has already closed needs a fresh MCP connection or session.
 
 ## Testing the MCP Server
 
-1. Confirm BrainBar owns the MCP socket:
+1. Test the connection through the bridge:
    ```bash
-   test -S /tmp/brainbar.sock
-   (printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}\n'; sleep 1) \
-     | socat STDIO UNIX-CONNECT:/tmp/brainbar.sock \
-     | tee /tmp/brainlayer-mcp-smoke.out
-   grep '"id":1' /tmp/brainlayer-mcp-smoke.out
+   brainlayer setup --no-migrate-mcp --verify-mcp
    ```
+   This starts the bridge, runs `initialize` and `tools/list`, and makes one real tool call. It prints
+   the number of tools, or stops with the error. It leaves your client settings alone. Like every
+   `setup` run, it writes the BrainLayer settings file if there is none.
 
 2. In Claude Code, the **core palette** should appear — 5 tools, not all 16:
    - `brain_search` - Search memory by topic
