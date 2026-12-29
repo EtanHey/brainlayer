@@ -2978,8 +2978,9 @@ def test_changed_only_scope_runs_exactly_the_measured_owners_or_escalates(tmp_pa
     result = _run_cli_root_script(env)
     assert result.returncode == 0, result.stdout + result.stderr
     logged = pytest_log.read_text()
+    (unit_args,) = [args for args in _pytest_args(pytest_log) if "-m" in args]
     for name in expected:
-        assert str(test_root / name) in logged
+        assert str(test_root / name) in unit_args
     assert "test_unrelated.py" not in logged
     assert f"unmapped: {changed}" not in result.stdout
     assert f"{test_root}/ -v" not in logged
@@ -3029,6 +3030,7 @@ def test_changed_only_includes_nested_imports_and_patches(tmp_path):
             (
                 "engine",
                 (
+                    "engine_synthetic",
                     "engine_routes_flat_scan",
                     "search_profile",
                     "consumer_scoping",

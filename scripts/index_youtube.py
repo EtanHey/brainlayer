@@ -528,11 +528,21 @@ def get_indexed_video_ids(store: VectorStore) -> set[str]:
     return ids
 
 
+def _report_replacement(accepted: int, proposed: int) -> None:
+    counts = f"accepted={accepted} skipped_duplicates={proposed - accepted}"
+    if accepted:
+        log.info(f"  Replacement: {counts}")
+    else:
+        log.warning(f"  All passages matched other sources, kept existing index. {counts}")
+
+
 def index_single_video(
     video_url: str,
-    store: VectorStore,
+    store: VectorStore | None,
     project: str = "huberman",
     dry_run: bool = False,
+    *,
+    replace: bool = False,
 ) -> int:
     """Index a single YouTube video. Returns number of chunks indexed."""
     log.info(f"Extracting: {video_url}")
@@ -542,6 +552,8 @@ def index_single_video(
         return 0
 
     video_id = info.get("id", "unknown")
+    if replace and not info.get("id"):
+        raise ValueError("Missing video ID. Check the video URL before retrying --replace.")
     title = info.get("title", "Unknown")
     channel = info.get("uploader", info.get("channel", "Unknown"))
     chapters = info.get("chapters") or []
@@ -577,6 +589,7 @@ def index_single_video(
             log.info(f"    Chunk {i}: {c.content[:80]}...")
         return len(chunks)
 
+    assert store is not None
     # Embed
     log.info(f"  Embedding {len(chunks)} chunks...")
     embedded = embed_chunks(chunks)
@@ -617,8 +630,11 @@ def index_single_video(
         embeddings.append(ec.embedding)
 
     # Upsert
-    n = store.upsert_chunks(chunk_data, embeddings)
-    log.info(f"  Indexed {n} chunks for '{title}'")
+    n = store.upsert_chunks(chunk_data, embeddings, replace_source_file=source_file if replace else None)
+    if replace:
+        _report_replacement(n, len(chunk_data))
+    else:
+        log.info(f"  Indexed {n} chunks for '{title}'")
     return n
 
 
@@ -657,24 +673,6 @@ def load_diarized_transcript(path: Path) -> list[dict]:
     return result
 
 
-def delete_video_chunks(store: VectorStore, video_id: str) -> int:
-    """Delete all chunks for a video ID. Returns count deleted."""
-    source_file = f"youtube:{video_id}"
-    cursor = store.conn.cursor()
-    # Count first
-    count = list(cursor.execute("SELECT COUNT(*) FROM chunks WHERE source_file = ?", (source_file,)))[0][0]
-    if count == 0:
-        return 0
-    # Delete from vectors first (FK dependency)
-    cursor.execute(
-        "DELETE FROM chunk_vectors WHERE chunk_id IN (SELECT id FROM chunks WHERE source_file = ?)",
-        (source_file,),
-    )
-    cursor.execute("DELETE FROM chunks WHERE source_file = ?", (source_file,))
-    log.info(f"  Deleted {count} existing chunks for {video_id}")
-    return count
-
-
 def main():
     parser = argparse.ArgumentParser(description="Index YouTube transcripts into BrainLayer")
     parser.add_argument("url", nargs="?", help="Single video URL")
@@ -687,16 +685,28 @@ def main():
     parser.add_argument("--delay", type=float, default=DELAY_BETWEEN_VIDEOS, help="Delay between videos (seconds)")
     parser.add_argument("--limit", type=int, default=0, help="Max videos to process (0=all)")
     parser.add_argument("--diarized-transcript", type=Path, help="Path to WhisperX diarized JSON (single video only)")
-    parser.add_argument("--replace", action="store_true", help="Delete existing chunks before re-indexing")
+    parser.add_argument("--replace", action="store_true", help="Atomically replace a single video's indexed chunks")
     args = parser.parse_args()
 
     if not args.url and not args.channel and not args.playlist:
         parser.error("Provide a video URL, --channel, or --playlist")
 
-    store = VectorStore(args.db)
-    indexed_ids = get_indexed_video_ids(store) if args.resume else set()
+    if args.dry_run:
+        # Only collection previews need the index, and only to skip existing videos.
+        store = VectorStore(args.db, readonly=True) if not args.url and args.resume and args.db.exists() else None
+    else:
+        store = VectorStore(args.db)
+    try:
+        _run_indexing(args, store)
+    finally:
+        if store is not None:
+            store.close()
 
-    if args.resume:
+
+def _run_indexing(args: argparse.Namespace, store: VectorStore | None) -> None:
+    indexed_ids = get_indexed_video_ids(store) if args.resume and store is not None else set()
+
+    if args.resume and store is not None:
         log.info(f"Resume mode: {len(indexed_ids)} videos already indexed")
 
     total_chunks = 0
@@ -709,8 +719,8 @@ def main():
         video_id_match = re.search(r"[?&]v=([a-zA-Z0-9_-]+)", args.url)
         vid = video_id_match.group(1) if video_id_match else args.url
 
-        if args.replace:
-            delete_video_chunks(store, vid)
+        if args.replace and args.dry_run:
+            log.info(f"  [DRY RUN] Would replace existing chunks for {vid}")
 
         if args.diarized_transcript:
             # Use pre-diarized transcript instead of fetching from YouTube
@@ -734,6 +744,7 @@ def main():
                     log.info(f"    Chunk {i}: {c.content[:80]}...")
                 total_chunks = len(chunks)
             else:
+                assert store is not None
                 log.info(f"  Embedding {len(chunks)} chunks...")
                 embedded = embed_chunks(chunks)
                 source_file = f"youtube:{vid}"
@@ -764,12 +775,17 @@ def main():
                         }
                     )
                     embeddings.append(ec.embedding)
-                total_chunks = store.upsert_chunks(chunk_data, embeddings)
-                log.info(f"  Indexed {total_chunks} chunks for '{title}'")
+                total_chunks = store.upsert_chunks(
+                    chunk_data, embeddings, replace_source_file=source_file if args.replace else None
+                )
+                if args.replace:
+                    _report_replacement(total_chunks, len(chunk_data))
+                else:
+                    log.info(f"  Indexed {total_chunks} chunks for '{title}'")
 
             total_videos = 1 if total_chunks > 0 else 0
         else:
-            total_chunks = index_single_video(args.url, store, args.project, args.dry_run)
+            total_chunks = index_single_video(args.url, store, args.project, args.dry_run, replace=args.replace)
             total_videos = 1 if total_chunks > 0 else 0
     else:
         # Channel or playlist
@@ -810,10 +826,11 @@ def main():
             if i < len(videos) - 1:
                 time.sleep(args.delay)
 
-    store.close()
-
     log.info("=" * 60)
-    log.info(f"Done! Videos indexed: {total_videos}, chunks: {total_chunks}")
+    if args.dry_run:
+        log.info(f"[DRY RUN] Videos previewed: {total_videos}, chunks: {total_chunks}")
+    else:
+        log.info(f"Done! Videos indexed: {total_videos}, chunks: {total_chunks}")
     if skipped:
         log.info(f"Skipped (already indexed): {skipped}")
     if failed:

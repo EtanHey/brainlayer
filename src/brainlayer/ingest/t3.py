@@ -742,6 +742,31 @@ def _newest_chunk_key(chunk):
     return created.replace(tzinfo=created.tzinfo or timezone.utc), chunk.metadata["chunk_id"]
 
 
+def _first_stored_id(destination, ids):
+    """Check stable IDs in priority order, including archived rows. Read errors must propagate."""
+    from ..vector_store import VectorStore
+
+    try:
+        destination.stat()
+    except FileNotFoundError:
+        return None
+    with VectorStore(destination, readonly=True) as store:
+        for chunk_id in ids:
+            if store.conn.execute("SELECT 1 FROM chunks WHERE id = ?", (chunk_id,)).fetchone():
+                return chunk_id
+    return None
+
+
+def _legacy_can_skip(previous, fingerprint, destination):
+    # Old bookmarks need one full pass. Explicit null means no candidate was stored.
+    if "last_stored_id" not in previous:
+        return False
+    last = previous["last_stored_id"]
+    if previous != {**fingerprint, "last_stored_id": last}:
+        return False
+    return last is None or (isinstance(last, str) and _first_stored_id(destination, [last]) is not None)
+
+
 def _index_chunks(
     chunks, *, source_file: str, project: str | None, db_path: Path, budget: _IndexBudget | None = None
 ) -> int:
@@ -994,8 +1019,7 @@ def ingest_t3(
     """Replay changed T3 messages, yielding covered text to the session layer.
 
     State defaults beside health; ``health_path=None`` disables implicit state.
-    Dry runs persist state only with an explicit ``bookmark_path`` and never
-    open a BrainLayer destination. Dry-run state cannot skip a real backfill.
+    Dry runs report health without opening a destination or using replay state.
     """
     destination = Path(db_path).expanduser() if db_path is not None else None
     read_started = perf_counter()
@@ -1008,15 +1032,16 @@ def ingest_t3(
         failed_reader._write_health(alerting=True, alert_reasons=["source_selection_failure"])
         raise
     reader = T3Reader(sources[0][0], health_path=health_path, projection_version=sources[0][1])
-    # Dry-run state is explicitly opt-in and never shares production replay state.
     state_path = (
         Path(bookmark_path).expanduser()
         if bookmark_path is not None
         else (Path(health_path).expanduser().with_name("t3-bookmark.json") if health_path is not None else None)
     )
-    state = t3_bookmark.load(state_path) if state_path is not None and (not dry_run or bookmark_path) else {}
-    # A different destination needs a full backfill, including dry-run → real indexing.
-    target = "dry-run" if dry_run else str(destination.resolve()) if destination else "default"
+    if dry_run:
+        state_path = None
+    state = t3_bookmark.load(state_path) if state_path is not None else {}
+    # A different destination needs a full backfill.
+    target = str(destination.resolve()) if destination else "default"
     if state.get("target") != target:
         state = {}
     pending_ids = state.get("pending_chunks")
@@ -1068,9 +1093,14 @@ def ingest_t3(
                 fingerprints[path] = _legacy_fingerprint(path)
             except OSError as error:
                 fingerprints[path] = error
-    reader._include_message_identities = any(
-        not isinstance(fingerprint, OSError) and fingerprint != state.get("sources", {}).get(str(path.resolve()), {})
+    idle_legacy = {
+        path
         for path, fingerprint in fingerprints.items()
+        if not isinstance(fingerprint, OSError)
+        and _legacy_can_skip(state.get("sources", {}).get(str(path.resolve()), {}), fingerprint, destination)
+    }
+    reader._include_message_identities = any(
+        path not in idle_legacy and not isinstance(fingerprint, OSError) for path, fingerprint in fingerprints.items()
     )
     threads = []
     seen_messages = set()
@@ -1114,13 +1144,14 @@ def ingest_t3(
                         {"state_db_path": str(path), "error_type": type(error).__name__},
                         error,
                     )
-                next_state["sources"][key] = fingerprint
-                if previous == fingerprint:
+                if path in idle_legacy:
+                    next_state["sources"][key] = previous
                     continue
                 if "pending_chunks" in state:
-                    next_state["sources"].pop(key, None)
                     if previous:
                         next_state["sources"][key] = previous
+                else:
+                    next_state["sources"][key] = fingerprint
             with _timed_phase(reader._timings, "read_ms"):
                 source_threads = source_reader.read_threads(report_success=False)
             if hasattr(source_reader, "_next_bookmark"):
@@ -1335,13 +1366,19 @@ def ingest_t3(
                     "pending_to": candidate["last_sequence"],
                 }
         t3_bookmark.save(state_path, deferred_state)
-    if state_path is not None and (not dry_run or bookmark_path) and result.bookmark_held is None:
+    if state_path is not None and result.bookmark_held is None:
+        # A pending replay may have indexed only a subset. Keep its previous fingerprint.
+        if "pending_chunks" not in state:
+            for path in fingerprints.keys() - idle_legacy:
+                newest = sorted(batches.get(path, ()), key=_newest_chunk_key, reverse=True)
+                last = _first_stored_id(destination, (c.metadata["chunk_id"] for c in newest)) if newest else None
+                next_state["sources"][str(path.resolve())]["last_stored_id"] = last
         try:
             t3_bookmark.save(state_path, next_state)
         except OSError as error:
             reader._last_counts["bookmark_held"] = "state_write_failure"
             reader._fail("t3_bookmark_failed", "T3 replay state could not be saved", {}, error)
-    elif state_path is None or (dry_run and bookmark_path is None):
+    elif state_path is None:
         result.bookmark_held = "state_disabled"
     for phase, elapsed in reader._timings.items():
         setattr(result, phase, elapsed)

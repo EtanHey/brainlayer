@@ -1,4 +1,5 @@
 {
+  "release_1647_join_note": "2026-12-29 release 1.6.47 join: backup_daily.py re-read at the moved lines. A Drive copy that replaces a damaged one now always needs the full remote check, also after an interrupted upload, and a second mismatch ends the retries: _local_upload_receipt skips that snapshot, its receipt keeps drive_md5_match false and verified false, and the abandoned-upload alert is raised. The models see one more way for a day to end without a verified receipt, which AddReceipt already allows; no path can turn an unverified copy green.",
   "unreadable_queue_and_file_id_note": "1.6.45: an unreadable queue file or folder now takes the existing deferral with 75 in the calendar, and fails the standalone job as before. Selecting a completed receipt without a Drive file id starts a fresh upload from the intact local copy, or finds no receipt; the old receipt line stays as written. No new state or verdict: the model is unchanged and its references follow the code.",
   "peer_uid_note": "The socket client checks the peer before sending. A refusal follows the connection error path and establishes no snapshot, upload or removal facts.",
   "store_look_note": "2026-12-27. Missing, inaccessible and non-regular stores at check start make a failed search red immediately. The repair loop can add a hold if the store disappears during the check. Backup and ingest facts and transitions are unchanged. Session coverage moved to 1882-1887 and watcher_stalled to 2237.",
@@ -26,7 +27,7 @@
     },
     "src/brainlayer/backup_daily.py": {
       "sha": "Removed two unused helpers, moving later references back 38 lines. #681: The note count check at 5019 precedes local proof. Rejection proves no new copy (Run failed), and local_verified false withdraws only local proof while preserving an earlier Drive upload. Retention still requires Drive proof. Re-read the moved anchors. No new verdict outcome.",
-      "sha256": "ccd491fd53b0999e696a51d0ea012d5924f5149ac380aeb1a8ebc8f29ae58cc1"
+      "sha256": "a4a646a2008bb65f289c372545351f5afb4af36992b926b2b883a77476377f50"
     },
     "src/brainlayer/backup_heavy_gate.py": {
       "sha": "M1 backup 2026-12-26, re-read mapped actions. Round 2 shares the expected phase duration with the scheduler. Gate alert set and clear actions are unchanged.",
@@ -73,15 +74,15 @@
         "src/brainlayer/maintenance_calendar.py:212-226 (select: backup-snapshot step on every scheduled night)"
       ],
       "Upload": [
-        "src/brainlayer/backup_daily.py:5281 (verified receipt appended before reclamation)"
+        "src/brainlayer/backup_daily.py:5293 (verified receipt appended before reclamation)"
       ],
       "RemoveAfterUpload": [
         "src/brainlayer/backup_daily.py:3948-4141 (_sweep_verified_local_archives: current exact Drive copy, verified local cohort, current MD5 and identity across hashing before unlink; local_sweep is housekeeping only)",
-        "src/brainlayer/backup_daily.py:5281-5282 (verified proof precedes cleanup; newest archive kept)",
-        "src/brainlayer/backup_daily.py:5351-5375 (core terminal receipt precedes optional observations; changed observation is appended even without deletion)"
+        "src/brainlayer/backup_daily.py:5293-5294 (verified proof precedes cleanup; newest archive kept)",
+        "src/brainlayer/backup_daily.py:5363-5387 (core terminal receipt precedes optional observations; changed observation is appended even without deletion)"
       ],
       "Abandon": [
-        "src/brainlayer/backup_daily.py:4267-4342 (_local_upload_receipt, upload_state abandoned at 4294; #1995 checks uploaded+verified first, so only local_verified receipts that are not uploaded+verified reach the abandon branch, as before)"
+        "src/brainlayer/backup_daily.py:4267-4344 (_local_upload_receipt, upload_state abandoned at 4294; #1995 checks uploaded+verified first, so only local_verified receipts that are not uploaded+verified reach the abandon branch, as before)"
       ],
       "Supersede": [
         "src/brainlayer/backup_daily.py:4226-4264 (_reclaim_superseded_local: close abandoned receipt episodes after newer verified result, retain local bytes; no unlink)"

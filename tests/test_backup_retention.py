@@ -56,15 +56,21 @@ def test_drive_counts_only_verified_dailies_and_keeps_seven():
 
 def test_drive_protects_other_machine_folder_one_off_and_weekly_pin():
     items = [daily(day) for day in range(1, 11)]
-    foreign = daily(1, machine="Locals-MacBook-Pro")
-    elsewhere = daily(1, folder="other")
+    foreign = daily(2, machine="Locals-MacBook-Pro")
+    elsewhere = daily(3, folder="other")
     elsewhere["id"] = "other-folder"
-    named = {**daily(1), "id": "named", "name": "2026-11-01-pre-migration.db.zst"}
+    named = {**daily(2), "id": "named", "name": "2026-11-02-pre-migration.db.zst"}
     items += [foreign, elsewhere, named]
-    deleted, service = prune(items, [receipt(item) for item in items], protected_names={items[0]["name"]})
-    assert set(deleted) == {items[1]["name"], items[2]["name"]}
-    ids = {call.kwargs["fileId"] for call in service.files.return_value.update.call_args_list}
-    assert not ids & {foreign["id"], elsewhere["id"], named["id"]}
+    selected = select_drive_dailies(
+        items,
+        [receipt(item) for item in items],
+        machine_id="MacBook-Pro",
+        folder_id="folder",
+        keep_latest=b.DAILY_RETENTION.keep_latest,
+        protected_names={items[0]["name"]},
+    )
+    assert {item["name"] for item in selected} == {items[1]["name"], items[2]["name"]}
+    assert {item["id"] for item in selected} == {items[1]["id"], items[2]["id"]}
 
 
 @pytest.mark.parametrize("change", ["md5", "size", "name", "revoked"])
@@ -120,11 +126,30 @@ def test_drive_never_trashes_its_newest_verified_even_with_keep_one():
     assert daily(5)["name"] not in deleted
 
 
-def test_unreadable_pin_keeps_local_files(tmp_path):
-    (tmp_path / ".weekly-backup-pin.json").write_text("broken")
-    log = tmp_path / "receipt.jsonl"
-    log.write_text(json.dumps({"uploaded": True, "verified": True}) + "\n")
-    assert b._sweep_verified_local_archives(log, tmp_path, {"db": "/fixture.db"}, remove_local=True) == []
+def test_unreadable_pin_keeps_local_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m4")
+    monkeypatch.setenv("BRAINLAYER_BACKUP_LOCAL_KEEP_M4", "1")
+    log, db, files = verified_archives(tmp_path)
+    pin = tmp_path / ".weekly-backup-pin.json"
+    pin.write_text("broken")
+
+    def sweep():
+        return b._sweep_verified_local_archives(
+            log,
+            tmp_path,
+            {"db": str(db), "machine_id": "MacBook-Pro"},
+            remove_local=True,
+            live_files=files,
+            folder_id="folder",
+        )
+
+    assert sweep() == []
+    assert all((tmp_path / item["name"]).is_file() for item in files)
+    newest = tmp_path / files[-1]["name"]
+    pin.write_text(json.dumps({"date": "2026-11-07", "snapshot": str(newest)}))
+    assert len(sweep()) == len(files) - 1
+    assert newest.is_file()
+    assert not (tmp_path / files[0]["name"]).exists()
 
 
 def test_local_unverified_day_never_authorizes_deleting_older_copy(tmp_path):
@@ -165,9 +190,7 @@ def test_drive_retention_stays_disabled_regardless_of_env(monkeypatch):
     assert not b._drive_retention_enabled()
 
 
-@pytest.mark.parametrize("host,keep", [("m1", 3), ("m4", 1)])
-def test_real_local_sweep_keeps_host_count_and_unknown_newest(tmp_path, monkeypatch, host, keep):
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", host)
+def verified_archives(tmp_path):
     log = tmp_path / "receipt.jsonl"
     db = tmp_path / "fixture.db"
     rows, files = [], []
@@ -179,6 +202,13 @@ def test_real_local_sweep_keeps_host_count_and_unknown_newest(tmp_path, monkeypa
         rows.append(dict(receipt(item), db=str(db), snapshot=str(path)))
         files.append(item)
     log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return log, db, files
+
+
+@pytest.mark.parametrize("host,keep", [("m1", 3), ("m4", 1)])
+def test_real_local_sweep_keeps_host_count_and_unknown_newest(tmp_path, monkeypatch, host, keep):
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", host)
+    log, db, files = verified_archives(tmp_path)
     unknown = tmp_path / "2026-11-08.db.zst"
     unknown.write_bytes(b"unknown")
     removed = b._sweep_verified_local_archives(

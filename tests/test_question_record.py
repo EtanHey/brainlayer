@@ -26,13 +26,14 @@ import apsw
 import pytest
 from typer.testing import CliRunner
 
-from brainlayer import health_check, question_record, session_coverage
+from brainlayer import brainbar_hybrid_helper, health_check, question_record, session_coverage
 from brainlayer.backup_sources import iter_source_files, source_roots
 from brainlayer.brainbar_hybrid_helper import HybridSearchHelper
 from brainlayer.cli import app
 from brainlayer.embed_service import HEALTH_CANARY_QUERY
 from brainlayer.question_record import FILTERS, QuestionRecord
 from brainlayer.watcher import JSONLWatcher, default_watch_roots
+from tests._clock import patch_clock
 from tests.test_secret_scrub_golden import _expand as written_out
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -55,6 +56,18 @@ ANSWER = {
 
 def search(query="where is the harbour plan", **arguments):
     return {"method": "brain_search", "arguments": {"query": query, "num_results": 5, "source": "all", **arguments}}
+
+
+class Today(date):
+    @classmethod
+    def today(cls):
+        return TODAY
+
+
+@pytest.fixture(autouse=True)
+def one_day_long(monkeypatch):
+    """A suite that runs over midnight keeps the day this file was loaded on, the last day of the switch."""
+    monkeypatch.setattr(question_record, "date", Today)
 
 
 @pytest.fixture
@@ -1369,16 +1382,22 @@ def test_the_row_of_every_route_says_how_its_lookups_ended(route, ask_route):
     assert row.get("returned_known") == (expected[0] is not None)
 
 
-def test_the_time_is_when_the_question_came(helper, db_path, switched_on, monkeypatch):
+def test_the_time_is_when_the_question_came(helper, db_path, switched_on, env_file, monkeypatch):
+    # Recording only admits questions that arrived after the last settings change.
+    settings = env_file.stat()
+    came = int(max(settings.st_mtime, settings.st_ctime)) + 1
+    now = came
+    patch_clock(monkeypatch, brainbar_hybrid_helper, time=lambda: now)
+
     def slow(request):
-        time.sleep(1.1)  # The row's time has whole seconds.
+        nonlocal now
+        now += 2
         return ANSWER
 
     monkeypatch.setattr(helper, "_handle_request", slow)
-    came = time.time()
     reply_of(helper, search())
     helper._question_record._waiting.join()
-    assert datetime.fromisoformat(rows(db_path)[0]["asked_at"]).timestamp() <= came + 0.05
+    assert datetime.fromisoformat(rows(db_path)[0]["asked_at"]).timestamp() == came
 
 
 def test_one_question_is_one_line_for_every_reader(db_path, switched_on):

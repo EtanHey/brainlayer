@@ -2722,10 +2722,15 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         embeddings: List[List[float]],
         *,
         deadline_monotonic: float | None = None,
+        replace_source_file: str | None = None,
     ) -> int:
         """Upsert chunks with embeddings, returning the number of input chunks processed.
 
-        Large calls commit in bounded sub-batches. If a later sub-batch fails after
+        With replace_source_file, replace one complete, nonempty source in one
+        transaction. Reject incomplete admission before removing any old rows.
+        Skip foreign SimHash matches without merging and return the accepted
+        count. If none qualify, leave the original source intact.
+        Ordinary calls commit in bounded sub-batches. If a later sub-batch fails after
         earlier sub-batches commit, the committed chunks are intentionally not
         replayed on retry; callers should retry the failed call with the same
         inputs to converge via the existing dedupe/replay-tolerant paths.
@@ -2760,8 +2765,24 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 continue
             valid_pairs.append((chunk, embedding))
             valid_inputs.append(input_index)
-        if not valid_pairs and rejected_error is not None:
+        if rejected_error is not None and (not valid_pairs or replace_source_file is not None):
             raise rejected_error
+        if replace_source_file is not None:
+            if (
+                not replace_source_file
+                or not valid_pairs
+                or any(chunk.get("source_file") != replace_source_file for chunk, _ in valid_pairs)
+            ):
+                raise ValueError("Replacement requires nonempty chunks from the specified source file")
+
+        def skip_foreign_match(cursor, candidate_id: str, mechanism: str | None = None) -> bool:
+            if not cursor.execute(
+                "SELECT 1 FROM chunks WHERE id = ? AND source_file IS NOT ?", (candidate_id, replace_source_file)
+            ).fetchone():
+                return False
+            if mechanism == "simhash":
+                return True
+            raise ValueError("Replacement conflicts with another source. Check the source ID and duplicate content.")
 
         def invalidate_upsert_caches() -> None:
             from .search_repo import clear_hybrid_search_cache
@@ -2771,7 +2792,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
 
         committed_any = False
         processed_count = 0
-        batch_size = _index_txn_batch_size()
+        skipped_duplicates = 0
+        batch_size = len(valid_pairs) if replace_source_file is not None else _index_txn_batch_size()
 
         def raise_if_deadline_exceeded() -> None:
             if deadline_monotonic is None or time.monotonic() < deadline_monotonic:
@@ -2825,8 +2847,18 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 try:
                     cursor.execute("BEGIN IMMEDIATE")
                     transaction_started = True
+                    if replace_source_file is not None:
+                        skipped_duplicates = 0
+                        old_ids = list(
+                            cursor.execute("SELECT id FROM chunks WHERE source_file = ?", (replace_source_file,))
+                        )
+                        for (old_id,) in old_ids:
+                            self._delete_chunk_vector(cursor, old_id)
+                        cursor.execute("DELETE FROM chunks WHERE source_file = ?", (replace_source_file,))
                     for chunk, embedding in sub_batch:
                         chunk_id = chunk["id"]
+                        if replace_source_file is not None:
+                            skip_foreign_match(cursor, chunk_id)
                         created_at = chunk.get("created_at") or datetime.now(timezone.utc).isoformat()
                         chunk = {
                             **chunk,
@@ -2854,6 +2886,11 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                                 exclude_sources=("t3",),
                             )
                         if duplicate is not None:
+                            if replace_source_file is not None and skip_foreign_match(
+                                cursor, duplicate.canonical_chunk_id, duplicate.mechanism
+                            ):
+                                skipped_duplicates += 1
+                                continue
                             duplicate_row_exists = cursor.execute(
                                 "SELECT 1 FROM chunks WHERE id = ?", (chunk_id,)
                             ).fetchone()
@@ -3038,6 +3075,10 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                             self._delete_chunk_vector(cursor, chunk_id)
                         else:
                             self._upsert_chunk_vector(cursor, chunk_id, embedding)
+                    if skipped_duplicates == len(sub_batch):
+                        rollback_active_transaction()
+                        telemetry_span.finish("rollback")
+                        return 0
                     cursor.execute("COMMIT")
                     transaction_started = False
                     telemetry_span.finish("commit")
@@ -3080,7 +3121,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
 
         invalidate_upsert_caches()
 
-        return len(valid_pairs)
+        return len(valid_pairs) - skipped_duplicates
 
     def update_chunk(
         self,

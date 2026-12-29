@@ -156,17 +156,21 @@ class TestWalCheckpoint:
 
         # Open a second connection to keep WAL alive while first closes
         conn2 = sqlite3.connect(db_path)
-        conn2.execute("SELECT * FROM t LIMIT 1").fetchone()
-        conn.close()
+        try:
+            conn2.execute("SELECT * FROM t LIMIT 1").fetchone()
+            conn.close()
 
-        wal_path = db_path + "-wal"
+            from wal_checkpoint import checkpoint
 
-        from wal_checkpoint import checkpoint
-
-        busy, log_pages, checkpointed = checkpoint(db_path)
-        conn2.close()
-        # After checkpoint, should succeed
-        assert checkpointed >= 0
+            wal_path = Path(db_path + "-wal")
+            assert wal_path.stat().st_size > 0
+            busy, _, checkpointed = checkpoint(db_path)
+            assert busy == 0
+            assert checkpointed >= 0
+            # Closing the last connection can itself checkpoint and remove the WAL.
+            assert wal_path.stat().st_size == 0
+        finally:
+            conn2.close()
 
     def test_format_size(self):
         from wal_checkpoint import format_size

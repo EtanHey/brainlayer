@@ -683,6 +683,7 @@ def entity_lookup(
             "target_name": r.get("target_name") or r.get("source_name", ""),
             "target_type": r.get("target_type") or r.get("source_type", ""),
             "direction": r.get("direction", "outgoing"),
+            "expired_at": r.get("expired_at"),
             "confidence": r.get("confidence", 1.0),
             "description": r.get("description", ""),
         }

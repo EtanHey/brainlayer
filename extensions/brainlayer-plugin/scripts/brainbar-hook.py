@@ -238,9 +238,17 @@ def handle_stop(
     invoke_tool: Callable[[str, dict[str, Any]], Any] = call_mcp_tool,
 ) -> dict[str, str]:
     resolved_queue = queue_path or _queue_path()
+    stats = {}
     if flush_queue_fn is None:
+        deadline = time.monotonic() + 3
         queue_module = _queue_module()
-        flushed = queue_module.flush_queue(resolved_queue, _send_queue_batch_to_brainbar)
+        flushed = queue_module.flush_queue(
+            resolved_queue,
+            _send_queue_batch_to_brainbar,
+            batch_size=1,
+            remaining=lambda: deadline - time.monotonic(),
+            stats=stats,
+        )
     else:
         flushed = flush_queue_fn(resolved_queue)
 
@@ -264,6 +272,10 @@ def handle_stop(
             raise
         sleep_note = "brain_sleep unavailable"
 
+    if stats.get("quarantined"):
+        hint += f" quarantined {stats['quarantined']} queue records."
+    if stats.get("blank_bytes", 0) > 64 * 1024 * 1024:
+        hint += f"\nQueue blank prefix: {stats['blank_bytes']} bytes."
     return {"systemMessage": f"BrainLayer queued {flushed} memory events and {sleep_note}.{hint}"}
 
 

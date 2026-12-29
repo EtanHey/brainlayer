@@ -1146,6 +1146,13 @@ def rollback_repair(
         if PREIMAGE_TABLE not in _table_names(conn):
             return {**stats, "run_id": None, "preimage": "absent"}
         _ensure_preimage(conn)
+        if (
+            run_id
+            and conn.execute(
+                f"SELECT 1 FROM {PREIMAGE_TABLE} WHERE action = ? LIMIT 1", (_rollback_marker(run_id),)
+            ).fetchone()
+        ):
+            return {**stats, "run_id": run_id, "preimage": "already rolled back"}
         while True:
             target = run_id or _rollbackable_run(conn)
             if target is None:
@@ -1184,9 +1191,15 @@ def _undo_one_run(conn: sqlite3.Connection, target: str, stats: dict[str, Any]) 
                 # leaves every restored pointer dangling -- a rollback that
                 # reports success while breaking what it claimed to fix.
                 values = json.loads(payload)
-                # Clear the slot first: this run may have inserted its own
-                # row at that rowid, and FTS5 has no upsert.
-                conn.execute(f"DELETE FROM {table} WHERE rowid = ?", (rowid_value,))
+                # Apply allocates above each table's original maximum, so it
+                # cannot own a replacement in a slot it removed.
+                if conn.execute(f"SELECT 1 FROM {table}_content WHERE id = ?", (rowid_value,)).fetchone():
+                    raise RuntimeError(
+                        f"Cannot undo run {target}: {table} rowid {rowid_value} is occupied. "
+                        "A newer note's index entry holds that place and nothing was changed. Do not remove "
+                        "the entry by hand: its note would drop out of search. If that note itself is removed "
+                        f"later, --rollback-run {target} works again."
+                    )
                 columns = ", ".join(("rowid", *FTS_INSERT_COLUMNS))
                 marks = ", ".join("?" for _ in range(len(FTS_INSERT_COLUMNS) + 1))
                 conn.execute(f"INSERT INTO {table}({columns}) VALUES ({marks})", [rowid_value, *values])

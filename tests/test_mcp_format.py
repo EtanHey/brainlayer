@@ -152,8 +152,8 @@ class TestFormatSearchResults:
     def test_long_query_truncated(self):
         long_query = "a" * 200
         output = format_search_results(long_query, [], 0)
-        # Query should be truncated in header
-        assert len(output.split("\n")[0]) < 250
+        assert output.splitlines()[0] == f'## Search results for "{long_query[:49]}…" - 0 of 0 shown'
+        assert long_query not in output
 
     def test_compact_hides_chunk_id(self):
         results = [self._make_result(chunk_id="hide-me-123")]

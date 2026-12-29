@@ -516,7 +516,10 @@ class TestEntityFTS:
         store.upsert_entity("person-1", "person", "Deletable Entity")
 
         cursor = store.conn.cursor()
+        lookup = "SELECT entity_id FROM kg_entities_fts WHERE entity_id = ?"
+        assert cursor.execute(lookup, ("person-1",)).fetchall() == [("person-1",)]
         cursor.execute("DELETE FROM kg_entities WHERE id = ?", ("person-1",))
+        assert cursor.execute(lookup, ("person-1",)).fetchall() == []
 
         results = store.search_entities("Deletable Entity")
         assert len(results) == 0
@@ -545,6 +548,7 @@ class TestEntityVectorSearch:
 
         query_emb = mock_embedding("memory")
         results = store.search_entities_semantic(query_emb, entity_type="project", limit=5)
+        assert [r["id"] for r in results] == ["project-1"]
         assert all(r["entity_type"] == "project" for r in results)
 
     def test_vector_search_multiple_entities(self, store, mock_embedding):

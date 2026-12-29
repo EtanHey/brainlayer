@@ -808,7 +808,7 @@ def test_second_read_does_not_replace_a_longer_or_better_list(prior):
     ranking = fts_parts._Ranking(["word"], 3, 6, index, True)
     ranking.ranks = {i: i - 10.0 for i in range(1, 10)}
     earlier = [(str(i), rank, i) for rank, i in prior]
-    ranking.best = earlier
+    ranking.best = earlier.copy()
     with pytest.raises(fts_parts.ClockStopped):
         ranking.keep_best()
     assert ranking.best == earlier

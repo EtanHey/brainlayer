@@ -2254,6 +2254,7 @@ def test_drive_upload_resumes_from_confirmed_offset_after_one_stall(tmp_path, mo
     snapshot.write_bytes(b"abcdef")
     service = _stub_backup_for_drive_upload(backup_daily, monkeypatch, snapshot)
     ranges = []
+    bodies = []
     timeouts = []
     first_chunk = True
     query_attempts = 0
@@ -2265,6 +2266,7 @@ def test_drive_upload_resumes_from_confirmed_offset_after_one_stall(tmp_path, mo
             nonlocal first_chunk, query_attempts
             content_range = headers["Content-Range"]
             ranges.append(content_range)
+            bodies.append(data)
             timeouts.append(timeout)
             if content_range == "bytes 0-5/6" and first_chunk:
                 first_chunk = False
@@ -2302,6 +2304,7 @@ def test_drive_upload_resumes_from_confirmed_offset_after_one_stall(tmp_path, mo
     )
 
     assert ranges == ["bytes 0-5/6", "bytes */6", "bytes */6", "bytes 3-5/6"]
+    assert bodies == [b"abcdef", b"", b"", b"def"]
     assert timeouts == pytest.approx([5.02] * 4)
     assert verified == [
         (
@@ -3252,10 +3255,12 @@ class _ScriptedUploadSession:
     def __init__(self, script):
         self.script = script
         self.ranges: list[str] = []
+        self.bodies: list[bytes] = []
 
     def put(self, url, *, headers, data, timeout):  # noqa: ARG002
         content_range = headers["Content-Range"]
         self.ranges.append(content_range)
+        self.bodies.append(data)
         outcome = self.script(content_range, len(self.ranges))
         if isinstance(outcome, BaseException):
             raise outcome
@@ -3265,8 +3270,10 @@ class _ScriptedUploadSession:
         pass
 
 
-def _run_scripted_upload(backup_daily, monkeypatch, snapshot, script, *, chunk_size=2):
+def _run_scripted_upload(backup_daily, monkeypatch, snapshot, script, *, chunk_size=2, bodies=None):
     session = _ScriptedUploadSession(script)
+    if bodies is not None:
+        session.bodies = bodies
     posts = []
 
     def fake_post(*args, **kwargs):  # noqa: ARG001
@@ -3304,9 +3311,11 @@ def test_drive_upload_reset_on_middle_chunk_probes_and_resumes_from_confirmed_of
             return _DriveResponse(308, headers={"Range": "bytes=0-3"})
         return _DriveResponse(200, payload={"id": "drive-file-id", "size": "6"})
 
-    result, ranges, posts = _run_scripted_upload(backup_daily, monkeypatch, snapshot, script)
+    bodies = []
+    result, ranges, posts = _run_scripted_upload(backup_daily, monkeypatch, snapshot, script, bodies=bodies)
 
     assert ranges == ["bytes 0-1/6", "bytes 2-3/6", "bytes */6", "bytes 4-5/6"]
+    assert bodies == [b"ab", b"cd", b"", b"ef"]
     assert result["id"] == "drive-file-id"
     assert len(posts) == 1
 

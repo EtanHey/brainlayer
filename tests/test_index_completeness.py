@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -816,6 +817,50 @@ def test_repair_refuses_the_live_db(tmp_path: Path, monkeypatch):
         repair_index_completeness(live, git_sha=GIT_SHA, apply=True)
 
 
+def test_rollback_refuses_reused_orphan_rowid(store: VectorStore):
+    _add(store, "kept")
+    cursor = store.conn.cursor()
+    cursor.execute("INSERT INTO chunks_fts(content, chunk_id) VALUES ('old payload', 'ghost')")
+    slot = store.conn.last_insert_rowid()
+    # Undo restores this pointer before reaching the occupied slot.
+    cursor.execute("INSERT INTO chunk_fts_rowids(chunk_id, fts_rowid) VALUES ('ghost', ?)", (slot,))
+    store.close()  # Keep APSW closed while the repair and later writer use sqlite3.
+    original = _fts_snapshot(store)
+    result = repair_index_completeness(store.db_path, git_sha=GIT_SHA, apply=True)
+    assert result.orphans_deleted == 2
+    history = f"SELECT * FROM {PREIMAGE_TABLE} ORDER BY seq"
+    search = "SELECT rowid, chunk_id, content FROM chunks_fts WHERE chunks_fts MATCH 'marigold'"
+    expected = [(slot, "later", "marigold meadow")]
+    with closing(_sqlite(store)) as conn:
+        conn.isolation_level = None
+        assert conn.execute("SELECT 1 FROM chunks_fts WHERE rowid = ?", (slot,)).fetchone() is None
+        insert_canonical_chunk(
+            conn, {"id": "later", "content": "marigold meadow", "source": "test", "content_class": "knowledge"}
+        )
+        pointer = "SELECT fts_rowid FROM chunk_fts_rowids WHERE chunk_id = 'later'"
+        assert conn.execute(pointer).fetchone() == (slot,)
+        repaired = _fts_snapshot(store)
+        preimages = conn.execute(history).fetchall()
+        assert conn.execute(search).fetchall() == expected
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="occupied") as refusal:
+                try:
+                    rollback_repair(store.db_path)
+                finally:
+                    assert conn.execute(search).fetchall() == expected
+            assert str(slot) in str(refusal.value)
+            assert _fts_snapshot(store) == repaired
+            assert conn.execute(history).fetchall() == preimages
+
+        # Once the later note is removed normally, the same run can be undone.
+        conn.execute("DELETE FROM chunks WHERE id = 'later'")
+    assert rollback_repair(store.db_path)["run_id"] == result.run_id
+    assert _fts_snapshot(store) == original
+    assert rollback_repair(store.db_path)["run_id"] is None
+    again = rollback_repair(store.db_path, run_id=result.run_id)
+    assert (again["preimage"], again["runs"], again["restored_rows"]) == ("already rolled back", [], 0)
+
+
 def test_orphan_deletes_only_index_rows(store: VectorStore):
     _add(store, "ghosted", content="ghosted content")
     cursor = store.conn.cursor()
@@ -835,3 +880,83 @@ def test_orphan_deletes_only_index_rows(store: VectorStore):
     finally:
         conn.close()
     assert payloads and json.loads(payloads[0][0])[6] == "ghosted", "orphan deletes are preimaged"
+
+
+@pytest.mark.parametrize("action", ["misroute", "dedupe", "rebuild", "orphan"])
+def test_rollback_preserves_later_operational_owner(store: VectorStore, action: str):
+    _add(store, "kept", content="unrelated knowledge")
+    if action != "orphan":
+        _add(store, "old", content="earlier text", content_class="operational" if action == "rebuild" else "knowledge")
+    store.close()
+    table = "chunks_fts_operational"
+    with closing(_sqlite(store)) as conn:
+        conn.isolation_level = None
+        if action == "dedupe":
+            conn.execute("UPDATE chunks SET archived_at = '2026-01-01T00:00:00Z' WHERE id = 'old'")
+        # An active leak, an archived pair, a duplicate of a routed row, or a ghost.
+        for _ in range(2 if action == "dedupe" else 1):
+            conn.execute("INSERT INTO chunks_fts_operational(content, chunk_id) VALUES ('earlier text', 'old')")
+        old_slots = [row[0] for row in conn.execute("SELECT rowid FROM chunks_fts_operational ORDER BY rowid")]
+        result = repair_index_completeness(store.db_path, git_sha=GIT_SHA, apply=True)
+        removed = conn.execute(
+            f"SELECT rowid_value FROM {PREIMAGE_TABLE} WHERE run_id = ? AND table_name = ? AND action = ? "
+            "ORDER BY rowid_value",
+            (result.run_id, table, action),
+        ).fetchall()
+        assert removed == [(slot,) for slot in (old_slots[1:] if action == "dedupe" else old_slots)]
+        if action == "rebuild":
+            # The freshly rebuilt row is above both old slots. Retire its chunk
+            # normally so the next canonical writer can reclaim the first slot.
+            assert conn.execute("SELECT rowid FROM chunks_fts_operational").fetchall() == [(max(old_slots) + 1,)]
+            conn.execute("DELETE FROM chunks WHERE id = 'old'")
+        slot = removed[0][0]
+        assert conn.execute("SELECT 1 FROM chunks_fts_operational WHERE rowid = ?", (slot,)).fetchone() is None
+        insert_canonical_chunk(
+            conn, {"id": "ops", "content": "cobalt lantern", "source": "test", "content_class": "operational"}
+        )
+        pointer = "SELECT operational_rowid FROM chunk_fts_rowids WHERE chunk_id = 'ops'"
+        search = (
+            "SELECT rowid, chunk_id, content FROM chunks_fts_operational WHERE chunks_fts_operational MATCH 'cobalt'"
+        )
+        expected = [(slot, "ops", "cobalt lantern")]
+        assert conn.execute(pointer).fetchone() == (slot,)
+        assert conn.execute(search).fetchall() == expected
+        before = _fts_snapshot(store)
+        history = f"SELECT * FROM {PREIMAGE_TABLE} ORDER BY seq"
+        preimages = conn.execute(history).fetchall()
+        for all_runs in (False, True):
+            with pytest.raises(RuntimeError, match="occupied") as refusal:
+                try:
+                    rollback_repair(store.db_path, all_runs=all_runs)
+                finally:
+                    assert conn.execute(search).fetchall() == expected
+                    assert conn.execute(pointer).fetchone() == (slot,)
+                    assert _fts_snapshot(store) == before
+                    assert conn.execute(history).fetchall() == preimages
+            message = str(refusal.value)
+            assert table in message and str(slot) in message and result.run_id in message
+            assert "--rollback-run" in message
+
+
+def test_repair_allocates_above_each_original_max_and_rollback_all_restores(store: VectorStore):
+    _add(store, "note")
+    _add(store, "ops", content="operational text", content_class="operational")
+    store.close()
+    tables = ("chunks_fts", "chunks_fts_trigram", "chunks_fts_operational")
+    with closing(_sqlite(store)) as conn:
+        conn.isolation_level = None
+        for index, table in enumerate(tables, start=1):
+            owner = "ops" if table == "chunks_fts_operational" else "note"
+            conn.execute(
+                f"INSERT INTO {table}(rowid, content, chunk_id) VALUES (?, 'duplicate', ?)", (index * 10, owner)
+            )
+        before = _fts_snapshot(store)
+        result = repair_index_completeness(store.db_path, git_sha=GIT_SHA, apply=True, batch_size=1)
+        inserts = conn.execute(
+            f"SELECT table_name, rowid_value FROM {PREIMAGE_TABLE} WHERE run_id = ? AND action = 'insert'",
+            (result.run_id,),
+        ).fetchall()
+        assert sorted(inserts) == sorted((table, max(before[table])[0] + 1) for table in tables)
+        assert rollback_repair(store.db_path, all_runs=True)["runs"] == [result.run_id]
+        assert _fts_snapshot(store) == before
+        assert rollback_repair(store.db_path, all_runs=True)["runs"] == []

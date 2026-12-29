@@ -375,6 +375,161 @@ def test_large_archive_with_neighbor_keeps_moving(tmp_path, monkeypatch, compres
         w.stop()
 
 
+@pytest.mark.parametrize("reason", ["full", "unreadable"])
+def test_archive_refused_before_first_read_alarms_and_recovers(tmp_path, monkeypatch, compress, reason):
+    import base64
+    import random
+    from types import SimpleNamespace
+
+    from brainlayer import codex_zst
+    from tests.test_codex_zst_watcher import watcher
+
+    text = base64.b64encode(random.Random(17).randbytes(1200 * 1024)).decode()
+    archive = compress("waiting.jsonl.zst", rollout(text))
+    logical = str(archive.with_suffix(""))
+    size = archive.stat().st_size
+    assert size > 1024 * 1024
+    w, _ = watcher(tmp_path, monkeypatch)
+    w.health_path = tmp_path / "health.json"
+    now = 0
+    w.coverage_watchdog = CoverageWatchdog(now_fn=lambda: now)
+    try:
+        with monkeypatch.context() as pause:
+            if reason == "full":
+                pause.setattr(codex_zst, "queue_has_capacity", lambda: False)
+            else:
+
+                def denied(path):
+                    assert path == tmp_path / "queue"
+                    raise PermissionError("synthetic queue is unreadable")
+
+                pause.setattr(codex_zst, "os", SimpleNamespace(**(vars(codex_zst.os) | {"scandir": denied})))
+
+            for now in range(0, 331, 30):
+                w.poll_once()
+                health = json.loads(w.health_path.read_text())
+                assert logical not in w._tailers
+                if now < 300:
+                    assert "offset_lag" not in health["alert_reasons"]
+            assert "offset_lag" in health["alert_reasons"]
+            assert health["max_offset_lag_bytes"] == health["catch_up"]["bytes_behind"] == size
+        now = 360
+        w.poll_once()
+        health = json.loads(w.health_path.read_text())
+        assert w._tailers[logical].decoder.position > 0
+        assert "offset_lag" not in health["alert_reasons"]
+        assert health["catch_up"]["bytes_behind"] == 0
+    finally:
+        w.stop()
+
+
+@pytest.mark.parametrize("cap,budget", [(1, 8192), (2, 4096)], ids=["files", "bytes"])
+def test_unopened_archive_waiting_for_budget_does_not_alarm(tmp_path, monkeypatch, compress, cap, budget):
+    from tests.test_codex_zst_watcher import watcher
+
+    compress("active.jsonl.zst", rollout("a" * (32 * 4096)))
+    w, _ = watcher(tmp_path, monkeypatch, cap=cap, budget=budget)
+    w.health_path = tmp_path / "health.json"
+    now = 0
+    w.coverage_watchdog = CoverageWatchdog(now_fn=lambda: now, lag_threshold_bytes=1)
+    try:
+        monkeypatch.setattr(w, "max_read_bytes_per_file", 4096)
+        w.poll_once()
+        waiting = compress("waiting.jsonl.zst", rollout())
+        logical = str(waiting.with_suffix(""))
+        for now in range(30, 391, 30):
+            w.poll_once()
+            assert logical not in w._tailers
+            assert w._offset_lags([logical]) == {logical: 0}
+            assert "offset_lag" not in json.loads(w.health_path.read_text())["alert_reasons"]
+    finally:
+        w.stop()
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["free-after-refusal", "yes-then-no"])
+def test_shared_queue_capacity_prevents_archive_lag(tmp_path, monkeypatch, compress, mixed):
+    import base64
+    import random
+
+    from tests.test_codex_zst_watcher import watcher
+
+    compress("active.jsonl.zst", rollout("a" * (64 * 4096)))
+    w, _ = watcher(tmp_path, monkeypatch, cap=2 if mixed else 1, budget=8192 if mixed else 4096)
+    monkeypatch.setattr(w, "max_read_bytes_per_file", 4096)
+    w.health_path = tmp_path / "health.json"
+    now = 0
+    w.coverage_watchdog = CoverageWatchdog(now_fn=lambda: now)
+    answers = []
+
+    def capacity():
+        # The active decoder goes first. Never admit the waiting archive.
+        available = not answers and now < 480 and (mixed or now != 30)
+        answers.append(available)
+        return available
+
+    def poll(expected):
+        answers.clear()
+        w.poll_once()
+        assert answers == expected
+        return "offset_lag" in json.loads(w.health_path.read_text())["alert_reasons"]
+
+    monkeypatch.setattr("brainlayer.codex_zst.queue_has_capacity", capacity)
+    try:
+        assert not poll([True])
+        text = base64.b64encode(random.Random(17).randbytes(1200 * 1024)).decode()
+        waiting = compress("waiting.jsonl.zst", rollout(text))
+        logical = str(waiting.with_suffix(""))
+        assert waiting.stat().st_size > 1024 * 1024
+        alerts = []
+        for now in range(30, 451, 30):
+            expected = [True, False] if mixed else ([False, False] if now == 30 else [True])
+            if poll(expected):
+                alerts.append(now)
+            assert logical not in w._tailers
+        assert alerts == []
+        assert w._offset_lags([logical]) == {logical: 0}
+
+        # Capacity in a previous poll must not suppress a fresh sustained refusal.
+        for now in range(480, 811, 30):
+            if poll([False, False]):
+                alerts.append(now)
+        assert alerts == [780, 810]
+        assert w._offset_lags([logical]) == {logical: waiting.stat().st_size}
+    finally:
+        w.stop()
+
+
+@pytest.mark.parametrize("change", ["same", "replaced", "absent"])
+def test_no_queue_checks_keep_refusal_only_for_same_archive(tmp_path, monkeypatch, compress, change):
+    from tests.test_codex_zst_watcher import watcher
+
+    compress("active.jsonl.zst", rollout("a" * (16 * 4096)))
+    w, _ = watcher(tmp_path, monkeypatch, budget=4096)
+    try:
+        w.poll_once()
+        archive = compress("waiting.jsonl.zst", rollout())
+        logical = str(archive.with_suffix(""))
+        with monkeypatch.context() as pause:
+            pause.setattr("brainlayer.codex_zst.queue_has_capacity", lambda: False)
+            w.poll_once()
+        assert w._offset_lags([logical]) == {logical: archive.stat().st_size}
+        # With no budget nobody observes the shared queue, so only identity can clear the finding.
+        monkeypatch.setattr(w, "_zst_limits", (0, 0))
+        monkeypatch.setattr("brainlayer.codex_zst.queue_has_capacity", lambda: pytest.fail("unexpected queue check"))
+        if change != "same":
+            saved = archive.rename(tmp_path / "waiting.saved")
+            if change == "absent":
+                w.poll_once()
+                saved.rename(archive)
+            else:
+                compress("waiting.jsonl.zst", rollout("replacement"))
+        w.poll_once()
+        assert logical not in w._tailers
+        assert w._offset_lags([logical]) == {logical: archive.stat().st_size if change == "same" else 0}
+    finally:
+        w.stop()
+
+
 def test_archive_waiting_for_its_turn_is_not_stopped(tmp_path, monkeypatch, compress):
     """Two active archives share one budget: the one behind stands still until the first is done."""
     from tests.test_codex_zst_watcher import watcher
@@ -440,6 +595,9 @@ def test_archive_progress_ignores_failed_poll_and_resets_after_one_gap(tmp_path,
             replacement.replace(archive)
             w.poll_once()
             assert w._offset_lags([logical]) == {logical: 0}
+            # A fresh baseline must not hide continued refusal of the replacement.
+            w.poll_once()
+            assert w._offset_lags([logical]) == {logical: archive.stat().st_size}
         w.poll_once()
         assert w._offset_lags([logical]) == {logical: 0}
     finally:

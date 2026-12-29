@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 VECTOR_SITES = {
     ("vector_store.py", "_upsert_chunk_vector"): 2,
     ("vector_store.py", "_delete_chunk_vector"): 2,
-    ("vector_store.py", "upsert_chunks"): 1,
+    ("vector_store.py", "upsert_chunks"): 2,
     ("vector_store.py", "archive_chunk"): 1,
     ("vector_store.py", "supersede_chunk"): 1,
     ("drain.py", "_insert_precomputed_embedding"): 2,
@@ -25,7 +25,7 @@ VECTOR_SITES = {
     ("source_class_migration.py", "_remove_brain_worker_vector_rows"): 1,
     ("doctor.py", "_cleanup_probe"): 1,
     ("index_completeness.py", "_delete_index_row"): 1,
-    ("index_completeness.py", "_undo_one_run"): 2,
+    ("index_completeness.py", "_undo_one_run"): 1,
     ("vector_repair.py", "replace_pair"): 2,
     ("mask_at_rest.py", "_put_vectors"): 1,
 }
@@ -54,6 +54,15 @@ def vector_sites(source):
             parent = parents[parent]
         sites.append(parent.name if isinstance(parent, ast.FunctionDef) else "<module>")
     return tuple(sites)
+
+
+SOURCE_REPLACEMENT = """
+skipped_duplicates = 0
+old_ids = list(cursor.execute("SELECT id FROM chunks WHERE source_file = ?", (replace_source_file,)))
+for (old_id,) in old_ids:
+    self._delete_chunk_vector(cursor, old_id)
+cursor.execute("DELETE FROM chunks WHERE source_file = ?", (replace_source_file,))
+"""
 
 
 def check_vector_sources(sources):
@@ -121,7 +130,18 @@ def check_vector_sources(sources):
     calls = [
         n for n in ast.walk(fn) if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "_delete_chunk_vector"
     ]
-    assert calls and all(call in guarded for call in calls)
+    # Replacing a whole source drops the vectors of exactly the notes it deletes in the same transaction.
+    replacing = [
+        guard
+        for guard in ast.walk(fn)
+        if isinstance(guard, ast.If)
+        and ast.unparse(guard.test) == "replace_source_file is not None"
+        and [ast.dump(stmt) for stmt in guard.body] == [ast.dump(stmt) for stmt in ast.parse(SOURCE_REPLACEMENT).body]
+    ]
+    assert len(replacing) == 1, "source replacement guard"
+    replaced = [n for stmt in replacing[0].body for n in ast.walk(stmt)]
+    assert sum(call in replaced for call in calls) == 1, "source replacement guard"
+    assert calls and all(call in guarded or call in replaced for call in calls)
     # Repair and undo: no write before the note is compared, inside the same write transaction.
     body = functions(sources["vector_repair.py"])["replace_pair"].body
     guards = [ast.unparse(n.test) for n in body[1:3] if isinstance(n, ast.If)]
@@ -168,7 +188,22 @@ def test_verdict_oracle_imports_are_independent(path):
     check_oracle((ROOT / path).read_text())
 
 
-@pytest.mark.parametrize("rule", ["vector", "guard", "repair", "masking", "undo", "identity", "oracle", "reexport"])
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "vector",
+        "guard",
+        "replace",
+        "replace-id",
+        "replace-source",
+        "repair",
+        "masking",
+        "undo",
+        "identity",
+        "oracle",
+        "reexport",
+    ],
+)
 def test_planted_violations_are_rejected(rule, sources):
     if rule == "identity":
         with pytest.raises(AssertionError, match="bad_identity"):
@@ -187,12 +222,25 @@ def test_planted_violations_are_rejected(rule, sources):
     else:
         path, guard, message = {
             "guard": ("dedupe.py", "if embedding_changed:", "merge invalidation"),
+            "replace": (
+                "vector_store.py",
+                'cursor.execute("DELETE FROM chunks WHERE source_file = ?", (replace_source_file,))',
+                "source replacement guard",
+            ),
+            "replace-id": ("vector_store.py", "_delete_chunk_vector(cursor, old_id)", "source replacement guard"),
+            "replace-source": ("vector_store.py", "old_ids = list(", "source replacement guard"),
             "repair": ("vector_repair.py", "if self.look(chunk_id) != seen:", "repair guard"),
             "masking": ("mask_at_rest.py", "if _embedding_changed(at, new):", "masking must compare"),
             "undo": ("mask_at_rest.py", 'if "vectors" in at.row:', "masking must compare"),
         }[rule]
         assert guard in sources[path], "the planted violation changes nothing"
-        changed[path] = sources[path].replace(guard, "if False:" if rule == "repair" else "if True:")
+        planted = {
+            "replace": "pass",
+            "replace-id": "_delete_chunk_vector(cursor, chunk_id)",
+            "replace-source": "replace_source_file = 'other'; old_ids = list(",
+            "repair": "if False:",
+        }
+        changed[path] = sources[path].replace(guard, planted.get(rule, "if True:"))
     with pytest.raises(AssertionError, match=message):
         check_vector_sources(changed)
 

@@ -3,6 +3,7 @@ import shutil
 import sqlite3
 from pathlib import Path
 
+import apsw
 import pytest
 
 from brainlayer.vector_store import VectorStore
@@ -293,7 +294,8 @@ def test_backfill_seeds_half_life_and_pins_core_tags(tmp_path):
     assert stats["updated_rows"] == 3
 
 
-def test_backfill_adds_missing_decay_columns_on_pre_v3_db(tmp_path):
+@pytest.fixture
+def pre_v3_db(tmp_path):
     database_path = tmp_path / "pre-v3.db"
     connection = sqlite3.connect(database_path)
     connection.execute(
@@ -334,6 +336,11 @@ def test_backfill_adds_missing_decay_columns_on_pre_v3_db(tmp_path):
     )
     connection.commit()
     connection.close()
+    return database_path
+
+
+def test_backfill_adds_missing_decay_columns_on_pre_v3_db(pre_v3_db):
+    database_path = pre_v3_db
 
     from brainlayer.decay_backfill import backfill_decay_fields
 
@@ -346,6 +353,56 @@ def test_backfill_adds_missing_decay_columns_on_pre_v3_db(tmp_path):
     assert row[0] == 30.0
     assert row[1] == 1
     assert row[2] is not None
+
+
+def test_backfill_preview_missing_path(tmp_path):
+    from brainlayer.decay_backfill import backfill_decay_fields
+
+    path = tmp_path / "absent.db"
+    try:
+        with pytest.raises(FileNotFoundError, match="absent.db"):
+            backfill_decay_fields(path, dry_run=True)
+    finally:
+        assert not path.exists()
+
+
+def _decay_snapshot(path):
+    db = apsw.Connection(str(path), flags=apsw.SQLITE_OPEN_READONLY)
+    try:
+        return (
+            list(db.execute("SELECT * FROM sqlite_schema ORDER BY name")),
+            list(db.execute("SELECT * FROM chunks ORDER BY id")),
+        )
+    finally:
+        db.close()
+
+
+def test_backfill_preview_preserves_legacy_schema(pre_v3_db):
+    from brainlayer.decay_backfill import backfill_decay_fields
+
+    before = _decay_snapshot(pre_v3_db)
+    try:
+        with pytest.raises(ValueError, match="migration"):
+            backfill_decay_fields(pre_v3_db, dry_run=True)
+    finally:
+        assert _decay_snapshot(pre_v3_db) == before
+
+
+def test_backfill_preview_counts_only_eligible_rows(tmp_path, monkeypatch):
+    from brainlayer import decay_backfill
+
+    path = tmp_path / "current.db"
+    seeded = VectorStore(path)
+    seeded.conn.executemany(
+        """INSERT INTO chunks (id, content, metadata, source_file, created_at, last_retrieved)
+           VALUES (?, 'example', '{}', 'sample.jsonl', '2026-01-01', ?)""",
+        [("new", None), ("other", None), ("seen", 42)],
+    )
+    seeded.close()
+    before = _decay_snapshot(path)
+    monkeypatch.setattr(decay_backfill, "VectorStore", lambda *_: pytest.fail("preview bootstrapped a writer"))
+    assert decay_backfill.backfill_decay_fields(path, dry_run=True) == {"updated_rows": 2}
+    assert _decay_snapshot(path) == before
 
 
 def test_archive_chunk_sets_archived_flag(store):

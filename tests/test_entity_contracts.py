@@ -414,8 +414,7 @@ class TestHealthScoring:
 
         contracts = load_contracts(str(contracts_path))
         result = score_entity(populated_store, "ent-coach", "agent", contracts["agent"])
-        # capabilities is partially there in metadata, memory_domains is missing
-        assert isinstance(result["missing_required"], list)
+        assert result["missing_required"] == ["memory_domains"]
 
     def test_tool_entity_scoring(self, populated_store, contracts_path):
         """BrainLayer (tool) should also get scored."""

@@ -1,14 +1,20 @@
 import io
 import json
 import os
+import shlex
+import socket
 import sqlite3
+import subprocess
+import sys
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from brainlayer.note_project import encode_folder
 from brainlayer.vector_store import VectorStore
+from tests._clock import patch_clock
 
 GUEST_HOME = Path("/home/guest")
 GUEST = encode_folder(str(GUEST_HOME))
@@ -82,6 +88,232 @@ def run(db, *args):
     from scripts import relabel_project_names as repair
 
     return repair.main(["--db", str(db), "--rollback-artifact", str(db.parent / "undo"), *args])
+
+
+@pytest.fixture
+def busy_store(home, monkeypatch):
+    import brainlayer
+    from scripts import relabel_project_names as repair
+
+    root = Path(__file__).resolve().parents[1]
+    assert Path(brainlayer.__file__).resolve().is_relative_to(root / "src")
+    assert Path(repair.__file__).resolve() == root / "scripts/relabel_project_names.py"
+    db = database(home, [("old", "invented", "2026")] * 2)
+    changes = [("0", "old", "new"), ("1", "old", "new")]
+    monkeypatch.setattr(repair, "plan", lambda *_: changes)
+    monkeypatch.setattr(repair, "TURN_ROWS", 1)
+    peer = sqlite3.connect(db, isolation_level=None, timeout=0)
+    try:
+        yield repair, db, peer
+    finally:
+        peer.close()
+
+
+def busy_clock(monkeypatch, repair, pause):
+    elapsed = 0
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += pause(seconds)
+        assert elapsed <= 360, "busy retry exceeded safety escape"
+
+    # The script imports both clock functions directly. Bind only its local aliases.
+    monkeypatch.setattr(repair, "time", time, raising=False)
+    patch_clock(monkeypatch, repair, monotonic=lambda: elapsed, sleep=advance)
+    monkeypatch.setattr(repair, "monotonic", repair.time.monotonic)
+    monkeypatch.setattr(repair, "sleep", repair.time.sleep)
+
+
+@pytest.mark.parametrize("mode", ["--apply", "--rollback"])
+def test_busy_default_partial_resume(busy_store, monkeypatch, capsys, mode):
+    repair, db, peer = busy_store
+    undo = db.parent / "undo file"
+    args = ["--db", str(db), "--rollback-artifact", str(undo), mode, "--allow-history"]
+    if mode == "--rollback":
+        assert repair.main([*args[:-2], "--apply"]) == 0
+    else:
+        args.extend(["--since", "2026-01-01", "--limit-rows", "2"])
+    waits = []
+
+    def pause(seconds):
+        if not peer.in_transaction:
+            peer.execute("BEGIN IMMEDIATE")
+            return 0
+        waits.append(seconds)
+        if len(waits) == 3:  # Let the unbounded original finish.
+            peer.rollback()
+        return 60
+
+    with monkeypatch.context() as m:
+        busy_clock(m, repair, pause)
+        assert repair.main(args) == 3
+    assert len(waits) == 2
+    error = capsys.readouterr().err
+    assert "updated 1, skipped 0" in error
+    assert shlex.split(error.split("Retry: ")[1])[2:] == args
+    peer.rollback()
+    assert [r[1] for r in snapshot(db)] == ["new", "old"]
+    history = undo.read_bytes()
+    assert len(repair.artifact(undo)) == 2
+    assert repair.main(args) == 0
+    assert undo.read_bytes().startswith(history)
+    assert [r[1] for r in snapshot(db)] == ["new" if mode == "--apply" else "old"] * 2
+    assert repair.main([*args[:4], "--rollback"]) == 0
+    assert [r[1] for r in snapshot(db)] == ["old", "old"]
+
+
+def test_busy_limit_resets_after_each_commit(busy_store, monkeypatch):
+    repair, db, peer = busy_store
+    peer.execute("BEGIN IMMEDIATE")
+    waits = []
+
+    def pause(seconds):
+        if peer.in_transaction:
+            waits.append(seconds)
+            peer.rollback()
+            return 0.75
+        peer.execute("BEGIN IMMEDIATE")
+        return seconds
+
+    busy_clock(monkeypatch, repair, pause)
+    assert run(db, "--apply", "--busy-limit-seconds", "1") == 0
+    assert len(waits) == 2
+    assert [r[1] for r in snapshot(db)] == ["new", "new"]
+
+
+def test_busy_short_limit_clips_sleep(busy_store, monkeypatch, capsys):
+    repair, db, peer = busy_store
+    peer.execute("BEGIN IMMEDIATE")
+    waits = []
+
+    def pause(seconds):
+        waits.append(seconds)
+        assert len(waits) == 1
+        return seconds
+
+    busy_clock(monkeypatch, repair, pause)
+    assert run(db, "--apply", "--busy-limit-seconds", "0.003") == 3
+    assert waits == [0.003]
+    assert "updated 0, skipped 0" in capsys.readouterr().err
+    assert [r[1] for r in snapshot(db)] == ["old", "old"]
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "-inf"])
+def test_busy_invalid_limit(busy_store, value, capsys):
+    _, db, _ = busy_store
+    with pytest.raises(SystemExit) as exc:
+        run(db, "--apply", f"--busy-limit-seconds={value}")
+    assert exc.value.code == 2
+    assert "finite positive" in capsys.readouterr().err
+    assert not (db.parent / "undo").exists()
+
+
+def test_busy_does_not_retry_other_errors(busy_store, monkeypatch, capsys):
+    repair, db, peer = busy_store
+    peer.execute("DROP TABLE chunks")
+    monkeypatch.setattr(repair, "sleep", lambda _: pytest.fail("retried a missing table"))
+    assert run(db, "--apply") == 1
+    assert capsys.readouterr().err == "Repair failed (OperationalError).\n"
+
+
+@pytest.mark.parametrize("writer", [False, True], ids=["alone", "writer"])
+def test_cli_kill_reapply_rollback(tmp_path, writer):
+    import brainlayer
+
+    root = Path(__file__).resolve().parents[1]
+    assert Path(brainlayer.__file__).resolve().is_relative_to(root / "src")
+    assert Path.home().parent == tmp_path.parent
+    assert os.environ["BRAINLAYER_TEST_PATH_PROVENANCE"] == "pytest"
+    assert os.environ["BRAINLAYER_FORBID_BRAINBAR_SOCKET"] == "1"
+    assert os.environ["BRAINLAYER_FORBID_EMBEDDING_MODEL"] == "1"
+    db = tmp_path / "labels.db"
+    undo = tmp_path / "undo.jsonl"
+    cli = [sys.executable, "-B", str(root / "scripts/relabel_project_names.py"), "--db", str(db)]
+    cli.extend(["--rollback-artifact", str(undo)])
+    total = 8000
+    expected = {}
+
+    def insert(first, count, project):
+        for key in range(first, first + count):
+            expected[key] = (project, f"river habitat survey {key}", f"survey-{key}", "2026-12-28")
+            peer.execute("INSERT INTO chunks VALUES (?,?,?,?,?)", (str(key), *expected[key]))
+            peer.execute("INSERT INTO notes(rowid,content) VALUES (?,?)", (key, expected[key][1]))
+            peer.execute("INSERT INTO tags VALUES (?,?)", (key, f"zone-{key % 7}"))
+
+    def verify(stage):
+        rows = peer.execute("SELECT * FROM chunks ORDER BY rowid").fetchall()
+        assert [row[0] for row in rows] == [str(key) for key in expected]
+        for chunk_id, project, *other in rows:
+            key = int(chunk_id)
+            original, *fields = expected[key]
+            assert other == fields
+            if key > total or stage == "rollback":
+                assert project == original
+            elif stage == "apply":
+                assert project == "brainlayer"
+            else:
+                assert project in (original, "brainlayer")
+        assert peer.execute("SELECT * FROM tags ORDER BY id").fetchall() == [
+            (key, f"zone-{key % 7}") for key in expected
+        ]
+        assert peer.execute("SELECT rowid,content FROM notes ORDER BY rowid").fetchall() == [
+            (key, row[1]) for key, row in expected.items()
+        ]
+        assert peer.execute("SELECT doc,offset,term FROM terms ORDER BY doc,offset").fetchall() == [
+            (key, pos, word) for key, row in expected.items() for pos, word in enumerate(row[1].split())
+        ]
+
+    def lock_after_progress(previous):
+        assert control.recv(1) == b"C", "child exited before a committed turn"
+        assert peer.execute("SELECT project FROM chunks WHERE id=?", (previous + 1,)).fetchone()[0] == "brainlayer"
+        peer.execute("BEGIN IMMEDIATE")
+        done = peer.execute("SELECT count(*) FROM chunks WHERE project='brainlayer'").fetchone()[0]
+        assert previous < done < total
+        return done
+
+    with closing(sqlite3.connect(db, isolation_level=None, timeout=1)) as peer:
+        peer.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE chunks(id TEXT PRIMARY KEY, project TEXT, content TEXT, source_file TEXT, created_at TEXT);
+            CREATE INDEX by_project ON chunks(project);
+            CREATE TABLE tags(id INTEGER PRIMARY KEY, tag TEXT);
+            CREATE VIRTUAL TABLE notes USING fts5(content);
+            CREATE VIRTUAL TABLE terms USING fts5vocab(notes, 'instance');
+            BEGIN IMMEDIATE;
+        """)
+        insert(1, total, OLD)
+        peer.commit()
+        control, remote = socket.socketpair()
+        with control, remote:
+            control.settimeout(7)
+            helper = Path(__file__).with_name("relabel_turn_child.py")
+            command = [*cli[:2], str(helper), str(remote.fileno()), *cli[3:], "--apply"]
+            with subprocess.Popen(command, pass_fds=(remote.fileno(),)) as child:
+                remote.close()  # EOF must be visible if the child exits early.
+                try:
+                    done = lock_after_progress(0)
+                    if writer:
+                        insert(total + 1, 13, "fieldwork")
+                        peer.commit()
+                        control.sendall(b"G")
+                        done = lock_after_progress(done)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait(timeout=2)
+                    peer.rollback()
+        assert child.returncode == -9
+        assert peer.execute("SELECT count(*) FROM chunks WHERE project='brainlayer'").fetchone()[0] == done
+        print(f"Killed after {done}/{total} rows committed, {len(expected) - total} peer inserts")
+        history = undo.read_bytes()
+        assert [json.loads(line) for line in history.splitlines()] == [
+            [str(key), OLD, "brainlayer"] for key in range(1, total + 1)
+        ]
+        verify("killed")
+        for stage in ("apply", "rollback"):
+            subprocess.run([*cli, f"--{stage}"], check=True, timeout=5)
+            assert undo.read_bytes().startswith(history)
+            verify(stage)
 
 
 def test_classes(home, monkeypatch, capsys):

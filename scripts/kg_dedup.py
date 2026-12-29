@@ -8,6 +8,8 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
+import apsw
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from brainlayer.kg_repo import KGMixin
@@ -229,6 +231,11 @@ if __name__ == "__main__":
     try:
         with closing(VectorStore(get_db_path(), readonly=not args.execute)) as store:
             cleanup_kg(store, dry_run=not args.execute, delete=args.delete)
+    except apsw.SQLError as exc:
+        if args.execute:
+            raise
+        print(f"KG preview incomplete: {exc}", file=sys.stderr)
+        sys.exit(1)
     except EntityFactCollision as exc:
         print(exc, file=sys.stderr)
         sys.exit(1)

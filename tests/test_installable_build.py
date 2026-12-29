@@ -801,14 +801,18 @@ from pathlib import Path
 import sys
 for line in sys.stdin:
     request = json.loads(line)
-    if request.get("id") == 1:
+    if request.get("id") == 1 and request.get("method") == "initialize":
         print(json.dumps({{"jsonrpc": "2.0", "id": 1, "result": {{"protocolVersion": "2025-06-18"}}}}), flush=True)
-    elif request.get("id") == 2:
+    elif "id" not in request and request.get("method") == "notifications/initialized":
+        continue
+    elif request.get("id") == 2 and request.get("method") == "tools/list":
         print(json.dumps({{"jsonrpc": "2.0", "id": 2, "result": {{"tools": [{{"name": "brain_recall"}}]}}}}), flush=True)
     elif request.get("id") == 3 and request.get("method") == "tools/call":
         assert request.get("params") == {{"name": "brain_recall", "arguments": {{"mode": "stats"}}}}
         Path({str(call_marker)!r}).write_text("seen")
         print(json.dumps({{"jsonrpc": "2.0", "id": 3, "result": {{"content": [{{"type": "text", "text": "expanded"}}]}}}}), flush=True)
+    else:
+        raise SystemExit("unexpected MCP request")
 """,
         encoding="utf-8",
     )
@@ -829,14 +833,14 @@ import select
 import sys
 
 initialize = json.loads(sys.stdin.readline())
-if initialize.get("id") != 1 or select.select([sys.stdin], [], [], 0)[0]:
+if initialize.get("id") != 1 or initialize.get("method") != "initialize" or select.select([sys.stdin], [], [], 0)[0]:
     raise SystemExit(12)
 print(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18"}}), flush=True)
 initialized = json.loads(sys.stdin.readline())
-if initialized.get("method") != "notifications/initialized":
+if "id" in initialized or initialized.get("method") != "notifications/initialized":
     raise SystemExit(13)
 tools = json.loads(sys.stdin.readline())
-if tools.get("id") != 2:
+if tools.get("id") != 2 or tools.get("method") != "tools/list":
     raise SystemExit(14)
 print(json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"tools": [{"name": "brain_recall"}]}}), flush=True)
 call = json.loads(sys.stdin.readline())

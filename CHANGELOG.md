@@ -40,6 +40,49 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.47] - 2026-12-29
+
+### Fixed
+- 2026-12-28 — File history and regression searches now match underscores and percent signs literally so a different file’s successful edit no longer appears in the results.
+- 2026-12-28 — Topic chain searches with `--file` now treat underscores and percent signs literally so unrelated files no longer crowd out matches.
+- 2026-12-28 — Index repair rollback keeps newer notes searchable by stopping if they occupy a row needed to restore a rebuilt, misrouted, duplicate or orphaned entry.
+- 2026-12-28 — YouTube previews leave the database untouched, and single-video `--replace` keeps the old transcript and vectors until the entire replacement succeeds.
+- 2026-12-28 — YouTube `--replace` reports and skips near matches from other sources and keeps the previous video if every passage is skipped.
+- 2026-12-28 — Knowledge graph cleanup now preserves aliases and facts, keeps the target context on relevance ties and previews conflicts caused by earlier retypes and merges in the same run.
+- 2026-12-28 — Searching by content type now finds matches inside a note even when stronger text matches of other types fill the candidate list.
+- 2026-12-28 — The isolation proof now requires a fresh `--db` path for each run and preserves existing files and SQLite sidecars.
+- 2026-12-28 — `brainlayer provenance confirm` now reports a missing or ambiguous entity and keeps the claim pending for retry.
+- 2026-12-28 — The first Stop flush preserves tool observations added while the plugin creates its queue.
+- 2026-12-28 — Stop and manual queue flushes now retry from the first failed observation without resending earlier accepted observations.
+- 2026-12-28 — Stop starts no new sends after three seconds, saves progress in place so older plugins keep their appends, and reports unreadable records and blank prefixes over 64 MiB.
+- 2026-12-28 — T3 provenance rollback now handles artifacts with more IDs than SQLite allows in one query.
+- 2026-12-28 — Codex imports preserve each message’s timestamp so date searches find messages sent after midnight.
+- 2026-12-28 — Codex folder imports pick up appended messages and warn before skipping files whose earlier messages changed.
+- 2026-12-28 — Codex folder imports can again update older databases that lack the chunk alias table.
+- 2026-12-28 — Unchanged Codex folder imports can finish while another writer holds the database claim.
+- 2026-12-28 — Codex imports use the previous valid session time for malformed message timestamps and report how many had no earlier valid time.
+- 2026-12-29 — Retrying an interrupted Codex folder import restores missing session context without reindexing saved messages.
+- 2026-12-28 — Python entity lookups now exclude archived, superseded and merged notes from recent context and refreshed facts while retaining facts supported by active notes.
+- 2026-12-28 — Obsidian exports match histories by exact path and keep links to existing suffixed notes when a conflicting file leaves the top 100.
+- 2026-12-28 — Obsidian exports replace wiki-link punctuation in file note names and preserve the original paths for all 30 files linked from each session.
+- 2026-12-29 — Obsidian exports preserve control characters in YAML paths and replace lone surrogates with U+FFFD so notes can be written as UTF-8.
+- 2026-12-28 — `topic-chains` now builds each project independently and avoids adding a second copy of a global link when rebuilding a project.
+- 2026-12-28 — If replacing BrainBar fails or is interrupted, the build restores the original or reports its location and keeps the new build if the original could not be moved.
+- 2026-12-28 — Python entity lookups now show relationship expiry dates and retain facts from all eligible same-name entities.
+- 2026-12-28 — Decay backfill previews count eligible chunks read-only and report missing databases or required migrations without creating or upgrading a database.
+- 2026-12-28 — Python `brain_search` now respects sentiment filters on topic queries such as “history of migration”.
+- 2026-12-28 — Python `brain_search` now honors content type, intent, source pattern, correction category and content class filters on topic, approach and recent activity queries.
+- 2026-12-28 — `git-overlay --force` adds only missing file actions, preserving repeated edits and leaving earlier duplicates in place.
+- 2026-12-28 — Legacy T3 imports replay when the newest stored chunk is missing after a restore, and previews leave bookmarks untouched.
+- 2026-12-28 — Project relabeling and rollback now exit with code 3 and a retry command after 120 seconds without a commit on a busy store (adjust with `--busy-limit-seconds`).
+- 2026-12-28 — Queued replacements now preserve the original note and its vectors when the replacement's status alone marks it inactive.
+- 2026-12-28 — After a search reaches its log scan limit, the helper resumes at the next idle gap, retries failed blocks later and stays quiet on a fresh store.
+- 2026-12-28 — The helper keeps retrying failed vector blocks but warns only once per block and error type until recovery or a new write-ahead log.
+- 2026-12-28 — KG rebuild stats and backfill dry runs no longer create or migrate databases, and KG previews report missing schema details.
+- 2026-12-28 — Embedding parity, KG cleanup preview, KG flag batches and noise quarantine previews now open the intended read-only database when folder names contain `#`, `?` or `%`.
+- 2026-12-28 — Backups now download and check a replacement Drive copy even after an interrupted weekday upload, and if it also differs, keep the local file and alert once instead of uploading it again.
+- 2026-12-28 — The watcher counts unread Codex archives toward the five-minute lag alert when a full or unreadable queue blocks them and clears that estimate as soon as the shared queue reports room.
+
 ## [1.6.46] - 2026-12-28
 
 ### Changed

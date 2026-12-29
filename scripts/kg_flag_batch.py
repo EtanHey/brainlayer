@@ -20,8 +20,12 @@ import argparse
 import json
 import re
 import sqlite3
+import sys
 from collections import defaultdict
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from brainlayer.sqlite_uri import readonly_uri  # noqa: E402
 
 DB = Path.home() / ".local/share/brainlayer/brainlayer.db"
 
@@ -108,7 +112,7 @@ def parse_output_path(argv: list[str] | None = None) -> Path:
 
 def main() -> None:
     out_json = parse_output_path()
-    con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+    con = sqlite3.connect(readonly_uri(DB), uri=True)
     con.row_factory = sqlite3.Row
     keep_decisions = load_keep_separate_decisions(con)
     rows = con.execute(

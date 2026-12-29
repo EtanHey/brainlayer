@@ -324,9 +324,22 @@ def test_concurrent_activations_launch_once(installed, monkeypatch):
     """The in-app helper and the supervisor may activate together; the flock lets one launch."""
     import threading
 
+    from brainlayer import brainbar_stray_copy
+    from tests._clock import patch_clock
+
+    monkeypatch.setattr(brainbar_stray_copy, "all_pids", lambda: [])
     agents, calls, _ = installed
     launchctl = activation.subprocess.run
     second = {}
+    contended = threading.Event()
+    released = threading.Event()
+
+    def wait_for_release(seconds):
+        assert threading.current_thread() is second["thread"]
+        contended.set()
+        assert released.wait(timeout=5), "first activation did not release the lock"
+
+    patch_clock(monkeypatch, activation, sleep=wait_for_release)
 
     def racing(args, **kwargs):
         if args[1] == "bootstrap" and "thread" not in second:
@@ -334,12 +347,17 @@ def test_concurrent_activations_launch_once(installed, monkeypatch):
                 target=lambda: second.update(report=activation.activate(agents, timeout_seconds=30))
             )
             second["thread"].start()
-            time.sleep(0.3)  # The second caller is now waiting on the activation flock.
+            assert contended.wait(timeout=2), "second activation never retried the busy lock"
         return launchctl(args, **kwargs)
 
     monkeypatch.setattr(activation.subprocess, "run", racing)
-    first = activation.activate(agents, timeout_seconds=30)
-    second["thread"].join(timeout=10)
+    try:
+        first = activation.activate(agents, timeout_seconds=30)
+    finally:
+        released.set()
+        if "thread" in second:
+            second["thread"].join(timeout=10)
+            assert not second["thread"].is_alive()
     assert first["ok"] and first["stage"] == "verified"
     assert second["report"]["ok"] and second["report"]["stage"] == "already_running"
     assert [call[0] for call in calls].count("bootstrap") == len(activation.JOBS)

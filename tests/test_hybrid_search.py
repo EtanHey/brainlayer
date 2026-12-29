@@ -1053,6 +1053,32 @@ class TestHybridSearch:
 
         assert results["ids"][0] == []
 
+    def test_project_plus_tag_scoped(self, store):
+        query = "configuration settings"
+        embedding = _embed(query)
+        for chunk_id, project, tag in (
+            ("match", "atlas", "testing"),
+            ("wrong-project", "beacon", "testing"),
+            ("wrong-tag", "atlas", "testing-tools"),
+        ):
+            _insert_chunk(
+                store,
+                chunk_id=chunk_id,
+                content=f"{query} {chunk_id}",
+                embedding=embedding,
+                project=project,
+                tags=[tag],
+            )
+        store.build_binary_index()
+        results = store.hybrid_search(
+            query_embedding=embedding,
+            query_text=query,
+            n_results=10,
+            project_filter="atlas",
+            tag_filter="testing",
+        )
+        assert results["ids"][0] == ["match"]
+
     def test_hybrid_search_vec_only(self, store):
         query_embedding = _embed("vector only query")
         _insert_chunk(

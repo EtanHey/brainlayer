@@ -16,8 +16,11 @@ import os
 import subprocess
 import sys
 import time
+from unittest.mock import Mock
 
+from brainlayer import telemetry
 from brainlayer import watcher as watcher_module
+from tests._clock import patch_clock
 
 
 def test_watch_command_configures_logging():
@@ -33,11 +36,28 @@ def test_watch_command_configures_logging():
     )
 
 
-def test_watcher_heartbeat_is_emitted_at_info(caplog):
+def test_watcher_heartbeat_is_emitted_at_info(caplog, monkeypatch, tmp_path):
     """The 60s liveness heartbeat must be emitted on the brainlayer.watcher logger."""
+    for name in ("emit_watcher_startup", "emit_watcher_heartbeat", "emit_watcher_error"):
+        monkeypatch.setattr(telemetry, name, Mock())
+
+    watcher = Mock(watch_dir=tmp_path, log_destinations={"stdout": None, "stderr": None}, poll_interval_s=1)
+    watcher._discover_jsonl_files.return_value = []
+    watcher._tailers = dict.fromkeys(("first", "second", "third"))
+    watcher._stop.is_set.side_effect = [False, False, True]
+    now = 0.0
+    patch_clock(monkeypatch, watcher_module, monotonic=lambda: now)
+
+    def poll():
+        nonlocal now
+        now = 59.0 if now == 0 else 60.0
+        watcher.indexer.total_flushed = 6 if now < 60 else 7
+
+    watcher.poll_once.side_effect = poll
     with caplog.at_level(logging.INFO, logger="brainlayer.watcher"):
-        logging.getLogger("brainlayer.watcher").info("Watcher alive: %d sessions tracked, %d chunks indexed", 3, 7)
-    assert any("Watcher alive" in r.getMessage() for r in caplog.records)
+        watcher_module.JSONLWatcher.start(watcher)
+    heartbeats = [record for record in caplog.record_tuples if record[2].startswith("Watcher alive")]
+    assert heartbeats == [("brainlayer.watcher", logging.INFO, "Watcher alive: 3 sessions tracked, 7 chunks indexed")]
 
 
 def test_watcher_module_logs_liveness_at_info_not_debug():

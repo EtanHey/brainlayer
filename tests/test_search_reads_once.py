@@ -1,7 +1,5 @@
 """A search reads each candidate once, and only the notes it needs. Counts work, never time."""
 
-import struct
-
 import apsw
 import numpy as np
 import pytest
@@ -110,14 +108,15 @@ def test_each_vector_is_read_once(store, query):
 
 
 def test_exact_distances_are_bit_identical_to_the_plain_sum(store):
-    query, stored = _vector(9000), dict(store._load_chunk_embedding_rows([f"note-{i:03d}" for i in range(200)]))
-    ids = list(stored)
+    query = _vector(9000)
+    expected = {f"note-{i:03d}": np.asarray(_vector(i), dtype=np.float32).tolist() for i in range(200)}
+    ids = list(expected)
     ranked = store._rerank_binary_results_with_float(
         query, {"ids": [ids], "documents": [ids], "metadatas": [[{}] * 200], "distances": [[0.0] * 200]}
     )
-    for chunk_id, distance in zip(ranked["ids"][0], ranked["distances"][0]):
-        vector = struct.unpack("1024f", stored[chunk_id])
-        assert distance == sum((a - b) ** 2 for a, b in zip(query, vector))
+    assert sorted(ranked["ids"][0]) == sorted(expected)
+    for chunk_id, distance in zip(ranked["ids"][0], ranked["distances"][0], strict=True):
+        assert distance == sum((a - b) ** 2 for a, b in zip(query, expected[chunk_id], strict=True))
 
 
 class _Model:

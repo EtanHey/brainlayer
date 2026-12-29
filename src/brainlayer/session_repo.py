@@ -3,6 +3,7 @@
 import json
 import logging
 import time as _time
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -11,6 +12,12 @@ import apsw
 from ._helpers import _safe_json_loads, source_aware_min_chars
 
 logger = logging.getLogger(__name__)
+
+
+def _file_path_pattern(file_path: str) -> str:
+    """Match a literal substring with SQLite LIKE and a backslash escape."""
+    literal = file_path.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{literal}%"
 
 
 class SessionMixin:
@@ -522,22 +529,45 @@ class SessionMixin:
             count += 1
         return count
 
+    def top_up_file_interactions(self, session_id: str, interactions: List[Dict[str, Any]]) -> int:
+        """Add missing occurrences from one session, keeping old surplus and renamed projects intact."""
+        if not interactions:
+            return 0
+        with self.conn:
+            remaining = Counter(
+                self.conn.execute(
+                    "SELECT file_path, timestamp, action FROM file_interactions WHERE session_id = ?",
+                    (session_id,),
+                )
+            )
+            missing = []
+            for item in interactions:
+                key = (item["file_path"], item["timestamp"], item["action"])
+                if remaining[key]:
+                    remaining[key] -= 1
+                else:
+                    missing.append(item)
+            return self.store_file_interactions(missing)
+
     def get_file_timeline(
         self,
         file_path: str,
         project: Optional[str] = None,
         limit: int = 50,
+        *,
+        exact: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Get ordered timeline of interactions with a file."""
+        """Match a path fragment by default, or a literal full path for exact lookups."""
         cursor = self._read_cursor()
         query = """
             SELECT fi.file_path, fi.timestamp, fi.session_id, fi.action,
                    fi.project, sc.branch, sc.pr_number
             FROM file_interactions fi
             LEFT JOIN session_context sc ON fi.session_id = sc.session_id
-            WHERE fi.file_path LIKE ?
+            WHERE fi.file_path
         """
-        params: list = [f"%{file_path}%"]
+        query += " = ?" if exact else " LIKE ? ESCAPE '\\'"
+        params: list = [file_path if exact else _file_path_pattern(file_path)]
         if project:
             query += " AND fi.project = ?"
             params.append(project)
@@ -838,10 +868,10 @@ class SessionMixin:
                FROM topic_chains tc
                LEFT JOIN session_context sa ON tc.session_a = sa.session_id
                LEFT JOIN session_context sb ON tc.session_b = sb.session_id
-               WHERE tc.file_path LIKE ?
+               WHERE tc.file_path LIKE ? ESCAPE '\\'
                ORDER BY tc.time_delta_hours
                LIMIT ?""",
-                (f"%{file_path}%", limit),
+                (_file_path_pattern(file_path), limit),
             )
         )
         return [
@@ -873,9 +903,9 @@ class SessionMixin:
                    sc.branch, sc.pr_number
             FROM file_interactions fi
             LEFT JOIN session_context sc ON fi.session_id = sc.session_id
-            WHERE fi.file_path LIKE ?
+            WHERE fi.file_path LIKE ? ESCAPE '\\'
         """
-        params: list = [f"%{file_path}%"]
+        params: list = [_file_path_pattern(file_path)]
         if project:
             query += " AND fi.project = ?"
             params.append(project)

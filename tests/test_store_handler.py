@@ -3,10 +3,12 @@
 import asyncio
 import json
 import os
+import select
 import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import apsw
@@ -15,11 +17,12 @@ import pytest
 from tests._clock import patch_clock
 
 
-def _locked_writer_pidfile_process(pidfile, db_path, *, lock_seconds: float = 0.45, live_seconds: float = 1.0):
+@contextmanager
+def _locked_writer_pidfile_process(pidfile, db_path):
     script = """
 import fcntl
 import os
-import time
+import sys
 from pathlib import Path
 
 pidfile = Path(os.environ["PIDFILE"])
@@ -30,10 +33,8 @@ fcntl.flock(fd, fcntl.LOCK_EX)
 os.ftruncate(fd, 0)
 os.write(fd, f"{os.getpid()}\\ndb_path={db_path}\\n".encode("utf-8"))
 print("LOCKED", flush=True)
-time.sleep(float(os.environ["LOCK_SECONDS"]))
-fcntl.flock(fd, fcntl.LOCK_UN)
-print("UNLOCKED", flush=True)
-time.sleep(float(os.environ["LIVE_SECONDS"]))
+# Hold until the parent closes stdin after the response (or exits).
+sys.stdin.read()
 os.close(fd)
 """
     proc = subprocess.Popen(
@@ -42,25 +43,24 @@ os.close(fd)
             **os.environ,
             "PIDFILE": str(pidfile),
             "DB_PATH": str(db_path),
-            "LOCK_SECONDS": str(lock_seconds),
-            "LIVE_SECONDS": str(live_seconds),
         },
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
-    assert proc.stdout is not None
     try:
+        assert proc.stdout is not None
+        assert select.select([proc.stdout], [], [], 3)[0], "writer did not acquire the lock"
         assert proc.stdout.readline().strip() == "LOCKED"
-        return proc
-    except Exception:
-        proc.terminate()
+        yield
+        assert proc.poll() is None, "writer exited before the store response"
+    finally:
         try:
             proc.communicate(timeout=2)
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.communicate(timeout=2)
-        raise
+            proc.communicate()
 
 
 def test_default_store_busy_budget_is_sub_500ms(monkeypatch):
@@ -238,7 +238,7 @@ async def test_store_queues_fast_when_background_queue_is_present(tmp_path, monk
 async def test_store_queues_within_bound_when_writer_pidfile_is_locked(tmp_path, monkeypatch):
     """A drain-held writer pidfile lock must not block interactive brain_store."""
     from brainlayer.mcp import _shared
-    from brainlayer.mcp.store_handler import _store
+    from brainlayer.mcp.store_handler import _store, _validate_store_request
     from brainlayer.vector_store import VectorStore
 
     db_path = tmp_path / "brainlayer.db"
@@ -253,20 +253,18 @@ async def test_store_queues_within_bound_when_writer_pidfile_is_locked(tmp_path,
     monkeypatch.setattr(_shared, "_vector_store", None)
     monkeypatch.setattr("brainlayer.paths.get_db_path", lambda: db_path)
 
-    proc = _locked_writer_pidfile_process(probe._writer_pidfile_path(), db_path)
-    try:
+    _validate_store_request("warm validation imports", "note")
+    with _locked_writer_pidfile_process(probe._writer_pidfile_path(), db_path):
+        started = time.monotonic()
         texts, structured = await _store(
             content="interactive store must not wait for drain-held writer pidfile",
             memory_type="note",
             project="brainlayer",
         )
-    finally:
-        proc.terminate()
-        try:
-            proc.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate(timeout=2)
+        elapsed = time.monotonic() - started
+
+    # Allow scheduling and queue I/O beyond the 80 ms SQLite busy budget.
+    assert elapsed < 0.75
 
     queued_files = list(queue_dir.glob("mcp-*.jsonl"))
     assert structured["status"] == "DEFERRED"

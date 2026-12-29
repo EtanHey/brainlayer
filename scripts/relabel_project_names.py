@@ -5,8 +5,10 @@ import argparse
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
+import shlex
 import sqlite3
 import stat
 import sys
@@ -202,12 +204,24 @@ def check_history(db, allow):
         raise ValueError("This store records history on every update. Pass --allow-history to accept that cost.")
 
 
-def write(db, changes: list[Change], allow=False):
+class BusyLimitExceeded(Exception):
+    pass
+
+
+def write(db, changes: list[Change], allow=False, busy_limit_seconds=120):
     db.execute("PRAGMA wal_autocheckpoint=0")
     offset = updated = turns = 0
     longest = 0
+    last_commit = monotonic()
+    timeout_ms = None
     while offset < len(changes):
         try:
+            # Bound SQLite's own lock wait as well as the pause between attempts.
+            remaining = busy_limit_seconds - (monotonic() - last_commit)
+            wait_ms = int(max(0, min(0.1, remaining)) * 1000)
+            if wait_ms != timeout_ms:
+                db.execute(f"PRAGMA busy_timeout={wait_ms}")
+                timeout_ms = wait_ms
             db.execute("BEGIN IMMEDIATE")
             start = monotonic()
             check_history(db, allow)
@@ -222,12 +236,20 @@ def write(db, changes: list[Change], allow=False):
             db.rollback()
             if exc.sqlite_errorcode & 255 != sqlite3.SQLITE_BUSY:
                 raise
-            sleep(0.05)
+            remaining = busy_limit_seconds - (monotonic() - last_commit)
+            if remaining > 0:
+                sleep(min(0.05, remaining))
+            if monotonic() - last_commit >= busy_limit_seconds:
+                raise BusyLimitExceeded(
+                    f"Store busy for {busy_limit_seconds:g}s without progress. "
+                    f"Rows updated {updated}, skipped {offset - updated}."
+                ) from exc
             continue
         except BaseException:
             db.rollback()
             raise
-        longest = max(longest, monotonic() - start)
+        last_commit = monotonic()
+        longest = max(longest, last_commit - start)
         offset = index + 1
         updated += changed
         turns += 1
@@ -246,12 +268,20 @@ def main(argv=None):
     mode.add_argument("--rollback", action="store_true")
     parser.add_argument("--rollback-artifact", type=Path)
     parser.add_argument("--allow-history", action="store_true")
+    parser.add_argument(
+        "--busy-limit-seconds",
+        type=float,
+        default=120,
+        help="Maximum seconds without a commit when busy (default %(default)s).",
+    )
     parser.add_argument("--limit-rows", type=int, help="Cap planned updates after checking all matching groups.")
     parser.add_argument(
         "--since", type=date.fromisoformat, metavar="YYYY-MM-DD", help="Include chunks created on or after this date."
     )
     args = parser.parse_args(argv)
     writing = args.apply or args.rollback
+    if not math.isfinite(args.busy_limit_seconds) or args.busy_limit_seconds <= 0:
+        parser.error("Use a finite positive --busy-limit-seconds.")
     if writing and not args.rollback_artifact:
         parser.error("Writes require --rollback-artifact FILE.")
     if args.limit_rows is not None and args.limit_rows < 1:
@@ -277,8 +307,12 @@ def main(argv=None):
                 if args.apply:
                     artifact(args.rollback_artifact, changes)
             if writing:
-                write(db, changes, args.allow_history)
+                write(db, changes, args.allow_history, args.busy_limit_seconds)
         return 0
+    except BusyLimitExceeded as exc:
+        retry = shlex.join([sys.executable, str(Path(__file__).resolve()), *(sys.argv[1:] if argv is None else argv)])
+        print(f"{exc}\nRetry: {retry}", file=sys.stderr)
+        return 3
     except KeyboardInterrupt:
         print("Stopped. Committed changes are covered by the rollback file.", file=sys.stderr)
         return 130

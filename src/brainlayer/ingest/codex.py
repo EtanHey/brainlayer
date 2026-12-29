@@ -17,9 +17,12 @@ Key response_item types:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
+import tempfile
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, List, Optional
@@ -116,6 +119,20 @@ def _infer_project_from_cwd(cwd: Optional[str]) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 
+def _valid_timestamp(value: object) -> bool:
+    from ..timestamp_iso import normalize_timestamp
+
+    try:
+        normalized = normalize_timestamp(value)
+        if not normalized:
+            return False
+        # The writer's UTC fast path checks shape but accepts e.g. February 30.
+        datetime.fromisoformat(normalized.replace("Z", "+00:00"))
+        return True
+    except (ValueError, OverflowError, OSError):
+        return False
+
+
 def parse_codex_session(file_path: Path) -> Iterator[dict]:
     """Parse a Codex session JSONL and yield normalized BrainLayer-compatible entries.
 
@@ -131,6 +148,23 @@ def parse_codex_session(file_path: Path) -> Iterator[dict]:
     """
     session_id: Optional[str] = None
     session_timestamp: Optional[str] = None
+    previous_time = None
+    fallbacks = unresolved = 0
+
+    def message_time(value):
+        nonlocal previous_time, fallbacks, unresolved
+        if not value:
+            return session_timestamp
+        if _valid_timestamp(value):
+            previous_time = value
+            return value
+        if previous_time is not None:
+            fallbacks += 1
+            return previous_time
+        # No evidence for a replacement. Leave the existing writer policy intact.
+        unresolved += 1
+        return value
+
     project: Optional[str] = None
     alias_project = None
     model: Optional[str] = None
@@ -151,7 +185,7 @@ def parse_codex_session(file_path: Path) -> Iterator[dict]:
 
             line_type = line.get("type", "")
             payload = line.get("payload") or {}
-            line_ts = line.get("timestamp", session_timestamp or "")
+            line_ts = line.get("timestamp")
 
             # ------------------------------------------------------------------
             # session_meta — capture session-level metadata
@@ -159,6 +193,7 @@ def parse_codex_session(file_path: Path) -> Iterator[dict]:
             if line_type == "session_meta":
                 session_id = payload.get("id")
                 session_timestamp = payload.get("timestamp") or line_ts
+                previous_time = session_timestamp if _valid_timestamp(session_timestamp) else None
                 if project is None and (cwd := payload.get("cwd")):
                     project = _infer_project_from_cwd(cwd)
                     old_project = Path(cwd).name
@@ -218,7 +253,7 @@ def parse_codex_session(file_path: Path) -> Iterator[dict]:
                     "content": text,
                     "content_type": "user_message",
                     "session_id": session_id,
-                    "timestamp": line_ts or session_timestamp,
+                    "timestamp": message_time(line_ts),
                     "project": project,
                     **({"alias_project": alias_project} if alias_project else {}),
                     "source": "codex_cli",
@@ -248,7 +283,7 @@ def parse_codex_session(file_path: Path) -> Iterator[dict]:
                     "content": text,
                     "content_type": ctype,
                     "session_id": session_id,
-                    "timestamp": line_ts or session_timestamp,
+                    "timestamp": message_time(line_ts),
                     "project": project,
                     **({"alias_project": alias_project} if alias_project else {}),
                     "source": "codex_cli",
@@ -280,7 +315,7 @@ def parse_codex_session(file_path: Path) -> Iterator[dict]:
                     "content": text,
                     "content_type": ctype,
                     "session_id": session_id,
-                    "timestamp": line_ts or session_timestamp,
+                    "timestamp": message_time(line_ts),
                     "project": project,
                     **({"alias_project": alias_project} if alias_project else {}),
                     "source": "codex_cli",
@@ -292,6 +327,13 @@ def parse_codex_session(file_path: Path) -> Iterator[dict]:
                         "source_file": source_file,
                     },
                 }
+
+    if fallbacks or unresolved:
+        logger.warning(
+            "Codex import timestamp_fallbacks=%d timestamp_unresolved=%d (no prior valid time)",
+            fallbacks,
+            unresolved,
+        )
 
 
 _STACK_TRACE_RE = re.compile(
@@ -325,12 +367,70 @@ def _classify_tool_output(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+class _Resume:
+    """Check every assigned position, including sightings merged into another row."""
+
+    def __init__(self, store, path: Path):
+        self.store = store
+        self.prefix = f"{logical_jsonl_path(path)}:"
+        self.last = None
+        self.pending = 0
+
+    def stored(self):
+        # Both ranges use primary keys. Ignore longer filenames sharing the prefix.
+        return self.store._read_cursor().execute(
+            """SELECT id, content FROM chunks WHERE id >= ?1 AND id < ?2
+               UNION ALL
+               SELECT a.old_chunk_id, c.content FROM chunk_id_alias a
+               LEFT JOIN chunks c ON c.id = a.canonical_chunk_id
+               WHERE a.old_chunk_id >= ?1 AND a.old_chunk_id < ?2""",
+            (self.prefix, self.prefix[:-1] + ";"),
+        )
+
+    def __call__(self, rows):
+        expected = {row["id"]: row["content"] for row in rows}
+        existing = set()
+        for key, content in self.stored():
+            if not key[len(self.prefix) :].isdigit():
+                continue
+            if content is None or expected.get(key) != content:
+                raise ValueError("stored Codex position differs or is missing; file left unchanged")
+            existing.add(key)
+        self.last = rows[-1]["position"] if rows else None
+        self.pending = len(rows) - len(existing)
+        return existing
+
+    def present(self, position):
+        cursor = self.store._read_cursor()
+        cursor.execute(
+            """SELECT 1 FROM chunks WHERE id = ?1 UNION ALL
+               SELECT 1 FROM chunk_id_alias a JOIN chunks c ON c.id = a.canonical_chunk_id
+               WHERE a.old_chunk_id = ?1 LIMIT 1""",
+            (f"{self.prefix}{position}",),
+        )
+        return cursor.fetchone() is not None
+
+
+def _save_receipts(path, receipts):
+    stream = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(receipts, stream)
+        temp.replace(path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
 def ingest_codex_session(
     file_path: Path,
     db_path: Optional[Path] = None,
     project_override: Optional[str] = None,
     dry_run: bool = False,
     verbose: bool = False,
+    *,
+    _resume: _Resume | None = None,
 ) -> int:
     """Ingest a single Codex session JSONL into BrainLayer.
 
@@ -376,6 +476,7 @@ def ingest_codex_session(
             value=value,
             metadata={
                 **entry.get("metadata", {}),
+                "created_at": entry.get("timestamp"),
                 "source": "codex_cli",
             },
         )
@@ -383,7 +484,7 @@ def ingest_codex_session(
         chunks = chunk_content(classified)
         all_chunks.extend(chunks)
 
-        if verbose:
+        if verbose and _resume is None:
             print(f"  [{ctype_str}] {entry['content'][:80]!r}")
 
     if not all_chunks:
@@ -411,11 +512,15 @@ def ingest_codex_session(
         project=project,
         alias_project=alias_project,
         db_path=db_path,
+        codex_resume=_resume,
         # Pass source through the metadata; index_new reads chunk.metadata["source"]
     )
 
-    # Store session context if we have a session_id
-    if session_id:
+    # A prior folder import may have committed every chunk before context failed.
+    # Check only after position validation, and never replace existing folder context.
+    if session_id and (
+        _resume is None or (_resume.last is not None and _resume.store.get_session_context(session_id) is None)
+    ):
         try:
             from ..vector_store import VectorStore
 
@@ -427,10 +532,27 @@ def ingest_codex_session(
                     ended_at=None,
                 )
         except Exception as exc:
+            if _resume is not None:
+                raise
             logger.debug("Could not store session context for %s: %s", session_id, exc)
 
     logger.info("Indexed %d chunks from %s (session %s, project %s)", indexed, file_path.name, session_id, project)
     return indexed
+
+
+def _open_directory_reader(db_path: Path):
+    from ..runtime_store import ReadonlyStore, SchemaFingerprintMismatch
+
+    try:
+        return ReadonlyStore(db_path)
+    except SchemaFingerprintMismatch:
+        if not db_path.exists():
+            raise
+        from ..vector_store import VectorStore
+
+        # Migrate once without recreating a destination that disappeared.
+        VectorStore(db_path, create=False).close()
+        return ReadonlyStore(db_path)
 
 
 def ingest_codex_dir(
@@ -470,44 +592,77 @@ def ingest_codex_dir(
         logger.info("No Codex session files found in %s", sessions_dir)
         return 0, 0
 
-    # Skip files already indexed (check DB for existing source_file entries)
-    if not dry_run and db_path is None:
+    receipts = {}
+    changed = False
+    if not dry_run:
         from ..paths import DEFAULT_DB_PATH
 
-        db_path = DEFAULT_DB_PATH
-
-    already_indexed: set[str] = set()
-    if not dry_run and db_path and db_path.exists():
+        db_path = Path(db_path or DEFAULT_DB_PATH)
+        receipt_path = db_path.with_name(db_path.name + ".codex-import.json")
         try:
-            from ..vector_store import VectorStore
+            data = json.loads(receipt_path.read_text())
+            if isinstance(data, dict):
+                receipts = data
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            logger.warning("Cannot read Codex receipts, checking stored positions")
 
-            with VectorStore(db_path) as store:
-                cursor = store._read_cursor()
-                rows = cursor.execute("SELECT DISTINCT source_file FROM chunks WHERE source = 'codex_cli'")
-                already_indexed = {row[0] for row in rows}
-        except Exception as exc:
-            logger.debug("Could not check existing codex_cli chunks: %s", exc)
+    files_processed = total_chunks = 0
+    with nullcontext() if dry_run else _open_directory_reader(db_path) as store:
+        for f in jsonl_files:
+            try:
+                resume = None
+                if not dry_run:
+                    resume = _Resume(store, f)
+                    # The key and position together identify the last ID without
+                    # putting source paths or transcript text in the receipt.
+                    key = hashlib.sha256(resume.prefix.encode()).hexdigest()
+                    before = f.stat()
+                    stamp = [before.st_size, before.st_mtime_ns]
+                    prior = receipts.get(key)
+                    if (
+                        isinstance(prior, list)
+                        and len(prior) == 3
+                        and prior[:2] == stamp
+                        and isinstance(prior[2], int)
+                        and resume.present(prior[2])
+                    ):
+                        continue
+                    if key in receipts:
+                        del receipts[key]
+                        changed = True
 
-    files_processed = 0
-    total_chunks = 0
+                n = ingest_codex_session(
+                    f,
+                    db_path=db_path,
+                    project_override=project_override,
+                    dry_run=dry_run,
+                    verbose=verbose,
+                    _resume=resume,
+                )
+                if resume is not None:
+                    if resume.last is None:
+                        resume([])  # Empty or entirely filtered after a truncation.
+                    after = f.stat()
+                    if (
+                        resume.last is not None
+                        and n == resume.pending
+                        and stamp == [after.st_size, after.st_mtime_ns]
+                        and before.st_ino == after.st_ino
+                        and resume.present(resume.last)
+                    ):
+                        receipts[key] = [*stamp, resume.last]
+                        changed = True
+                files_processed += 1
+                total_chunks += n
+                if verbose and resume is not None:
+                    print(f"Indexed {n} new chunks from {f.name}")
+            except Exception as exc:
+                logger.warning("Failed to ingest %s: %s", f.name, exc)
 
-    for f in jsonl_files:
-        if str(f) in already_indexed:
-            logger.debug("Skipping already-indexed %s", f.name)
-            continue
-
-        try:
-            n = ingest_codex_session(
-                f,
-                db_path=db_path,
-                project_override=project_override,
-                dry_run=dry_run,
-                verbose=verbose,
-            )
-            files_processed += 1
-            total_chunks += n
-        except Exception as exc:
-            logger.warning("Failed to ingest %s: %s", f.name, exc)
+    if changed:
+        _save_receipts(receipt_path, receipts)
 
     return files_processed, total_chunks
 

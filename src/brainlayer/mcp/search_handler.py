@@ -1161,9 +1161,19 @@ async def _brain_search_dispatch(
     # The routes below answer from session records or in groups, and know none of these filters. Rather
     # than leave a filter out, a search that has one is an ordinary search. Only a file asked for by path
     # keeps its timeline, which holds edits that no note names, unless there is a date.
-    has_note_filter = any(value is not None for value in (date_from, date_to, tag, importance_min)) or (
-        source not in (None, "all")
+    note_filters = (
+        date_from,
+        date_to,
+        tag,
+        importance_min,
+        sentiment,
+        content_type,
+        intent,
+        source_filter,
+        correction_category,
+        content_class_filter,
     )
+    has_note_filter = any(value is not None for value in note_filters) or source not in (None, "all")
     allow_special_routes = order == "relevance" and not fan_out and not has_note_filter
     allow_file_route = order == "relevance" and not fan_out and date_from is None and date_to is None
     origin_file_path = file_path if order == "origin" or has_note_filter else None
