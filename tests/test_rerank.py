@@ -832,7 +832,7 @@ def test_closest_reuses_vectors(orchard, monkeypatch):
 
 
 @pytest.mark.parametrize("prefix", ["איפה גדלים עצי הדר בארץ ", "if (value != null) return value; "])
-def test_question_bounded_before_passage_and_pairs(prefix):
+def test_separate_question_limits_for_passage_and_pairs(prefix):
     from types import SimpleNamespace
 
     model = object.__new__(rerank.Scorer)
@@ -844,7 +844,7 @@ def test_question_bounded_before_passage_and_pairs(prefix):
         model.plain.work = 0
         pairs = model._encode(question[:length], texts)
         assert pairs == [(question[: min(length, 2048)], "unrelated")] * 30
-        assert model.plain.work == min(length, 2048)
+        assert model.plain.work == min(length, 16384)
 
 
 def test_partial_semantic_list_with_overlap(orchard, monkeypatch):
@@ -887,3 +887,36 @@ async def test_file_route_skips_scorer(monkeypatch):
         assert result == ["timeline", "related"]
     finally:
         search_handler.helper_scorer.reset(token)
+
+
+def test_closest_excludes_meta_noise_after_semantic_search(orchard, monkeypatch):
+    orchard.conn.execute("UPDATE chunks SET content='sunny groves brain_search( 0' WHERE id='meaning0'")
+    original = orchard.search
+    semantic_ids = []
+    seen = []
+
+    def record(**kwargs):
+        rows = original(**kwargs)
+        semantic_ids.extend(rows["ids"][0])
+        return rows
+
+    def tied(q, texts):
+        seen.extend(texts)
+        return [0] * len(texts)
+
+    monkeypatch.setattr(orchard, "search", record)
+    result = ask(orchard, tied, n=70)
+    assert semantic_ids[0] == "meaning0"
+    assert len(seen) == 30 and all("brain_search(" not in text for text in seen)
+    assert "meaning0" not in result
+
+
+def test_late_question_word_selects_passage():
+    from types import SimpleNamespace
+
+    model = object.__new__(rerank.Scorer)
+    model.plain = Words()
+    model.tokenizer = SimpleNamespace(encode_batch=lambda pairs: pairs)
+    question = "paste " * 665 + "orchard"
+    note = "leaf " * 500 + "orchard"
+    assert model._encode(question, [note]) == [(question[:2048], "leaf " * 63 + "orchard")]

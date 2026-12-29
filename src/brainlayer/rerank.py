@@ -120,6 +120,7 @@ def _best_start(offsets, hits, weights, room):
 
 def parts(tokenizer, question, texts):
     """Choose a matching passage per note, weighting words by document frequency."""
+    question = question[:_EDGE_CHARS]
     want = {w for m in _WORD.finditer(question) if len(w := m.group().casefold()) >= 2}
     selected = []
     regions = []
@@ -193,8 +194,8 @@ class Scorer:
             return self._forward(question, texts)
 
     def _encode(self, question, texts):
-        question = question[:_QUESTION_CHARS]
         texts = parts(self.plain, question, texts)
+        question = question[:_QUESTION_CHARS]
         return self.tokenizer.encode_batch([(question, t) for t in texts])
 
     def _forward(self, question, texts):
