@@ -143,6 +143,94 @@ def test_without_a_filter_the_special_routes_answer_as_before(store, monkeypatch
     assert taken and "_search" not in taken
 
 
+@pytest.mark.parametrize("key", ["sentiment_filter", "sentiment"])
+def test_topic_search_respects_sentiment(store, ask, monkeypatch, key):
+    from brainlayer.mcp import search_handler, tools
+
+    # Use ask's temporary store and fixed embedding, but enter through the public alias.
+    monkeypatch.setattr(search_handler, "_helper_route_enabled", lambda: False)
+    with store.conn:
+        for label in ("negative", "positive"):
+            add(store, f"migration {label}")
+            store.conn.execute("UPDATE chunks SET sentiment_label = ? WHERE id = ?", (label, f"migration {label}"))
+        store.build_binary_index()
+
+    def topic(**filters):
+        args = {
+            "query": "history of migration",
+            "project": "hybrid-test",
+            "consumer": "orchestrator",
+            "detail": "full",
+            **filters,
+        }
+        return asyncio.run(tools.call_tool("brain_search", args))[1]
+
+    unfiltered = topic()
+    assert {row["content"] for row in unfiltered["related_chunks"]} == {
+        "synthetic migration negative",
+        "synthetic migration positive",
+    }
+    filtered = topic(**{key: "negative"})
+    notes = filtered.get("results", filtered.get("related_chunks"))
+    assert [row["content"] for row in notes] == ["synthetic migration negative"]
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        {"content_type_filter": "user_message"},
+        {"intent": "debugging"},
+        {"source_filter": "claude%"},
+        {"correction_category": "routing"},
+        {"content_class": "decision"},
+    ],
+    ids=lambda filters: next(iter(filters)),
+)
+@pytest.mark.parametrize(
+    "query",
+    ["history of migration", "how did i handle migration", "where was i with migration"],
+    ids=["recall", "think", "current-context"],
+)
+def test_topic_search_keeps_note_filters(store, ask, monkeypatch, query, filters):
+    from brainlayer.mcp import search_handler, tools
+
+    # The ask fixture supplies an isolated store and identical vectors for both notes.
+    monkeypatch.setattr(search_handler, "_helper_route_enabled", lambda: False)
+    with store.conn:
+        add(store, "migration-alpha", importance=8, content_type="user_message", tags=["correction:routing"])
+        add(store, "migration-beta", importance=8, content_type="assistant_text", tags=["correction:format"])
+        store.conn.executemany(
+            "UPDATE chunks SET intent = ?, source = ?, content_class = ? WHERE id = ?",
+            [
+                ("debugging", "claude_code", "decision", "migration-alpha"),
+                ("planning", "youtube", "knowledge", "migration-beta"),
+            ],
+        )
+        store.build_binary_index()
+
+    def search(text, **limits):
+        args = {"query": text, "project": "hybrid-test", "consumer": "orchestrator", "detail": "full", **limits}
+        return asyncio.run(tools.call_tool("brain_search", args))
+
+    def ids(answer):
+        if isinstance(answer, tuple) and "results" in answer[1]:
+            return sorted(row["chunk_id"] for row in answer[1]["results"])
+        # Recall and think omit IDs. Each synthetic note embeds its own ID in the text.
+        blocks = answer[0] if isinstance(answer, tuple) else answer
+        text = "\n".join(block.text for block in blocks)
+        return [key for key in ("migration-alpha", "migration-beta") if f"synthetic {key}" in text]
+
+    both = ["migration-alpha", "migration-beta"]
+    assert ids(search("migration")) == both
+    assert ids(search("migration", **filters)) == ["migration-alpha"]
+    unfiltered = search(query)
+    assert isinstance(unfiltered, list) or "results" not in unfiltered[1]
+    assert ids(unfiltered) == both
+    filtered = search(query, **filters)
+    assert ids(filtered) == ["migration-alpha"]
+    assert [row["chunk_id"] for row in filtered[1]["results"]] == ["migration-alpha"]
+
+
 def test_a_narrow_range_is_ranked_whole_behind_thousands_of_nearer_notes(store):
     from brainlayer._helpers import serialize_f32
 

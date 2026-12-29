@@ -233,7 +233,25 @@ def _merge_savepoint(conn):
         raise
 
 
-def merge_entities_preserving_links(store: VectorStore, keep_id: str, merge_id: str) -> dict[str, int]:
+def check_entity_fact_collision(store: VectorStore, keep_id: str, merge_id: str) -> bool:
+    """Reject shared judgments and report whether this store has the facts table."""
+    cursor = store.conn.cursor()
+    if not cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_facts'").fetchone():
+        return False
+    shared = cursor.execute(
+        """SELECT COUNT(*) FROM entity_facts losing
+           JOIN entity_facts kept ON kept.fact_text = losing.fact_text
+           WHERE losing.entity_id = ? AND kept.entity_id = ?""",
+        (merge_id, keep_id),
+    ).fetchone()[0]
+    if shared:
+        raise EntityFactCollision(f"Cannot merge {merge_id!r} into {keep_id!r}. Shared facts: {shared}")
+    return True
+
+
+def merge_entities_preserving_links(
+    store: VectorStore, keep_id: str, merge_id: str, *, prefer_target_context_on_tie: bool = False
+) -> dict[str, int]:
     """Merge merge_id into keep_id while preserving stronger duplicate evidence.
 
     Steps:
@@ -263,22 +281,19 @@ def merge_entities_preserving_links(store: VectorStore, keep_id: str, merge_id: 
             return stats
         if not cursor.execute("SELECT 1 FROM kg_entities WHERE id = ?", (keep_id,)).fetchone():
             raise ValueError("Missing merge survivor")
-        if cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_facts'").fetchone():
-            shared = cursor.execute(
-                """SELECT COUNT(*) FROM entity_facts losing
-                   JOIN entity_facts kept ON kept.fact_text = losing.fact_text
-                   WHERE losing.entity_id = ? AND kept.entity_id = ?""",
-                (merge_id, keep_id),
-            ).fetchone()[0]
-            if shared:
-                raise EntityFactCollision(f"Cannot merge {merge_id!r} into {keep_id!r}. Shared facts: {shared}")
+        if check_entity_fact_collision(store, keep_id, merge_id):
             # The composite key remains the final guard against overwriting either judgment.
             cursor.execute("UPDATE entity_facts SET entity_id = ? WHERE entity_id = ?", (keep_id, merge_id))
-        return _merge_existing_entities(store, keep_id, merge_id, merged[0], stats)
+        return _merge_existing_entities(store, keep_id, merge_id, merged[0], stats, prefer_target_context_on_tie)
 
 
 def _merge_existing_entities(
-    store: VectorStore, keep_id: str, merge_id: str, merged_name: str, stats: dict[str, int]
+    store: VectorStore,
+    keep_id: str,
+    merge_id: str,
+    merged_name: str,
+    stats: dict[str, int],
+    prefer_target_context_on_tie: bool,
 ) -> dict[str, int]:
     cursor = store.conn.cursor()
 
@@ -306,7 +321,9 @@ def _merge_existing_entities(
             existing_relevance, existing_context, existing_mention_type, existing_tier, existing_weight = existing
             merged_relevance = _max_present(existing_relevance, relevance)
             merged_context = existing_context
-            if context and (not existing_context or (relevance or 0.0) >= (existing_relevance or 0.0)):
+            incoming, current = relevance or 0.0, existing_relevance or 0.0
+            wins_tie = incoming == current and not prefer_target_context_on_tie
+            if context and (not existing_context or incoming > current or wins_tie):
                 merged_context = context
             cursor.execute(
                 """

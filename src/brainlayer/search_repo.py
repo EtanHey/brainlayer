@@ -2334,6 +2334,14 @@ class SearchMixin:
                 for clause in lifecycle_active_clauses("c"):
                     fts_extra.append(f"AND {clause}")
 
+            # Wrong-type hits must not consume the candidate budget on any lexical route.
+            if content_type_filter:
+                untyped_filters = " ".join(fts_extra)
+                overflow_params = [fts_query, *fts_filter_params, n_results]
+                # Unary + keeps SQLite from rerunning MATCH for each row of the type index.
+                fts_extra.append("AND +c.content_type = ?")
+                fts_filter_params.append(content_type_filter)
+
             chunk_origin_expr = "c.chunk_origin" if getattr(self, "_has_chunk_origin", True) else "'unknown'"
             content_class_expr = _content_class_expr(self, "c")
             provenance_class_expr = _optional_chunk_expr(self, "provenance_class", "c")
@@ -2383,15 +2391,10 @@ class SearchMixin:
                 opening_match: str | None = None,
                 match: str | None = None,
                 limit: int | None = None,
-                only_type: str | None = None,
             ) -> list[tuple] | None:
                 """None means incomplete, distinct from a completed query with no hits."""
                 is_opening = opening_match is not None
                 params = [opening_match if is_opening else match or fts_query, *fts_filter_params]
-                only_type = content_type_filter if is_opening else only_type
-                type_clause = "AND c.content_type = ?" if only_type else ""
-                if only_type:
-                    params.append(only_type)
                 params.append(1 if is_opening else limit or candidate_fetch_count)
                 filters = " ".join(fts_extra)
                 if tag_is_common:
@@ -2401,7 +2404,7 @@ class SearchMixin:
                     FROM {table_name} f
                     JOIN chunks c ON f.chunk_id = c.id
                     {entity_join}
-                    WHERE {table_name} MATCH ? {filters} {type_clause}
+                    WHERE {table_name} MATCH ? {filters}
                     ORDER BY f.rank
                     LIMIT ?
                 """
@@ -2454,24 +2457,21 @@ class SearchMixin:
                         if not autocommit():
                             cursor.execute("ROLLBACK")
 
-            def _notes_sql(rowids: list[int], only_type: str | None = None) -> tuple[str, list]:
+            def _notes_sql(rowids: list[int]) -> tuple[str, list]:
                 """The rows of the text index with these numbers that pass every filter."""
                 # NULL holds the place of the rank, which nothing reads once the rows are in order.
                 filters = " ".join(fts_extra).replace(_TAG_LISTED_SQL, _TAG_CHECKED_SQL)
-                type_clause = "AND c.content_type = ?" if only_type else ""
                 sql = f"""
                     SELECT f.chunk_id, NULL, {note_columns}, f.rowid
                     FROM json_each(?) j
                     CROSS JOIN chunks_fts f ON f.rowid = j.value
                     CROSS JOIN chunks c ON c.id = f.chunk_id
                     {entity_join}
-                    WHERE 1 {filters} {type_clause}
+                    WHERE 1 {filters}
                 """
-                return sql, [json.dumps(rowids), *fts_filter_params, *([only_type] if only_type else [])]
+                return sql, [json.dumps(rowids), *fts_filter_params]
 
-            def _fetch_tagged(
-                match: str, limit: int, deadline: float | None, *, only_type: str | None = None
-            ) -> tuple[list[tuple], bool] | None:
+            def _fetch_tagged(match: str, limit: int, deadline: float | None) -> tuple[list[tuple], bool] | None:
                 """The ranking inside the tag or the dates, and whether it is complete. None: rank as if without them."""
                 if autocommit is None:
                     return None
@@ -2533,7 +2533,7 @@ class SearchMixin:
                     return _in_time(sql, [match, json.dumps(rowids)])
 
                 def _notes(rowids: list[int]) -> dict[int, tuple]:
-                    sql, params = _notes_sql(rowids, only_type)
+                    sql, params = _notes_sql(rowids)
                     return {row[-1]: row[:-1] for row in _in_time(sql, params)}
 
                 nonlocal tag_is_common
@@ -2544,7 +2544,7 @@ class SearchMixin:
                 return ranked
 
             def _fetch_in_parts(
-                terms: list[str], limit: int, deadline: float, *, splits: bool, only_type: str | None = None
+                terms: list[str], limit: int, deadline: float, *, splits: bool
             ) -> tuple[list[tuple], bool]:
                 """The ranking and whether it is complete. If not, it is what was ranked when the clock stopped."""
 
@@ -2586,7 +2586,7 @@ class SearchMixin:
                     return _in_time(sql, [match, *low_params, n])
 
                 def _notes(rowids: list[int], late: bool) -> dict[int, tuple]:
-                    return {row[-1]: row[:-1] for row in _in_time(*_notes_sql(rowids, only_type), late=late)}
+                    return {row[-1]: row[:-1] for row in _in_time(*_notes_sql(rowids), late=late)}
 
                 def _hits(match: str, rowids: list[int]) -> list[fts_parts.Hits] | None:
                     if not _knows_fts_hits(_reader_connection()):
@@ -2609,7 +2609,7 @@ class SearchMixin:
                 def _stream(match: str, n: int) -> list[tuple]:
                     rows = None
                     if time.monotonic() < deadline:
-                        rows = _fetch_fts_rows("chunks_fts", deadline, match=match, limit=n, only_type=only_type)
+                        rows = _fetch_fts_rows("chunks_fts", deadline, match=match, limit=n)
                     if rows is None:
                         raise fts_parts.ClockStopped
                     return rows
@@ -2654,11 +2654,25 @@ class SearchMixin:
                     deadline = _fts_deadline(_WARM_OPENING_FTS_BUDGET_MS)
                 elif time.monotonic() >= deadline:
                     return None
+                if content_type_filter and len(fts_results) <= n_results:
+                    # Opening promotion historically required more than a page across all
+                    # types. Stop at the first overflow row, within the opening deadline.
+                    sql = f"""
+                        SELECT 1 FROM chunks_fts f JOIN chunks c ON f.chunk_id = c.id
+                        {entity_join}
+                        WHERE chunks_fts MATCH ? {untyped_filters}
+                        LIMIT 1 OFFSET ?
+                    """
+                    overflow = _run_fts(sql, overflow_params, deadline, needs_deadline=True)
+                    if not overflow:
+                        return overflow
+                    if time.monotonic() >= deadline:
+                        return None
                 phrase = query_text.replace('"', "")
                 opening_match = f'content : ^"{phrase}"'
-                ranked = _fetch_tagged(opening_match, 1, deadline, only_type=content_type_filter)
+                ranked = _fetch_tagged(opening_match, 1, deadline)
                 if ranked is None and autocommit is not None:
-                    ranked = _fetch_in_parts([opening_match], 1, deadline, splits=False, only_type=content_type_filter)
+                    ranked = _fetch_in_parts([opening_match], 1, deadline, splits=False)
                 if ranked is None:
                     return _fetch_fts_rows("chunks_fts", deadline, opening_match=opening_match)
                 return ranked[0] if ranked[1] else None
@@ -2674,7 +2688,7 @@ class SearchMixin:
                 primary_incomplete = not complete
                 fts_incomplete = primary_incomplete
                 # BM25 can bury an exact opening even when every short hit matches every term.
-                if opening_enabled and len(fts_results) > n_results:
+                if opening_enabled and (len(fts_results) > n_results or (content_type_filter and len(fts_results) > 1)):
                     opening = _fetch_opening(primary_deadline)
                     fts_incomplete = fts_incomplete or opening is None
             if opening and (not content_type_filter or opening[0][6] == content_type_filter):

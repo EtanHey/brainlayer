@@ -778,7 +778,7 @@ map_changed_files_to_pytests() {
         # No safe same-name unit suite (test_engine.py uses the real store).
         # Require every owner even when the import scan finds other callers.
         case "$changed" in
-          src/brainlayer/engine.py) owner_tests=(test_engine_routes_flat_scan.py test_search_profile.py test_consumer_scoping.py test_think_recall_integration.py test_audit_recursion_filter.py test_phase2.py) ;;
+          src/brainlayer/engine.py) owner_tests=(test_engine_synthetic.py test_engine_routes_flat_scan.py test_search_profile.py test_consumer_scoping.py test_think_recall_integration.py test_audit_recursion_filter.py test_phase2.py) ;;
           src/brainlayer/mcp/_shared.py) owner_tests=(test_vector_store_readonly.py test_mcp_format.py test_search_routing.py test_normalize_project.py test_phase5.py) ;;
           src/brainlayer/pipeline/correction_detection.py) owner_tests=(test_correction_detection_gate.py test_watcher_bridge.py) ;;
           src/brainlayer/vector_pages.py) owner_tests=(test_vector_pages.py test_brainbar_hybrid_helper.py test_brainbar_helper_fast_profile.py) ;;

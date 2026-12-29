@@ -122,16 +122,6 @@
         "target": "subprocess.run"
       }
     },
-    "04744fdc6035eb914dfa3246ebdf08f14455b6b924d3b078e1aa36e712d472a3": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/quarantine_noise.py <module>._connect",
-      "site": {
-        "call_sha256": "d7c8f92185c7d7a3310c38077dbc7809651d8bb5b60722dad01ef0ccdf26de8f",
-        "kind": "generic_send",
-        "owner": "<module>._connect",
-        "path": "scripts/quarantine_noise.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "048d6ba7d139c9a30d6034e8cf7793b74257ba76bd56c739e0e13eaa85a51a4c": {
       "non_cloud_purpose": "Local APFS volume detection and separate-process cp-c snapshot copying, including subprocess exception/import metadata; no network or model sender.",
       "site": {
@@ -784,6 +774,16 @@
         "owner": "<module>",
         "path": "scripts/harness_probe_t3.py",
         "target": "import subprocess"
+      }
+    },
+    "1a6a7077c6bcbd335106a8d54db8c8f6ef3c4dc103c6d44bd3a5ec07947d7976": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/kg_flag_batch.py <module>.main",
+      "site": {
+        "call_sha256": "7a3bb2b77cfab333a85fad846190957be910b9dd2b188343e1ec518561faec4a",
+        "kind": "generic_send",
+        "owner": "<module>.main",
+        "path": "scripts/kg_flag_batch.py",
+        "target": "sqlite3.connect"
       }
     },
     "1a75b46eeb3d83b4068042dc19f7a1dc74ba77aae4e41476409f901f455ce48c": {
@@ -4110,6 +4110,16 @@
         "target": "ctypes.CDLL"
       }
     },
+    "77dfdf91f91e0e1614e8d90a43942aba0c53c608f20f259368c42d39edc9edeb": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/kg_cleanup_dryrun.py <module>.main",
+      "site": {
+        "call_sha256": "7a3bb2b77cfab333a85fad846190957be910b9dd2b188343e1ec518561faec4a",
+        "kind": "generic_send",
+        "owner": "<module>.main",
+        "path": "scripts/kg_cleanup_dryrun.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "784d385680f995acba854305399da1b93608296e0706b111d78a202c395d77c5": {
       "non_cloud_purpose": "Import used only by the health relay to deliver issue classes to the operator's configured webhook; no cloud model.",
       "site": {
@@ -6986,16 +6996,6 @@
         "target": "socket.gethostname"
       }
     },
-    "ccf853038cea4cb534da6182e5863bddb97fe6ca28802d9e99c679a78f2da44e": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/kg_cleanup_dryrun.py <module>.main",
-      "site": {
-        "call_sha256": "499547d7def8f3efb0aaf60bec2d56f61650f52687f11f07c47377faa1cf05ec",
-        "kind": "generic_send",
-        "owner": "<module>.main",
-        "path": "scripts/kg_cleanup_dryrun.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "cd2edf1841c3b27ea0e46d7199891c2c30a584450d8d6213369b95bee884455c": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/doctor.py <module>._index_completeness",
       "site": {
@@ -7832,16 +7832,6 @@
         "target": "client.request"
       }
     },
-    "ea84f6d1cecc87fe4a368e41e5b4c5888161fb0999d8042713f13d95772f6e66": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/kg_flag_batch.py <module>.main",
-      "site": {
-        "call_sha256": "499547d7def8f3efb0aaf60bec2d56f61650f52687f11f07c47377faa1cf05ec",
-        "kind": "generic_send",
-        "owner": "<module>.main",
-        "path": "scripts/kg_flag_batch.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "eacf5d8b1f64569fdfd8f0efdff7f1e509670a47cb21ac6a2e9e785879313ea5": {
       "non_cloud_purpose": "Owner-only local Unix supervisor status and token-owned pause/resume for an inherited maintenance writer lease; subprocess only reads operator launchctl disabled state. No model sender.",
       "site": {
@@ -8226,6 +8216,16 @@
         "owner": "<module>.Supervisor.__init__",
         "path": "src/brainlayer/service_supervisor.py",
         "target": "subprocess.Popen"
+      }
+    },
+    "f33fa3ab197edfd615ccf7c93f8c9fc78944df92063f36b38b612e5d2be87987": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/quarantine_noise.py <module>._connect",
+      "site": {
+        "call_sha256": "df8214da70550067f0b44cf86fa706bc5383d84abe283afd9ec58e64c1960cc3",
+        "kind": "generic_send",
+        "owner": "<module>._connect",
+        "path": "scripts/quarantine_noise.py",
+        "target": "sqlite3.connect"
       }
     },
     "f349321a5001f391bfee4047e5fdfcca8017390e0d7650c7c55e8313a2fcb585": {

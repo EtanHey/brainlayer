@@ -100,12 +100,8 @@
       "statements": 1,
       "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
     },
-    "scripts/kg_cleanup.py kg_entity_chunks": {
-      "statements": 1,
-      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
-    },
     "scripts/kg_cleanup.py kg_relations": {
-      "statements": 5,
+      "statements": 3,
       "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
     },
     "scripts/kg_dedup.py kg_entities": {

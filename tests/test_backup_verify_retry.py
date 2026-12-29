@@ -88,7 +88,8 @@ def upload(synthetic_account, tmp_path, monkeypatch):
     monkeypatch.setattr(daily, "_reclaim_superseded_local", lambda *args: None)
     monkeypatch.setattr(daily, "_prune_owned_temps_after_verified", lambda *args: [])
     monkeypatch.setattr(daily, "_one_off_copies", lambda *args: [])
-    monkeypatch.setattr(job_alerts, "report", lambda *args, **kwargs: None)
+    remote.alerts = []
+    monkeypatch.setattr(job_alerts, "report", lambda key, reason, **kw: reason and remote.alerts.append(reason))
 
     def run(day, journal=log):
         return daily.run_backup(
@@ -173,8 +174,12 @@ def replacement(upload, monkeypatch):
         remote.uploads.append(path.read_bytes())
         if remote.fail:
             raise RuntimeError("synthetic upload failure")
-        remote.files["fresh"] = dict(remote.files["fixed"], id="fresh", md5Checksum=daily._md5_file(path))
-        return remote.files["fresh"]
+        remote.payload = getattr(remote, "damage", path.read_bytes())
+        file_id = "fresh" if path == upload.archive else "newer"
+        remote.files[file_id] = dict(
+            remote.files["fixed"], id=file_id, name=path.name, md5Checksum=daily._md5_file(path)
+        )
+        return remote.files[file_id]
 
     monkeypatch.setattr(daily, "get_drive_credentials", object)
     monkeypatch.setattr(daily, "assert_drive_folder_owned_by_machine", lambda *a, **kw: None)
@@ -216,7 +221,8 @@ def test_nightly_retry_replaces_bad_object_and_releases_old_local(replacement, m
     assert current["verified"] and current["drive_file"]["id"] == "monday"
     retry = upload.run("2026-12-28")
     assert retry["snapshot"] == str(upload.archive)
-    assert (retry["verified"], retry["drive_file"]["id"], remote.downloads) == (True, "fresh", ["fixed"])
+    assert retry["verification_mode"] == "full"
+    assert (retry["verified"], retry["drive_file"]["id"], remote.downloads) == (True, "fresh", ["fixed", "fresh"])
     assert remote.uploads == [original]
     assert set(verified_drive_receipts(upload.rows())) == {"monday", "fresh"}
     assert upload.run("2026-12-29")["upload_state"] == "nothing_pending"
@@ -253,7 +259,8 @@ def test_failed_replacement_and_interrupted_journals_never_revive_bad_id(replace
     for source in (journal, upload.log):
         retry = upload.run("2026-12-29", source)
         assert retry["verified"] and retry["drive_file"]["id"] == "fresh"
-    assert upload.remote.downloads == ["fixed"]
+        assert retry["verification_mode"] == "full"
+    assert upload.remote.downloads == ["fixed", "fresh", "fresh"]
     assert upload.remote.uploads == [upload.archive.read_bytes()] * 3
     rows = upload.rows()
     completed = next(
@@ -264,7 +271,58 @@ def test_failed_replacement_and_interrupted_journals_never_revive_bad_id(replace
         daily._append_json_log(journal, row)
     resumed = upload.run("2026-12-30", journal)
     assert resumed["verified"] and resumed["drive_file"]["id"] == "fresh"
-    assert len(upload.remote.uploads) == 3 and upload.remote.downloads == ["fixed"]
+    assert len(upload.remote.uploads) == 3 and upload.remote.downloads == ["fixed", "fresh", "fresh", "fresh"]
+
+
+def test_twice_damaged_replacement_retains_local_and_allows_new_upload(replacement):
+    from brainlayer import backup_daily as daily
+
+    upload = replacement
+    remote = upload.remote
+    remote.damage = remote.payload
+    original = upload.archive.read_bytes()
+    failed = upload.run("2026-12-28")
+    assert failed["verified"] is False
+    assert failed["drive_md5_match"] is False and failed["verification_mode"] == "full"
+    assert upload.rows()[-1]["verified"] is False
+    assert upload.run("2026-12-29")["upload_state"] == "nothing_pending"
+    assert remote.uploads == [original]
+    assert remote.downloads == ["fixed", "fresh"]
+    del remote.damage
+    newer = upload.archive.with_name("2026-12-29.db.gz")
+    newer.write_bytes(gzip.compress(b"delta", mtime=0))
+    daily._append_json_log(
+        upload.log,
+        dict(
+            upload.rows()[0],
+            snapshot=str(newer),
+            snapshot_created_at="2026-12-29T08:00:00+00:00",
+            local_artifact=daily._upload_identity(newer),
+            raw_sha256=hashlib.sha256(b"delta").hexdigest(),
+            uploaded=False,
+            drive_file=None,
+            verification_pending=False,
+        ),
+    )
+    current = upload.run("2026-12-29")
+    assert current["verified"] and current["verification_mode"] == "quick"
+    assert upload.run("2026-12-30")["upload_state"] == "nothing_pending"
+    assert remote.uploads == [original, newer.read_bytes()]
+    assert upload.archive.read_bytes() == original
+    assert len(remote.alerts) == 1 and upload.archive.name in remote.alerts[0]
+
+
+def test_verified_full_receipt_missing_only_id_stays_quick(replacement, monkeypatch):
+    from brainlayer import backup_daily as daily
+
+    row = dict(
+        replacement.rows()[0], verified=True, verification_mode="full", drive_file={}, verification_pending=False
+    )
+    daily._append_json_log(replacement.log, row)
+    monkeypatch.setenv("BRAINLAYER_BACKUP_UPLOAD_SNAPSHOT", replacement.archive.name)
+    result = replacement.run("2026-12-28")
+    assert result["verified"] and result["verification_mode"] == "quick"
+    assert replacement.remote.downloads == ["fixed"]
 
 
 def test_changed_local_bytes_cannot_replace_bad_object(replacement):

@@ -485,6 +485,78 @@ def test_brain_entity_handler_surfaces_persisted_entity_facts(tmp_path, monkeypa
     assert "- BrainLayer stores durable memory. (x2)" in result.content[0].text
 
 
+def _entity_lines(store, monkeypatch, name, entity_type=None):
+    import asyncio
+    from types import SimpleNamespace
+
+    from brainlayer.mcp import entity_handler
+
+    monkeypatch.setattr(entity_handler, "_get_vector_store", lambda: store)
+    monkeypatch.setattr(entity_handler, "_get_embedding_model", lambda: SimpleNamespace(embed_query=_dummy_embed))
+    result = asyncio.run(entity_handler._brain_entity(name, entity_type=entity_type))
+    assert not result.is_error
+    return result.content[0].text.splitlines()
+
+
+def test_entity_handler_relation_expiry_both_directions(tmp_path, monkeypatch):
+    store = VectorStore(tmp_path / "edges.db")
+    hub = store.upsert_entity("hub", "project", "Indigo Hub", embedding=_dummy_embed("hub"))
+    for edge in ("Old Out", "Old In", "New Out", "New In"):
+        peer = store.upsert_entity(edge, "project", edge, embedding=_dummy_embed(edge))
+        source, target = (hub, peer) if edge.endswith("Out") else (peer, hub)
+        store.add_relation(edge, source, target, "uses")
+    store.conn.cursor().execute("UPDATE kg_relations SET expired_at = '2025-06-07T12:00:00Z' WHERE id LIKE 'Old %'")
+
+    lines = _entity_lines(store, monkeypatch, "Indigo Hub")
+    assert "- uses: New Out" in lines
+    assert "- uses: New In" in lines
+    assert "- uses: Old Out (expired 2025-06-07)" in lines
+    assert "- uses: Old In (expired 2025-06-07)" in lines
+
+
+def test_entity_handler_sibling_facts(tmp_path, monkeypatch):
+    store = VectorStore(tmp_path / "facts.db")
+    for name in ("Claude Code", "Indigo Hub"):
+        for kind in ("technology", "project"):
+            key = f"{name}-{kind}"
+            eid = store.upsert_entity(key, kind, name, embedding=_dummy_embed(name))
+            _insert_chunks(store, [key], [f"Notes about {key}"], [{}], [_dummy_embed(key)])
+            store.update_enrichment(key, key_facts=[f"The {kind} uses indigo.", "Both use violet."])
+            store.link_entity_chunk(eid, key, relevance=0.9)
+
+    project = "- The project uses indigo."
+    technology = "- The technology uses indigo."
+    typed = _entity_lines(store, monkeypatch, "Claude Code", "project")
+    assert project in typed and technology not in typed
+    scoped = _entity_lines(store, monkeypatch, "Indigo Hub")
+    assert (project in scoped) != (technology in scoped)
+    merged = _entity_lines(store, monkeypatch, "Claude Code")
+    assert project in merged and technology in merged
+    assert [line for line in merged if line.startswith("- Both use")] == ["- Both use violet. (x2)"]
+    assert merged.index("- Both use violet. (x2)") < merged.index(project) < merged.index(technology)
+
+
+def test_entity_handler_keeps_judged_sibling_correction(tmp_path, monkeypatch):
+    store = VectorStore(tmp_path / "correction.db")
+    name = "Claude Code"
+    for kind, facts in (("project", ["Uses violet."]), ("technology", ["Uses amber.", "Uses indigo."])):
+        eid = store.upsert_entity(kind, kind, name, embedding=_dummy_embed(name))
+        _insert_chunks(store, [kind], [f"Notes about {kind}"], [{}], [_dummy_embed(kind)])
+        store.update_enrichment(kind, key_facts=facts)
+        store.link_entity_chunk(eid, kind)
+        store.refresh_entity_facts(eid)
+    store.conn.cursor().execute(
+        "UPDATE entity_facts SET status = 'superseded', superseded_by = 'Uses indigo.' WHERE fact_text = 'Uses amber.'"
+    )
+
+    lines = _entity_lines(store, monkeypatch, name)
+    assert "- Uses violet." in lines and "- Uses indigo." in lines
+    assert "- Uses amber." not in lines
+    assert list(
+        store.conn.cursor().execute("SELECT status, superseded_by FROM entity_facts WHERE fact_text = 'Uses amber.'")
+    ) == [("superseded", "Uses indigo.")]
+
+
 def test_entity_lookup_not_found(tmp_path):
     """entity_lookup returns None for unknown entities."""
     from brainlayer.pipeline.digest import entity_lookup

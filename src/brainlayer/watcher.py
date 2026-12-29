@@ -2188,6 +2188,7 @@ class JSONLWatcher:
         self._observed_file_stats: dict[str, tuple[float, int, int]] = {}
         # The same stat in the tailer's exact (size, mtime_ns, inode) form, for proof checks.
         self._archive_stats: dict[str, tuple[int, int, int]] = {}
+        self._refused_archives: dict[str, tuple[int, int, int]] = {}
         # Denylist verdicts memoised for the duration of one poll. is_denylisted() expands
         # globs and can read file content to attribute subagents; a warm sweep of the real
         # corpus costs ~0.8s, and poll_once was evaluating it four times per file. Cleared
@@ -3096,6 +3097,7 @@ class JSONLWatcher:
                 continue
             token = self._archive_stats.get(path)
             if tailer.decoded_eof or token is None or tailer.archive_token != token:
+                tailer._replacement_token = token
                 tailer._last_archive_position = None
                 tailer._archive_stationary = False
                 continue
@@ -3127,7 +3129,8 @@ class JSONLWatcher:
                 if tailer is None and confirmed and self.registry.archive(filepath) is None:
                     continue  # represented cold, reported separately as held_archives
                 if not hasattr(tailer, "decoded_eof") or tailer.archive_token != self._archive_stats.get(filepath):
-                    lags[filepath] = 0  # unadmitted or replaced since the last decode
+                    token = self._refused_archives.get(filepath)
+                    lags[filepath] = token[0] if token and token == self._archive_stats.get(filepath) else 0
                     continue
                 pending = max(0, tailer.offset - confirmed)
                 if not tailer.decoded_eof and getattr(tailer, "_archive_stationary", False):
@@ -3764,6 +3767,13 @@ class JSONLWatcher:
     def _reconcile_discovered_files(self, files: list[str]) -> None:
         """Prune poll-local errors and retire tailers for disappeared or excluded files."""
         live_files = {filepath for filepath in files if not self._denylisted(filepath)}
+        self._refused_archives = {
+            path: token
+            for path, token in self._refused_archives.items()
+            if path in live_files
+            and self._archive_stats.get(path) == token
+            and self._physical_files[path].endswith(".zst")
+        }
         self._file_ingestion_failures = {
             filepath: failure for filepath, failure in self._file_ingestion_failures.items() if filepath in live_files
         }
@@ -3819,11 +3829,26 @@ class JSONLWatcher:
                 return False
         if self._can_skip_unchanged(filepath):
             return False
-        return remaining_files > 0 and remaining_bytes > 0 and queue_has_capacity()
+        if remaining_files <= 0 or remaining_bytes <= 0:
+            return False
+        if queue_has_capacity():
+            # The queue is shared. One admission breaks the stall even for files
+            # that will miss their turn, but each later read still needs capacity.
+            self._queue_had_capacity = True
+            self._refused_archives.clear()
+            return True
+        if self._queue_had_capacity:
+            return False
+        token = self._archive_stats.get(filepath)
+        # A replaced decoder gets one fresh baseline before its successor can be stalled.
+        if token and (tailer is None or getattr(tailer, "_replacement_token", None) == token):
+            self._refused_archives[filepath] = token
+        return False
 
     def _poll_once(self) -> int:
         total_new = 0
         files: list[str] = []
+        self._queue_had_capacity = False
         self._growth_poll = {}
         self._growth_activity = {}
         self._fork_parent_held = {}

@@ -13,6 +13,7 @@ silently run stale code and report ok.
 
 import os
 import subprocess
+from unittest.mock import Mock
 
 import pytest
 
@@ -134,10 +135,17 @@ def test_aborts_when_worktree_is_behind_merged_head(monkeypatch, source_checkout
 
 
 def test_proceeds_when_worktree_matches_merged_head(monkeypatch, source_checkout):
-    monkeypatch.setattr(maintenance, "_git_head_sha", lambda root: "deadbee")
-    monkeypatch.setattr(maintenance, "_git_merged_head_sha", lambda root: "deadbee")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("BRAINLAYER_MAINTENANCE_ALLOW_STALE", raising=False)
+    head = Mock(return_value="deadbee")
+    merged = Mock(return_value="deadbee")
+    monkeypatch.setattr(maintenance, "_git_head_sha", head)
+    monkeypatch.setattr(maintenance, "_git_merged_head_sha", merged)
 
-    maintenance._assert_running_merged_code(maintenance.Path("/repo"))
+    root = maintenance.Path("/repo")
+    maintenance._assert_running_merged_code(root)
+    head.assert_called_once_with(root)
+    merged.assert_called_once_with(root)
 
 
 def test_unverifiable_remote_does_not_silently_pass_when_drifted(monkeypatch, source_checkout):

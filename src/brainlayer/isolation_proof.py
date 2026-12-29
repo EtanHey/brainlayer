@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -114,11 +115,17 @@ def _insert_proof_chunk(
 
 
 def seed_isolation_proof_db(db_path: str | Path) -> IsolationProofFixture:
-    """Create a self-contained DB with repo, worktree, local, and checkpoint rows."""
+    """Seed a fresh path. Raise FileExistsError if the DB or a SQLite sidecar exists."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        path.unlink()
+    for suffix in ("-journal", "-wal", "-shm"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            sidecar.lstat()
+        except FileNotFoundError:
+            continue
+        raise FileExistsError(f"SQLite sidecar already exists: {sidecar}")
+    path.touch(mode=0o600, exist_ok=False)
 
     seeded_ids = {
         "repo-a-main-proof",
@@ -286,11 +293,15 @@ def run_full_isolation_proof(db_path: str | Path) -> IsolationProofReport:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build and run the Happy Camper BrainLayer isolation proof DB.")
-    parser.add_argument("--db", type=Path, required=True, help="Path to write the seeded proof SQLite DB")
+    parser.add_argument("--db", type=Path, required=True, help="Use a fresh SQLite path for each proof run")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     args = parser.parse_args(argv)
 
-    fixture = seed_isolation_proof_db(args.db)
+    try:
+        fixture = seed_isolation_proof_db(args.db)
+    except FileExistsError as exc:
+        print(f"--db: {exc}. Choose a fresh path for each run.", file=sys.stderr)
+        return 2
     report = run_full_isolation_proof(fixture.db_path)
     payload = {
         "db_path": str(fixture.db_path),

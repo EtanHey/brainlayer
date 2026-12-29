@@ -1052,6 +1052,95 @@ def test_pending_confirm_enqueue_is_idempotent_for_same_inference(con):
     assert con.execute("SELECT COUNT(*) FROM provenance_pending_user_confirm").fetchone()[0] == 1
 
 
+@pytest.fixture
+def queued_inference(con):
+    from brainlayer.provenance_integration import resolve_entity_conflicts
+
+    con.execute("ALTER TABLE kg_entities ADD COLUMN entity_type TEXT DEFAULT 'project'")
+    con.execute("ALTER TABLE chunks ADD COLUMN provenance_class TEXT")
+    con.execute(
+        """INSERT INTO chunks (id, content, content_type, sender, created_at, provenance_class)
+           VALUES ('proposal', 'COLOR: BLUE', 'assistant_text', 'assistant', '2026-12-01T00:00:00Z', 'AGENT-INFERENCE')"""
+    )
+    con.execute("INSERT INTO kg_entity_chunks (entity_id, chunk_id) VALUES ('e-control', 'proposal')")
+    assert resolve_entity_conflicts(con, "controlLayer", dry_run=False).pending_confirm_count == 1
+    return con.execute("SELECT * FROM provenance_pending_user_confirm").fetchone()
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["ambiguous", "missing"])
+def test_confirm_pending_cli_preserves_unresolved_claim(con, queued_inference, monkeypatch, missing):
+    from typer.testing import CliRunner
+
+    import brainlayer.cli as cli
+    from brainlayer.provenance_integration import _ensure_confirmed_claims_table
+
+    _ensure_confirmed_claims_table(con)
+    if missing:
+        con.execute("UPDATE kg_entities SET name = 'renamed' WHERE id = 'e-control'")
+        con.execute(
+            """INSERT INTO provenance_confirmed_claims
+               SELECT 'previous', entity, attribute, chunk_id, value, 'RAW-ETAN-DIRECT', '2026-11-01T00:00:00Z'
+               FROM provenance_pending_user_confirm"""
+        )
+        diagnostic = "No kg_entities row matched"
+    else:
+        con.execute("INSERT INTO kg_entities (id, name, entity_type) VALUES ('e-other', 'controlLayer', 'tool')")
+        diagnostic = "Ambiguous entity lookup for 'controlLayer'"
+    con.commit()
+    overrides = con.execute("SELECT * FROM provenance_confirmed_claims").fetchall()
+    chunks = con.execute("SELECT * FROM chunks").fetchall()
+    monkeypatch.setattr(cli, "_open_vector_store_for_cli", lambda: Store(con))
+
+    result = CliRunner().invoke(cli.app, ["provenance", "confirm", queued_inference["id"]])
+
+    assert result.exit_code == 1, result.output
+    assert diagnostic in result.output
+    assert "confirmed=" not in result.output
+    assert con.execute("SELECT * FROM provenance_pending_user_confirm").fetchall() == [queued_inference]
+    assert con.execute("SELECT * FROM provenance_confirmed_claims").fetchall() == overrides
+    assert con.execute("SELECT * FROM chunks").fetchall() == chunks
+    assert not con.in_transaction
+
+
+def test_confirm_pending_cli_accepts_resolution_with_advisory_notes(con, queued_inference, monkeypatch):
+    from typer.testing import CliRunner
+
+    import brainlayer.cli as cli
+    from brainlayer.provenance_integration import resolve_entity_conflicts
+
+    con.execute(
+        """INSERT INTO chunks (id, content, provenance_class)
+           VALUES ('mention', 'A passing mention of controlLayer.', 'AGENT-INFERENCE')"""
+    )
+    con.execute("INSERT INTO kg_entity_chunks (entity_id, chunk_id) VALUES ('e-control', 'mention')")
+    assert resolve_entity_conflicts(con, "controlLayer", dry_run=False).notes
+    monkeypatch.setattr(cli, "_open_vector_store_for_cli", lambda: Store(con))
+
+    result = CliRunner().invoke(cli.app, ["provenance", "confirm", queued_inference["id"]])
+
+    assert result.exit_code == 0, result.output
+    assert f"confirmed={queued_inference['id']}" in result.output
+    assert not con.execute("SELECT 1 FROM provenance_pending_user_confirm").fetchone()
+    assert con.execute("SELECT chunk_id FROM provenance_confirmed_claims").fetchone()[0] == "proposal"
+    assert not con.in_transaction
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_confirm_pending_respects_outer_transaction(con, queued_inference, missing):
+    from brainlayer.provenance_integration import confirm_pending
+
+    con.execute("INSERT INTO kg_entities (id, name) VALUES ('caller', 'unrelated')")
+    if missing:
+        con.execute("UPDATE kg_entities SET name = 'renamed' WHERE id = 'e-control'")
+    report = confirm_pending(con, queued_inference["id"])
+    assert report.entity_ids == ([] if missing else ["e-control"])
+    assert con.in_transaction
+    assert con.execute("SELECT 1 FROM kg_entities WHERE id = 'caller'").fetchone()
+    con.rollback()
+    assert con.execute("SELECT * FROM provenance_pending_user_confirm").fetchall() == [queued_inference]
+    assert not con.execute("SELECT 1 FROM kg_entities WHERE id = 'caller'").fetchone()
+
+
 def test_confirm_pending_promotes_inference_and_resolves_attribute(con):
     from brainlayer.provenance_integration import confirm_pending, resolve_entity_conflicts
 

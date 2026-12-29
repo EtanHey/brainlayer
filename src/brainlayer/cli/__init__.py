@@ -1468,7 +1468,7 @@ def provenance_confirm(claim_id: str = typer.Argument(..., help="Pending chunk_i
         close = getattr(store, "close", None)
         if callable(close):
             close()
-    if not result.entity and result.notes:
+    if not result.entity_ids:
         for note in result.notes:
             typer.echo(note, err=True)
         raise typer.Exit(1)

@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,20 @@ def _is_pinned_tag_set(tags_raw: Any) -> int:
 
 
 def backfill_decay_fields(db_path: str | Path, *, dry_run: bool = False) -> dict[str, int]:
+    if dry_run:
+        if not Path(db_path).exists():
+            raise FileNotFoundError(f"Decay preview database does not exist: {db_path}")
+        with closing(apsw.Connection(str(db_path), flags=apsw.SQLITE_OPEN_READONLY)) as db:
+            db.setbusytimeout(30_000)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(chunks)")}
+            required = {"id", "importance", "tags", "created_at", "half_life_days", "last_retrieved", "pinned"}
+            if missing := required - columns:
+                raise ValueError(
+                    f"Decay preview requires migration. Missing chunks columns: {', '.join(sorted(missing))}"
+                )
+            count = db.execute("SELECT COUNT(*) FROM chunks WHERE last_retrieved IS NULL").fetchone()[0]
+            return {"updated_rows": count}
+
     bootstrap_store = VectorStore(Path(db_path))
     bootstrap_store.close()
 
@@ -75,7 +90,7 @@ def backfill_decay_fields(db_path: str | Path, *, dry_run: bool = False) -> dict
             )
         )
 
-    if not dry_run and updates:
+    if updates:
         cursor.executemany(
             """
             UPDATE chunks

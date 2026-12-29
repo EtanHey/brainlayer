@@ -248,6 +248,105 @@ def test_opening_filters_type_before_selecting_one_shared_prefix(store):
     assert _ranked(store, source_filter="manual", content_type_filter="note") == [target]
 
 
+@pytest.fixture
+def crowded_types(store):
+    for i in range(55):
+        store_memory(store, None, f"preface quartz row{i} lot{i} plot{i} marker{i}", "idea", tags=["field"])
+    target = store_memory(store, None, "context " * 100 + "quartz closing", "note", tags=["field"])["id"]
+    primary = _fts_ids(store, '"quartz"')
+    assert len(primary) == 56 and primary[-1] == target
+    assert not _fts_ids(store, 'content : ^"quartz"')
+    return primary
+
+
+def test_typed_lexical_plan_starts_with_text_index(store, crowded_types, monkeypatch):
+    target = crowded_types[-1]
+    store.conn.execute("INSERT INTO kg_entity_chunks(entity_id, chunk_id) VALUES ('mineral', ?)", (target,))
+    store.conn.execute("ANALYZE idx_chunks_content_type")
+    assert store.conn.execute("SELECT stat FROM sqlite_stat1 WHERE idx='idx_chunks_content_type'").fetchone()
+    plans = {}
+    reader = store._get_read_conn()
+
+    def record_plan(_cursor, sql, bindings):
+        if "ORDER BY f.rank" in sql:
+            table = sql.split("FROM ")[1].split()[0]
+            plans[table] = [row[3] for row in reader.execute("EXPLAIN QUERY PLAN " + sql, bindings)]
+        return True
+
+    def traced_cursor():
+        cursor = reader.cursor()
+        cursor.setexectrace(record_plan)
+        return cursor
+
+    monkeypatch.setattr(store, "_read_cursor", traced_cursor)
+    for entity in (None, "mineral"):
+        plans.clear()
+        result = store.hybrid_search(
+            None, "quartz", n_results=1, content_type_filter="note", entity_id=entity, include_operational=True
+        )
+        assert result["ids"][0] == [target]
+        assert set(plans) == {"chunks_fts", "chunks_fts_trigram", "chunks_fts_operational"}
+        for table, plan in plans.items():
+            assert plan[0].startswith("SCAN f VIRTUAL TABLE"), (table, plan)
+
+
+@pytest.mark.asyncio
+async def test_typed_interior_dispatch_before_candidate_limit(store, crowded_types, monkeypatch):
+    hybrid = store.hybrid_search
+    read_cursor = store._read_cursor
+    calls, limits = [], []
+
+    def record_query(_cursor, sql, bindings):
+        if "WHERE chunks_fts MATCH" in sql and "ORDER BY f.rank" in sql:
+            limits.append(bindings[-1])
+        return True
+
+    def traced_cursor():
+        cursor = read_cursor()
+        cursor.setexectrace(record_query)
+        return cursor
+
+    def record_search(**kwargs):
+        calls.append((kwargs["n_results"], kwargs["brainbar_helper_fast_profile"], kwargs["warm_rrf"]))
+        assert kwargs["query_embedding"] is None
+        return hybrid(**kwargs)
+
+    monkeypatch.setattr(store, "_read_cursor", traced_cursor)
+    monkeypatch.setattr(store, "hybrid_search", record_search)
+    monkeypatch.setattr("brainlayer.scoping.resolve_project_scope", lambda: None)
+    monkeypatch.setattr(search_handler, "_get_vector_store", lambda: store)
+    monkeypatch.setattr(search_handler, "_EMBED_IN_FLIGHT", SimpleNamespace(acquire=lambda blocking: False))
+
+    async def ids(kind):
+        limits.clear()
+        _, result = await search_handler._brain_search(
+            query="quartz", consumer="orchestrator", num_results=1, content_type=kind, allow_helper_route=False
+        )
+        assert result["search_mode"] == "fts_fallback"
+        assert calls.pop() == (1, False, True)
+        assert limits[0] == 50
+        return [row["chunk_id"] for row in result["results"]]
+
+    assert await ids(None) == crowded_types[:1]
+    assert await ids("decision") == []
+    assert await ids("note") == crowded_types[-1:]
+
+
+@pytest.mark.parametrize("tag", [None, "field"])
+def test_typed_interior_fast_search(store, crowded_types, tag):
+    assert _ranked(store, "quartz", content_type_filter="note", tag_filter=tag) == crowded_types[-1:]
+
+
+def test_typed_interior_interrupted_search_can_retry(store, crowded_types, monkeypatch):
+    with monkeypatch.context() as patch, search_profile.collect() as stages:
+        patch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", 0)
+        assert _ranked(store, "quartz feldspar mica granite", content_type_filter="note") == []
+    assert stages["ftsInterrupted"] == 1
+    with search_profile.collect() as retry:
+        assert _ranked(store, "quartz feldspar mica granite", content_type_filter="note") == crowded_types[-1:]
+    assert "c" not in retry
+
+
 def _trace_fts(
     store, monkeypatch, *, primary_seconds=None, query_times=(), interrupt_or=False, opening_error=None, can_bound=True
 ):
@@ -432,6 +531,16 @@ def test_interrupted_primary_has_no_automatic_recovery_but_all_words_match(store
     assert trace.calls == [("primary", 50), ("primary", 50)]
 
 
+def test_uncrowded_typed_search_keeps_bm25_order(store):
+    target = _crowded_opening(store, 8)
+    partial = store_memory(store, None, "compass willow granite silver meadow harbor", "note")["id"]
+    assert _ranked(store, content_type_filter="note", fts_query_override=_escape_fts5_query(OPENING)) == [
+        partial,
+        target,
+    ]
+    assert _ranked(store, content_type_filter="note") == [partial, target]
+
+
 def test_operational_hits_follow_opening_with_independent_deadline(store, monkeypatch):
     target = _crowded_opening(store, 11)
     partial = store_memory(store, None, "compass willow granite silver meadow harbor", "note")["id"]
@@ -443,16 +552,16 @@ def test_operational_hits_follow_opening_with_independent_deadline(store, monkey
     assert _ranked(store, content_type_filter="note") == [target, partial]
     trace = _trace_fts(store, monkeypatch, primary_seconds=0.040)
     assert _ranked(store, content_type_filter="note", include_operational=True) == [target, partial, operational]
-    assert trace.calls == [("primary", 50), ("primary", 1), ("operational", 50)]
+    assert trace.calls == [("primary", 50), ("primary", 10), ("primary", 1), ("operational", 50)]
     # Operational gets its own 50 ms starting at 40 ms.
     trace.now = 0.089
-    assert [check() for check in trace.checks] == [0, 0, 0]
+    assert [check() for check in trace.checks] == [0, 0, 0, 0]
     trace.now = 0.091
-    assert [check() for check in trace.checks] == [0, 0, 1]
+    assert [check() for check in trace.checks] == [0, 0, 0, 1]
     trace.now = 0.599
-    assert [check() for check in trace.checks] == [0, 0, 1]
+    assert [check() for check in trace.checks] == [0, 0, 0, 1]
     trace.now = 0.600
-    assert [check() for check in trace.checks] == [1, 1, 1]
+    assert [check() for check in trace.checks] == [1, 1, 1, 1]
 
 
 @pytest.fixture

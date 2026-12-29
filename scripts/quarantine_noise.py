@@ -20,6 +20,7 @@ from typing import Any
 
 from brainlayer.chunk_origin import is_precompact_checkpoint_content
 from brainlayer.paths import get_db_path
+from brainlayer.sqlite_uri import readonly_uri
 
 NOISE_TAG = "quarantined/noise"
 CHUNK_ORIGIN_PRECOMPACT_CHECKPOINT = "precompact_checkpoint"
@@ -147,7 +148,7 @@ def _connect(db_path: Path, apply: bool) -> sqlite3.Connection:
     if apply:
         conn = sqlite3.connect(db_path)
     else:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(readonly_uri(db_path), uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")

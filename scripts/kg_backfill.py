@@ -11,6 +11,8 @@ import argparse
 import sys
 import time
 
+import apsw
+
 sys.path.insert(0, "src")
 
 from brainlayer.paths import get_db_path
@@ -52,11 +54,19 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Count only")
     args = parser.parse_args()
 
-    store = VectorStore(get_db_path())
-    before = count_kg_stats(store)
-    print(f"Before: {before['entities']} entities, {before['relations']} relations, {before['links']} links")
-
-    chunks = get_unlinked_chunks(store, args.batch)
+    store = VectorStore(get_db_path(), readonly=args.dry_run)
+    try:
+        before = count_kg_stats(store)
+        print(f"Before: {before['entities']} entities, {before['relations']} relations, {before['links']} links")
+        chunks = get_unlinked_chunks(store, args.batch)
+    except apsw.SQLError as exc:
+        if not args.dry_run:
+            raise
+        print(f"KG dry run incomplete: {exc}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        if args.dry_run:
+            store.close()
     print(f"Found {len(chunks)} unlinked chunks to process (batch={args.batch})")
 
     if args.dry_run:

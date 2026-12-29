@@ -247,13 +247,19 @@ def test_zstd_override_must_be_an_absolute_executable(monkeypatch, tmp_path):
         backup._selected_compressor()
 
 
-def test_zstd_resolution_does_not_depend_on_launchd_path(monkeypatch):
-    real = backup._resolve_zstd()
-    monkeypatch.setenv("PATH", "/usr/bin:/bin")
-    if os.path.exists("/opt/homebrew/bin/zstd") or os.path.exists("/usr/local/bin/zstd"):
-        assert backup._resolve_zstd() in backup.ZSTD_CANDIDATE_PATHS
-    else:
-        assert backup._resolve_zstd() in {real, None}
+def test_zstd_resolution_does_not_depend_on_launchd_path(monkeypatch, tmp_path):
+    from brainlayer import zstd_stream
+
+    candidate = tmp_path / "zstd"
+    candidate.touch(mode=0o755)
+    restricted = tmp_path / "empty-bin"
+    restricted.mkdir()
+    monkeypatch.delenv(backup.BACKUP_ZSTD_PATH_ENV, raising=False)
+    monkeypatch.setenv("PATH", str(restricted))
+    assert {"/opt/homebrew/bin/zstd", "/usr/local/bin/zstd"}.issubset(zstd_stream.ZSTD_CANDIDATE_PATHS)
+    monkeypatch.setattr(zstd_stream, "ZSTD_CANDIDATE_PATHS", (str(candidate),))
+
+    assert backup._resolve_zstd() == str(candidate)
 
 
 # --- raw/archive binding --------------------------------------------------------------------

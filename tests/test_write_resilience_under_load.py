@@ -50,13 +50,13 @@ def small_wal_env(monkeypatch):
     return limit
 
 
-def _write_chunks(store: VectorStore, n: int, prefix: str) -> list[str]:
+def _write_chunks(store: VectorStore, n: int, prefix: str, *, notes: list[str] | None = None) -> list[str]:
     ids: list[str] = []
     for i in range(n):
         res = store_memory(
             store=store,
             embed_fn=None,
-            content=f"{prefix}-{i:04d}: " + ("write-resilience load payload " * 40),
+            content=notes[i] if notes is not None else f"{prefix}-{i:04d}: " + ("write-resilience load payload " * 40),
             memory_type="note",
             project="brainlayer-write-resilience",
             tags=["write-resilience", "load-test", prefix],
@@ -153,7 +153,10 @@ def test_all_stores_land_under_concurrent_writer(tmp_path, small_wal_env):
     try:
         store = VectorStore(db)
         n = 50
-        ids = _write_chunks(store, n, "land")
+        # Keep the write load similar with distinct notes of comparable size. Omit trailing
+        # whitespace so the text still matches exactly after the store strips it.
+        notes = [" ".join(f"parcel{i}item{j}" for j in range(80)) + ": delivery recorded" for i in range(n)]
+        ids = _write_chunks(store, n, "land", notes=notes)
         store.close()
     finally:
         stop.set()
@@ -163,9 +166,8 @@ def test_all_stores_land_under_concurrent_writer(tmp_path, small_wal_env):
     assert len(ids) == n, f"only {len(ids)}/{n} stores returned an id under contention"
     reader = apsw.Connection(str(db), flags=apsw.SQLITE_OPEN_READONLY)
     try:
-        landed = sum(
-            1 for cid in ids if list(reader.cursor().execute("SELECT 1 FROM chunks WHERE id=? LIMIT 1", (cid,)))
-        )
+        landed = dict(reader.cursor().execute("SELECT id, content FROM chunks"))
     finally:
         reader.close()
-    assert landed == n, f"only {landed}/{n} stores landed (read-back) under writer contention"
+    assert len(set(ids)) == n
+    assert landed == dict(zip(ids, notes, strict=True))

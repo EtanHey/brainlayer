@@ -282,7 +282,10 @@ def run_git_overlay(
             )
 
             # Store file interactions
-            count = vector_store.store_file_interactions(file_actions)
+            if force:
+                count = vector_store.top_up_file_interactions(session_id, file_actions)
+            else:
+                count = vector_store.store_file_interactions(file_actions)
             stats["file_interactions_added"] += count
             stats["sessions_processed"] += 1
             processed += 1

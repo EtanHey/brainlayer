@@ -236,6 +236,15 @@ class TestPerPersonMemoryScoping:
         entity_id, chunk_ids = person_with_chunks
         embedding = mock_embed("meeting schedule")
 
+        # Both rows must match by text alone before we check entity scoping.
+        store.conn.execute(
+            "UPDATE chunks SET content = 'Random unrelated message about meeting' WHERE id = 'test-unlinked'"
+        )
+        unscoped = store.hybrid_search(query_embedding=None, query_text="meeting", n_results=20)
+        assert set(unscoped["ids"][0]) == {"test-3", "test-unlinked"}
+        scoped = store.hybrid_search(query_embedding=None, query_text="meeting", n_results=20, entity_id=entity_id)
+        assert scoped["ids"][0] == ["test-3"]
+
         results = store.hybrid_search(
             query_embedding=embedding,
             query_text="meeting",

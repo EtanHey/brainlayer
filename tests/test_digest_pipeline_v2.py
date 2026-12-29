@@ -699,11 +699,8 @@ class TestIntegration:
 
         assert result1["digest_id"] != result2["digest_id"]
         assert "duplicates" in result2, "V2 should include duplicates key"
-        if result2["duplicates"]:
-            dup_ids = [d["chunk_id"] for d in result2["duplicates"]]
-            assert result1["digest_id"] in dup_ids, (
-                f"Expected first digest {result1['digest_id']} in duplicates {dup_ids}"
-            )
+        dup_ids = [d["chunk_id"] for d in result2["duplicates"]]
+        assert result1["digest_id"] in dup_ids, f"Expected first digest {result1['digest_id']} in duplicates {dup_ids}"
 
 
 # =============================================================================

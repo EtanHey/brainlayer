@@ -4315,6 +4315,8 @@ def _local_upload_receipt(
             continue
         if receipt.get("local_verified") is not True:
             continue
+        if receipt.get("drive_replacement") is True and receipt.get("drive_md5_match") is False:
+            continue  # Keep the proven local bytes, but never upload a third copy.
         if not _local_snapshot_intact(receipt):
             invalid = f"Local snapshot missing or changed: {path.name}; upload abandoned"
             _append_json_log(
@@ -4335,7 +4337,7 @@ def _local_upload_receipt(
             continue
         if receipt.get("drive_md5_match") is False:
             # Re-upload the proven local bytes. The completed remote object is known bad.
-            retry = dict(receipt, uploaded=False, verified=False, drive_file=None)
+            retry = dict(receipt, uploaded=False, verified=False, drive_file=None, drive_replacement=True)
             retry.pop("resumable_upload", None)
             return retry
         return receipt
@@ -5067,15 +5069,16 @@ def run_backup(
                 for key in ("uploaded", "drive_file", "resumable_upload"):
                     if key in resume:
                         result[key] = resume[key]
+                # Even the pending receipt before a replacement upload must require remote proof.
+                if resume.get("drive_replacement") is True:
+                    result.update(drive_replacement=True, full_verification_required=True)
+                elif resume.get("uploaded") and (
+                    resume.get("full_verification_required") is True
+                    or resume.get("drive_md5_match") is False
+                    or (resume.get("verification_mode") == "full" and not resume.get("verified"))
+                ):
+                    result["full_verification_required"] = True
                 if resume.get("uploaded"):
-                    # Both pending receipts can become the next retry's only evidence.
-                    # A weekday local check cannot clear a failed remote proof.
-                    if (
-                        resume.get("full_verification_required") is True
-                        or resume.get("drive_md5_match") is False
-                        or (resume.get("verification_mode") == "full" and not resume.get("verified"))
-                    ):
-                        result["full_verification_required"] = True
                     for key in (
                         "upload_elapsed_seconds",
                         "upload_wall_seconds",
@@ -5239,6 +5242,15 @@ def run_backup(
             )
             if result["verified"]:
                 result.pop("full_verification_required", None)
+                result.pop("drive_replacement", None)
+            elif result.get("drive_replacement") is True and result.get("drive_md5_match") is False:
+                from . import job_alerts
+
+                job_alerts.report(
+                    "backup-upload-abandoned",
+                    f"Drive replacement also failed verification: {snapshot.name}. Local snapshot retained.",
+                    path=job_alerts.alert_path(db_path=Path(resolved_db_path)),
+                )
             if not result["verified"] and not result.get("verification_error"):
                 result["verification_error"] = "local backup verification failed without a diagnostic"
             weekly_age = os.environ.get(BACKUP_REUSE_VERIFIED_MAX_AGE_HOURS_ENV)

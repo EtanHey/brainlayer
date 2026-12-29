@@ -131,6 +131,7 @@ def index_chunks_to_sqlite(
     numbers_masked: bool = False,
     calendar_embeddings: CalendarEmbeddings | None = None,
     alias_project: str | None = None,
+    codex_resume: Callable[[list[dict]], set[str]] | None = None,
 ) -> int:
     """Index chunks to sqlite-vec database.
 
@@ -277,6 +278,16 @@ def index_chunks_to_sqlite(
                 **masked_fields("content"),
             }
         )
+
+    # Only directory imports opt in. Compare the complete admitted batch after
+    # scrubbing and ID assignment, before embedding even the first missing row.
+    if codex_resume is not None:
+        existing = codex_resume(chunk_data)
+        keep = [i for i, row in enumerate(chunk_data) if row["id"] not in existing]
+        if not keep:
+            return 0
+        chunk_data = [chunk_data[i] for i in keep]
+        filtered_chunks = [filtered_chunks[i] for i in keep]
 
     indices = list(range(len(filtered_chunks)))
     if defer_embedding:

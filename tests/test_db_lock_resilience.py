@@ -7,7 +7,7 @@ import apsw
 import pytest
 
 from brainlayer._helpers import _is_sqlite_busy_error
-from brainlayer.vector_store import VectorStore
+from brainlayer.vector_store import VectorStore, temporary_write_busy_timeout_ms
 
 
 def test_sqlite_busy_helper_treats_locked_error_as_busy():
@@ -82,16 +82,31 @@ class TestVectorStoreInitRetry:
                         VectorStore(db)
 
     def test_busy_timeout_set_before_ddl(self, tmp_path):
-        """busy_timeout must be set via APSW native method, not just PRAGMA."""
+        """Observe SQLite's effective writer budget before the first schema change."""
         db = tmp_path / "test.db"
-        store = VectorStore(db)
+        budget_ms = 4321
+        observed = []
 
-        # Verify WAL mode is active
-        cursor = store.conn.cursor()
-        journal_mode = list(cursor.execute("PRAGMA journal_mode"))[0][0]
-        assert journal_mode == "wal"
+        def before_statement(cursor, statement, bindings):
+            if not observed and statement.lstrip().upper().startswith(("CREATE ", "ALTER ", "DROP ")):
+                observed.append(cursor.connection.pragma("busy_timeout"))
+            return True
 
-        store.close()
+        def trace_writer(conn):
+            if conn.filename == str(db):
+                conn.set_exec_trace(before_statement)
+
+        apsw.connection_hooks.append(trace_writer)
+        try:
+            with temporary_write_busy_timeout_ms(budget_ms):
+                store = VectorStore(db)
+        finally:
+            apsw.connection_hooks.remove(trace_writer)
+        try:
+            assert observed == [budget_ms]
+            assert store.conn.pragma("journal_mode") == "wal"
+        finally:
+            store.close()
 
     def test_concurrent_vectorstore_init(self, tmp_path):
         """Multiple VectorStore instances can init concurrently without BusyError."""

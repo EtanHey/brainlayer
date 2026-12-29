@@ -151,8 +151,7 @@ def confirm_pending(store, claim_id: str) -> ProvenanceConflictReport:
     chunk_id = str(row[3])
     value = str(row[4])
     _ensure_confirmed_claims_table(conn)
-    conn.execute("SAVEPOINT provenance_confirm_pending")
-    try:
+    with _savepoint(conn, "provenance_confirm_pending"):
         conn.execute(
             """
             INSERT OR REPLACE INTO provenance_confirmed_claims
@@ -171,12 +170,9 @@ def confirm_pending(store, claim_id: str) -> ProvenanceConflictReport:
         )
         conn.execute("DELETE FROM provenance_pending_user_confirm WHERE id = ?", (pending_id,))
         report = resolve_entity_conflicts(store, entity, dry_run=False, commit=False)
-    except Exception:
-        conn.execute("ROLLBACK TO SAVEPOINT provenance_confirm_pending")
-        conn.execute("RELEASE SAVEPOINT provenance_confirm_pending")
-        raise
-    conn.execute("RELEASE SAVEPOINT provenance_confirm_pending")
-    _commit_if_supported(conn)
+        # Missing and ambiguous entities return a report instead of raising.
+        if not report.entity_ids:
+            conn.execute("ROLLBACK TO SAVEPOINT provenance_confirm_pending")
     return report
 
 

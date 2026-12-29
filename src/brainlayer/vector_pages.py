@@ -56,12 +56,15 @@ class _Pages:
     newest: int = 0  # highest block id ever given out
     todo: deque[int] = field(default_factory=deque)
     blocks: dict[int, tuple[int, np.ndarray]] = field(default_factory=dict)
+    # Only failed blocks in this WAL generation need warning history.
+    failures: dict[int, set[type[Exception]]] | None = None
     # The write-ahead log: pages in its first published frames, and in the ones after them.
     logged: set[int] = field(default_factory=set)
     recent: set[int] = field(default_factory=set)
     salt: bytes = b""
     settled: int = 0
     cut: bool = False
+    wake: bool = False  # one early idle look after a foreground cut
     untried: int = 0  # front of todo, before blocks deferred during this pass
     versions: MutableMapping[apsw.Connection, int] = field(default_factory=weakref.WeakKeyDictionary)
 
@@ -119,6 +122,8 @@ def _still_valid(conn: apsw.Connection, pages: _Pages) -> bool:
 def _start(conn: apsw.Connection) -> _Pages:
     """An empty list for this file, if it has the one layout this module knows."""
     sql = dict(conn.execute("SELECT name, sql FROM main.sqlite_schema WHERE name GLOB 'chunk_vectors*'"))
+    if not sql:
+        raise _Unavailable("empty")
     root = conn.execute(
         "SELECT rootpage FROM main.sqlite_schema WHERE name='chunk_vectors_vector_chunks00' AND type='table'"
     ).fetchone()
@@ -181,6 +186,7 @@ def _read_log(conn: apsw.Connection, pages: _Pages, published: tuple[bytes, int]
     salt = header[16:24] if whole else b""
     if salt != pages.salt:
         pages.salt, pages.settled, pages.logged = salt, 0, set()
+        pages.failures = None
     pages.recent = set()
     if whole and int.from_bytes(header[8:12], "big") != _PAGE:
         raise _Unavailable("log")
@@ -338,11 +344,27 @@ def read(cursor: apsw.Cursor, chunk_ids: Iterable[str]) -> dict[str, bytes]:
                     vector = _vector(conn, pages, *place)
                     if vector is not None:
                         found[chunk_id] = vector
+    except _ScanCut as exc:
+        pages.wake = exc.more
+        return {}
     except _TROUBLE:
         return {}
     finally:
         _lock.release()
     return found
+
+
+def learning_requested() -> bool:
+    pages = _pages
+    return pages is not None and pages.wake
+
+
+def acknowledge_request() -> None:
+    # The serial helper consumes this before opening its reader. Even a failed
+    # open must go back to normal sleep, as must an unpublished WAL tail.
+    pages = _pages
+    if pages is not None:
+        pages.wake = False
 
 
 def learn(cursor: apsw.Cursor, seconds: float) -> int:
@@ -390,7 +412,24 @@ def learn_idle(cursor: apsw.Cursor, seconds: float) -> tuple[int, bool]:
                 except _Unavailable as exc:
                     _warn_refusal(exc)
                     pages.todo.append(block)  # it was written to a moment ago, later
+                except Exception as exc:
+                    pages.todo.append(block)
+                    if pages.failures is None:
+                        pages.failures = {}
+                    reasons = pages.failures.setdefault(block, set())
+                    if type(exc) not in reasons:
+                        reasons.add(type(exc))
+                        logging.getLogger(__name__).warning(
+                            "Vector page learning deferred block %d (%s). Using SQLite for exact vectors.",
+                            block,
+                            type(exc).__name__,
+                        )
+                    return added, False
                 else:
+                    if pages.failures is not None:
+                        pages.failures.pop(block, None)
+                        if not pages.failures:
+                            pages.failures = None
                     if followed:
                         pages.blocks[block] = followed
                         added += 1

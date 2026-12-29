@@ -275,16 +275,64 @@ stage_protected_resident_rebuild() {
     echo "[build-app] Protected resident rebuild will stage at $APP_DIR before replacing $PROTECTED_RESIDENT_FINAL_APP_DIR"
 }
 
+recover_protected_resident() {
+    local final="$1" work="$2"
+    if [ -e "$work/old" ] || [ -L "$work/old" ]; then
+        if [ -e "$final" ] || [ -L "$final" ] || ! mv "$work/old" "$final"; then
+            echo "[build-app] ERROR: Cannot restore automatically. Original retained at $work/old" >&2
+            return 1
+        fi
+    fi
+    if [ -e "$final" ] || [ -L "$final" ]; then
+        echo "[build-app] ERROR: Promotion failed. Original kept at $final" >&2
+    else
+        echo "[build-app] ERROR: Promotion failed. No resident at $final" >&2
+    fi
+}
+
 promote_protected_resident_rebuild() {
     if [ "$PROTECTED_RESIDENT_STAGED_BUILD" -ne 1 ]; then
         return 0
     fi
 
     echo "[build-app] Replacing protected resident app after successful signing and notarization..."
-    rm -rf "$PROTECTED_RESIDENT_FINAL_APP_DIR"
-    mkdir -p "$(dirname "$PROTECTED_RESIDENT_FINAL_APP_DIR")"
-    mv "$APP_DIR" "$PROTECTED_RESIDENT_FINAL_APP_DIR"
-    APP_DIR="$PROTECTED_RESIDENT_FINAL_APP_DIR"
+    local final="$PROTECTED_RESIDENT_FINAL_APP_DIR" parent work
+    local unchanged="No resident at $final"
+    if [ -e "$final" ] || [ -L "$final" ]; then
+        unchanged="Original kept at $final"
+    fi
+    # Finish any cross-volume transfer before moving the resident. The remaining
+    # renames and rollback stay on the destination volume, outside the EXIT trap.
+    if ! parent="$(dirname "$final")" || ! mkdir -p "$parent" ||
+       ! work="$(mktemp -d "$parent/.brainbar-promote.XXXXXX")"; then
+        echo "[build-app] ERROR: Cannot prepare destination. $unchanged" >&2
+        return 1
+    fi
+    if ! mv "$APP_DIR" "$work/new"; then
+        echo "[build-app] ERROR: Cannot transfer replacement. $unchanged" >&2
+        rm -rf "$work"
+        return 1
+    fi
+    if [ -e "$final" ] || [ -L "$final" ]; then
+        # The script has only an EXIT trap. Protect the rename gap without replacing it.
+        trap 'trap "" INT TERM HUP; recover_protected_resident "$final" "$work" || :; exit 1' INT TERM HUP
+        if ! mv "$final" "$work/old"; then
+            trap - INT TERM HUP
+            echo "[build-app] ERROR: Original kept at $final. Replacement retained at $work/new" >&2
+            return 1
+        fi
+    fi
+    if ! mv "$work/new" "$final"; then
+        trap '' INT TERM HUP
+        if recover_protected_resident "$final" "$work"; then
+            rm -rf "$work"
+        fi
+        trap - INT TERM HUP
+        return 1
+    fi
+    trap - INT TERM HUP
+    APP_DIR="$final"
+    rm -rf "$work"
 }
 
 safe_branch_is_checked_out_anywhere() {

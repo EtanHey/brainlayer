@@ -1254,6 +1254,12 @@ def _apply_store_supersedes(conn: apsw.Connection, old_chunk_id: str | None, new
     if old_chunk_id is None:
         return
     if "status" in cols:
+        # Match VectorStore.supersede_chunk even when the lifecycle columns are empty.
+        if not conn.execute(
+            "SELECT 1 FROM chunks WHERE id = ? AND COALESCE(status, 'active') = 'active'",
+            (new_chunk_id,),
+        ).fetchone():
+            return
         conn.execute(
             "UPDATE chunks SET superseded_by = ?, status = 'superseded' WHERE id = ?",
             (new_chunk_id, old_chunk_id),

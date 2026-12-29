@@ -737,19 +737,25 @@ class HybridSearchHelper:
 
     def _learn_vector_pages(self) -> None:
         """Note where a few more exact vectors lie, so later searches need not walk to them."""
-        if time.monotonic() < self._next_learning:
+        if self._next_learning == math.inf:
+            return
+        from brainlayer import vector_pages
+
+        if time.monotonic() < self._next_learning and not vector_pages.learning_requested():
             return
         if self._server is not None and select.select([self._server], [], [], 0)[0]:
             return  # somebody came during the work before this
-        from brainlayer import vector_pages
         from brainlayer.mcp._shared import _get_search_vector_store
 
+        vector_pages.acknowledge_request()
         try:
             _, more = vector_pages.learn_idle(_get_search_vector_store()._read_cursor(), _LEARNING_SECONDS)
         except Exception as exc:
             more = False
             LOGGER.warning("hybrid helper could not note vector pages: %s", type(exc).__name__)
-        if not more:  # all known, or what is left was written to a moment ago
+        if more:
+            self._next_learning = 0.0
+        else:  # all known, or what is left was written to a moment ago
             self._next_learning = time.monotonic() + self.keep_warm_interval_seconds
 
     def _between_requests(self) -> None:

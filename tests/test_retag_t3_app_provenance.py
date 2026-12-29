@@ -86,6 +86,77 @@ def test_retag_only_explicitly_t3_linked_sessions_and_write_rollback_artifact(tm
         }
 
 
+@pytest.mark.parametrize("batch_size", [2, 5000])
+def test_rollback_respects_sqlite_variable_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch_size: int
+) -> None:
+    db = tmp_path / "chunks.db"
+    artifact = tmp_path / "prior.jsonl"
+    snapshot = tmp_path / "before.jsonl"
+    ids = [f"chunk-{i}" for i in range(11)]
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE chunks (id TEXT PRIMARY KEY, provenance_class TEXT)")
+    conn.executemany("INSERT INTO chunks VALUES (?, 't3-app-session')", [(key,) for key in ids])
+    conn.commit()
+    conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 10)
+    retag_module._atomic_write_jsonl(artifact, [(key, "codex-session") for key in ids])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", lambda path, timeout: conn)
+        report = rollback_t3_app_chunks(
+            db_path=db, rollback_artifact=artifact, pre_restore_artifact=snapshot, batch_size=batch_size
+        )
+
+    assert report == {
+        "requested_chunks": 11,
+        "matched_chunks": 11,
+        "restored_chunks": 11,
+        "missing_chunks": 0,
+        "skipped_non_t3_chunks": 0,
+    }
+    assert [json.loads(line) for line in snapshot.read_text().splitlines()] == [
+        {"id": key, "provenance_class": "t3-app-session"} for key in ids
+    ]
+    with sqlite3.connect(db) as check:
+        assert dict(check.execute("SELECT id, provenance_class FROM chunks")) == dict.fromkeys(ids, "codex-session")
+
+
+def test_rollback_keeps_duplicate_snapshot_and_retries_after_batch_failure(tmp_path: Path) -> None:
+    db = tmp_path / "chunks.db"
+    artifact = tmp_path / "prior.jsonl"
+    snapshot = tmp_path / "before.jsonl"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE chunks (id TEXT PRIMARY KEY, provenance_class TEXT)")
+        conn.execute("INSERT INTO chunks VALUES ('a', 't3-app-session'), ('b', 't3-app-session'), ('c', NULL)")
+        conn.execute(
+            "CREATE TRIGGER fail_b BEFORE UPDATE ON chunks WHEN OLD.id = 'b' "
+            "BEGIN SELECT RAISE(ABORT, 'stop second batch'); END"
+        )
+    retag_module._atomic_write_jsonl(
+        artifact, [("a", None), ("missing", None), ("c", None), ("b", "codex-session"), ("a", "t3-unlinked")]
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="stop second batch"):
+        rollback_t3_app_chunks(db_path=db, rollback_artifact=artifact, pre_restore_artifact=snapshot, batch_size=1)
+    assert [json.loads(line) for line in snapshot.read_text().splitlines()] == [
+        {"id": key, "provenance_class": "t3-app-session"} for key in ("a", "b", "a")
+    ]
+    with sqlite3.connect(db) as conn:
+        assert dict(conn.execute("SELECT id, provenance_class FROM chunks")) == {
+            "a": None,
+            "b": "t3-app-session",
+            "c": None,
+        }
+        conn.execute("DROP TRIGGER fail_b")
+    assert rollback_t3_app_chunks(db_path=db, rollback_artifact=artifact, batch_size=1) == {
+        "requested_chunks": 5,
+        "matched_chunks": 1,
+        "restored_chunks": 1,
+        "missing_chunks": 1,
+        "skipped_non_t3_chunks": 3,
+    }
+
+
 def test_rollback_can_restore_only_null_prior_values_and_snapshot_current_rows(tmp_path: Path) -> None:
     brain_db = tmp_path / "brainlayer.db"
     rollback_artifact = tmp_path / "rollback.jsonl"
