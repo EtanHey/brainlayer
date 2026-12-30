@@ -2585,11 +2585,13 @@ class SearchMixin:
 
                 def _scores(rowids: list[int]) -> list[tuple[float, int]]:
                     # The + keeps the word index in charge: one walk of its matches, scoring only these rows.
+                    # The range lets that walk start at the first of them and stop after the last.
                     sql = """
                         SELECT rank, rowid FROM chunks_fts
                         WHERE chunks_fts MATCH ? AND +rowid IN (SELECT value FROM json_each(?))
+                        AND rowid BETWEEN ? AND ?
                     """
-                    return _in_time(sql, [match, json.dumps(rowids)])
+                    return _in_time(sql, [match, json.dumps(rowids), min(rowids), max(rowids)])
 
                 def _notes(rowids: list[int]) -> dict[int, tuple]:
                     sql, params = _notes_sql(rowids)

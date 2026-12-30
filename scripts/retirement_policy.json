@@ -3958,6 +3958,14 @@
         "target": "subprocess.CompletedProcess"
       }
     },
+    "72e917dc7cc1c8a34bc4523960b8bc1f341a4435a6f10616b499dbb38f7f7c5a": {
+      "non_cloud_purpose": "Local read-only status question to BrainLayer's own supervisor over an owner-only Unix socket; no network.",
+      "site": {
+        "body_sha256": "bc5737e75a49729c10b0137b4a16a4a52789ef556d05eba8c95a53b2b3709b3e",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/SupervisorStatusSocket.swift"
+      }
+    },
     "733f9ebb9e9a64e0b82e47432ccb4bb12718f467b800411d9bf38c5b336b3ff9": {
       "non_cloud_purpose": "AF_UNIX client of the local BrainBar hybrid helper's embed service (one embedder per Mac); connects only to the socket the helper's embed.sock pointer names beside the local database; not an Internet model endpoint. Site: src/brainlayer/embed_service.py <module>.EmbedServiceClient.request socket.socket().recv.",
       "site": {
@@ -4974,6 +4982,14 @@
         "owner": "<module>.gated_spawn",
         "path": "src/brainlayer/supervisor_guard.py",
         "target": "subprocess.Popen"
+      }
+    },
+    "92fb4c16310f339c7585f3bb5d4fe4f877110c37918328d14dcaf410e8622d0a": {
+      "non_cloud_purpose": "Local read-only status question to BrainLayer's own supervisor over an owner-only Unix socket; no network.",
+      "site": {
+        "body_sha256": "bc5737e75a49729c10b0137b4a16a4a52789ef556d05eba8c95a53b2b3709b3e",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/SupervisorStatusSocket.swift"
       }
     },
     "932765cca120e7c15654ccd4602c9220aa12d228c16a73d400d8d09266b34ec1": {

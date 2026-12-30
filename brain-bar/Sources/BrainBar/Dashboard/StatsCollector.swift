@@ -108,10 +108,17 @@ struct LaunchctlWatcherProcessProbe: WatcherProcessProbing {
 
     static func run(
         _ command: [String], timeout: TimeInterval = 1.0, updateRoot: String = BrainBarKegLaunch.root,
-        supervisorCLI: String = BrainBarSupervisorRuntime.cli
+        supervisorCLI: String = BrainBarSupervisorRuntime.cli, supervisorSocket: SupervisorStatusSocket = .live
     ) -> CommandResult {
         guard let executable = command.first else {
             return CommandResult(terminationStatus: 1, output: "missing launchctl executable")
+        }
+        // An update in progress is reported by the launch below.
+        if executable == supervisorCLI, (try? BrainBarKegLaunch.whileIdle(root: updateRoot) {}) != nil {
+            if let answer = supervisorSocket.answer(to: Array(command.dropFirst())) {
+                return CommandResult(terminationStatus: 0, output: answer)
+            }
+            if Task.isCancelled { return CommandResult(terminationStatus: 124, output: "launchctl probe cancelled") }
         }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
