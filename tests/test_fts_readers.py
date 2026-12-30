@@ -25,6 +25,7 @@ def test_snapshot_witness_detects_text_writes(tmp_path, change):
         writer.execute("INSERT INTO chunks_fts VALUES (?)", (f"red item{i}",))
     observer = apsw.Connection(path, flags=apsw.SQLITE_OPEN_READONLY)
     try:
+
         def records():
             return list(observer.execute("SELECT id, block FROM chunks_fts_data WHERE id IN (1, 10) ORDER BY id"))
 
@@ -70,7 +71,9 @@ def readers(tmp_path, monkeypatch):
             )
         primary = store._get_read_conn()
         opened, calls = [], []
-        state = SimpleNamespace(store=store, primary=primary, writer=writer.conn, opened=opened, calls=calls, on_sql=None)
+        state = SimpleNamespace(
+            store=store, primary=primary, writer=writer.conn, opened=opened, calls=calls, on_sql=None
+        )
 
         def trace(cursor, sql, bindings):
             conn = cursor.get_connection()
@@ -113,9 +116,11 @@ def _assert_released(readers):
 @pytest.mark.parametrize("width", [1, 2, 3, 4])
 def test_ties_counts_and_rescore_across_ranges(readers, monkeypatch, width):
     monkeypatch.setenv("BRAINLAYER_FTS_READERS", str(width))
-    expected = list(readers.writer.execute(
-        """SELECT rank, rowid FROM chunks_fts WHERE chunks_fts MATCH 'blue' ORDER BY +rank, rowid"""
-    ))
+    expected = list(
+        readers.writer.execute(
+            """SELECT rank, rowid FROM chunks_fts WHERE chunks_fts MATCH 'blue' ORDER BY +rank, rowid"""
+        )
+    )
     assert len(expected) == 2399 and len({rank for rank, _ in expected}) == 1
     seen = []
 
@@ -174,7 +179,7 @@ def test_commit_between_readers_falls_back_to_original_snapshot(readers):
 @pytest.mark.parametrize("stop", [True, False], ids=["clock", "io-error"])
 def test_stopped_reader_discards_the_entire_statement(readers, monkeypatch, stop):
     clock = SimpleNamespace(now=0.0)
-    monkeypatch.setattr(search_repo, "time", SimpleNamespace(monotonic=lambda:clock.now, time=search_repo.time.time))
+    monkeypatch.setattr(search_repo, "time", SimpleNamespace(monotonic=lambda: clock.now, time=search_repo.time.time))
     failed = []
 
     def fail(conn, sql):
@@ -188,7 +193,9 @@ def test_stopped_reader_discards_the_entire_statement(readers, monkeypatch, stop
     readers.on_sql = fail
     ids, stages = _search(readers)
     assert failed == [True]
-    retries = [sql for c, sql, _ in readers.calls if c is readers.primary and "ORDER BY +rank" in sql and "BETWEEN" not in sql]
+    retries = [
+        sql for c, sql, _ in readers.calls if c is readers.primary and "ORDER BY +rank" in sql and "BETWEEN" not in sql
+    ]
     if stop:
         assert not retries and not ids and stages["ftsInterrupted"] == 1
     else:
@@ -205,3 +212,38 @@ def test_existing_transaction_stays_on_its_reader(readers):
         assert not readers.opened and readers.primary.in_transaction
     finally:
         readers.primary.execute("ROLLBACK")
+
+
+@pytest.mark.parametrize("remaining", [0, 8192, 3 * 8192])
+def test_helper_pool_shares_one_set_within_ram_limit_and_releases_it_on_idle(readers, monkeypatch, tmp_path, remaining):
+    from brainlayer.brainbar_hybrid_helper import HybridSearchHelper
+    from brainlayer.mcp import _shared
+
+    monkeypatch.setenv("BRAINLAYER_DB", str(readers.store.db_path))
+    monkeypatch.setenv("BRAINLAYER_READ_CACHE_KB", "64000")
+    monkeypatch.setenv("BRAINLAYER_READ_POOL_SIZE", "2")
+    monkeypatch.setattr(_shared, "_READ_POOL_RAM_CLAMP_KB", 128000 + remaining)
+    monkeypatch.setattr(_shared, "_search_vector_store_pool", None)
+    monkeypatch.setattr(_shared, "_search_vector_store_pool_handles", [])
+    monkeypatch.setattr(_shared, "_search_vector_store", None)
+    try:
+        first = _shared._get_search_vector_store()
+        helper = HybridSearchHelper(socket_path=tmp_path / "unused.sock", db_path=first.db_path)
+        helper._ready = True
+        monkeypatch.setattr(helper, "_keep_warm_if_due", lambda: None)
+        group = first._fts_readers
+        for store in _shared._search_vector_store_pool_handles:
+            assert store._fts_readers is group
+            assert _search(SimpleNamespace(store=store))[0][0] == "note1"
+            assert len(group.connections) == remaining // 8192
+        extra = group.connections.copy()
+        helper._idle_tick()
+        assert group.connections == extra
+        group.last_used -= helper.idle_unload_seconds + 1
+        helper._idle_tick()
+        assert not group.connections
+        for conn in extra:
+            with pytest.raises(apsw.ConnectionClosedError):
+                conn.cursor()
+    finally:
+        _shared._close_search_vector_store()
