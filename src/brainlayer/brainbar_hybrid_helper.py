@@ -760,6 +760,13 @@ class HybridSearchHelper:
 
     def _idle_tick(self) -> None:
         """Accept-loop gap work, never concurrent with a request on this thread."""
+        if self._ready:
+            from brainlayer.mcp import _shared
+
+            readers = getattr(_shared._search_vector_store, "_fts_readers", None)
+            if readers is not None:
+                readers.sample_idle()
+                readers.close(idle_seconds=self.idle_unload_seconds)
         if self._embedder is not None:
             try:
                 self._embedder.promote_if_pending()

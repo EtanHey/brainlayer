@@ -1346,6 +1346,16 @@
         "target": "subprocess.TimeoutExpired"
       }
     },
+    "299698eb33ff2c2cb3cf17624263f8fcd8e4162d6344552c546186ab0768b56e": {
+      "non_cloud_purpose": "Read local Mach HOST_CPU_LOAD_INFO counters to limit parallel FTS readers on a busy Mac. No network or model.",
+      "site": {
+        "call_sha256": "d2c1bdab63bd2fb4eeac61f38341f799c24b10a34e8b42981b38e38f872ff410",
+        "kind": "callable_reference",
+        "owner": "<module>._cpu_ticks",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "ctypes.c_uint"
+      }
+    },
     "29a4557405fe2d0b206f1b8c0f51a2fb440705353263a5dad4847ecf8f9288e3": {
       "non_cloud_purpose": "Retained module dependency binding: src/brainlayer/mcp/search_handler.py <module>",
       "site": {
@@ -2298,6 +2308,16 @@
         "owner": "<module>.AppSocket.__init__",
         "path": "scripts/harness_probe_native.py",
         "target": "self.sock.sendall"
+      }
+    },
+    "4353ed17d6bf4ef6140a0780967c5ab70912ed4c81ad17a031f5d5d12d995751": {
+      "non_cloud_purpose": "Read local Mach HOST_CPU_LOAD_INFO counters to limit parallel FTS readers on a busy Mac. No network or model.",
+      "site": {
+        "call_sha256": "63f3d591faf9b5f97538f62585e650eb7fe92590679fb74300b785100e68893d",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>._host_stats",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "ctypes.CDLL"
       }
     },
     "4366c90a917e97800bed0f6f4f6baf82d96ec9570f22a9289c9e5bca2f378fe2": {
@@ -3878,6 +3898,16 @@
         "target": "requests.Timeout"
       }
     },
+    "6ffef2141260a87eadc3e4bd53811da549f1c0397097f8f4cc089e055a2d24b5": {
+      "non_cloud_purpose": "Read local Mach HOST_CPU_LOAD_INFO counters to limit parallel FTS readers on a busy Mac. No network or model.",
+      "site": {
+        "call_sha256": "669c8db7bfb9b4e64a7aa5f9239cbd229a5c460f228936e83d225f5ab2176b82",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "import ctypes"
+      }
+    },
     "7000b1aac5396c337df05ca3ffdf0a27e49df836f2693add674f75bbf49a09bf": {
       "non_cloud_purpose": "Operator-only live Codex App MCP probe over the existing daemon AF_UNIX WebSocket control socket. Uses local thread/start, turn/start, thread/read and own-turn interrupt; does not create a listener or connect an Internet model endpoint. The installed agent retains its own provider configuration and may invoke its model provider; no BrainLayer production model backend is restored. Site: <module>.AppSocket.__init__ self.send.",
       "site": {
@@ -3926,6 +3956,16 @@
         "owner": "<module>._write_side_tables",
         "path": "src/brainlayer/ingest/t3.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "7248fffa6c0ef22e22eb48f8ca2e76a5e3aa2344d24bf248fa78f240143d0cfd": {
+      "non_cloud_purpose": "Read local Mach HOST_CPU_LOAD_INFO counters to limit parallel FTS readers on a busy Mac. No network or model.",
+      "site": {
+        "call_sha256": "4e507de8bba7654c12e7034a8a53a8bd5c5e347346b13003967b3553c01edda0",
+        "kind": "transport_call",
+        "owner": "<module>._cpu_ticks",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "ctypes.c_uint * 4"
       }
     },
     "726262acac34f424fcb85e0ba8e0479aee90e9b3ed2f7a24ce5158c8d623bd4b": {
@@ -7070,6 +7110,16 @@
         "target": "socket.gethostname"
       }
     },
+    "cc0b7198cb3281473779b1b3b3c10238da0b502f49c425283ba7a8bb3d6bcd30": {
+      "non_cloud_purpose": "Read local Mach HOST_CPU_LOAD_INFO counters to limit parallel FTS readers on a busy Mac. No network or model.",
+      "site": {
+        "call_sha256": "cdbcf403131a1aeebe22fdab99de61ec86e927cdb74acd398bc35d8babf5eeab",
+        "kind": "transport_call",
+        "owner": "<module>._cpu_ticks",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "ctypes.byref"
+      }
+    },
     "cd2edf1841c3b27ea0e46d7199891c2c30a584450d8d6213369b95bee884455c": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/doctor.py <module>._index_completeness",
       "site": {
@@ -8104,6 +8154,16 @@
         "target": "subprocess.check_output"
       }
     },
+    "efc622549b52348508eedaf4c55975d50eab756df3d0f881115a4185fc76c854": {
+      "non_cloud_purpose": "Import the exception type for the local sysctl performance core count used to size the SQLite reader pool.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "import subprocess"
+      }
+    },
     "eff1534f83d2b845bd7c63aa0f517a01d89dd81e456f12d11e557772be9fdb4f": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/post-commit.py <module>.main",
       "site": {
@@ -8644,6 +8704,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "ff7a3b21d8c159205ac1819e8e7ab7e89483382e1669d4cf0b8dfcd5946b73b0": {
+      "non_cloud_purpose": "Read local Mach HOST_CPU_LOAD_INFO counters to limit parallel FTS readers on a busy Mac. No network or model.",
+      "site": {
+        "call_sha256": "7171c5da580c04ce4e45126503608b0218f4003bccf5166cc4ada0d6e0386c5c",
+        "kind": "transport_call",
+        "owner": "<module>._cpu_ticks",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "ctypes.c_uint"
+      }
+    },
     "ffb44f5855fab4ba4929656c3c224cd2dc56fd18292bc76ff7f32b31362605d5": {
       "non_cloud_purpose": "Read a connected Unix socket's local peer UID using getpeereid or SO_PEERCRED, with no network or model endpoint.",
       "site": {
@@ -8652,6 +8722,16 @@
         "owner": "<module>.peer_uid",
         "path": "src/brainlayer/socket_hygiene.py",
         "target": "ctypes.byref"
+      }
+    },
+    "ffb51cc37a4e9e7c5a82825a7b765924565244e2ae9adec174e2f64f9eeafaca": {
+      "non_cloud_purpose": "Use two SQLite readers if the local sysctl performance core count fails. No network or model call.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>._default_width",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "subprocess.SubprocessError"
       }
     }
   }

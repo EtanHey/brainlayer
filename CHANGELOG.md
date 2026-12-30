@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Large full-text searches can use up to four readers within the existing deadline when the Mac has idle cores. Set `BRAINLAYER_FTS_READERS=1` to use one.
 - `brain_expand` MCP tool — expand a chunk_id with N surrounding chunks for full context retrieval
 - Groq enrichment backend support (`GROQ_API_KEY`, `BRAINLAYER_GROQ_URL`, `BRAINLAYER_GROQ_MODEL`)
 - `[style]` optional extra: ChromaDB vector store as alternative backend

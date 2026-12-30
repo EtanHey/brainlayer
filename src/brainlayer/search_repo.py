@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 import apsw
 import numpy as np
 
-from . import fts_parts, fts_tagged, search_profile
+from . import fts_parts, fts_readers, fts_tagged, search_profile
 from ._helpers import _escape_fts5_query, _is_sqlite_busy_error, serialize_f32
 from .agent_profiles import boost_weight, source_weight, validate_agent_profile
 from .archive_lifecycle import lifecycle_active_clauses
@@ -2483,6 +2483,7 @@ class SearchMixin:
             @contextmanager
             def _one_snapshot():
                 """Keep the primary ranking and its optional opening on the same WAL snapshot."""
+                nonlocal split
                 multi_statement = autocommit is not None and (primary_deadline is not None or tagged or in_dates)
                 if not (multi_statement or opening_enabled):
                     yield
@@ -2497,13 +2498,23 @@ class SearchMixin:
                 elif not autocommit():
                     yield  # The caller owns this transaction.
                 else:
+                    group = getattr(self, "_fts_readers", None)
+                    primary = _reader_connection()
+                    if group is not None and primary_deadline is not None and hasattr(primary, "txn_state"):
+                        split = fts_readers.Split(
+                            group, self.conn, primary, lambda: time.monotonic() >= primary_deadline
+                        )
                     try:
                         cursor.execute("BEGIN")
                         yield
                     finally:
                         # A pooled reader left in a transaction would hold back WAL checkpoints.
-                        if not autocommit():
-                            cursor.execute("ROLLBACK")
+                        try:
+                            if split is not None:
+                                split.close()
+                        finally:
+                            if not autocommit():
+                                cursor.execute("ROLLBACK")
 
             def _notes_sql(rowids: list[int]) -> tuple[str, list]:
                 """The rows of the text index with these numbers that pass every filter."""
@@ -2606,15 +2617,34 @@ class SearchMixin:
                         raise fts_parts.ClockStopped
                     return rows
 
+                # Reuse the word counts the ranking already needs. The crossover on the
+                # 2.2M-row fixture is around one full part. Never probe just to decide.
+                common = set()
+
+                def _large(match: str) -> bool:
+                    return split is not None and any(term in match for term in common)
+
                 def _first(match: str, cap: int) -> tuple[int, int]:
                     sql = """
                         SELECT count(*), max(rowid) FROM (
                             SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rowid LIMIT ?
                         )
                     """
-                    return _in_time(sql, [match, cap])[0]
+                    size, last = _in_time(sql, [match, cap])[0]
+                    if size > _BRAINBAR_HELPER_FTS_PART_ROWS:
+                        common.add(match)
+                    return size, last
 
                 def _count(match: str, above: int, to: int | None) -> int:
+                    if _large(match):
+                        parts = split.scan(
+                            "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid BETWEEN ? AND ?",
+                            match,
+                            above + 1,
+                            to,
+                        )
+                        if parts is not None:
+                            return sum(row[0] for row in parts)
                     # Without a LIMIT this takes half the time per row.
                     to_clause, to_params = ("AND rowid <= ?", [to]) if to is not None else ("", [])
                     sql = f"SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid > ? {to_clause}"
@@ -2627,6 +2657,18 @@ class SearchMixin:
 
                 def _rank(match: str, low: int | None, n: int) -> list[tuple[float, int]]:
                     # The + keeps FTS5 from sorting every match itself, which takes as long as scoring them.
+                    if _large(match):
+                        parts = split.scan(
+                            """SELECT rank, rowid FROM chunks_fts WHERE chunks_fts MATCH ?
+                               AND rowid BETWEEN ? AND ? ORDER BY +rank, rowid LIMIT ?""",
+                            match,
+                            low,
+                            None,
+                            n,
+                        )
+                        if parts is not None:
+                            # Any global winner is among the first n in its own range.
+                            return sorted(parts)[:n]
                     low_clause, low_params = ("AND rowid >= ?", [low]) if low is not None else ("", [])
                     sql = f"""
                         SELECT rank, rowid FROM chunks_fts
@@ -2650,11 +2692,23 @@ class SearchMixin:
 
                 def _rescore(match: str, rowids: list[int]) -> dict[int, float]:
                     # The + keeps the word index in charge: one walk of its matches, scoring only these rows.
+                    encoded = json.dumps(rowids)
+                    if rowids and _large(match):
+                        parts = split.scan(
+                            """SELECT rowid, rank FROM chunks_fts WHERE chunks_fts MATCH ?
+                               AND rowid BETWEEN ? AND ? AND +rowid IN (SELECT value FROM json_each(?))""",
+                            match,
+                            min(rowids),
+                            max(rowids),
+                            encoded,
+                        )
+                        if parts is not None:
+                            return dict(parts)
                     sql = """
                         SELECT rowid, rank FROM chunks_fts
                         WHERE chunks_fts MATCH ? AND +rowid IN (SELECT value FROM json_each(?))
                     """
-                    return dict(_in_time(sql, [match, json.dumps(rowids)]))
+                    return dict(_in_time(sql, [match, encoded]))
 
                 def _stream(match: str, n: int) -> list[tuple]:
                     rows = None
@@ -2728,6 +2782,7 @@ class SearchMixin:
                 return ranked[0] if ranked[1] else None
 
             primary_deadline = _fts_deadline(fts_timeout_ms)
+            split = None
             autocommit = getattr(_reader_connection(), "getautocommit", None)
             tagged = fts_tagged.tag_match(tag_filter) if tag_filter else None
             in_dates, date_params = created_between("d.created_at", date_from, date_to, indexed=True)

@@ -1289,6 +1289,17 @@ held for the whole in-process encode. A passage fallback encodes on the device t
 for passages (MPS when available), whatever device the caller asked for, so stored vectors do not
 depend on whether the helper was up.
 
+The helper can divide large full-text scans among up to four SQLite readers. Set
+`BRAINLAYER_FTS_READERS` to 1–4 to choose the maximum, including the original reader.
+The default is four, or two on Macs with fewer than eight performance cores or an
+unavailable core count. On macOS a scan is shared by default only while the Mac has one
+idle core for each reader; a value set here turns that check off. Set it to 1 to keep
+all scans on the original reader.
+The search pool shares one set of extra readers, opened on demand with 8 MiB of page
+cache each, within the pool's cache limit. They close after `BRAINLAYER_HYBRID_IDLE_UNLOAD_S`
+seconds without a split scan. If the readers cannot confirm the same snapshot, the
+original reader runs the statement under the same deadline.
+
 The helper keeps two tiers of the same fp32 bge-large weights. Idle, it holds a CPU copy whose
 safetensors pages are file-backed (~0.4 GB footprint). The first query after idle is answered
 on CPU (~110-170 ms), and the helper then loads the MPS copy between connections. The MPS copy

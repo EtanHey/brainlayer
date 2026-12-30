@@ -61,6 +61,7 @@ from .dedupe import (
     resolve_chunk_id,
 )
 from .embeddings import embedding_input
+from .fts_readers import Readers
 from .ingest_guard import reject_recursive_mcp_output
 from .kg_repo import KGMixin
 from .kg_schema import KG_CURRENT_FACTS_SQL
@@ -833,6 +834,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
 
     def _init_readonly_db(self) -> None:
         """Open an existing DB in readonly mode without running migrations."""
+        self._fts_readers = Readers()
         self.conn = apsw.Connection(str(self.db_path), flags=apsw.SQLITE_OPEN_READONLY)
         self.conn.enableloadextension(True)
         self.conn.loadextension(sqlite_vec.loadable_path())
@@ -3423,6 +3425,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
     def close(self) -> None:
         """Close database connections."""
         try:
+            if hasattr(self, "_fts_readers"):
+                self._fts_readers.close()
             # Close thread-local read connection if it exists
             if hasattr(self, "_local"):
                 read_conn = getattr(self._local, "read_conn", None)
