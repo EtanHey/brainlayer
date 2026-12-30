@@ -1,7 +1,12 @@
 """A split ranking must see exactly the text index seen by the search."""
 
+from types import SimpleNamespace
+
 import apsw
 import pytest
+
+from brainlayer import fts_parts, search_profile, search_repo
+from brainlayer.vector_store import VectorStore
 
 
 @pytest.mark.parametrize(
@@ -49,3 +54,154 @@ def test_snapshot_witness_detects_text_writes(tmp_path, change):
     finally:
         observer.close()
         writer.close()
+
+
+@pytest.fixture
+def readers(tmp_path, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_FTS_READERS", "4")
+    monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_PART_ROWS", 100)
+    path = tmp_path / "notes.db"
+    with VectorStore(path) as writer, VectorStore(path, readonly=True) as store:
+        with writer.conn:
+            writer.conn.executemany(
+                """INSERT INTO chunks(id, content, metadata, source_file, project, content_type, source)
+                   VALUES (?, ?, '{}', 'manual', 'desk', 'note', 'manual')""",
+                ((f"note{i}", "blue water" if i else "rare water") for i in range(2400)),
+            )
+        primary = store._get_read_conn()
+        opened, calls = [], []
+        state = SimpleNamespace(store=store, primary=primary, writer=writer.conn, opened=opened, calls=calls, on_sql=None)
+
+        def trace(cursor, sql, bindings):
+            conn = cursor.get_connection()
+            calls.append((conn, sql, bindings))
+            if state.on_sql:
+                state.on_sql(conn, sql)
+            return True
+
+        def watch(conn):
+            if conn.filename == str(path.resolve()) and conn.readonly("main"):
+                opened.append(conn)
+                conn.set_exec_trace(trace)
+
+        primary.set_exec_trace(trace)
+        apsw.connection_hooks.append(watch)
+        try:
+            yield state
+        finally:
+            apsw.connection_hooks.remove(watch)
+            search_repo.clear_hybrid_search_cache()
+
+
+def _search(readers, word="blue"):
+    with search_profile.collect() as stages:
+        result = readers.store.hybrid_search(
+            None, word, fts_query_override=f'"{word}"', brainbar_helper_fast_profile=True, warm_rrf=True
+        )
+    return result["ids"][0], stages
+
+
+def _assert_released(readers):
+    for conn in [readers.primary, readers.store.conn, *readers.opened]:
+        try:
+            assert conn.get_autocommit() and conn.txn_state("main") == apsw.SQLITE_TXN_NONE
+        except apsw.ConnectionClosedError:
+            pass
+    assert readers.writer.pragma("wal_checkpoint", "truncate")[0] == 0
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 4])
+def test_ties_counts_and_rescore_across_ranges(readers, monkeypatch, width):
+    monkeypatch.setenv("BRAINLAYER_FTS_READERS", str(width))
+    expected = list(readers.writer.execute(
+        """SELECT rank, rowid FROM chunks_fts WHERE chunks_fts MATCH 'blue' ORDER BY +rank, rowid"""
+    ))
+    assert len(expected) == 2399 and len({rank for rank, _ in expected}) == 1
+    seen = []
+
+    def exercise(terms, limit, part_rows, index, **kwargs):
+        match = terms[0]
+        assert index.first(match, part_rows + 1)[0] == part_rows + 1
+        assert index.count(match, 99, 1811) == 1712
+        assert index.count(match, 1811, None) == 589
+        assert index.rank(match, None, 1801) == expected[:1801]
+        assert index.rank(match, 1201, 1000) == expected[1199:2199]
+        selected = expected[::7]
+        assert index.rescore(match, [i for _, i in selected]) == {i: rank for rank, i in selected}
+        seen.append(True)
+        return [], True
+
+    monkeypatch.setattr(fts_parts, "rank_in_parts", exercise)
+    _search(readers)
+    assert seen and len(readers.opened) == width - 1
+    for conn in readers.opened:
+        assert conn.pragma("cache_size") == -8192
+        scans = [sql for c, sql, _ in readers.calls if c is conn and "MATCH ?" in sql]
+        assert len(scans) == 5 and all("BETWEEN" in sql and "JOIN chunks" not in sql for sql in scans)
+    _assert_released(readers)
+
+
+def test_small_query_opens_nothing_then_large_query_reuses_and_closes(readers):
+    assert _search(readers, "rare")[0] == ["note0"]
+    assert not readers.opened
+    first = _search(readers)[0]
+    assert first and len(readers.opened) == 3
+    search_repo.clear_hybrid_search_cache()
+    assert _search(readers)[0] == first and len(readers.opened) == 3
+    _assert_released(readers)
+    readers.store.close()
+    for conn in readers.opened:
+        with pytest.raises(apsw.ConnectionClosedError):
+            conn.cursor()
+
+
+def test_commit_between_readers_falls_back_to_original_snapshot(readers):
+    committed = []
+
+    def write(conn, sql):
+        if conn in readers.opened and sql == "BEGIN" and not committed:
+            committed.append(True)
+            readers.writer.execute("UPDATE chunks SET content = 'red water' WHERE id = 'note1'")
+
+    readers.on_sql = write
+    ids, stages = _search(readers)
+    assert committed and ids[0] == "note1" and "ftsInterrupted" not in stages
+    assert not any("MATCH ?" in sql for c, sql, _ in readers.calls if c in readers.opened)
+    assert sum("ORDER BY +rank" in sql for _, sql, _ in readers.calls) == 1
+    _assert_released(readers)
+
+
+@pytest.mark.parametrize("stop", [True, False], ids=["clock", "io-error"])
+def test_stopped_reader_discards_the_entire_statement(readers, monkeypatch, stop):
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(search_repo, "time", SimpleNamespace(monotonic=lambda:clock.now, time=search_repo.time.time))
+    failed = []
+
+    def fail(conn, sql):
+        if "ORDER BY +rank" in sql and readers.opened and conn is readers.opened[0]:
+            failed.append(True)
+            if stop:
+                clock.now = 1.0
+            else:
+                raise apsw.IOError("read failed")
+
+    readers.on_sql = fail
+    ids, stages = _search(readers)
+    assert failed == [True]
+    retries = [sql for c, sql, _ in readers.calls if c is readers.primary and "ORDER BY +rank" in sql and "BETWEEN" not in sql]
+    if stop:
+        assert not retries and not ids and stages["ftsInterrupted"] == 1
+    else:
+        assert len(retries) == 1 and ids[0] == "note1" and "ftsInterrupted" not in stages
+    _assert_released(readers)
+
+
+def test_existing_transaction_stays_on_its_reader(readers):
+    readers.primary.execute("BEGIN")
+    try:
+        readers.primary.execute("SELECT count(*) FROM chunks").fetchall()
+        readers.writer.execute("UPDATE chunks SET content = 'red water' WHERE id = 'note1'")
+        assert _search(readers)[0][0] == "note1"
+        assert not readers.opened and readers.primary.in_transaction
+    finally:
+        readers.primary.execute("ROLLBACK")
