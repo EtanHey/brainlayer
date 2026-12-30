@@ -119,13 +119,11 @@ final class SupervisorStatusSocketTests: XCTestCase {
             ("over the limit", Self.reply(Self.edited(#""error":"""#, #""error":"\#(String(repeating: "e", count: 65_537))""#))),
             ("nothing", ""),
         ] {
-            try XCTContext.runActivity(named: name) { _ in
-                let fixture = try fixture(command: nil)
-                let server = try InventedSupervisor(at: fixture.socket.path) { _ in reply }
-                defer { server.stop() }
-                assertSameAsCommand(fixture, unavailable, commandStarts: 1)
-                XCTAssertEqual(server.questions.count, 2, "The socket must have been asked first")
-            }
+            let fixture = try fixture(command: nil)
+            let server = try InventedSupervisor(at: fixture.socket.path) { _ in reply }
+            defer { server.stop() }
+            assertSameAsCommand(fixture, unavailable, commandStarts: 1)
+            XCTAssertEqual(server.questions.count, 2, "\(name): the socket must have been asked first")
         }
     }
 
@@ -207,7 +205,9 @@ final class SupervisorStatusSocketTests: XCTestCase {
         defer { server.stop() }
         let probe = fixture.probe(over: fixture.socket)
         let task = Task.detached { probe.sample() }
-        while server.questions.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        let giveUp = Date().addingTimeInterval(5)
+        while server.questions.isEmpty, Date() < giveUp { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(server.questions.count, 1)
         let cancelled = Date()
         task.cancel()
         let result = await task.value
