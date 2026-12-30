@@ -641,13 +641,9 @@ timeout receipt is written before the calendar stops the process group. Both pha
 
 Scheduled FTS row-count checks use a read-only connection and do not acquire the maintenance writer lock. Full FTS rebuilds require an explicit offline database copy path.
 
-`brainlayer setup --launchd` installs the remaining packaged agents. It needs `GOOGLE_API_KEY` or
-`GOOGLE_GENERATIVE_AI_API_KEY` in the settings file, a check kept for older installs, and stops without
-one. [Quick Start](quickstart.md#background-jobs) says what works without the jobs and how to install one
-job at a time.
-
-Keep existing Google key configuration until the release re-renders installed
-hotlane plists. Do not install, load, or resume the retired enrichment service.
+`brainlayer setup --launchd` creates the settings file if needed and installs all packaged jobs
+without requiring a Google API key. It keeps existing settings. See [Quick Start](quickstart.md#background-jobs)
+for how to install one job at a time.
 
 The install-managed plists in `scripts/launchd/` render without embedding
 `GOOGLE_API_KEY`. Their ProgramArguments call the installed
@@ -660,10 +656,9 @@ Configuration precedence is:
 2. Simple assignments in `~/.config/brainlayer/brainlayer.env`.
 3. Built-in defaults.
 
-The shared Python config loader does not read repo-root `.env`. Command
-substitution such as `GOOGLE_API_KEY="$(op read 'op://...')"` is intentionally
-left for the shell-based launchd env runner so plaintext secrets are never
-written to disk by BrainLayer.
+The shared Python config loader ignores the repo-root `.env`. The installer checks settings syntax
+without running commands. The launchd env runner skips command substitutions such as
+`GOOGLE_API_KEY="$(op read 'op://...')"`.
 
 Migration for an existing hardcoded LaunchAgent: move the existing key value into
 `~/.config/brainlayer/brainlayer.env` as a 1Password `op read` reference, using

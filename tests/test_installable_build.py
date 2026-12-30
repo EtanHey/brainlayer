@@ -1298,41 +1298,50 @@ def test_drain_module_supports_python_m_execution() -> None:
     assert "raise SystemExit(main())" in content
 
 
-def test_launchd_installer_preflights_all_before_loading_without_google_key(tmp_path: Path) -> None:
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    launchctl_log = tmp_path / "launchctl.log"
-    fake_launchctl = fake_bin / "launchctl"
-    fake_launchctl.write_text(
-        "\n".join(_fake_launchctl_lines()),
-        encoding="utf-8",
-    )
-    fake_launchctl.chmod(0o755)
-    env_file = tmp_path / "brainlayer.env"
-    env_file.write_text("BRAINLAYER_ENRICH_ENABLED=1\n", encoding="utf-8")
-    env_file.chmod(0o600)
-    home = tmp_path / "home"
-    home.mkdir()
+@pytest.mark.parametrize("key_present", [False, True])
+def test_launchd_all_replaces_flagged_hotlane_with_or_without_google_key(tmp_path: Path, monkeypatch, key_present):
+    for key in ("GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    fixture = _build_keg_with_checkout_decoys(tmp_path)
+    settings = "BRAINLAYER_SYSTEM_ENABLED=1\n" + ("GOOGLE_API_KEY=test-key\n" if key_present else "")
+    fixture["env_file"].write_text(settings)
+    hotlane = fixture["home"] / "Library/LaunchAgents/com.brainlayer.hotlane-brainbar.plist"
+    hotlane.parent.mkdir(parents=True)
+    flag = "BRAINLAYER_REQUIRE_GOOGLE_API_KEY"
+    hotlane.write_bytes(plistlib.dumps({"Label": hotlane.stem, "EnvironmentVariables": {flag: "1"}}))
 
-    result = subprocess.run(
-        [str(REPO_ROOT / "scripts" / "launchd" / "install.sh"), "all"],
-        env={
-            **os.environ,
-            "PATH": f"{fake_bin}:{os.environ['PATH']}",
-            "HOME": str(home),
-            "BRAINLAYER_BIN": sys.executable,
-            "PYTHON_BIN": sys.executable,
-            "BRAINLAYER_ENV_FILE": str(env_file),
-            "FAKE_LAUNCHCTL_LOG": str(launchctl_log),
-        },
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
+    result = _run_keg_installer(fixture, "all", tmp_path)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert fixture["env_file"].read_text() == settings
+    commands = (tmp_path / "launchctl.log").read_text().splitlines()
+    jobs = [Path(line.split(" ", 2)[2]).stem for line in commands if line.startswith("bootstrap ")]
+    expected = (
+        "index t3-ingest t3-audit drain watch hotlane-brainbar decay wal-checkpoint repair-fts backup-daily "
+        "jsonl-backup maintenance-nightly maintenance-weekly health-check log-cap observability p0-counter "
+        "tier0-watchdog throughput-watchdog"
+    ).split()
+    assert jobs == [f"com.brainlayer.{name}" for name in expected] + ["com.etanhey.brainlayer-fleet-watchdog"]
+    rendered = plistlib.loads(hotlane.read_bytes())
+    assert flag not in rendered["EnvironmentVariables"]
+    subprocess.run(
+        [rendered["ProgramArguments"][0], "/usr/bin/true"],
+        env={**rendered["EnvironmentVariables"], "HOME": str(fixture["home"])},
+        check=True,
+        timeout=5,
     )
+
+
+def test_launchd_all_stops_before_loading_without_settings(tmp_path: Path) -> None:
+    fixture = _build_keg_with_checkout_decoys(tmp_path)
+    fixture["env_file"] = tmp_path / "missing.env"
+    result = _run_keg_installer(fixture, "all", tmp_path)
 
     assert result.returncode != 0
-    assert "did not provide GOOGLE_API_KEY" in result.stdout
+    assert "config file not found" in result.stdout
+    assert "brainlayer setup" in result.stdout
+    launchctl_log = tmp_path / "launchctl.log"
+    home = fixture["home"]
     assert launchctl_log.read_text().splitlines() == [
         f"print gui/{os.getuid()}/com.brainlayer.enrichment",
         f"print gui/{os.getuid()}/com.brainlayer.enrich",

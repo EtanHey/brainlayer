@@ -531,28 +531,15 @@ install_rendered_plist() {
     BRAINLAYER_INSTALL_TEMP=""
 }
 
-verify_gemini_env_file() {
-    if [ ! -f "$BRAINLAYER_ENV_FILE" ]; then
-        echo "ERROR: BrainLayer Gemini env file not found at $BRAINLAYER_ENV_FILE"
-        echo "Run 'brainlayer init' or create it from scripts/launchd/brainlayer.env.example"
-        return 1
-    fi
-
-    if ! BRAINLAYER_ENV_FILE="$BRAINLAYER_ENV_FILE" /bin/sh -c '
-        set -a
-        . "$BRAINLAYER_ENV_FILE"
-        set +a
-        test -n "${GOOGLE_API_KEY:-${GOOGLE_GENERATIVE_AI_API_KEY:-}}"
-    ' >/dev/null 2>/dev/null; then
-        echo "ERROR: $BRAINLAYER_ENV_FILE did not provide GOOGLE_API_KEY"
-        return 1
-    fi
-}
-
 verify_config_file() {
     if [ ! -f "$BRAINLAYER_ENV_FILE" ]; then
         echo "ERROR: BrainLayer config file not found at $BRAINLAYER_ENV_FILE"
-        echo "Run 'brainlayer init' or create it from scripts/launchd/brainlayer.env.example"
+        echo "Run 'brainlayer setup' or create it from scripts/launchd/brainlayer.env.example"
+        return 1
+    fi
+    # Check once before installing all jobs. Never execute settings or echo private lines.
+    if [ "${1:-}" = "--check-syntax" ] && ! /bin/sh -n "$BRAINLAYER_ENV_FILE" >/dev/null 2>&1; then
+        echo "ERROR: BrainLayer config file unreadable or invalid syntax at $BRAINLAYER_ENV_FILE"
         return 1
     fi
 }
@@ -1580,8 +1567,7 @@ case "${1:-all}" in
         remove_plist enrichment
         remove_plist enrich
         install_env_runner
-        verify_config_file
-        verify_gemini_env_file
+        verify_config_file --check-syntax
         failures=0
         if ! install_many index t3-ingest t3-audit drain watch hotlane-brainbar; then
             failures=1

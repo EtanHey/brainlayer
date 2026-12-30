@@ -52,11 +52,7 @@ def test_hotlane_install_action_needs_no_google_credentials(tmp_path):
     source = (REPO_ROOT / "scripts/launchd/install.sh").read_text()
     action = source.split("    hotlane|hotlane-brainbar)\n", 1)[1].split("        ;;", 1)[0]
     # Execute only the real action branch with fake functions; no launchctl, service or package writes.
-    harness = (
-        "set -euo pipefail\n"
-        "verify_gemini_env_file() { echo 'retired key gate' >&2; return 78; }\n"
-        "install_plist() { printf 'LOCAL %s\\n' \"$1\"; }\n" + action
-    )
+    harness = "set -euo pipefail\ninstall_plist() { printf 'LOCAL %s\\n' \"$1\"; }\n" + action
     result = subprocess.run(
         ["/bin/bash", "-c", harness],
         env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
