@@ -765,6 +765,7 @@ class HybridSearchHelper:
 
             readers = getattr(_shared._search_vector_store, "_fts_readers", None)
             if readers is not None:
+                readers.sample_idle()
                 readers.close(idle_seconds=self.idle_unload_seconds)
         if self._embedder is not None:
             try:

@@ -314,7 +314,10 @@ def test_helper_pool_shares_one_set_within_ram_limit_and_releases_it_on_idle(rea
             assert _search(SimpleNamespace(store=store))[0][0] == "note1"
             assert len(group.connections) == remaining // 8192
         extra = group.connections.copy()
+        samples = []
+        monkeypatch.setattr(group, "sample_idle", lambda: samples.append(True))
         helper._idle_tick()
+        assert samples == [True]
         assert group.connections == extra
         group.last_used -= helper.idle_unload_seconds + 1
         helper._idle_tick()
@@ -324,3 +327,85 @@ def test_helper_pool_shares_one_set_within_ram_limit_and_releases_it_on_idle(rea
                 conn.cursor()
     finally:
         _shared._close_search_vector_store()
+
+
+@pytest.fixture
+def cpu_sample(monkeypatch):
+    from brainlayer import fts_readers
+
+    monkeypatch.delenv("BRAINLAYER_FTS_READERS", raising=False)
+    state = SimpleNamespace(now=100.0, ticks=(0, 0, 0, 0), calls=0)
+
+    def ticks():
+        state.calls += 1
+        if state.ticks is None:
+            raise OSError("host statistics unavailable")
+        return state.ticks
+
+    monkeypatch.setattr(fts_readers, "time", SimpleNamespace(monotonic=lambda: state.now))
+    monkeypatch.setattr(fts_readers, "_cpu_ticks", ticks, raising=False)
+    monkeypatch.setattr(fts_readers, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(fts_readers, "_default_width", lambda: 4)
+    return state
+
+
+def test_idle_guard_search(readers, cpu_sample, monkeypatch):
+    group = readers.store._fts_readers
+    group.default_width = 4
+    group._cores = 14
+    group.sample_idle()
+    cpu_sample.ticks = (100, 0, 0, 0)
+
+    def search():
+        search_repo.clear_hybrid_search_cache()
+        return readers.store.hybrid_search(
+            None, "blue", fts_query_override='"blue"', brainbar_helper_fast_profile=True, warm_rrf=True
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(group, "lock", SimpleNamespace(acquire=lambda **kw: pytest.fail("busy search took lock")))
+        busy = search()
+    assert busy["ids"][0] and not readers.opened and cpu_sample.calls == 2
+    cpu_sample.ticks = (100, 0, 100, 0)
+    assert search() == busy
+    assert len(readers.opened) == 3 and cpu_sample.calls == 3
+
+
+def test_idle_guard_freshness(cpu_sample, monkeypatch):
+    from brainlayer import fts_readers
+
+    group = fts_readers.Readers()
+    assert group.width() == 4
+    cpu_sample.ticks = (100, 0, 0, 0)
+    assert group.width() == 1
+    cpu_sample.now += 1
+    assert group.width() == 1
+    with monkeypatch.context() as patch:
+        patch.setenv("BRAINLAYER_FTS_READERS", "3")
+        assert group.width() == 3
+    cpu_sample.now += 5
+    assert group.width() == 4
+    cpu_sample.ticks = (200, 0, 0, 0)
+    assert group.width() == 4  # stale baseline
+    cpu_sample.ticks = (300, 0, 0, 0)
+    assert group.width() == 1
+    cpu_sample.ticks = None
+    assert group.width() == 4
+    cpu_sample.ticks = (400, 0, 0, 0)
+    assert group.width() == 4
+    monkeypatch.setattr(fts_readers.sys, "platform", "linux")
+    cpu_sample.ticks = (500, 0, 0, 0)
+    assert group.width() == 4
+
+
+def test_idle_guard_boundary_and_counter_wrap(cpu_sample):
+    from brainlayer import fts_readers
+
+    group = fts_readers.Readers()
+    group._cores = 14
+    cpu_sample.ticks = (0xFFFFFFFE, 0, 0, 0)
+    assert group.width() == 4
+    cpu_sample.ticks = (8, 0, 4, 0)  # ten busy ticks, four idle
+    assert group.width() == 4
+    cpu_sample.ticks = (19, 0, 7, 0)
+    assert group.width() == 1

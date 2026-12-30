@@ -1,5 +1,6 @@
 """Share a large FTS5 statement across readers pinned to the search's snapshot."""
 
+import ctypes
 import logging
 import os
 import subprocess
@@ -19,6 +20,34 @@ from .readonly_snapshot import _source_matches
 
 logger = logging.getLogger(__name__)
 _CACHE_KB = 8192
+# One spare beyond the reader count lost 7% at six busy cores. Require one per reader.
+_IDLE_CORES_PER_READER = 1
+_MAX_SAMPLE_AGE = 3.0  # Mach can return identical counters for about a second.
+
+
+def _host_stats():
+    # Resolve symbols and acquire one host port outside the search deadline.
+    if sys.platform == "darwin":
+        try:
+            lib = ctypes.CDLL(None)
+            return lib.host_statistics, lib.mach_host_self()
+        except Exception:
+            pass
+    return None
+
+
+_HOST_STATS = _host_stats()
+
+
+def _cpu_ticks() -> tuple[int, ...]:
+    if _HOST_STATS is None:
+        raise OSError("host_statistics unavailable")
+    stats, host = _HOST_STATS
+    info = (ctypes.c_uint * 4)()
+    size = ctypes.c_uint(4)
+    if stats(host, 3, info, ctypes.byref(size)) or size.value != 4:  # HOST_CPU_LOAD_INFO
+        raise OSError("host_statistics failed")
+    return tuple(info)  # user, system, idle, nice
 
 
 @lru_cache(maxsize=1)
@@ -42,13 +71,44 @@ class Readers:
         self.lock = threading.Lock()
         self.connections: list[apsw.Connection] = []
         self.last_used = 0.0
+        self._sample: tuple[float, tuple[int, ...], float | None] | None = None
+        self._cores = os.cpu_count() or 0
+
+    def sample_idle(self) -> float | None:
+        """Only changed counters advance the timestamp. Never average across a long gap."""
+        if sys.platform != "darwin" or not self._cores:
+            return None
+        try:
+            sample = self._sample
+            ticks = _cpu_ticks()
+            now = time.monotonic()
+            idle = None
+            if sample is not None:
+                then, previous, estimate = sample
+                recent = now - then <= _MAX_SAMPLE_AGE
+                if ticks == previous:
+                    return estimate if recent else None
+                if recent:
+                    delta = [(b - a) & 0xFFFFFFFF for a, b in zip(previous, ticks)]
+                    idle = self._cores * delta[2] / sum(delta)
+            self._sample = now, ticks, idle
+            return idle
+        except Exception:
+            self._sample = None
+            return None
 
     def width(self) -> int:
+        setting = os.environ.get("BRAINLAYER_FTS_READERS")
         try:
-            requested = int(os.environ.get("BRAINLAYER_FTS_READERS", self.default_width))
+            requested = self.default_width if setting is None else int(setting)
         except ValueError:
             requested = self.default_width
-        return max(1, min(self.max_width, requested))
+        width = max(1, min(self.max_width, requested))
+        if setting is None:
+            idle = self.sample_idle()
+            if idle is not None and idle < width * _IDLE_CORES_PER_READER:
+                return 1
+        return width
 
     def open(self, filename: str, count: int) -> None:
         from .vector_store import skip_connection_hooks
