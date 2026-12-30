@@ -288,7 +288,7 @@ def test_installed_helpers_keep_their_bytes():
     from brainlayer.script_copy_refresh import RELEASED_HELPERS
 
     pins = {
-        "brainlayer-env-run.sh": "92faa751253e28d5b3d96b4841da4ac3c1e3659d30fc9ae3108dfe0541f14472",
+        "brainlayer-env-run.sh": "3eb36537c0631d6555607c8ff8eaef97b413e6a2a8e5a3252fc3c095823c0086",
         "backup-daily.sh": "d7a17df9d41a71ee47ea0f7e385de46e710bfbc0e6b5c3889795e22e59be642e",
         "jsonl-backup.sh": "6215e6ee60e1a794d001ad3a46fcca2177aa46c5a07e3232e3884539f08948f1",
     }

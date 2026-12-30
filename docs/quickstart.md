@@ -73,18 +73,8 @@ This parses your Claude Code conversations (JSONL files in `~/.claude/projects`,
 This is a separate, optional step, after the database exists. `brainlayer setup --launchd` installs all
 launchd agents.
 
-On a new Mac it stops before it installs any job and says `did not provide GOOGLE_API_KEY`. The installer
-still checks the settings file for `GOOGLE_API_KEY` or `GOOGLE_GENERATIVE_AI_API_KEY`. The check is kept
-for older installs; no current feature needs the key.
-
-If your Google key is in 1Password, give its reference in the same command:
-
-```bash
-brainlayer setup --launchd --google-api-key-op-ref 'op://VAULT/ITEM/FIELD'
-```
-
-`--target NAME` installs one job instead of all, and does not make this check. To follow new sessions
-you need three: `drain`, `watch` and `hotlane`. For example:
+No Google API key is required. To install just one job, use `--target NAME`.
+To follow new sessions, install `drain`, `watch` and `hotlane`. This example installs `watch` alone.
 
 ```bash
 brainlayer setup --launchd --target watch
