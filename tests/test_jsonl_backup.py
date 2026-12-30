@@ -1051,7 +1051,8 @@ def test_run_jsonl_backup_uploads_incremental_bundle_verifies_and_enqueues_summa
             "md5Checksum": _md5(file_path),
         }
 
-    def fake_prune(service, *, folder_parts, retention_policy):  # noqa: ARG001
+    def fake_prune(service, *, folder_parts, retention_policy, before_trash):  # noqa: ARG001
+        before_trash({"old-id"})
         pruned.append(retention_policy.keep_latest)
         return [("old-id", "claude-jsonl-2026-05-01.tar.gz")]
 
@@ -3030,7 +3031,8 @@ def test_jsonl_forever_upload_uses_separate_folder_and_rolling_prune_only(tmp_pa
             "md5Checksum": _md5(file_path),
         }
 
-    def fake_prune(service, *, folder_parts, retention_policy):  # noqa: ARG001
+    def fake_prune(service, *, folder_parts, retention_policy, before_trash):  # noqa: ARG001
+        before_trash(set())
         pruned_folder_parts.append(list(folder_parts))
         return []
 
@@ -3198,7 +3200,8 @@ def test_jsonl_backup_persists_daily_state_when_forever_upload_fails(tmp_path, m
             "md5Checksum": _md5(path),
         }
 
-    def fake_prune(service, *, folder_parts, retention_policy):  # noqa: ARG001
+    def fake_prune(service, *, folder_parts, retention_policy, before_trash):  # noqa: ARG001
+        before_trash(set())
         pruned_folder_parts.append(list(folder_parts))
         return []
 

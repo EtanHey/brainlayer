@@ -115,8 +115,8 @@ def test_invalid_session(home):
     assert not (home / ".brainlayer/queue").exists()
 
 
-@pytest.mark.parametrize("queued", [False, True])
-def test_replay_old_row_and_alias(home, monkeypatch, queued):
+@pytest.mark.parametrize("written, queued", [(False, False), (False, True), (True, True)])
+def test_replay_old_row_and_alias(home, monkeypatch, written, queued):
     from brainlayer.drain import drain_once
 
     monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
@@ -133,7 +133,7 @@ def test_replay_old_row_and_alias(home, monkeypatch, queued):
         )
         entries.append({"type": "user", "message": {"role": "user", "content": TEXT}, "_source_file": str(source)})
 
-    def read_files():
+    def read_files(queued):
         callback = bridge.create_flush_callback(db, arbitrated=queued)
         for entry in entries:
             callback([entry.copy()])
@@ -142,7 +142,7 @@ def test_replay_old_row_and_alias(home, monkeypatch, queued):
         store = VectorStore(db)
         try:
             return (
-                list(store.conn.execute("SELECT id,project FROM chunks")),
+                list(store.conn.execute("SELECT id,project,aggregated_into FROM chunks ORDER BY rowid")),
                 list(store.conn.execute("SELECT old_chunk_id,canonical_chunk_id FROM chunk_id_alias")),
             )
         finally:
@@ -151,11 +151,12 @@ def test_replay_old_row_and_alias(home, monkeypatch, queued):
     # Reproduce the previous basename assignment through the real writer.
     with monkeypatch.context() as legacy:
         legacy.setattr(bridge, "repository_project", lambda _: None)
-        rows, aliases = read_files()
-    assert len(rows) == len(aliases) == 1
-    assert rows[0][1] == "t3-abcdef12"
-    assert aliases[0][1] == rows[0][0]
-    assert read_files() == (rows, aliases)
+        rows, aliases = read_files(written)
+    # The queue keeps the second session's turn as its own shared row. Older stores hold an alias.
+    assert {row[1] for row in rows} == {"t3-abcdef12"}
+    assert (len(rows), len(aliases)) == ((2, 0) if written else (1, 1))
+    assert (rows[1][2] if written else aliases[0][1]) == rows[0][0]
+    assert read_files(queued) == (rows, aliases)
 
 
 @pytest.mark.parametrize("mode", ["cli", "codex", "calendar", "new", "override"])

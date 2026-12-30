@@ -78,7 +78,8 @@ class SpaceGuard:
             raise CloneUnavailable(f"clone host free-space reserve breached: has {free}, needs {self.minimum_free}")
 
 
-def supported(source: Path, directory: Path) -> bool:
+def supported(source: Path, directory: Path, strict_probe: bool = False) -> bool:
+    """Health can distinguish a failed probe from a known non-APFS volume."""
     method = os.environ.get("BRAINLAYER_BACKUP_SNAPSHOT_METHOD", "auto")
     if method not in {"auto", "vacuum"}:
         raise ValueError("BRAINLAYER_BACKUP_SNAPSHOT_METHOD must be auto or vacuum")
@@ -111,6 +112,8 @@ def supported(source: Path, directory: Path) -> bool:
     except TimeoutError:
         raise
     except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException):
+        if strict_probe:
+            raise
         return False
 
 

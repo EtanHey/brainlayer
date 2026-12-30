@@ -265,17 +265,21 @@ def last_snapshot_start(due, shutdown_timeout):
     )
 
 
+# A launchd wake can fall anywhere in the minute. Leave another 15s for admission.
+SNAPSHOT_DISPATCH_RESERVE = dt.timedelta(seconds=60 + 15)
+
+
 def _snapshot_retry_at(due, failed, attempts):
     from .supervisor_jobs import CALENDAR_SHUTDOWN_TIMEOUT
 
     if not 1 <= attempts <= len(SNAPSHOT_RETRY_MINUTES):
         return None
-    # Dispatch wakes once per minute. Rounding up would miss the last usable tick.
-    last = last_snapshot_start(due, CALENDAR_SHUTDOWN_TIMEOUT).replace(second=0, microsecond=0)
+    last = last_snapshot_start(due, CALENDAR_SHUTDOWN_TIMEOUT)
     start = failed.astimezone(dt.UTC)
     if start >= last:
         return None
-    return min(start + dt.timedelta(minutes=SNAPSHOT_RETRY_MINUTES[attempts - 1]), last).astimezone(due.tzinfo)
+    backoff = start + dt.timedelta(minutes=SNAPSHOT_RETRY_MINUTES[attempts - 1])
+    return max(start, min(backoff, last - SNAPSHOT_DISPATCH_RESERVE)).astimezone(due.tzinfo)
 
 
 def mark(
@@ -361,8 +365,14 @@ def dispatch_due(rows, entries, now):
                 retry = dt.datetime.fromisoformat(last["retry_at"]).timestamp()
             except (TypeError, ValueError, OverflowError, OSError):
                 continue  # An unreadable optional delay must not block the other jobs.
-            if name == DATABASE and retry - now.timestamp() > 60 * max(SNAPSHOT_RETRY_MINUTES):
-                continue
+            if name == DATABASE:
+                from .supervisor_jobs import CALENDAR_SHUTDOWN_TIMEOUT
+
+                if retry - now.timestamp() > 60 * max(SNAPSHOT_RETRY_MINUTES):
+                    continue
+                # Also admit a retry saved by an older runner at the rounded-down minute.
+                last = last_snapshot_start(due[name], CALENDAR_SHUTDOWN_TIMEOUT)
+                retry = min(retry, (last - SNAPSHOT_DISPATCH_RESERVE).timestamp())
             if now.timestamp() < retry:
                 del due[name]
     return due
@@ -393,6 +403,18 @@ def overlaps_database_slot(row, now, maximum_seconds):
     return (
         next_due is not None and next_due.timestamp() - now.timestamp() <= maximum_seconds + LEAD_TIME.total_seconds()
     )
+
+
+def overlaps_snapshot_retry(row, entries, now, maximum_seconds, shutdown_timeout):
+    """Leave a wake for today's failed snapshot even while its backoff hides it from dispatch."""
+    last = entries.get(DATABASE, {})
+    if last.get("state") != "deferred" or not last.get("snapshot_attempts"):
+        return False
+    due = occurrence(row, now, future=False)
+    if not due or due.date() != now.date() or not _retryable(DATABASE, last, due):
+        return False
+    remaining = last_snapshot_start(due, shutdown_timeout) - now.astimezone(dt.UTC)
+    return dt.timedelta() < remaining <= dt.timedelta(seconds=maximum_seconds) + SNAPSHOT_DISPATCH_RESERVE
 
 
 def scheduled_row(name, row, now, entries, due):

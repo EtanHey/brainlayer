@@ -14,11 +14,13 @@ import stat
 import subprocess
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
 from . import backup_vacuum, session_coverage
@@ -347,6 +349,72 @@ def _launchd_label_loaded(label: str, command_runner: CommandRunner) -> bool | N
     return is_launchd_label_loaded(label, command_runner=command_runner)
 
 
+@dataclass
+class _HealCommands:
+    """Fence only mutations, including those issued by recovery and the job scan."""
+
+    runner: CommandRunner
+    config: HealthCheckConfig
+    result: HealthCheckResult
+    now_fn: Callable[[], datetime]
+    deferred: set[str] = field(default_factory=set)
+
+    def __call__(self, args: list[str], *, label: str | None = None) -> Any:
+        if args[:2] == ["kill", "-TERM"]:
+            label = self.config.brainbar_daemon_label
+        elif args[0] == "launchctl" and args[1] in {"bootstrap", "kickstart", "enable"}:
+            # Recovery uses <label>.plist. The direct bootstrap supplies its label
+            # explicitly because the CLI accepts arbitrary plist filenames.
+            if label is None:
+                label = Path(args[-1]).name
+                if args[1] == "bootstrap":
+                    label = label.removesuffix(".plist")
+        else:
+            return self.runner(args)
+
+        if label not in self.deferred:
+            path = self.config.pause_sentinel_path.expanduser()
+            with ExitStack() as lock:
+                try:
+                    mkdir_runtime_directory(path.parent)
+                    lock.enter_context(pause_lock(path, blocking=False))
+                    payload, active, _ = pause_sentinel_state(path, self.now_fn(), strict=True)
+                except BlockingIOError:
+                    reason = "pause_lock_busy"
+                except (OSError, ValueError):
+                    reason = "pause_unreadable"
+                else:
+                    if not (active and pause_applies_to_label(payload, label)):
+                        return self._start(label, args)
+                    reason = "paused"
+            self.deferred.add(label)
+            self.result.actions.append(f"heal_backoff:{label}:{reason}")
+        if args[1] in {"enable", "bootstrap"}:
+            # Recovery must keep its journal. A deferred start is not evidence
+            # that the plist was removed, even when it is missing on disk.
+            raise LaunchdVerificationError(
+                "heal deferred until next check", label=label, target=_launchd_target(label), reason="pause_hold"
+            )
+        return SimpleNamespace(returncode=75)  # No child was launched.
+
+    def _start(self, label: str, args: list[str]) -> Any:
+        from .supervisor_adapters import SupervisorCommands
+
+        if args[1] == "bootstrap" and isinstance(self.runner, SupervisorCommands) and label in self.runner.aliases:
+            # An automatic bootstrap must never become a supervisor 'resume'.
+            # Only 'restart' checks for a concurrent pause inside the supervisor.
+            target = _launchd_target(label)
+            outcome = self.runner(["launchctl", "kickstart", "-k", target])
+            if outcome.returncode:
+                # A paused component still prints as loaded. That cannot turn
+                # a refused restart into a successful bootstrap.
+                raise LaunchdVerificationError(
+                    "supervisor restart refused", label=label, target=target, reason="restart_failed"
+                )
+            return outcome
+        return self.runner(args)
+
+
 def _kickstart(label: str, command_runner: CommandRunner) -> str:
     if label in RETIRED_ENRICHMENT_LABELS:
         return f"retired:{label}"
@@ -409,7 +477,10 @@ def _bootstrap_if_absent(label: str, plist_path: Path, command_runner: CommandRu
     if loaded is None:
         return f"launchctl-unavailable:{label}"
     try:
-        install_and_verify_launchagent(label, plist_path, command_runner=command_runner)
+        # The job was absent. A bootout here could stop a just-resumed job or
+        # create a supervisor pause that the automatic restart must not undo.
+        start = partial(command_runner, label=label) if isinstance(command_runner, _HealCommands) else command_runner
+        install_and_verify_launchagent(label, plist_path, command_runner=start, bootout_existing=False)
         return f"bootstrap:{label}"
     except LaunchdLabelDisabledError:
         return f"disabled:{label}"
@@ -1160,6 +1231,8 @@ def _apply_heals_with_custody(
             tripped.discard(_heal_key(label, issue_code))
     if not config.heal:
         return heal_failures, tripped
+    if not isinstance(command_runner, _HealCommands):
+        command_runner = _HealCommands(command_runner, config, result, lambda: datetime.now(UTC))
     threshold = max(1, config.heal_min_consecutive_failures)
     breaker_limit = max(threshold, config.heal_circuit_breaker_limit)
     for issue_code, (label, plist_path) in issue_labels.items():
@@ -1187,8 +1260,8 @@ def _apply_heals_with_custody(
             tripped.discard(key)
             heal_failures[key] = min(consecutive_failures, threshold - 1)
             continue
-        if update_holds and key in update_holds:
-            # An update alone preserves the pre-tick budget, but cannot undo a missing-store reset.
+        if (update_holds and key in update_holds) or label in command_runner.deferred:
+            # Both holds preserve the pre-tick budget without undoing a missing-store reset.
             if key in previous_failures:
                 heal_failures[key] = previous_failures[key]
             else:
@@ -1235,15 +1308,31 @@ def _apply_heals_with_custody(
                     unavailable = f"heal_pressure_unavailable:{label}:{issue_code}:{unreadable}"
                     if unavailable not in result.actions:
                         result.actions.append(unavailable)
-        if consecutive_failures >= breaker_limit:
+        if consecutive_failures >= threshold:
+            action = ""
             if issue_code in bootstrap_issue_codes:
                 action = _bootstrap_if_absent(label, plist_path, command_runner)
-                if action.startswith("bootstrap:"):
-                    tripped.discard(key)
+            elif consecutive_failures < breaker_limit:
+                action = (
+                    _recycle_hybrid_helper(label, command_runner)
+                    if recycle_helper
+                    else _kickstart(label, command_runner)
+                )
+            if label in command_runner.deferred:
+                # A held action is neither an attempt nor a breaker trip.
+                if key in previous_failures:
+                    heal_failures[key] = previous_failures[key]
+                else:
                     heal_failures.pop(key, None)
+                continue
+            if action.startswith("bootstrap:"):
+                tripped.discard(key)
+                heal_failures.pop(key, None)
+                if consecutive_failures >= breaker_limit:
                     if action not in result.actions:
                         result.actions.append(action)
                     continue
+        if consecutive_failures >= breaker_limit:
             if key not in tripped:
                 tripped.add(key)
                 result.actions.append(f"heal_escalation:{label}:{issue_code}")
@@ -1264,15 +1353,6 @@ def _apply_heals_with_custody(
                 _log_health_event(f"heal:{issue_code}", message, timestamp=result.checked_at)
             continue
         if consecutive_failures >= threshold:
-            if issue_code in bootstrap_issue_codes:
-                action = _bootstrap_if_absent(label, plist_path, command_runner)
-            elif recycle_helper:
-                action = _recycle_hybrid_helper(label, command_runner)
-            else:
-                action = _kickstart(label, command_runner)
-            if action.startswith("bootstrap:"):
-                tripped.discard(key)
-                heal_failures.pop(key, None)
             if action not in result.actions:
                 result.actions.append(action)
                 _emit_heal_event(
@@ -1803,13 +1883,14 @@ def _run_health_check_locked(
 
     from .job_alerts import active_alerts
 
+    heals = _HealCommands(command_runner, config, result, now_fn)
     if config.heal:
         from .maintenance import MaintenanceAbort, recover_fleet_watchdog_hold
 
         try:
             recover_fleet_watchdog_hold(
                 path=config.pause_sentinel_path.with_name("fleet-watchdog-hold.json"),
-                command_runner=command_runner,
+                command_runner=heals,
                 alert_path=config.job_alert_path,
                 on_removed=lambda message: add_issue("maintenance_job_removed", "warning", message),
             )
@@ -1919,8 +2000,6 @@ def _run_health_check_locked(
     coverage_gaps, result.session_coverage_notes = session_coverage.judge(result.session_coverage, now=now, due=due)
     if coverage_gaps:
         add_issue(session_coverage.GAP_CODE, "critical", "; ".join(coverage_gaps))
-
-    pause_payload, pause_active, pause_stale = _pause_sentinel_state(config, now)
 
     t3_health = _load_json(config.t3_health_path)
     result.t3_health = t3_health or None
@@ -2172,6 +2251,9 @@ def _run_health_check_locked(
     if slow_result := deadline_reached("brain_search_canary"):
         return slow_result
 
+    # A pause may have started or expired during the search. This snapshot is
+    # for diagnostics and scheduling only. Each mutation checks again under lock.
+    pause_payload, pause_active, pause_stale = _pause_sentinel_state(config, now_fn())
     if config.heal:
         for label in (
             config.watch_label,
@@ -2180,8 +2262,10 @@ def _run_health_check_locked(
             config.observability_label,
         ):
             if label and not (pause_active and pause_applies_to_label(pause_payload, label)):
-                action = _bootstrap_if_absent(label, _plist_for_label(config, label), command_runner)
-                if action.startswith(("bootstrap:", "bootstrap_failed:", "launchctl-unavailable:", "disabled:")):
+                action = _bootstrap_if_absent(label, _plist_for_label(config, label), heals)
+                if label not in heals.deferred and action.startswith(
+                    ("bootstrap:", "bootstrap_failed:", "launchctl-unavailable:", "disabled:")
+                ):
                     result.actions.append(action)
 
     drain_loaded: bool | None = None
@@ -2216,7 +2300,7 @@ def _run_health_check_locked(
             try:
                 path = config.pause_sentinel_path.expanduser()
                 with pause_lock(path, blocking=False):
-                    if pause_sentinel_state(path, now, strict=True)[2]:
+                    if pause_sentinel_state(path, now_fn(), strict=True)[2]:
                         path.unlink()
                         result.actions.append("resume:stale-pause-sentinel")
             except (OSError, ValueError):
@@ -2418,7 +2502,7 @@ def _run_health_check_locked(
         previous_tripped=previous_tripped,
         store_hold=store_hold,
         config=config,
-        command_runner=command_runner,
+        command_runner=heals,
     )
     if not hotlane_sample_advanced:
         # Quick manual runs and failed queries must not erase an in-flight heal episode.
@@ -2440,7 +2524,7 @@ def _run_health_check_locked(
             config.job_opt_path,
             previous_jobs,
             now_epoch=int(now.timestamp()),
-            command_runner=command_runner,
+            command_runner=heals,
             uid=os.getuid(),
             paused_labels=paused_labels,
             heal=config.heal,
@@ -2449,7 +2533,17 @@ def _run_health_check_locked(
             add_issue("job_scan_failed", "critical", job_tick.scan_error)
             if state.get("state_corrupt") and not state.get("_state_corrupt_now"):
                 add_issue("job_state_unknown", "critical", str(state["state_corrupt"]))
-        result.actions.extend(job_tick.actions)
+        for action in job_tick.actions:
+            label = action.removeprefix("kickstart_failed:")
+            if label != action and label in heals.deferred:
+                # The scanner counts every kickstart it requests. Keep the
+                # last committed retry budget when no command was issued.
+                if label in previous_jobs:
+                    job_tick.state[label] = previous_jobs[label]
+                else:
+                    job_tick.state.pop(label, None)
+                continue
+            result.actions.append(action)
         for message in job_tick.escalations:
             add_issue("job_failure", "critical", message)
             label = message.split(":", 1)[0]

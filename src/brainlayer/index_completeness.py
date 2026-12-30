@@ -680,7 +680,7 @@ def _insert_index_row(
     conn.execute(f"INSERT INTO {table}({columns}) VALUES ({placeholders})", [rowid, *payload])
     conn.execute(
         f"INSERT INTO {PREIMAGE_TABLE}(run_id, chunk_id, table_name, action, rowid_value, payload) VALUES (?,?,?,?,?,?)",
-        (run_id, chunk_id, table, "insert", rowid, None),
+        (run_id, chunk_id, table, "insert", rowid, json.dumps(list(payload), default=str)),
     )
     return rowid
 
@@ -713,7 +713,7 @@ def _rewrite_pointer(conn: sqlite3.Connection, chunk_id: str, updates: dict[str,
             "chunk_fts_rowids",
             "pointer",
             None,
-            json.dumps({"before": list(before) if before else None}),
+            json.dumps({"before": list(before) if before else None, "after": list(desired.values())}),
         ),
     )
     conn.execute(
@@ -1178,19 +1178,16 @@ def _undo_one_run(conn: sqlite3.Connection, target: str, stats: dict[str, Any]) 
             "WHERE run_id = ? AND action NOT LIKE 'rolled_back:%' ORDER BY seq DESC",
             (target,),
         ).fetchall()
+        # Check the original slots first, including when removing a chunk
+        # also removed the insertion and pointer that we would undo first.
+        legacy_inserts = {
+            (cid, table): slot for _, cid, table, action, slot, data in rows if action == "insert" and data is None
+        }
+        legacy_copies = {}
         for _seq, chunk_id, table, action, rowid_value, payload in rows:
-            if action == "insert":
-                found = conn.execute(f"SELECT c6 FROM {table}_content WHERE id = ?", (rowid_value,)).fetchone()
-                if found is not None and str(found[0]) == chunk_id:
-                    conn.execute(f"DELETE FROM {table} WHERE rowid = ?", (rowid_value,))
-                    stats["removed_rows"] += 1
-            elif action in {"rebuild", "misroute", "orphan", "dedupe"}:
-                # Restore at the ORIGINAL rowid, not wherever FTS5 would put
-                # a fresh row. The pointer preimages restore the old rowid
-                # numbers, so a row that comes back at a different rowid
-                # leaves every restored pointer dangling -- a rollback that
-                # reports success while breaking what it claimed to fix.
-                values = json.loads(payload)
+            if action == "rebuild" and (chunk_id, table) in legacy_inserts:
+                legacy_copies.setdefault((chunk_id, table), []).append(json.loads(payload))
+            if action in {"rebuild", "misroute", "orphan", "dedupe"}:
                 # Apply allocates above each table's original maximum, so it
                 # cannot own a replacement in a slot it removed.
                 if conn.execute(f"SELECT 1 FROM {table}_content WHERE id = ?", (rowid_value,)).fetchone():
@@ -1200,12 +1197,52 @@ def _undo_one_run(conn: sqlite3.Connection, target: str, stats: dict[str, Any]) 
                         "the entry by hand: its note would drop out of search. If that note itself is removed "
                         f"later, --rollback-run {target} works again."
                     )
+        for _seq, chunk_id, table, action, rowid_value, payload in rows:
+            if action == "insert":
+                found = conn.execute(
+                    f"SELECT c0, c1, c2, c3, c4, c5, c6 FROM {table}_content WHERE id = ?", (rowid_value,)
+                ).fetchone()
+                # A legacy insert had no payload. Check the current note
+                # and any surviving evidence from the rows it replaced.
+                expected = tuple(json.loads(payload)) if payload is not None else _chunk_payload(conn, chunk_id)
+                copies = legacy_copies.get((chunk_id, table))
+                if found is None or found[6] != chunk_id or found != expected or (copies and list(found) not in copies):
+                    raise RuntimeError(f"Cannot undo run {target}: {table} rowid {rowid_value} changed or is missing.")
+                conn.execute(f"DELETE FROM {table} WHERE rowid = ?", (rowid_value,))
+                stats["removed_rows"] += 1
+            elif action in {"rebuild", "misroute", "orphan", "dedupe"}:
+                if action == "orphan" and conn.execute("SELECT 1 FROM chunks WHERE id=?", (chunk_id,)).fetchone():
+                    raise RuntimeError(f"Cannot undo run {target}: an orphan's owner changed.")
+                # Restore at the original rowid so the old pointer resolves.
+                values = json.loads(payload)
                 columns = ", ".join(("rowid", *FTS_INSERT_COLUMNS))
                 marks = ", ".join("?" for _ in range(len(FTS_INSERT_COLUMNS) + 1))
                 conn.execute(f"INSERT INTO {table}({columns}) VALUES ({marks})", [rowid_value, *values])
                 stats["restored_rows"] += 1
-            elif action == "pointer":
-                before = json.loads(payload).get("before")
+            elif action in {"pointer", "orphan_pointer"}:
+                record = json.loads(payload)
+                if action == "orphan_pointer":
+                    if conn.execute("SELECT 1 FROM chunks WHERE id=?", (chunk_id,)).fetchone():
+                        raise RuntimeError(f"Cannot undo run {target}: an orphan pointer's owner changed.")
+                    record = {"before": record, "after": None}
+                found = conn.execute(
+                    "SELECT fts_rowid, trigram_rowid, operational_rowid FROM chunk_fts_rowids WHERE chunk_id = ?",
+                    (chunk_id,),
+                ).fetchone()
+                if "after" in record:
+                    matches = (list(found) if found else None) == record["after"]
+                else:
+                    # Older records have only 'before'. The inserted slots
+                    # still tell us where their pointers should lead.
+                    matches = found is not None and all(
+                        legacy_inserts.get((chunk_id, index), slot) == slot
+                        for index, slot in zip(POINTER_COLUMN, found, strict=True)
+                    )
+                if not matches:
+                    raise RuntimeError(f"Cannot undo run {target}: an index pointer changed or is missing.")
+                before = record["before"]
+                if action == "orphan_pointer" and before is None:
+                    continue
                 if before is None:
                     conn.execute("DELETE FROM chunk_fts_rowids WHERE chunk_id = ?", (chunk_id,))
                 else:
@@ -1221,15 +1258,6 @@ def _undo_one_run(conn: sqlite3.Connection, target: str, stats: dict[str, Any]) 
                         (chunk_id, *before),
                     )
                 stats["restored_pointers"] += 1
-            elif action == "orphan_pointer":
-                before = json.loads(payload)
-                if before:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO chunk_fts_rowids"
-                        "(chunk_id, fts_rowid, trigram_rowid, operational_rowid) VALUES (?,?,?,?)",
-                        (chunk_id, *before),
-                    )
-                    stats["restored_pointers"] += 1
         # Mark the run reversed so a second --rollback moves on to the run
         # before it instead of replaying this one.
         conn.execute(

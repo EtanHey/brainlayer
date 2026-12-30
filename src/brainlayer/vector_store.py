@@ -481,10 +481,9 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         self._retrieval_strengthening_query_count = 0
         self._retrieval_strengthening_flush_threshold = 100
         self._retrieval_strengthening_lock = threading.Lock()
-        self._checkpoint_count_cache: int | None = None
-        self._checkpoint_count_cache_data_version: int | None = None
-        self._audit_recursion_count_cache: int | None = None
-        self._audit_recursion_count_cache_data_version: int | None = None
+        # Publish the reader state and bound together when a pooled store changes threads.
+        self._checkpoint_count_cache: tuple[tuple[object, int], int] | None = None
+        self._audit_recursion_count_cache: tuple[tuple[object, int], int] | None = None
         self._readonly = readonly or (self.db_path.exists() and not os.access(self.db_path, os.W_OK))
 
     def _init_db_thread_lock(self) -> threading.Lock:
@@ -859,11 +858,9 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
 
     def _invalidate_checkpoint_count_cache(self) -> None:
         self._checkpoint_count_cache = None
-        self._checkpoint_count_cache_data_version = None
 
     def _invalidate_audit_recursion_count_cache(self) -> None:
         self._audit_recursion_count_cache = None
-        self._audit_recursion_count_cache_data_version = None
 
     def _invalidate_filtered_count_caches(self) -> None:
         self._invalidate_checkpoint_count_cache()

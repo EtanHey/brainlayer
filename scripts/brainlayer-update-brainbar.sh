@@ -254,7 +254,8 @@ signing_identity() {
 }
 
 # No pipe here: `grep -q` stops at its first hit, and pipefail would then turn "found" into "not found".
-has_line() { [[ $'\n'"$1"$'\n' == *$'\n'"$2"$'\n'* ]]; }
+# The caller's shell may have nocasematch on; a subshell turns it off for this comparison only.
+has_line() ( shopt -u nocasematch; [[ $'\n'"$1"$'\n' == *$'\n'"$2"$'\n'* ]] )
 
 snapshot_approval() {
     local attributes value flags

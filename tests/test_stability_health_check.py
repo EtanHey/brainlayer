@@ -34,9 +34,12 @@ def test_health_check_recovers_watchdog_hold_only_when_healing(tmp_path, monkeyp
     from brainlayer import maintenance
 
     calls = []
+    probe = ["launchctl", "print", "gui/123/test.watchdog"]
+    observed = []
 
     def recovered(**kwargs):
         kwargs.pop("on_removed")("removed com.brainlayer.drain")
+        kwargs.pop("command_runner")(probe)
         calls.append(kwargs)
 
     monkeypatch.setattr(maintenance, "recover_fleet_watchdog_hold", recovered)
@@ -44,6 +47,8 @@ def test_health_check_recovers_watchdog_hold_only_when_healing(tmp_path, monkeyp
     _make_db(db_path, total=1, vector_rows=1)
 
     def runner(args):
+        if args == probe:
+            observed.append(args)
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     pause = tmp_path / "pause.sentinel"
@@ -63,11 +68,8 @@ def test_health_check_recovers_watchdog_hold_only_when_healing(tmp_path, monkeyp
     )
     removed = [issue.message for issue in result.issues if issue.code == "maintenance_job_removed"]
     assert removed == (["removed com.brainlayer.drain"] if heal else [])
-    assert calls == (
-        [{"path": pause.with_name("fleet-watchdog-hold.json"), "command_runner": runner, "alert_path": alerts}]
-        if heal
-        else []
-    )
+    assert observed == ([probe] if heal else [])
+    assert calls == ([{"path": pause.with_name("fleet-watchdog-hold.json"), "alert_path": alerts}] if heal else [])
 
 
 def test_live_watchdog_hold_keeps_health_monitoring_without_healing(tmp_path, monkeypatch):

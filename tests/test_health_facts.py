@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -443,42 +446,117 @@ def _gib(n: float) -> int:
 
 
 @pytest.mark.parametrize(
-    ("evidence", "dot"),
+    ("host", "clone", "history", "override"),
     [
-        (None, "red"),  # no capability evidence: budget the larger (legacy) requirement
-        ("legacy", "red"),  # the staging filesystem fell back to legacy last time
-        ("reclaim", "green"),  # the last backup here reclaimed its raw: the smaller budget applies
+        ("m4", True, "clone", None),
+        ("m1", True, "legacy", None),
+        ("m4", True, None, "12.5"),
+        ("m1", False, "reclaim", None),
+        ("m4", False, "clone", None),
+        ("m4", False, None, None),
     ],
 )
-def test_disk_budgets_the_mode_the_next_backup_will_use(tmp_path, monkeypatch, evidence, dot) -> None:
-    """B3: 30 GiB Available sits between the reclaim (~22 GiB) and legacy (~42 GiB) budgets."""
-    from types import SimpleNamespace
-
+def test_disk_forecast_matches_scheduled_snapshot(tmp_path, monkeypatch, host, clone, history, override):
+    """The previous method cannot waive the next gate's reserve, even on a reclaiming volume."""
     from brainlayer import backup_daily as bd
-    from brainlayer import disk_space
+    from brainlayer import backup_heavy_gate as gate
+    from brainlayer.badge_state import build_badge_state_document
+
+    assert Path(bd.__file__).resolve().is_relative_to(Path.cwd())
+    config = _config(tmp_path)
+    stage = config.backup_staging_dir
+    monkeypatch.setenv("BRAINLAYER_BACKUP_STAGING_DIR", str(stage))
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", host)
+    monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", "snapshot")
+    monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB", raising=False)
+    if override:
+        monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB", override)
+    monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_EXPECTED_SNAPSHOT_SECONDS", raising=False)
+    monkeypatch.delenv("BRAINLAYER_BACKUP_CLONE_WRITE_BYTES_PER_SECOND", raising=False)
+    monkeypatch.setattr(gate, "_uses_reclaimable_capacity", lambda: True)
+    monkeypatch.setattr(bd, "get_db_path", lambda: config.db_path)
+    monkeypatch.setattr(
+        bd.backup_clone, "supported", lambda source, dest, *_: clone and (source, dest) == (config.db_path, stage)
+    )
+    db_size = 39_500_000_000
+    monkeypatch.setattr(bd, "_database_logical_size_bytes", lambda _: db_size)
+    compressed = db_size
+    if history:
+        archive = stage / "2026-11-01.db.zst"
+        archive.write_bytes(b"x" * 17500)
+        compressed = 17_500_000_000
+        estimate = bd._estimated_gzip_bytes
+        monkeypatch.setattr(bd, "_estimated_gzip_bytes", lambda path, size: estimate(path, size) * 1_000_000)
+        row = backup_receipt(NOW - timedelta(hours=1), snapshot=str(archive))
+        if history != "legacy":  # older receipts have no method or reclamation fields
+            row.update(
+                snapshot_method="apfs_clone" if history == "clone" else "vacuum",
+                reclaim_basis=None if history == "clone" else "volume_delta",
+            )
+        config.backup_log_path.write_text(json.dumps(row) + "\n")
+    else:
+        config.backup_log_path.unlink()
+    (stage / "2026-10-31.db").write_bytes(b"remnant")
+    mib = 1024**2
+    host_bytes = _gib(float(override) if override else 40 if host == "m4" else 0)
+    available = free_now = _gib(60)
+    monkeypatch.setattr(
+        bd.disk_space,
+        "measure_disk_space",
+        lambda *_a, **_kw: bd.disk_space.DiskSpace(available, free_now, available - free_now, "fake", "now"),
+    )
+    with sqlite3.connect(config.db_path, isolation_level=None) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE invented(n)")
+        wal = Path(f"{config.db_path}-wal").stat().st_size
+        assert wal > 0
+        extra = wal + (64 + 2 * 2400) * mib if clone else db_size
+        raw = compressed + extra + _gib(2) + mib + len(b"remnant")
+        need = raw + host_bytes
+        with monkeypatch.context() as health:
+            for name in (
+                "_probe_raw_reclamation",
+                "_sweep_clones_before_admission",
+                "_request_macos_purge",
+                "_reclaim_verified_raws_before_admission",
+                "build_drive_service",
+                "_brainbar_writer_started_at",
+            ):
+                health.setattr(bd, name, lambda *_a, **_kw: pytest.fail("health must only read local evidence"))
+            facts, _ = _collect(config)
+        assert (facts.disk_free_bytes, facts.disk_peak_bytes) == (available, need)
+        if (host, clone, history) == ("m4", True, "clone"):
+            verdict = evaluate(facts)
+            document = build_badge_state_document(
+                HealthCheckResult(checked_at=NOW.isoformat(), ok=True), verdict=verdict
+            )
+            disk = next(c for c in document["verdict"]["checks"] if c["name"] == "disk")
+            assert disk["state"] == "red" and "60.0 GiB" in disk["note"] and "63.0 GiB" in disk["note"]
+            assert any(
+                a["code"] == "outcome_disk" and disk["note"] in a["message"] for a in document["alerts"]["active"]
+            )
+        for delta, state in [(-1, "red"), (0, "amber"), (_gib(4) - 1, "amber"), (_gib(4), "green")]:
+            available = free_now = need + delta
+            assert (gate._disk_reason(host, first_probe=False) is None) == (delta >= 0)
+            assert evaluate(_collect(config)[0]).check("disk").state == state
+        available, free_now = need + _gib(10), raw - 1
+        assert gate._disk_reason(host, first_probe=False) is not None
+        assert evaluate(_collect(config)[0]).check("disk").state == "red"
+
+
+def test_first_vacuum_without_receipts_budgets_the_larger_peak(tmp_path, monkeypatch):
+    """With a tiny store, a reclamation frame can cost more than the entire archive."""
+    from brainlayer import backup_daily as bd
 
     config = _config(tmp_path)
-    monkeypatch.setattr(bd, "_database_logical_size_bytes", lambda _db: _gib(20))
-    monkeypatch.setattr(bd, "_estimated_gzip_bytes", lambda _dir, _size: _gib(10))
-    monkeypatch.setattr(bd, "_should_run_full_verify", lambda _date: True)
-    monkeypatch.setattr(disk_space, "measure_disk_space", lambda _path: SimpleNamespace(available_bytes=_gib(30)))
-    probes: list = []
-    monkeypatch.setattr(bd, "_probe_raw_reclamation", lambda *a: probes.append(a) or (True, None))
-    reclaim = bd._peak_backup_required_bytes(_gib(20), _gib(10), full=True, reclaim_raw=True)
-    legacy = bd._peak_backup_required_bytes(_gib(20), _gib(10), full=True, reclaim_raw=False)
-    assert reclaim + 2 * bd.MIN_RAW_FREE_BYTES < _gib(30) < legacy
-    if evidence is not None:
-        snapshot = str(config.backup_staging_dir / "2026-11-02.db.zst")
-        basis = "volume_delta" if evidence == "reclaim" else None
-        config.backup_log_path.write_text(
-            json.dumps(backup_receipt(NOW - timedelta(hours=1), snapshot=snapshot, reclaim_basis=basis)) + "\n"
-        )
-
-    facts, _ = _collect(config)
-
-    assert facts.disk_peak_bytes == (reclaim if evidence == "reclaim" else legacy)
-    assert evaluate(facts).check("disk").state == dot
-    assert probes == []  # never the write-based hole-punch probe on a health tick
+    config.backup_log_path.unlink()
+    monkeypatch.setenv("BRAINLAYER_BACKUP_SNAPSHOT_METHOD", "vacuum")
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
+    monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB", raising=False)
+    size = bd._database_logical_size_bytes(config.db_path)
+    reclaim = bd._peak_backup_required_bytes(size, size, full=False, reclaim_raw=True)
+    assert reclaim > bd._peak_backup_required_bytes(size, size, full=False)
+    assert _collect(config)[0].disk_peak_bytes == reclaim
 
 
 def test_reclaim_capability_needs_an_artifact_receipt_for_this_staging_dir(tmp_path) -> None:
@@ -567,6 +645,156 @@ def test_an_unrecordable_attempt_leaves_no_stale_success_standing(tmp_path, monk
     attempt = maintenance._store_roundtrip(config)
     assert attempt["ok"] is None and "not recorded" in attempt["reason"]
     assert hf.store_canary_fact(receipt_path, datetime.now(UTC), None)[0] is UNOBSERVED
+
+
+@pytest.mark.parametrize("order", ["backup_first", "health_first"])
+@pytest.mark.parametrize("previous", ["green", "red", "unknown"])
+def test_disk_during_backup_keeps_the_previous_reading(tmp_path, monkeypatch, order, previous):
+    """Start a real nonblocking writer on either side of the start of the disk read."""
+    from brainlayer import backup_daily as bd
+    from brainlayer import backup_heavy_gate as gate
+
+    config = _config(tmp_path)
+    stage = config.backup_staging_dir
+    lock = stage / ".backup.lock"
+    lock.write_text("old run\n")
+    monkeypatch.setenv("BRAINLAYER_BACKUP_SNAPSHOT_METHOD", "vacuum")
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB", "0")
+    monkeypatch.setattr(gate, "_host", lambda: "m1")
+    peak = max(gate._snapshot_peaks(config.db_path, stage, full=False))
+    monkeypatch.setattr(
+        bd.disk_space, "measure_disk_space", lambda *a, **kw: bd.disk_space.DiskSpace(peak, peak, 0, "fake", "now")
+    )
+    prior = {}
+    if previous != "unknown":
+        free = _gib(70 if previous == "green" else 50)
+        prior["disk_measurement"] = {
+            "measured_at": (NOW - timedelta(minutes=40)).isoformat(),
+            "values": [free, _gib(60), _gib(60), _gib(2)],
+        }
+
+    code = """
+import fcntl, sys
+with open(sys.argv[1], 'a+b') as lock:
+    sys.stdin.readline()
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print('ready', flush=True)
+    sys.stdin.readline()
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", code, str(lock)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    ) as writer:
+
+        def start_backup():
+            writer.stdin.write("lock\n")
+            writer.stdin.flush()
+            assert writer.stdout.readline() == "ready\n"
+            (stage / "2026-11-02.db").write_bytes(b"x" * 1024)
+
+        measure = gate._measure_disk
+
+        def during_read(*args):
+            start_backup()
+            return measure(*args)
+
+        with monkeypatch.context() as tick:
+            tick.setattr(fcntl, "flock", lambda *args: pytest.fail("health must never take a flock"))
+            if order == "health_first":
+                tick.setattr(gate, "_measure_disk", during_read)
+            else:
+                start_backup()
+            facts, state = _collect(config, prior)
+        assert (stage / "2026-11-02.db").exists()
+        assert writer.poll() is None
+    check = evaluate(facts).check("disk")
+    assert check.state == previous
+    assert "backup is running" in check.note
+    assert state["disk_measurement"] == prior.get("disk_measurement", {})
+    if previous == "unknown":
+        assert facts.disk_free_bytes is facts.disk_peak_bytes is UNOBSERVED
+        assert "not measured" in check.note
+    else:
+        assert (facts.disk_free_bytes, facts.disk_peak_bytes) == (free, _gib(60))
+        assert "2400s old" in check.note
+
+    # The exited writer left its lock file and raw behind. Count that remnant again.
+    fresh, _ = _collect(config, state)
+    assert fresh.disk_peak_bytes == peak + 1024
+    assert evaluate(fresh).check("disk").state == "red"
+
+
+def test_a_dead_runs_clone_does_not_stop_the_disk_reading(tmp_path, monkeypatch):
+    """A crash leaves its clone, and its process number can go to a program that runs for days."""
+    config = _config(tmp_path)
+    stage = config.backup_staging_dir
+    (stage / ".backup.lock").write_text("old run\n")
+    clone = stage / ".brainlayer-clone-crashed"
+    clone.mkdir()
+    (clone / ".owner").write_text(str(os.getpid()))
+    (clone / "snapshot.db").write_bytes(b"x" * 1024)
+    monkeypatch.setattr(hf, "disk_fact", lambda *_: (_gib(50), _gib(60), _gib(60), _gib(2)))
+    old = {
+        "disk_measurement": {
+            "measured_at": (NOW - timedelta(days=3)).isoformat(),
+            "values": [_gib(70), _gib(60), _gib(60), _gib(2)],
+        }
+    }
+    facts, state = _collect(config, old)
+    check = evaluate(facts).check("disk")
+    assert (check.state, "backup is running" in check.note) == ("red", False)
+    assert state["disk_measurement"]["values"][0] == _gib(50)
+
+
+def test_disk_during_backup_new_receipt_cannot_clear_low_space(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    stage = config.backup_staging_dir
+    monkeypatch.setattr(hf, "disk_fact", lambda *_: (_gib(55), _gib(50), _gib(60), _gib(2)))
+    before, prior = _collect(config)
+    assert evaluate(before).check("disk").state == "red"
+    receipt = backup_receipt(NOW, snapshot=str(stage / "2026-11-02.db.zst"), reclaim_basis=None)
+    config.backup_log_path.write_text(json.dumps(receipt) + "\n")
+    with (stage / ".backup.lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        during, _ = _collect(config, prior)
+    assert during.disk_peak_bytes == before.disk_peak_bytes
+    assert evaluate(during).check("disk").state == "red"
+    assert evaluate(_collect(config, prior)[0]).check("disk").state == "green"
+
+
+def test_diskutil_failure_reuses_recent_reading_without_changing_admission(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from brainlayer import backup_clone as clone
+    from brainlayer import backup_heavy_gate as gate
+
+    config = _config(tmp_path)
+    stage = config.backup_staging_dir
+    monkeypatch.setenv("BRAINLAYER_BACKUP_SNAPSHOT_METHOD", "auto")
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
+    monkeypatch.setattr(clone, "sys", SimpleNamespace(platform="darwin"))
+    run = subprocess.run
+
+    def failed_probe(argv, **kwargs):
+        if argv[0] == "/bin/df":
+            return subprocess.CompletedProcess(argv, 0, b"Filesystem\n/dev/disk3s5 1 1 1 1% /\n")
+        if argv[0] == "/usr/sbin/diskutil":
+            raise subprocess.CalledProcessError(1, argv)
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(clone.subprocess, "run", failed_probe)
+    assert clone.supported(config.db_path, stage) is False
+    fallback = gate._snapshot_peaks(config.db_path, stage, full=False)
+    monkeypatch.setenv("BRAINLAYER_BACKUP_SNAPSHOT_METHOD", "vacuum")
+    assert gate._snapshot_peaks(config.db_path, stage, full=False) == fallback
+    monkeypatch.setenv("BRAINLAYER_BACKUP_SNAPSHOT_METHOD", "auto")
+    prior = {"disk_measurement": {"measured_at": NOW.isoformat(), "values": [_gib(70), _gib(60), _gib(60), _gib(2)]}}
+    result = HealthCheckResult(checked_at="", ok=True)
+    facts, state = hf.collect_facts(config, result, prior, NOW + timedelta(minutes=5))
+    assert (facts.disk_free_bytes, facts.disk_peak_bytes) == (_gib(70), _gib(60))
+    assert "300s old" in evaluate(facts).check("disk").note
+    assert state["disk_measurement"] == prior["disk_measurement"]
+    expired, _ = hf.collect_facts(config, result, state, NOW + timedelta(minutes=31))
+    assert expired.disk_free_bytes is UNOBSERVED
 
 
 def test_disk_timeout_reuses_measurement_only_within_thirty_minutes(tmp_path, monkeypatch):

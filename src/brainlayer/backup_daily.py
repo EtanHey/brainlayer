@@ -1045,10 +1045,11 @@ def _clone_growth_reserve_bytes(output_dir: Path, db_size: int) -> int:
 
 
 def _clone_growth_reserves(output_dir: Path, db_size: int) -> list[tuple[Path, int]]:
-    """Keep the reservation inventory available for admission diagnostics."""
+    """Charge growth once per inode, keeping every name in admission diagnostics."""
     paths = list(output_dir.glob(".brainlayer-clone-*/snapshot.db"))
     paths += [p for p in output_dir.glob("*.db") if _parse_uncompressed_snapshot_date(p.name)]
     reserves = []
+    seen: set[tuple[int, int]] = set()
     for path in paths:
         parent = path.parent.lstat()
         info = path.lstat()
@@ -1058,7 +1059,10 @@ def _clone_growth_reserves(output_dir: Path, db_size: int) -> list[tuple[Path, i
             and stat.S_ISREG(info.st_mode)
             and info.st_uid == os.getuid()
         ):
-            reserves.append((path, max(db_size, info.st_size)))
+            # A crash after link() can leave the private and dated names together.
+            identity = info.st_dev, info.st_ino
+            reserves.append((path, 0 if identity in seen else max(db_size, info.st_size)))
+            seen.add(identity)
     return reserves
 
 
@@ -1273,7 +1277,7 @@ def _database_logical_size_bytes(db_path: Path) -> int:
 
 
 def _request_macos_purge(path: Path, amount_bytes: int, urgency: int = 3) -> None:
-    """Ask macOS CacheDelete to reclaim its own purgeable content before VACUUM INTO."""
+    """Ask macOS CacheDelete to reclaim its own purgeable content before a backup allocation."""
     if sys.platform != "darwin":
         raise RuntimeError("macOS CacheDelete is unavailable on this platform")
     helper = Path(__file__).with_name("cachedelete_purge.swift")
@@ -1292,6 +1296,31 @@ def _request_macos_purge(path: Path, amount_bytes: int, urgency: int = 3) -> Non
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout).strip()
         raise RuntimeError(f"macOS CacheDelete request failed: {detail or f'exit {completed.returncode}'}")
+
+
+def _reclaim_backup_space(
+    output_dir: Path, space: disk_space.DiskSpace, required_bytes: int, urgencies: tuple[int, ...]
+) -> tuple[disk_space.DiskSpace, str | None]:
+    purge_error: str | None = None
+    if space.free_now_bytes < required_bytes <= space.available_bytes:
+        for urgency in urgencies:
+            request_bytes = required_bytes - space.free_now_bytes + COPY_CHUNK_BYTES
+            purge_error = None
+            try:
+                _request_macos_purge(output_dir, request_bytes, urgency)
+            except RuntimeError as exc:
+                purge_error = _redact_upload_secrets(str(exc))
+            space = disk_space.measure_disk_space(output_dir)
+            for _ in range(60 if purge_error is None else 0):
+                if space.free_now_bytes >= required_bytes:
+                    break
+                time.sleep(POST_PURGE_POLL_SECONDS)
+                space = disk_space.measure_disk_space(output_dir, include_available=False)
+            # Refresh Available once after each escalation, not on every poll.
+            space = disk_space.measure_disk_space(output_dir)
+            if space.free_now_bytes >= required_bytes:
+                break
+    return space, purge_error
 
 
 def _estimated_gzip_bytes(output_dir: Path, db_size: int) -> int:
@@ -1369,6 +1398,16 @@ def _peak_backup_required_bytes(
         + MIN_RAW_FREE_BYTES
         + COPY_CHUNK_BYTES
     )
+
+
+def _backup_space_requirements(peak: int, growth: int, host_reserve: int) -> tuple[int, int]:
+    """Total space required and the part that must be free even before a purge.
+
+    The phase peak already includes the raw floor and copy allowance. The
+    scheduled gate, clone and explicit VACUUM fallback add the host reserve.
+    """
+    allocation = peak + growth
+    return allocation + host_reserve, allocation
 
 
 def _stream_sha256(source: Any, *, capacity_check=None) -> bytes:
@@ -2150,34 +2189,17 @@ def create_sqlite_backup_artifact(
         return peaks[phase], detail
 
     _, capacity_detail = describe_phases(phase_peaks)
-    required_bytes = (
+    host_reserve = backup_clone.host_reserve_bytes() if clone_mode or _vacuum_fallback_reason is not None else 0
+    required_bytes, _ = _backup_space_requirements(
         _peak_backup_required_bytes(
             db_size, estimated_gzip, full=full_verify, reclaim_raw=reclaim_raw, clone_mode=clone_mode, **clone_budget
-        )
-        + surviving_attempt_growth_reserve_bytes
-        + (backup_clone.host_reserve_bytes() if _vacuum_fallback_reason is not None else 0)
+        ),
+        surviving_attempt_growth_reserve_bytes,
+        host_reserve,
     )
     space = disk_space.measure_disk_space(output_dir)
     raw_before_purge = space.free_now_bytes
-    purge_error: str | None = None
-    if space.free_now_bytes < required_bytes <= space.available_bytes:
-        for urgency in (3, 4):
-            request_bytes = required_bytes - space.free_now_bytes + COPY_CHUNK_BYTES
-            purge_error = None
-            try:
-                _request_macos_purge(output_dir, request_bytes, urgency)
-            except RuntimeError as exc:
-                purge_error = _redact_upload_secrets(str(exc))
-            space = disk_space.measure_disk_space(output_dir)
-            for _ in range(60 if purge_error is None else 0):
-                if space.free_now_bytes >= required_bytes:
-                    break
-                time.sleep(POST_PURGE_POLL_SECONDS)
-                space = disk_space.measure_disk_space(output_dir, include_available=False)
-            # Refresh Available once after each escalation, not on every poll.
-            space = disk_space.measure_disk_space(output_dir)
-            if space.free_now_bytes >= required_bytes:
-                break
+    space, purge_error = _reclaim_backup_space(output_dir, space, required_bytes, (3, 4))
     raw_free_bytes = space.free_now_bytes
     important_free_bytes = space.available_bytes if space.source == "macos_important_usage" else None
     free_bytes = raw_free_bytes
@@ -2260,7 +2282,7 @@ def create_sqlite_backup_artifact(
                 clone_guard = backup_clone.SpaceGuard(
                     output_dir,
                     Path(tmp) / final_archive.name,
-                    minimum_free=MIN_RAW_FREE_BYTES + backup_clone.host_reserve_bytes(),
+                    minimum_free=MIN_RAW_FREE_BYTES + host_reserve,
                 )
 
                 def report_clone_integrity(reason):
@@ -2312,10 +2334,10 @@ def create_sqlite_backup_artifact(
                     phase_peaks = _backup_phase_peaks(
                         db_size, estimated_gzip, full=full_verify, reclaim_raw=reclaim_raw
                     )
-                    fallback_need = (
-                        _peak_backup_required_bytes(db_size, estimated_gzip, full=full_verify, reclaim_raw=reclaim_raw)
-                        + surviving_attempt_growth_reserve_bytes
-                        + backup_clone.host_reserve_bytes()
+                    fallback_need, _ = _backup_space_requirements(
+                        _peak_backup_required_bytes(db_size, estimated_gzip, full=full_verify, reclaim_raw=reclaim_raw),
+                        surviving_attempt_growth_reserve_bytes,
+                        backup_clone.host_reserve_bytes(),
                     )
                     free = disk_space.measure_disk_space(output_dir, include_available=False).free_now_bytes
                     if free < fallback_need:
@@ -2372,6 +2394,17 @@ def create_sqlite_backup_artifact(
                 with raw_snapshot.open("rb") as source:
                     raw_sha256 = _stream_sha256(source).hex()
             if clone_mode:
+                # Recovery has already spent its share. Ask once for the remaining
+                # archive if room shrank, leaving the guard in charge of fallback.
+                compression_need, _ = _backup_space_requirements(
+                    estimated_gzip + COPY_CHUNK_BYTES, surviving_attempt_growth_reserve_bytes, clone_guard.minimum_free
+                )
+                if disk_space.measure_disk_space(output_dir, include_available=False).free_now_bytes < compression_need:
+                    _, error = _reclaim_backup_space(
+                        output_dir, disk_space.measure_disk_space(output_dir), compression_need, (3,)
+                    )
+                    if error:
+                        print(f"Backup pre-compression purge failed: {error}", flush=True)
                 clone_guard(force=True)
                 with raw_snapshot.open("rb") as source:
                     raw_sha256 = _stream_sha256(source, capacity_check=clone_guard).hex()

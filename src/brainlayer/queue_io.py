@@ -20,7 +20,7 @@ from typing import Any
 
 
 class PublishedQueueSyncError(OSError):
-    """An intent is visible, but its directory barrier did not confirm durability."""
+    """An intent may be visible, but a file or directory sync did not confirm durability."""
 
     def __init__(self, published_path: Path, error: Exception, identity: tuple[int, int] | None = None):
         self.published_path = published_path

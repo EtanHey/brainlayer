@@ -26,28 +26,28 @@
       "sha256": "f2e59cfd6a1ca0be3a4e783587da0bc567d34d052738c95c1e3a6763cc73d4e2"
     },
     "src/brainlayer/backup_daily.py": {
-      "sha": "Removed two unused helpers, moving later references back 38 lines. #681: The note count check at 5019 precedes local proof. Rejection proves no new copy (Run failed), and local_verified false withdraws only local proof while preserving an earlier Drive upload. Retention still requires Drive proof. Re-read the moved anchors. No new verdict outcome.",
-      "sha256": "a4a646a2008bb65f289c372545351f5afb4af36992b926b2b883a77476377f50"
+      "sha": "1.6.51. Re-read TakeSnapshot, Upload, RemoveAfterUpload, Abandon, Supersede and Weekly. Charging linked raws once and reclaiming space for the clone reserve affect capacity only. Publication, proofs and receipt ordering are unchanged.",
+      "sha256": "dacdf33630c1e2d39d542275e5ac1d250332f31c3f62365ceff79a8cbd730d00"
     },
     "src/brainlayer/backup_heavy_gate.py": {
-      "sha": "M1 backup 2026-12-26, re-read mapped actions. Round 2 shares the expected phase duration with the scheduler. Gate alert set and clear actions are unchanged.",
-      "sha256": "0977f4cffd8db31fa7770f719c6b7277b32b95faeddaf40227b66319856baab0"
+      "sha": "1.6.51 round 2. DotTable.Run is unchanged. Only health requests probe errors. The gate keeps the VACUUM fallback and the same deferral and alert rules.",
+      "sha256": "bc9ea62071c1c07c1e064211def867d0d32e3bc7683d4e64b7fa3693405bd17d"
     },
     "src/brainlayer/maintenance.py": {
       "sha": "Maintenance holds #1065 #1077 #1078. Re-read and compared the weekly gate, round-trip receipt and exit reporting with 5377817f7 and ecbff3a8a. All three mapped ranges are unchanged apart from line numbers. A hold failure remains a failed run. HELD QUEUE (2026-12-27): Maintenance burn continues while good files retire alongside unreadable holds. This loop is outside the model. The weekly gate, store receipt and exit reporting retain their behavior.",
       "sha256": "59719be15ec7072f576d330f86bd5bfdae5a9ee07717f00c6b3c798172cd7d2f"
     },
     "src/brainlayer/maintenance_calendar.py": {
-      "sha": "M1 backup 2026-12-26, re-read mapped actions. Round 2 defers an expired snapshot before spawning and closes its ledger entry. Exit 75, hold deferrals and weekly advancement retain their conditions.",
-      "sha256": "7621b23e2220b7bf4fae6a59a2f08744b3df9e0490a7acc183c1071844aec98c"
+      "sha": "8728767b5. A failed snapshot can retry under the same custody. A long sibling can defer with exit 75. Rechecked snapshot selection, hold deferrals and the three successes required for weekly advancement.",
+      "sha256": "8f31528460590c93815f598d6d4590a676c63a59c471c226bd343410182a2aa2"
     },
     "src/brainlayer/job_alerts.py": {
       "sha": "40f6e6da (atomic opt-in reason refresh)",
       "sha256": "dda832ea5894d38a5bb4d931da4a32afe2caa5d38b9a4bb2d79955d1c9f59646"
     },
     "src/brainlayer/health_facts.py": {
-      "sha": "#681: A count drop or unreadable baseline adds a display note to backup_local. Receipt clocks, states and grace are unchanged. HELD QUEUE (2026-12-27): Held queue issues supply stores context and severity. The additional floor is outside the model. Backup evidence and grace are unchanged.",
-      "sha256": "8779b74ba45f1bc66488c4d5016e7d36c0c6e2e453d6b4071227d378fd6e640d"
+      "sha": "1.6.51 round 2. DotTable.Tick allows the last disk colour or an unknown reading during a run or failed probe. PipeVerdict.EmbRaw and TranscriptVerdict.Tick keep the same progress and gap evidence.",
+      "sha256": "64568dfef42553e836c9edd0e84f700e710a385077e8168b3f434eadcad0d16e"
     },
     "src/brainlayer/backup_sleep.py": {
       "sha": "887b6fd4932ac8d863fa997479e7bc25fd79bf31 (clock routing and note coalescing R1)",
@@ -58,8 +58,8 @@
       "sha256": "6ef80da8dbb15ff6b0bcc792c422e3493be29b6290e122ffb1edd5e25e1db154"
     },
     "src/brainlayer/backup_clone.py": {
-      "sha": "#2026 (fix/backup-load-limit), re-read 2026-12-25: only how two numeric settings are read; a bad value now logs and uses the default reserve or write rate instead of raising. Clone, proof and reclaim steps unchanged.",
-      "sha256": "02681545f6df2d9051863419edc0d75e1ad05f85c679dfcb6bf69b826103be1d"
+      "sha": "1.6.51 round 2. Only the health probe propagates volume errors. BackupVerdict.TakeSnapshot and Upload still require the same proof and receipt order.",
+      "sha256": "b05ea5cbf4d7806bf3a006d4e9553c7642e56767efdb861f2ad79ba6806eb022"
     },
     "src/brainlayer/session_coverage.py": {
       "sha": "2026-12-29: Re-read read_nightly, read and judge after rechecking new sessions changed only the gap input to TranscriptVerdict. 2026-12-26 R4. Grok metadata, pending T3 and Cursor decisions and two reasoned exclusions change the discovery input only. An uncovered file still causes a gap; a pending decision stays a note. Re-read read, judge and read_nightly against the shifted ranges. 2026-12-26 R3. Orphan cleanup and discovery exclusions change the gap input only. Re-read NightlyRun and Tick against the shifted publication and reader ranges. R2. Exit 124 does not advance NightlyRun. Only completed runs owe publication. Private denials without evidence stay notes. Shared denials and depth limits still age into gaps. Each store read owns its marked scratch folder. Pending ages feed the unsent gap. A completed run with an unmatched report is a gap at the reader. TranscriptVerdict does not distinguish stale clean bytes on disk from a new clean report. The two-run publication failure replay lives in tests/test_session_sources.py. Modelling that distinction remains open.",
@@ -70,22 +70,22 @@
   "actions": {
     "BackupVerdict": {
       "TakeSnapshot": [
-        "src/brainlayer/backup_daily.py:3754-3780 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
+        "src/brainlayer/backup_daily.py:3787-3813 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
         "src/brainlayer/maintenance_calendar.py:212-226 (select: backup-snapshot step on every scheduled night)"
       ],
       "Upload": [
-        "src/brainlayer/backup_daily.py:5293 (verified receipt appended before reclamation)"
+        "src/brainlayer/backup_daily.py:5326 (verified receipt appended before reclamation)"
       ],
       "RemoveAfterUpload": [
-        "src/brainlayer/backup_daily.py:3948-4141 (_sweep_verified_local_archives: current exact Drive copy, verified local cohort, current MD5 and identity across hashing before unlink; local_sweep is housekeeping only)",
-        "src/brainlayer/backup_daily.py:5293-5294 (verified proof precedes cleanup; newest archive kept)",
-        "src/brainlayer/backup_daily.py:5363-5387 (core terminal receipt precedes optional observations; changed observation is appended even without deletion)"
+        "src/brainlayer/backup_daily.py:3981-4174 (_sweep_verified_local_archives: current exact Drive copy, verified local cohort, current MD5 and identity across hashing before unlink; local_sweep is housekeeping only)",
+        "src/brainlayer/backup_daily.py:5326-5327 (verified proof precedes cleanup; newest archive kept)",
+        "src/brainlayer/backup_daily.py:5396-5420 (core terminal receipt precedes optional observations; changed observation is appended even without deletion)"
       ],
       "Abandon": [
-        "src/brainlayer/backup_daily.py:4267-4344 (_local_upload_receipt, upload_state abandoned at 4294; #1995 checks uploaded+verified first, so only local_verified receipts that are not uploaded+verified reach the abandon branch, as before)"
+        "src/brainlayer/backup_daily.py:4300-4377 (_local_upload_receipt, upload_state abandoned at 4359; #1995 checks uploaded+verified first, so only local_verified receipts that are not uploaded+verified reach the abandon branch, as before)"
       ],
       "Supersede": [
-        "src/brainlayer/backup_daily.py:4226-4264 (_reclaim_superseded_local: close abandoned receipt episodes after newer verified result, retain local bytes; no unlink)"
+        "src/brainlayer/backup_daily.py:4259-4297 (_reclaim_superseded_local: close abandoned receipt episodes after newer verified result, retain local bytes; no unlink)"
       ],
       "Revoke": [
         "src/brainlayer/health_verdict.py:1011-1014 (verification_error or drive_md5_match False)"
@@ -108,10 +108,10 @@
       ],
       "Weekly": [
         "src/brainlayer/maintenance.py:1585-1608 (freelist gate; an EXIT_DEFERRED abort is vacuum deferred, #1641)",
-        "src/brainlayer/backup_daily.py:3754-3780 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
+        "src/brainlayer/backup_daily.py:3787-3813 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
         "src/brainlayer/maintenance_calendar.py:918 (exit75 is deferred)",
-        "src/brainlayer/maintenance_calendar.py:1620-1628 (HoldWindowClosed, QueueBusy, QueueUnreadable and HoldBusy defer with 75)",
-        "src/brainlayer/maintenance_calendar.py:1727-1729 (last_weekly only on three ok results)"
+        "src/brainlayer/maintenance_calendar.py:1634-1642 (HoldWindowClosed, QueueBusy, QueueUnreadable and HoldBusy defer with 75)",
+        "src/brainlayer/maintenance_calendar.py:1747-1749 (last_weekly only on three ok results)"
       ],
       "Damage": [
         "src/brainlayer/backup_daily.py:330-385 (_scan_backup_receipts / _read_backup_receipts: an uncertain line raises under strict)",
@@ -137,7 +137,7 @@
         "src/brainlayer/health_verdict.py:640-654 (R11: _stall_age severity, activity only on amber/red; red softens to amber for progress or machine-load pause, retaining clock/grace)",
         "src/brainlayer/health_verdict.py:843-850 (evaluate retains the age-derived clock and grace record)",
         "src/brainlayer/health_facts.py:415-449 (#1686 embedding_activity: fresh hotlane-cpu.json evidence for this DB; progress or a load pause)",
-        "src/brainlayer/health_facts.py:691-700 (R11: recent progress or load pause is evidence only for a non-empty queue; progress does not reset the stall start; only net queue shrink resets it)"
+        "src/brainlayer/health_facts.py:729-738 (R11: recent progress or load pause is evidence only for a non-empty queue; progress does not reset the stall start; only net queue shrink resets it)"
       ],
       "Hold": [
         "src/brainlayer/health_verdict.py:785-813 (a prior) severity holds without evidence and recovery uses consecutive good reads)",
@@ -176,8 +176,8 @@
     },
     "TranscriptVerdict": {
       "NightlyRun": [
-        "src/brainlayer/jsonl_backup.py:3139-3206 (main and _write_coverage publish pending ages and share the run ID with the attempt. A failed write may leave a previous report on disk)",
-        "src/brainlayer/jsonl_backup.py:3004-3053 (_run_nightly logs the run ID and coverage schema even on terminal failures, explicitly marking exit 124)",
+        "src/brainlayer/jsonl_backup.py:3152-3219 (main and _write_coverage publish pending ages and share the run ID with the attempt. A failed write may leave a previous report on disk)",
+        "src/brainlayer/jsonl_backup.py:3017-3066 (_run_nightly logs the run ID and coverage schema even on terminal failures, explicitly marking exit 124)",
         "src/brainlayer/health_verdict.py:1042-1059 (transcript_facts: newest verified archive receipt)"
       ],
       "LoseMeasurement": [
@@ -186,8 +186,8 @@
       "Tick (cov = gap)": [
         "src/brainlayer/session_coverage.py:997-1067 (judge: uncovered, unchecked, stale, overdue, failed, damaged, too old, unsent or stuck is red; None is red when due, else silent)",
         "src/brainlayer/session_coverage.py:851-937 (read_nightly checks the report against the latest completed receipt. A locked marker identifies a running scan)",
-        "src/brainlayer/health_check.py:1916-1921 (session_coverage_gap issue; read before any slow exit)",
-        "src/brainlayer/health_facts.py:743-748 (a gap issue is True; without one a finished measurement is False and anything else UNOBSERVED)",
+        "src/brainlayer/health_check.py:1997-2002 (session_coverage_gap issue; read before any slow exit)",
+        "src/brainlayer/health_facts.py:792-797 (a gap issue is True; without one a finished measurement is False and anything else UNOBSERVED)",
         "src/brainlayer/health_verdict.py:594-624 (red with no clock; the persisted uncovered flag holds a known gap while UNOBSERVED)"
       ],
       "Tick (clock)": [

@@ -8,6 +8,7 @@ from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
 from ..dedupe import (
+    TurnSession,
     _active_clause,
     _exact_candidate,
     _existing_alias,
@@ -166,6 +167,9 @@ def _resolved_candidate(db, row, *, resolved_id=None):
         ).fetchone()
         if alias:
             return (*alias, "writer_alias")
+    conversation = row.get("conversation_id")
+    native = (row.get("metadata") or {}).get("codex_native_session_id")
+    session = TurnSession(conversation, native) if conversation else None
     if reactivate:
         # The writer checks duplicates BEFORE reactivating its own archived row.
         hit, _ = find_duplicate(
@@ -175,6 +179,7 @@ def _resolved_candidate(db, row, *, resolved_id=None):
             created_at=row.get("created_at"),
             project=row.get("project"),
             content_type=row.get("content_type"),
+            turn_session=session,
             hidden=is_hidden_source_class(row.get("source_class")),
             exclude_sources=("t3",),
         )
@@ -184,7 +189,7 @@ def _resolved_candidate(db, row, *, resolved_id=None):
             else None
         )
         return (*match, "writer_" + hit.mechanism) if match else None
-    scope, params = _scope_clause(row.get("project"), row.get("content_type") or "assistant_text")
+    scope, params = _scope_clause(row.get("project"), row.get("content_type") or "assistant_text", turn_session=session)
     exact = _exact_candidate(
         db,
         content,

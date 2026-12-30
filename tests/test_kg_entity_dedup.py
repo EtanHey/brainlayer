@@ -722,6 +722,37 @@ def test_apply_with_safety_skip_path_purge_keeps_paths_but_applies_merges(tmp_pa
     assert conn.execute("SELECT id FROM kg_entities WHERE id = 'path-absolute'").fetchone()[0] == "path-absolute"
 
 
+def test_path_purge_keeps_existing_and_transferred_fact_owners(tmp_path, capsys):
+    dedup = _load_script()
+    conn = _connect_fixture(tmp_path)
+    conn.executescript("""
+        CREATE TABLE entity_facts(entity_id TEXT, fact_text TEXT, status TEXT, PRIMARY KEY(entity_id, fact_text));
+        INSERT INTO kg_entities(id,entity_type,name) VALUES
+            ('old','tool','Driver'), ('target','tool','scripts/driver.py'),
+            ('existing','tool','scripts/existing.py'), ('empty','tool','scripts/empty.py');
+        INSERT INTO entity_facts VALUES
+            ('old','recent','active'), ('existing','first','superseded'), ('existing','second','superseded');
+        INSERT INTO kg_entity_chunks(entity_id,chunk_id) VALUES ('old','chunk'), ('existing','prior');
+    """)
+    mapping = [{"canonical": {"id": "target"}, "sources": ["old"]}]
+    preview = dedup.build_dry_run_diff(conn, mapping, [])
+    dedup.print_diff(preview)
+    output = capsys.readouterr().out
+    stats = dedup.apply_with_safety(conn, mapping, batch_size=1, checkpoint_every=0)
+    assert set(conn.execute("SELECT id FROM kg_entities")) == {("target",), ("existing",)}
+    assert set(conn.execute("SELECT entity_id, chunk_id FROM kg_entity_chunks")) == {
+        ("target", "chunk"),
+        ("existing", "prior"),
+    }
+    assert sorted(conn.execute("SELECT entity_id FROM entity_facts")) == [("existing",), ("existing",), ("target",)]
+    assert stats["purged_entities"] == preview["purge_stats"]["purged_entities"] == 1
+    assert stats["kept_fact_owners"] == preview["purge_stats"]["kept_fact_owners"] == 2
+    assert preview["after"]["kg_entities"] == 2
+    assert "purge empty " in output and "purge existing " not in output and "purge target " not in output
+    assert "kept_fact_owners: 2" in output
+    conn.close()
+
+
 def test_path_purge_deletes_only_path_shaped_entities(tmp_path):
     dedup = _load_script()
     conn = _connect_fixture(tmp_path)

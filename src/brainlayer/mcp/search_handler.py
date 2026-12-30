@@ -1186,35 +1186,69 @@ async def _brain_search_dispatch(
     allow_file_route = order == "relevance" and not fan_out and date_from is None and date_to is None
     origin_file_path = file_path if order == "origin" or has_note_filter else None
 
-    if allow_file_route and file_path is not None and _query_has_regression_signal(query):
-        regression_result = await _regression(
-            file_path=file_path, project=project, consumer_scope=consumer_scope, omit_empty=True
-        )
-        recall_result = await _recall(
-            file_path=file_path,
-            project=project,
-            max_results=max_results,
-            include_audit=include_audit,
-            agent_id=agent_id,
-            consumer_scope=consumer_scope,
-            flat_scan=brainbar_helper_fast_profile,
-        )
-        return _combined_answer(regression_result, recall_result, "Could not check the file for regressions.")
-
     if allow_file_route and file_path is not None:
-        timeline = await _file_timeline(
-            file_path=file_path, project=project, limit=50, consumer_scope=consumer_scope, omit_empty=True
-        )
-        recall_result = await _recall(
-            file_path=file_path,
-            project=project,
-            max_results=max_results,
-            include_audit=include_audit,
-            agent_id=agent_id,
-            consumer_scope=consumer_scope,
-            flat_scan=brainbar_helper_fast_profile,
-        )
-        return _combined_answer(timeline, recall_result, "Could not read the file's full history.")
+        session_ids: list[str] = []
+        if _query_has_regression_signal(query):
+            history = await _regression(
+                file_path=file_path,
+                project=project,
+                consumer_scope=consumer_scope,
+                omit_empty=True,
+                session_ids=session_ids,
+            )
+            missing = "Could not check the file for regressions."
+        else:
+            history = await _file_timeline(
+                file_path=file_path,
+                project=project,
+                limit=50,
+                consumer_scope=consumer_scope,
+                omit_empty=True,
+                session_ids=session_ids,
+            )
+            missing = "Could not read the file's full history."
+
+        if has_note_filter or include_checkpoints or include_operational:
+            notes = await _search(
+                query=file_path.rsplit("/", 1)[-1],
+                project=project,
+                content_type=content_type,
+                num_results=max_results,
+                source=source,
+                tag=tag,
+                intent=intent,
+                importance_min=importance_min,
+                date_from=date_from,
+                date_to=date_to,
+                sentiment=sentiment,
+                agent_id=agent_id,
+                detail=detail,
+                order=order,
+                source_filter_like=source_filter,
+                correction_category=correction_category,
+                include_checkpoints=include_checkpoints,
+                include_audit=include_audit,
+                include_operational=include_operational,
+                content_class_filter=content_class_filter,
+                profile_query_id=profile_query_id,
+                profile_scope=profile_scope,
+                brainbar_helper_fast_profile=brainbar_helper_fast_profile,
+                consumer_scope=consumer_scope,
+            )
+        else:
+            notes = await _recall(
+                file_notes_only=True,
+                has_file_history=isinstance(history, list) and bool(history),
+                session_ids=session_ids,
+                file_path=file_path,
+                project=project,
+                max_results=max_results,
+                include_audit=include_audit,
+                agent_id=agent_id,
+                consumer_scope=consumer_scope,
+                flat_scan=brainbar_helper_fast_profile,
+            )
+        return _combined_answer(history, notes, missing)
 
     extracted_file = None if fan_out else _extract_file_path(query)
     if extracted_file:
@@ -1466,9 +1500,14 @@ class _EntityCard:
         return _ranked_response(text, structured)
 
 
+_INCOMPLETE_FILTER_NOTICE = "Results may be incomplete because the nearest notes may not cover every match, so try a narrower tag or date range."
+
+
 def _ranked_response(text: str, structured: dict):
     if structured.get("session_enrichment_degraded"):
         text += "\n⚠ Session context unavailable."
+    if notice := structured.get("notice"):
+        text += f"\n{notice}"
     return ([_text_content(text)], structured)
 
 
@@ -1552,9 +1591,15 @@ async def _fan_out_search(
     )
     text = format_search_results(query, structured["results"], structured["total"], detail=detail)
     if structured["degraded"]:
-        reasons = "; ".join(f"{item['scope']}: {item['reason']}" for item in structured["degraded_scopes"])
-        text += f"\n\n⚠ Fan-out degraded — {reasons}"
-    return ([_text_content(text)], structured)
+        # Keep the individual scopes in the structured reply, but warn once for the page.
+        scopes = structured["degraded_scopes"]
+        other = [item for item in scopes if item["reason"] != "incomplete_filter"]
+        if other:
+            reasons = "; ".join(f"{item['scope']}: {item['reason']}" for item in other)
+            text += f"\n\n⚠ Fan-out degraded — {reasons}"
+        if len(other) < len(scopes) and (tag or date_from or date_to) and structured["total"] < num_results:
+            structured["notice"] = _INCOMPLETE_FILTER_NOTICE
+    return _ranked_response(text, structured)
 
 
 def _escape_like_pattern(value: str) -> str:
@@ -1931,9 +1976,12 @@ async def _search(
     """Execute a hybrid search query (semantic + keyword via RRF). Retries on BusyError."""
     fallback_reason = None
     session_enrichment_degraded = False
+    incomplete_filter = False
 
     def finish(text: str, structured: dict):
         note_returned(structured["results"], fallback=bool(fallback_reason), cut=fallback_reason == "embed_timeout")
+        if incomplete_filter and len(structured["results"]) < num_results:
+            structured.update(degraded=True, degrade_reason="incomplete_filter", notice=_INCOMPLETE_FILTER_NOTICE)
         if session_enrichment_degraded:
             structured.update(degraded=True, session_enrichment_degraded=True)
         if card:
@@ -2159,6 +2207,8 @@ async def _search(
                 **fields,
             )
 
+        # Read before enrichment or origin ordering can replace the result dictionary.
+        incomplete_filter = bool((tag or date_from or date_to) and results.get("degraded"))
         if not results["documents"][0]:
             empty = {"query": query, "total": 0, "results": [], "search_mode": search_mode}
             text = "No results found."
@@ -2415,6 +2465,7 @@ async def _file_timeline(
     consumer_scope: Any | None = None,
     *,
     omit_empty: bool = False,
+    session_ids: list[str] | None = None,
 ) -> list[TextContent]:
     """Get interaction timeline for a file."""
     try:
@@ -2424,7 +2475,10 @@ async def _file_timeline(
         interactions = _filter_rows_for_consumer_scope(interactions, project, consumer_scope)
         if not interactions:
             return [] if omit_empty else [_text_content(f"No interactions found for '{file_path}'.")]
+        if session_ids is not None:
+            session_ids.extend(row["session_id"] for row in interactions if row.get("session_id"))
         output_parts = [f"## File Timeline: {file_path}\n", f"Found {len(interactions)} interactions:\n"]
+        output_parts.append("### File History")
         for i, row in enumerate(interactions):
             ts = row.get("timestamp", "?")
             action = row.get("action", "?")
@@ -2463,6 +2517,7 @@ async def _regression(
     consumer_scope: Any | None = None,
     *,
     omit_empty: bool = False,
+    session_ids: list[str] | None = None,
 ) -> list[TextContent]:
     """Analyze a file for regressions."""
     try:
@@ -2472,7 +2527,12 @@ async def _regression(
         result = _filter_regression_for_consumer_scope(result, project, consumer_scope)
         if not result["timeline"]:
             return [] if omit_empty else [_text_content(f"No interactions found for '{file_path}'.")]
+        if session_ids is not None:
+            session_ids.extend(row["session_id"] for row in result["timeline"][-20:] if row.get("session_id"))
         parts = [f"## Regression Analysis: {file_path}\n", f"Timeline: {len(result['timeline'])} interactions\n"]
+        parts.append("### File History")
+        for row in result["timeline"][-20:]:
+            parts.append(f"**{row['action']}** at {row['timestamp']} (session: {(row.get('session_id') or '?')[:8]})")
         if result["last_success"]:
             ls = result["last_success"]
             parts.append(
@@ -2619,6 +2679,9 @@ async def _recall(
     agent_id: str | None = None,
     consumer_scope: Any | None = None,
     flat_scan: bool = False,
+    file_notes_only: bool = False,
+    has_file_history: bool = False,
+    session_ids: list[str] | None = None,
 ):
     """Execute recall -- proactive context retrieval."""
     try:
@@ -2635,6 +2698,8 @@ async def _recall(
         with _vector_store_checkout() as store:
             result = await _run_engine(
                 lambda: recall(
+                    file_notes_only=file_notes_only,
+                    session_ids=session_ids,
                     store=store,
                     embed_fn=_embed,
                     file_path=file_path,
@@ -2673,7 +2738,11 @@ async def _recall(
                 for s in result.session_summaries
             ],
         }
-        return ([_text_content(result.format())], structured)
+        text = result.format()
+        if has_file_history and not result.related_chunks:
+            empty = "No related notes found."
+            text = f"{text}\n\n{empty}" if result.session_summaries else empty
+        return ([_text_content(text)], structured)
     except Exception as e:
         note_failed(e)
         return _error_result(f"Recall error: {str(e)}")

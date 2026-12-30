@@ -33,7 +33,7 @@
 # Both checks fail CLOSED: an unreadable `print-disabled`, or a sentinel that exists but does
 # not parse, means nothing is revived this tick. With no readable stop-signal an operator or
 # maintenance pause is indistinguishable from a crash, and reviving a deliberately stopped
-# service is the worse error. The sentinel is parsed with plutil, not a regex.
+# service is the worse error. System Ruby parses the JSON and checks each job's deadline.
 # BrainBar's two labels additionally share update-custody.lock with the in-app updater;
 # exclusive update custody defers their revival until the next watchdog pass.
 
@@ -87,61 +87,52 @@ if ! disabled_listing="$(launchctl print-disabled "gui/$UID_" 2>/dev/null)"; the
     exit 1
 fi
 
-# Epoch seconds for an ISO-8601 stamp, empty when it cannot be read. Mirrors
-# pause.py:_parse_iso_datetime: a naive stamp is UTC.
-pause_epoch() {
-    stamp="$(printf '%s' "$1" | sed -e 's/\.[0-9][0-9]*//')"
-    stamp="$(printf '%s' "$stamp" | sed -e 's/Z$/+0000/' -e 's/\([+-][0-9][0-9]\):\([0-9][0-9]\)$/\1\2/')"
-    case "$stamp" in
-        *[+-][0-9][0-9][0-9][0-9])
-            date -j -f '%Y-%m-%dT%H:%M:%S%z' "$stamp" +%s 2>/dev/null
-            ;;
-        *)
-            TZ=UTC date -j -f '%Y-%m-%dT%H:%M:%S' "$stamp" +%s 2>/dev/null
-            ;;
-    esac
-}
-
-# Labels held down by an active pause sentinel, one per line.
+# Read one generation of the sentinel. A concurrent CLI edit replaces the file,
+# and a second open could pair one pause's labels with another pause's deadlines.
 paused_labels=""
-if [ -e "$PAUSE_SENTINEL" ]; then
-    # `plutil -lint` cannot read JSON (it lints plists), so the parse gate is a conversion
-    # to stdout: rc 0 and a leading "{" means a real JSON object. The input file is never
-    # rewritten. A sentinel that exists but is truncated, corrupt or not an object gets no
-    # benefit of the doubt.
-    if ! sentinel_json="$(plutil -convert json -o - -- "$PAUSE_SENTINEL" 2>/dev/null)"; then
-        log "ERROR pause sentinel $PAUSE_SENTINEL does not parse; refusing to revive anything"
+if [ -e "$PAUSE_SENTINEL" ] || [ -L "$PAUSE_SENTINEL" ]; then
+    if ! paused_labels="$(/usr/bin/ruby -rjson -rdate - "$PAUSE_SENTINEL" "$PAUSE_LABEL_LIMIT" 2>/dev/null <<'RUBY'
+def deadline(value)
+  return nil if value.nil?
+  # As in pause.py, a missing zone means UTC. Reject partial timestamps.
+  raise ArgumentError unless value.is_a?(String) &&
+                             value.match?(/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?\z/)
+  DateTime.iso8601(value)
+end
+
+path, limit = ARGV
+exit 1 unless File.lstat(path).file?
+pause = JSON.parse(File.read(path))
+exit 1 unless pause.is_a?(Hash)
+labels = pause.key?("labels") ? pause["labels"] : []
+exit 1 unless labels.is_a?(Array) && labels.size <= limit.to_i &&
+              labels.all? { |s| s.is_a?(String) && !s.strip.empty? && !s.match?(/[\r\n\0]/) }
+
+if pause.key?("label_expires_at")
+  # Match pause.py:_ends. An indefinite hold has no overall deadline.
+  raw = pause["label_expires_at"]
+  exit 1 unless raw.is_a?(Hash) && !labels.empty? && raw.keys.sort == labels.uniq.sort
+  ends = raw.transform_values { |stamp| deadline(stamp) }
+  latest = ends.values.include?(nil) ? nil : ends.values.max
+  exit 1 unless latest == deadline(pause["expires_at"])
+else
+  # Legacy files use one clock. A missing or unreadable end keeps holding.
+  begin
+    overall = deadline(pause["expires_at"])
+  rescue ArgumentError
+    overall = nil
+  end
+  ends = Hash.new(overall)
+end
+now = DateTime.now
+labels.each { |label| puts label if ends[label].nil? || now <= ends[label] }
+RUBY
+    )"; then
+        log "ERROR pause sentinel $PAUSE_SENTINEL is unreadable or inconsistent; refusing to revive anything"
         exit 1
     fi
-    case "$sentinel_json" in
-        "{"*) ;;
-        *)
-            log "ERROR pause sentinel $PAUSE_SENTINEL is not a JSON object; refusing to revive anything"
-            exit 1
-            ;;
-    esac
-    pause_active=1
-    if expires_at="$(plutil -extract expires_at raw -o - -- "$PAUSE_SENTINEL" 2>/dev/null)"; then
-        expires_epoch="$(pause_epoch "$expires_at")"
-        # An unreadable expires_at is never stale (pause.py returns stale=False), so the
-        # pause keeps holding -- the safe direction.
-        if [ -n "$expires_epoch" ] && [ "$(date -u +%s)" -gt "$expires_epoch" ]; then
-            pause_active=0
-        fi
-    fi
-    if [ "$pause_active" -eq 1 ]; then
-        pause_index=0
-        # Leading and trailing newline so a single "$NL<label>$NL" pattern matches any entry
-        # and cannot match a prefix of a longer label.
-        while [ "$pause_index" -lt "$PAUSE_LABEL_LIMIT" ]; do
-            paused_label="$(plutil -extract "labels.$pause_index" raw -o - -- "$PAUSE_SENTINEL" 2>/dev/null)" || break
-            paused_labels="$paused_labels$NL$paused_label"
-            pause_index=$((pause_index + 1))
-        done
-        if [ -n "$paused_labels" ]; then
-            paused_labels="$paused_labels$NL"
-        fi
-    fi
+    # Exact label matches only, including labels containing dots.
+    paused_labels="$NL$paused_labels$NL"
 fi
 
 prev_skipped=""

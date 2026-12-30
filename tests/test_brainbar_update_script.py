@@ -1066,6 +1066,16 @@ def test_approval_is_not_granted_without_every_gate(tmp_path: Path, extra: dict[
         assert "approved by a human" in result.stderr
 
 
+def test_caller_shell_settings_never_loosen_the_notarization_check(tmp_path: Path) -> None:
+    h = _approval_harness(tmp_path)
+    settings = tmp_path / "bash-env"
+    settings.write_text("shopt -s nocasematch\n")
+    result = h.run(BASH_ENV=str(settings), ASSESSMENT_SOURCE="notarized developer id")
+    assert result.returncode == 6, result.stdout + result.stderr
+    assert "did not report accepted as Notarized Developer ID" in result.stderr
+    assert not (tmp_path / "written-quarantine").exists()
+
+
 def test_long_system_output_never_hides_a_line_that_is_there(tmp_path: Path) -> None:
     """A search that stops at its first hit closes the pipe; under pipefail that read as "not found"."""
     h = _approval_harness(tmp_path)

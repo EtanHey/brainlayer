@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from brainlayer import backup_clone as clone
+from tests._clock import patch_clock
 
 needs_clone_control = pytest.mark.skipif(
     not (hasattr(sqlite3.Connection, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE")),
@@ -802,3 +803,72 @@ def test_surviving_clone_growth_is_in_gate_admission(artifact_lane, monkeypatch)
     assert "needs" in gate._disk_reason("m1")
     (output / "2026-11-23.db").write_bytes(b"raw")
     assert backup._clone_growth_reserve_bytes(output, 1000) == 2000
+
+
+@pytest.mark.parametrize("case", ["dec30", "too_little", "plenty", "statfs", "vacuum", "before_compression"])
+def test_backup_room(artifact_lane, monkeypatch, case, capsys):
+    from brainlayer import backup_heavy_gate, disk_space, health_facts
+
+    backup, source, output, _ = artifact_lane
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m4")
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB", "40")
+    monkeypatch.setattr(backup_heavy_gate, "_uses_reclaimable_capacity", lambda: case != "statfs")
+    monkeypatch.setattr(clone, "supported", lambda *args: case != "vacuum")
+    monkeypatch.setattr(
+        clone, "budget", lambda path: {"clone_wal_bytes": 10**9, "clone_divergence_bytes": 1_650_000_000}
+    )
+    monkeypatch.setattr(backup, "_database_logical_size_bytes", lambda path: 40 * 10**9)
+    monkeypatch.setattr(backup, "_estimated_gzip_bytes", lambda *args: 20 * 10**9)
+    patch_clock(monkeypatch, backup, sleep=lambda seconds: None)
+    free = 60_200_000_000 if case in {"dec30", "too_little", "statfs"} else 70_600_000_000
+    events = []
+    requirements = []
+
+    def measure(path, *, include_available=True):
+        mac = include_available and case != "statfs"
+        available = 71 * 10**9 if mac else free
+        return disk_space.DiskSpace(available, free, available - free, "macos_important_usage" if mac else "statfs", "")
+
+    def purge(path, amount, urgency):
+        nonlocal free
+        events.append(urgency)
+        free = 61 * 10**9 if case == "too_little" else 70_600_000_000
+
+    def snapshot(db, target, *, validate, **kwargs):
+        nonlocal free
+        events.append("clone")
+        promoted = backup.request_brainbar_vacuum_into(target)
+        validate(target)
+        if case == "before_compression":
+            free = 60_200_000_000
+        return promoted
+
+    monkeypatch.setattr(disk_space, "measure_disk_space", measure)
+    monkeypatch.setattr(backup, "_request_macos_purge", purge)
+    monkeypatch.setattr(clone, "snapshot", snapshot)
+    _, forecast, _, _ = health_facts.disk_fact(source, output)
+
+    def run():
+        return backup.create_sqlite_backup_artifact(
+            source,
+            output,
+            socket_path=source.parent / "unused.sock",
+            capacity_status_callback=lambda *args: requirements.append(args[-1]),
+        )
+
+    if case in {"too_little", "statfs"}:
+        with pytest.raises(RuntimeError, match="Insufficient free space.*needs 67.7 GB.*free now.*purgeable"):
+            run()
+        assert events == ([3, 4] if case == "too_little" else [])
+    elif case == "vacuum":
+        assert run().snapshot_method == "vacuum"
+        assert events == []
+        assert requirements == [backup._peak_backup_required_bytes(40 * 10**9, 20 * 10**9, full=True)]
+        return
+    else:
+        assert run().snapshot_method == "apfs_clone"
+        assert events == {"dec30": [3, "clone"], "plenty": ["clone"], "before_compression": ["clone", 3]}[case]
+        if case == "plenty":
+            assert "raw_before=70600000000 raw_after=70600000000" in capsys.readouterr().out
+    assert requirements == [forecast]
+    assert forecast == 22_650_000_000 + backup.COPY_CHUNK_BYTES + 42 * 1024**3

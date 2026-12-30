@@ -1,4 +1,3 @@
-import io
 import json
 import os
 import shlex
@@ -51,6 +50,14 @@ def test_search(home):
     assert search() == ["a"]
 
 
+def test_explicit_db_never_resolves_the_default(home, monkeypatch):
+    from scripts import relabel_project_names as repair
+
+    db = database(home, [(OLD, "gone", "2026")])
+    monkeypatch.setattr(repair, "resolve_db_path", lambda: pytest.fail("looked up the default store"))
+    assert run(db) == run(db, "--apply") == run(db, "--rollback") == 0
+
+
 BARE = "t3-01234567-0123456789abcdef"
 
 
@@ -88,6 +95,124 @@ def run(db, *args):
     from scripts import relabel_project_names as repair
 
     return repair.main(["--db", str(db), "--rollback-artifact", str(db.parent / "undo"), *args])
+
+
+def test_lossy_folder_requires_its_own_evidence(home, capsys):
+    cwd = "/home/guest/.t3/worktrees/orchard.tools/t3-abc12345"
+    folder = encode_folder(cwd)
+    assert folder == encode_folder(cwd.replace("orchard.tools", "orchard_tools"))
+    assert folder == encode_folder(cwd.replace("orchard.tools", "orchard-tools"))
+    source = session(home / ".claude/projects" / folder / "proof.jsonl", {"cwd": cwd})
+    config = home / ".config/brainlayer/scopes.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text("scopes:\n  ~/Gits/mapped.repo: orchard-mapped\n")
+    rows = [
+        (folder, "gone"),
+        (folder, source),
+        (encode_folder(cwd.replace("orchard.tools", "mapped.repo")), "gone"),
+        (encode_folder(cwd.replace("orchard.tools", "fruit42")), "gone"),
+        (encode_folder(cwd.replace("orchard.tools", "private-name")), "gone"),
+    ]
+    db = database(home, [(old, src, "2026") for old, src in rows])
+    initial = snapshot(db)
+    assert run(db) == 0
+    preview = capsys.readouterr().out
+    assert "path: left (ambiguous spelling) 2" in preview
+    assert all(value not in preview for value in (folder, cwd, "private-name", source, initial[0][-1]))
+    assert snapshot(db) == initial
+    assert run(db, "--apply") == 0
+    assert [r[1] for r in snapshot(db)] == [folder, "orchard.tools", "orchard-mapped", "fruit42", rows[-1][0]]
+    assert run(db, "--rollback") == 0
+    assert snapshot(db) == initial
+
+
+@pytest.mark.parametrize("later", ["seen_count", "tags", "importance", "added_column"])
+def test_undo_ignores_unrelated_changes(home, later):
+    db = database(home, [(OLD, "source", "2026")])
+    with closing(sqlite3.connect(db, isolation_level=None)) as peer:
+        peer.executescript("""
+            ALTER TABLE chunks ADD COLUMN seen_count INTEGER DEFAULT 0;
+            ALTER TABLE chunks ADD COLUMN tags TEXT;
+            ALTER TABLE chunks ADD COLUMN importance REAL;
+        """)
+        assert run(db, "--apply") == 0
+        if later == "added_column":
+            peer.execute("ALTER TABLE chunks ADD COLUMN later_release TEXT DEFAULT 'ok'")
+        else:
+            peer.execute(f"UPDATE chunks SET {later}=?", ("new tag" if later == "tags" else 9,))
+        edited = snapshot(db)[0]
+        assert run(db, "--rollback") == 0
+        assert snapshot(db)[0] == (edited[0], OLD, *edited[2:])
+
+
+def test_changed_since_run_warns_and_preserves_only_conflicts(home, capsys):
+    db = database(home, [(OLD, "gone", "2026")] * 7)
+    with closing(sqlite3.connect(db, isolation_level=None)) as peer:
+        peer.execute("ALTER TABLE chunks ADD COLUMN conversation_id TEXT")
+        assert run(db, "--apply") == 0
+        peer.executescript("""
+            UPDATE chunks SET content='replacement' WHERE id='0';
+            UPDATE chunks SET created_at='later' WHERE id='1';
+            UPDATE chunks SET source_file='new source' WHERE id='2';
+            UPDATE chunks SET conversation_id='different' WHERE id='3';
+            UPDATE chunks SET project='manual' WHERE id='4';
+            DELETE FROM chunks WHERE id='5';
+        """)
+    edited = snapshot(db)
+    capsys.readouterr()
+    assert run(db, "--rollback") != 0
+    result = capsys.readouterr()
+    assert "6 changed since the run" in result.err and "updated 1, skipped 0" in result.out
+    assert "replacement" not in result.err
+    assert snapshot(db)[:-1] == edited[:-1]
+    assert snapshot(db)[-1][1] == OLD
+
+
+def test_round_one_record_refuses_entire_file_before_any_write(home, capsys):
+    db = database(home, [(OLD, "source", "2026"), ("brainlayer", "gone", "2026")])
+    assert run(db, "--apply") == 0
+    before = snapshot(db)
+    undo = home / "undo"
+    with undo.open("a") as stream:
+        stream.write(json.dumps(["1", OLD, "brainlayer", "0" * 64]) + "\n")
+    history = undo.read_bytes()
+    assert run(db, "--rollback") != 0
+    assert "whole-row" in capsys.readouterr().err
+    assert snapshot(db) == before and undo.read_bytes() == history
+
+
+@pytest.mark.parametrize("interrupted", [True, False])
+def test_undo_preserves_replacement_even_with_same_id_and_project(home, monkeypatch, interrupted):
+    from scripts import relabel_project_names as repair
+
+    db = database(home, [(OLD, "same-source", "2026")] * 2)
+    with closing(sqlite3.connect(db, isolation_level=None)) as peer:
+        peer.execute("PRAGMA journal_mode=WAL")
+
+        def replace():
+            peer.execute("UPDATE chunks SET content='replacement', project='brainlayer' WHERE id='1'")
+
+        if interrupted:
+
+            def interrupt(seconds):
+                if not peer.in_transaction:
+                    assert peer.execute("SELECT project FROM chunks WHERE id='0'").fetchone() == ("brainlayer",)
+                    peer.execute("BEGIN IMMEDIATE")
+                    replace()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(repair, "TURN_ROWS", 1)
+                patch.setattr(repair, "sleep", interrupt)
+                assert run(db, "--apply", "--busy-limit-seconds", "0.01") == 3
+            peer.commit()
+        else:
+            assert run(db, "--apply") == 0
+            replace()
+        assert run(db, "--rollback") == (0 if interrupted else 4)
+        assert [r[1] for r in snapshot(db)] == [OLD, "brainlayer"]
+        history = (home / "undo").read_text()
+        assert [json.loads(line)[0] for line in history.splitlines()] == (["0"] if interrupted else ["0", "1"])
+        assert "same-source" not in history and "x" * 100 not in history
 
 
 @pytest.fixture
@@ -154,7 +279,7 @@ def test_busy_default_partial_resume(busy_store, monkeypatch, capsys, mode):
     peer.rollback()
     assert [r[1] for r in snapshot(db)] == ["new", "old"]
     history = undo.read_bytes()
-    assert len(repair.artifact(undo)) == 2
+    assert len(undo.read_bytes().splitlines()) == (1 if mode == "--apply" else 2)
     assert repair.main(args) == 0
     assert undo.read_bytes().startswith(history)
     assert [r[1] for r in snapshot(db)] == ["new" if mode == "--apply" else "old"] * 2
@@ -306,9 +431,9 @@ def test_cli_kill_reapply_rollback(tmp_path, writer):
         assert peer.execute("SELECT count(*) FROM chunks WHERE project='brainlayer'").fetchone()[0] == done
         print(f"Killed after {done}/{total} rows committed, {len(expected) - total} peer inserts")
         history = undo.read_bytes()
-        assert [json.loads(line) for line in history.splitlines()] == [
-            [str(key), OLD, "brainlayer"] for key in range(1, total + 1)
-        ]
+        journal = [json.loads(line) for line in history.splitlines()]
+        assert [row[:3] for row in journal] == [[str(key), OLD, "brainlayer"] for key in range(1, done + 1)]
+        assert all(len(row) == 4 and row[3].startswith("v2:") and len(row[3]) == 67 for row in journal)
         verify("killed")
         for stage in ("apply", "rollback"):
             subprocess.run([*cli, f"--{stage}"], check=True, timeout=5)
@@ -406,34 +531,116 @@ def test_resume_race_and_undo(home, monkeypatch):
 
     db = database(home, [(OLD, "gone", "2026-12-01")] * 5)
     initial = snapshot(db)
-    publish = repair.artifact
+    plan = repair.plan
 
-    def race(path, changes):
-        publish(path, changes)
-        assert len(path.read_text().splitlines()) == 5
+    def race(*args):
+        changes = plan(*args)
+        assert len(changes) == 5
         conn = sqlite3.connect(db, isolation_level=None)
         conn.execute("UPDATE chunks SET project='manual' WHERE id='1'")
         conn.close()
+        return changes
 
     def stop(_):
         raise KeyboardInterrupt
 
     with monkeypatch.context() as m:
-        m.setattr(repair, "artifact", race)
+        m.setattr(repair, "plan", race)
         m.setattr(repair, "TURN_ROWS", 2)
         m.setattr(repair, "sleep", stop)
         assert run(db, "--apply") == 130
     assert [r[1] for r in snapshot(db)] == ["brainlayer", "manual", OLD, OLD, OLD]
     first = (home / "undo").read_bytes()
+    assert [json.loads(line)[0] for line in first.splitlines()] == ["0"]
     assert run(db, "--apply") == 0
     assert (home / "undo").read_bytes().startswith(first)
     assert [r[1] for r in snapshot(db)] == ["brainlayer", "manual", *(["brainlayer"] * 3)]
     conn = sqlite3.connect(db, isolation_level=None)
     conn.execute("UPDATE chunks SET project='later' WHERE id='3'")
     conn.close()
-    assert run(db, "--rollback") == 0
+    assert run(db, "--rollback") == 4
     assert [r[1] for r in snapshot(db)] == [OLD, "manual", OLD, "later", OLD]
     assert snapshot(db)[0] == initial[0]
+
+
+def test_legacy_undo_and_new_records_can_share_a_file(home, capsys):
+    db = database(home, [("brainlayer", "gone", "2026"), (OLD, "gone", "2026")])
+    undo = home / "undo"
+    undo.write_text(json.dumps(["0", OLD, "brainlayer"]))
+    undo.chmod(0o600)
+    assert run(db, "--apply") == 0
+    assert [len(json.loads(line)) for line in undo.read_text().splitlines()] == [3, 4]
+    assert run(db, "--rollback") == 0
+    assert [r[1] for r in snapshot(db)] == [OLD, OLD]
+    assert "id and project only" in capsys.readouterr().err
+
+
+def test_undo_ignores_same_text_from_a_different_source(home):
+    db = database(home, [(OLD, "original", "2026")])
+    assert run(db, "--apply") == 0
+    with closing(sqlite3.connect(db, isolation_level=None)) as peer:
+        peer.execute("UPDATE chunks SET source_file='replacement'")
+    edited = snapshot(db)
+    assert run(db, "--rollback") == 4
+    assert snapshot(db) == edited
+
+
+def test_busy_commit_does_not_publish_uncommitted_rows(home):
+    db = database(home, [(OLD, "gone", "2026")])
+    initial = snapshot(db)
+    undo = home / "undo"
+    undo.write_text('["earlier", "old", "new"]\n')
+    undo.chmod(0o600)
+    saved = undo.read_bytes()
+    with closing(sqlite3.connect(db, isolation_level=None)) as reader:
+        # A rollback-journal reader permits BEGIN IMMEDIATE and the UPDATE,
+        # then holds off COMMIT until the repair exhausts its busy budget.
+        assert reader.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT * FROM chunks").fetchall() == initial
+        assert run(db, "--apply", "--busy-limit-seconds", "0.01") == 3
+    assert snapshot(db) == initial
+    assert undo.read_bytes() == saved
+
+
+def test_batches_append_to_the_same_private_file(home, monkeypatch):
+    from scripts import relabel_project_names as repair
+
+    db = database(home, [(OLD, "gone", "2026")] * 4)
+    undo = home / "undo"
+    undo.touch(mode=0o600)
+    sizes = []
+    with undo.open("rb") as reader, monkeypatch.context() as patch:
+
+        def observe(_):
+            assert os.path.samestat(os.fstat(reader.fileno()), undo.stat())
+            sizes.append(len(reader.readlines()))
+
+        patch.setattr(repair, "TURN_ROWS", 1)
+        patch.setattr(repair, "sleep", observe)
+        assert run(db, "--apply") == 0
+        observe(0)
+    assert sizes == [1, 1, 1, 1]
+    assert run(db, "--rollback") == 0
+    assert [r[1] for r in snapshot(db)] == [OLD] * 4
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_torn_last_line_is_discarded_before_replay_or_append(home, resume, capsys):
+    db = database(home, [(OLD, "gone", "2026")] * 2)
+    initial = snapshot(db)
+    assert run(db, "--apply", "--limit-rows", "1") == 0
+    undo = home / "undo"
+    committed = undo.read_bytes()
+    with undo.open("ab") as stream:
+        stream.write(b'["1","obsolete","brainlayer","abcd')
+    if resume:
+        assert run(db, "--apply") == 0
+    assert run(db, "--rollback") == 0
+    assert "incomplete" in capsys.readouterr().err.lower()
+    assert snapshot(db) == initial
+    assert undo.read_bytes().startswith(committed)
+    assert [json.loads(line)[0] for line in undo.read_bytes().splitlines()] == (["0", "1"] if resume else ["0"])
 
 
 def test_history_dates_limit_and_private_artifact(home, capsys):
@@ -528,72 +735,60 @@ def test_unsafe_or_corrupt_undo_never_writes(home):
     assert snapshot(db) == initial
     undo.unlink()
     undo.touch(mode=0o600)
-    undo.write_text('["id","old","new"]\n[')
+    undo.write_text('["id","old","new"]\n[\n')
     assert run(db, "--apply") == 1
     assert run(db, "--rollback") == 1
     assert snapshot(db) == initial
-    assert undo.read_text() == '["id","old","new"]\n['
+    assert undo.read_text() == '["id","old","new"]\n[\n'
 
 
-@pytest.mark.parametrize("unlink_fails", [False, True])
-@pytest.mark.parametrize("step", ["fchmod", "damaged", "read", "write", "fsync", "replace"])
-def test_failed_undo_file_keeps_the_old_one_and_the_first_error(tmp_path, monkeypatch, step, unlink_fails):
-    from scripts import relabel_project_names as repair
-
-    undo = tmp_path / "undo.jsonl"
-    undo.write_text('["a", "b", "c"]\n' + ("[" if step == "damaged" else ""))
-    undo.chmod(0o600)
-    before = undo.read_bytes()
-    temporary, open_path = repair.tempfile.NamedTemporaryFile, Path.open
-
-    def fail(*args, **kwargs):
-        raise OSError(step)
-
-    def unwritable(*args, **kwargs):
-        out = temporary(*args, **kwargs)
-        out.write = fail
-        return out
-
-    class Unreadable(io.BytesIO):
-        __next__ = fail
-
-    with monkeypatch.context() as patch:
-        if step == "write":
-            patch.setattr(repair.tempfile, "NamedTemporaryFile", unwritable)
-        elif step == "read":
-            patch.setattr(Path, "open", lambda p, *a, **k: Unreadable() if p == undo else open_path(p, *a, **k))
-        elif step != "damaged":
-            patch.setattr(repair.os, step, fail)
-        if unlink_fails:
-            patch.setattr(repair.os, "unlink", lambda *a, **k: fail_unlink())
-        with pytest.raises(ValueError if step == "damaged" else OSError) as stop:
-            repair.artifact(undo, [("id", "old", "new")])
-    assert step == "damaged" or str(stop.value) == step
-    assert undo.read_bytes() == before
-    assert len(list(tmp_path.iterdir())) == (2 if unlink_fails else 1)
-
-
-def fail_unlink():
-    raise PermissionError("unlink")
-
-
-def test_undo_file_is_whole_when_only_the_folder_sync_fails(tmp_path, monkeypatch):
-    from scripts import relabel_project_names as repair
-
-    undo = tmp_path / "undo.jsonl"
+@pytest.mark.parametrize("step", ["write", "short write", "fsync", "folder", "hard link", "symlink"])
+def test_failed_undo_file_keeps_previous_records_and_uncommitted_rows(home, monkeypatch, step):
+    db = database(home, [(OLD, "gone", "2026")])
+    initial = snapshot(db)
+    undo = home / "undo"
     undo.write_text('["a", "b", "c"]\n')
     undo.chmod(0o600)
-    sync, calls = os.fsync, []
+    before = undo.read_bytes()
+    write, sync = os.write, os.fsync
 
-    def second_fails(handle):
-        calls.append(handle)
-        if len(calls) == 2:
-            raise OSError("folder")
-        sync(handle)
+    def fail_write(fd, data):
+        if step == "short write":
+            return write(fd, data[:5])
+        raise OSError("disk full")
+
+    def fail_sync(fd):
+        if os.path.samestat(os.fstat(fd), undo.stat()) == (step == "fsync"):
+            raise OSError(step)
+        sync(fd)
 
     with monkeypatch.context() as patch:
-        patch.setattr(repair.os, "fsync", second_fails)
-        with pytest.raises(OSError, match="folder"):
-            repair.artifact(undo, [("id", "old", "new")])
-    assert repair.artifact(undo) == [("id", "new", "old"), ("a", "c", "b")]
-    assert list(tmp_path.iterdir()) == [undo]
+        if step in ("write", "short write"):
+            patch.setattr(os, "write", fail_write)
+        elif step in ("folder", "fsync"):
+            patch.setattr(os, "fsync", fail_sync)
+        elif step == "hard link":
+            os.link(undo, home / "other")
+        else:
+            undo.rename(home / "other")
+            undo.symlink_to(home / "other")
+        assert run(db, "--apply") == 1
+    assert snapshot(db) == initial
+    assert undo.read_bytes() == before
+
+
+def test_cleanup_error_preserves_the_original_append_error(home, monkeypatch):
+    from scripts import relabel_project_names as repair
+
+    def fail(*args):
+        raise OSError("write failed")
+
+    def cleanup(*args):
+        raise PermissionError("cleanup")
+
+    with closing(sqlite3.connect(":memory:")) as db, repair.open_journal(home / "undo", apply=True) as (journal, _):
+        db.execute("BEGIN")
+        monkeypatch.setattr(os, "write", fail)
+        monkeypatch.setattr(os, "ftruncate", cleanup)
+        with pytest.raises(OSError, match="write failed"):
+            repair.append_batch(db, journal, [("id", "old", "new")])

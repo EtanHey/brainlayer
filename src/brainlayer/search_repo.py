@@ -877,17 +877,16 @@ class SearchMixin:
 
     def _audit_recursion_count(self) -> int:
         """Return a conservative population bound, not an exact exclusion count."""
-        cached_count = getattr(self, "_audit_recursion_count_cache", None)
-        current_data_version = self._checkpoint_cache_data_version()
-        cached_data_version = getattr(self, "_audit_recursion_count_cache_data_version", None)
-        if cached_count is not None and (current_data_version is None or cached_data_version == current_data_version):
-            return int(cached_count)
+        cached = getattr(self, "_audit_recursion_count_cache", None)
+        state = self._reader_cache_state()
+        if cached is not None and cached[0] == state:
+            return cached[1]
 
         for attempt in range(3):
             try:
                 audit_count = self._filtered_knn_population_bound()
-                setattr(self, "_audit_recursion_count_cache", audit_count)
-                setattr(self, "_audit_recursion_count_cache_data_version", current_data_version)
+                if state is not None:
+                    self._audit_recursion_count_cache = (state, audit_count)
                 return audit_count
             except apsw.Error as exc:
                 if _is_sqlite_busy_error(exc) and attempt < 2:
@@ -897,8 +896,8 @@ class SearchMixin:
                 break
             except (TypeError, IndexError, ValueError):
                 break
-        if cached_count is not None:
-            return int(cached_count)
+        if cached is not None and state is not None and cached[0][0] is state[0]:
+            return cached[1]
         return 0
 
     def _checkpoint_exclusion_clause(self, table_alias: str | None = None) -> str | None:
@@ -910,17 +909,6 @@ class SearchMixin:
             f"(COALESCE({column}, 'unknown') != 'precompact_checkpoint' "
             f"AND {_precompact_content_exclusion_sql(content_column)})"
         )
-
-    def _checkpoint_cache_data_version(self) -> int | None:
-        for attempt in range(3):
-            try:
-                row = self._read_cursor().execute("PRAGMA data_version").fetchone()
-                return int(row[0]) if row else None
-            except (apsw.Error, TypeError, IndexError, ValueError) as exc:
-                if not isinstance(exc, apsw.Error) or not _is_sqlite_busy_error(exc) or attempt == 2:
-                    return None
-                _sleep(0.05 * (2**attempt))
-        return None
 
     def _reader_cache_state(self) -> tuple[object, int] | None:
         """Return a connection-scoped token plus that connection's data version."""
@@ -957,18 +945,17 @@ class SearchMixin:
         if include_checkpoints or not getattr(self, "_has_chunk_origin", True):
             return n_results
 
-        cached_count = getattr(self, "_checkpoint_count_cache", None)
-        current_data_version = self._checkpoint_cache_data_version()
-        cached_data_version = getattr(self, "_checkpoint_count_cache_data_version", None)
-        if cached_count is not None and (current_data_version is None or cached_data_version == current_data_version):
-            checkpoint_count = cached_count
+        cached = getattr(self, "_checkpoint_count_cache", None)
+        state = self._reader_cache_state()
+        if cached is not None and cached[0] == state:
+            checkpoint_count = cached[1]
         else:
             checkpoint_count = 0
             for attempt in range(3):
                 try:
                     checkpoint_count = self._filtered_knn_population_bound()
-                    setattr(self, "_checkpoint_count_cache", checkpoint_count)
-                    setattr(self, "_checkpoint_count_cache_data_version", current_data_version)
+                    if state is not None:
+                        self._checkpoint_count_cache = (state, checkpoint_count)
                     break
                 except (apsw.Error, TypeError, IndexError) as exc:
                     if not isinstance(exc, apsw.Error) or not _is_sqlite_busy_error(exc) or attempt == 2:
@@ -1890,7 +1877,12 @@ class SearchMixin:
                 ORDER BY v.distance
                 """
 
+        used_match = False
+
         def lookup(nearest=None, everything=False):
+            nonlocal used_match
+            used_match = nearest is None
+
             def fetch(k):
                 if nearest is None:
                     return list(cursor.execute(native, [query_bytes, k, *filter_params]))
@@ -1996,7 +1988,13 @@ class SearchMixin:
             "metadatas": [metadatas],
             "distances": [distances],
         }
-        return {**found, "degraded": True} if degraded else found
+        if degraded:
+            found["degraded"] = True
+            if used_match:
+                found["native_fallback"] = True
+            elif not (tag_filter and (date_from or date_to)):
+                found["single_filter_prefix"] = True
+        return found
 
     def _rerank_binary_results_with_float(
         self, query_embedding: List[float], semantic_results: Dict[str, List]
@@ -2185,6 +2183,8 @@ class SearchMixin:
         candidate_fetch_count = max(n_results * 3, _MMR_CANDIDATE_LIMIT)
         count_failure_before = _last_knn_count_failure.get()
         semantic_degraded = False
+        native_fallback = False
+        single_filter_prefix = False
         if query_embedding is None:
             semantic = {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
             search_profile.emit(
@@ -2235,6 +2235,10 @@ class SearchMixin:
                 brainbar_helper_fast_profile=brainbar_helper_fast_profile,
             )
             semantic_degraded = semantic.get("degraded", False)
+            native_fallback = semantic.get("native_fallback", False)
+            # A short global prefix for a single filter used to contribute its closest
+            # notes. Keep that ranking even though the answer must no longer be cached.
+            single_filter_prefix = semantic.get("single_filter_prefix", False)
             rerank_started = search_profile.now()
             semantic = self._rerank_binary_results_with_float(query_embedding, semantic)
             search_profile.emit(
@@ -2282,7 +2286,7 @@ class SearchMixin:
             )
 
         # A failed count can shrink the candidate pool just like an incomplete semantic scan.
-        semantic_degraded |= _last_knn_count_failure.get() is not count_failure_before
+        count_failed = _last_knn_count_failure.get() is not count_failure_before
 
         # Build semantic rank map: chunk_content -> rank
         semantic_ranks = {}
@@ -3204,8 +3208,8 @@ class SearchMixin:
         copy_only = ()
         if (
             reranking
-            and not semantic_degraded
-            and not semantic.get("degraded")
+            and not count_failed
+            and (single_filter_prefix or not (semantic_degraded or semantic.get("degraded")))
             and semantic_by_id
             and len(scored) > _RERANK_MERGED
             and len(query_text.split()) >= _RERANK_MIN_WORDS
@@ -3310,6 +3314,7 @@ class SearchMixin:
         if (
             not fts_incomplete
             and not rerank_failed
+            and not count_failed
             and not semantic_degraded
             and not profile_read_failed
             and not kg_boost_failed
@@ -3330,6 +3335,23 @@ class SearchMixin:
         # never trigger the user-facing notice.
         if primary_incomplete:
             search_profile.observation("primaryFtsIncomplete", 1)
+        # The semantic leg asks for extra candidates. The words alone can still fill the page.
+        if semantic_degraded and len(ids) < n_results:
+            # MATCH can cover a small tag completely. Probe only one row past the
+            # returned page, after ranking, without changing cache or rerank policy.
+            complete_tag = False
+            if native_fallback and tag_filter:
+                try:
+                    complete_tag = (
+                        self._read_cursor()
+                        .execute("SELECT 1 FROM chunk_tags WHERE tag = ? LIMIT 1 OFFSET ?", (tag_filter, len(ids)))
+                        .fetchone()
+                        is None
+                    )
+                except apsw.Error:
+                    logging.getLogger(__name__).debug("Could not verify tag coverage", exc_info=True)
+            if not complete_tag:
+                result["degraded"] = True
         return result
 
     def _context_chunk_is_filtered(

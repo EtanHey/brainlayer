@@ -417,6 +417,60 @@ def test_stop_progress_quarantine(stop_queue):
     assert flusher.read_queue_events(queue) == []
 
 
+@pytest.mark.parametrize("route", ["stop", "cli"])
+def test_permanent_store_rejection_quarantines_only_that_record(stop_queue, monkeypatch, capsys, route):
+    hook, flusher, queue, stop, calls, _ = stop_queue
+    rejected = b'  {"tool_name": "Read", "tool_response": "private result"}\n'
+    queue.write_bytes(rejected + b'{"tool_name":"Edit"}\n{"tool_name":"Write"}\n{"tool_name":"Last"}\n')
+    receive = hook.call_mcp_tool
+
+    def send(*args):
+        receive(*args)
+        if calls[-1] == "Read":
+            text = "✖ REJECTED: Schema validation error: arguments.content length 200073 exceeds maxLength 200000"
+        elif calls[-1] == "Write":
+            text = "✖ ERROR: queue busy. Retry once."
+        else:
+            return {"status": "STORED"}
+        return {"isError": True, "content": [{"type": "text", "text": text}]}
+
+    monkeypatch.setattr(hook, "call_mcp_tool", send)
+    if route == "cli":
+        loader = Mock(spec=["create_module", "exec_module"])
+        loader.create_module.return_value = hook
+        spec = importlib.util.spec_from_loader("brainbar_hook", loader, is_package=False)
+        monkeypatch.setattr(importlib.util, "spec_from_file_location", lambda name, path: spec)
+        monkeypatch.setattr(sys, "argv", ["queue-flusher.py", "flush", str(queue)])
+        assert flusher.main() == 0
+        captured = capsys.readouterr()
+        message = captured.err
+        count = int(captured.out)
+    else:
+        message = stop()
+        count = int(message.split()[2])
+    assert calls == ["Read", "Edit", "Write"]
+    assert count == 1
+    aside = queue.with_name("events.quarantine")
+    assert aside.read_bytes() == rejected and aside.stat().st_mode & 0o777 == 0o600
+    assert str(aside) in message and "private result" not in message and "quarantined 1" in message
+    assert flusher.read_queue_events(queue) == [{"tool_name": "Write"}, {"tool_name": "Last"}]
+    monkeypatch.setattr(hook, "call_mcp_tool", receive)
+    assert "queued 2" in stop()
+    assert calls == ["Read", "Edit", "Write", "Write", "Last"]
+    assert aside.read_bytes() == rejected
+
+
+def test_rejected_record_stays_queued_if_quarantine_fails(stop_queue, monkeypatch):
+    hook, flusher, queue, stop, _, _ = stop_queue
+    flusher.append_queue_event(queue, {"tool_name": "Read"})
+    queue.with_name("events.quarantine").mkdir()
+    rejected = {"isError": True, "content": [{"type": "text", "text": "✖ REJECTED: invalid input"}]}
+    monkeypatch.setattr(hook, "call_mcp_tool", lambda *_: rejected)
+    with pytest.raises(OSError):
+        stop()
+    assert flusher.read_queue_events(queue) == [{"tool_name": "Read"}]
+
+
 def test_stop_progress_quarantine_failure(stop_queue):
     _, _, queue, stop, calls, _ = stop_queue
     tail = b'broken\n{"tool_name":"B"}\n'

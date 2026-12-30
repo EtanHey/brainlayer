@@ -1052,6 +1052,7 @@ final class MCPRouter: @unchecked Sendable {
             return TextFormatter.formatKGFacts(entity: first.name, facts: facts)
         }
 
+        var partialFilter: [String: Any]?
         func searchViaBrainBarDatabase(reason: String) throws -> (text: String, metadata: [String: Any], timedOut: Bool) {
             let localStart = SearchProfileLogger.now()
             let subscriber = try unread?.subscriber.get()
@@ -1102,7 +1103,18 @@ final class MCPRouter: @unchecked Sendable {
                 text += text.isEmpty ? notice : "\n" + notice
                 route["cut"] = cut
             }
-            return (text, ["_meta": route], found.incomplete == .timeLimit)
+            var metadata: [String: Any] = ["_meta": route]
+            // The local retry can fill an empty helper answer. Never attach the helper's
+            // empty rows to notes found here, or warn when the retry filled the page.
+            if found.incomplete == nil, typedResults.count < limit,
+               var partialFilter, let notice = partialFilter["notice"] as? String {
+                text += text.isEmpty ? notice : "\n" + notice
+                if typedResults.isEmpty {
+                    partialFilter.removeValue(forKey: "query")
+                    metadata["structuredContent"] = partialFilter
+                }
+            }
+            return (text, metadata, found.incomplete == .timeLimit)
         }
 
         // Decide first, search second: an error in the local search is not a helper failure, and
@@ -1133,11 +1145,17 @@ final class MCPRouter: @unchecked Sendable {
                     ) {
                         NSLog("[BrainBar] Hybrid search helper did not confirm the search filters, falling back to BrainBar database search")
                         fallback = ("helper_no_limits", "")
-                    } else if hybridSearchResponseIsEmpty(response) {
-                        NSLog("[BrainBar] Hybrid search helper returned empty results, falling back to BrainBar database search")
-                        fallback = ("empty_results", "")
                     } else {
-                        helperAnswer = response
+                        if let fields = response.metadata["structuredContent"] as? [String: Any],
+                           fields["degrade_reason"] as? String == "incomplete_filter" {
+                            partialFilter = fields
+                        }
+                        if hybridSearchResponseIsEmpty(response) {
+                            NSLog("[BrainBar] Hybrid search helper returned empty results, falling back to BrainBar database search")
+                            fallback = ("empty_results", "")
+                        } else {
+                            helperAnswer = response
+                        }
                     }
                 } else {
                     NSLog("[BrainBar] Hybrid search helper exceeded %.3fs budget, falling back to BrainBar database search", hybridSearchBudget)
@@ -1179,14 +1197,17 @@ final class MCPRouter: @unchecked Sendable {
                 kgSection = ""
             }
             let notice: String?
-            if response.metadata["fts_incomplete"] as? Bool == true || structured?["fts_incomplete"] as? Bool == true {
+            if let partial = partialFilter?["notice"] as? String {
+                notice = partial
+            } else if response.metadata["fts_incomplete"] as? Bool == true || structured?["fts_incomplete"] as? Bool == true {
                 let warning = "Word search stopped early. Results may be incomplete."
                 let advice = structured?["results"] is [Any] ? " Try again with fewer, rarer words." : ""
                 notice = warning + advice
             } else {
                 notice = nil
             }
-            if let notice {
+            // Full helper text already includes the warning. Compact text is rebuilt above.
+            if let notice, !rendered.hasSuffix("\n" + notice) {
                 textSection = rendered + (rendered.isEmpty ? "" : "\n") + notice
             } else {
                 textSection = rendered

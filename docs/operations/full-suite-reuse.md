@@ -62,6 +62,53 @@ never creates a full-suite receipt. A changed-only release-tag range with an
 empty, unmapped or no-target selection escalates to the full invocation and may
 produce or consume equivalent evidence. A targeted tag range retains its checks.
 
+## Local execution on a miss
+
+For a full pre-push selection on macOS the runner uses four pytest processes
+when it sees at least 12 logical CPUs, 32 GiB physical memory and one-minute
+load at most 1.5 times the CPU count. Unknown capacity, other platforms,
+CI, alternate test roots and pytest environment overrides use serial execution.
+Set `BRAINLAYER_PREPUSH_SERIAL=1` to force serial execution on a miss. The
+switch does not invalidate a receipt. A serial miss prints its reason. A new
+receipt records `parts` as `4` or `"serial"` in its signed payload, outside
+the identity. Receipts without this field still qualify. Targeted runs keep
+the original path.
+
+The first process collects the ordinary unit selection independently and exits.
+Four parts then each collect with the same Python, markers, ignores, conftest
+guards and 300-second thread timeout. The CI plugin assigns whole files by
+`scripts/ci/suite_times.json` and records completed pytest node IDs, including
+parameters and skips. The supervisor requires successful exits, one receipt
+per part, exact file assignments and complete, unique ID coverage before the
+usual pending receipt can be written. It checks for stray build files once
+all parts have stopped. Per-process SQLite guards still run in every part.
+The existing pre-push deadline still applies. A private process group stops
+surviving workers on failure or loss
+of the supervisor. Each part has its own temporary cache. A failed or interrupted
+gate prints the last test started in each part and keeps the logs under
+`.build.noindex/pytest/parts-*/`, even if only an ancillary step failed.
+Success removes them. The selected pre-push budget starts before the receipt
+gate. Only a direct full pre-push invocation without budget selection needs
+the supervisor's own 5,400-second fallback.
+
+On interruption the supervisor snapshots each live part's descendants, sends
+TERM and allows one second for pytest teardown before killing survivors.
+It checks detached children's start times before escalating. A child already
+reparented before the snapshot, a new session created after it, or a detached
+child missed when process inspection fails can escape. Abrupt supervisor
+death leaves the pipe watchdog to stop only the private group.
+
+The capacity check assumes room for four independent Python import sets and
+their test subprocesses. Physical RAM is only a proxy for available memory.
+For a comparison use a clean checkout and separate new owner-only
+`BRAINLAYER_PREPUSH_CACHE_DIR` paths for the two cold runs. Keep the normal
+heavy admission and deadline. Record `uptime`, `vm_stat` and
+`ps -axo pid,ppid,etime,pcpu,rss,comm` before and during each run. Sum RSS
+for the process tree at each sample (shared pages can count more than once)
+and compare peak totals, page-outs, wall time and unit counts. Confirm the
+four-part verification line before interpreting a timing as parallel. Repeat
+with the same cache for a hit and check all ancillary gates still ran.
+
 ## Release boundaries
 
 | Stage | Evidence and disposition |

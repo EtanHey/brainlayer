@@ -162,14 +162,6 @@
         "target": "self.client.request"
       }
     },
-    "07714fec7e9b8883643234ae3b1a41743463b648a792ff68b9e3dda77aebf085": {
-      "non_cloud_purpose": "Send first-turn test requests to BrainBar through the local UID-checking stdio adapter.",
-      "site": {
-        "body_sha256": "22bf51ff6b78ac02aa2053a24792452599c747ea0b809ee2ccb91cb4678d0139",
-        "kind": "non_python_source",
-        "path": "scripts/smoke/firstturn-brainlayer-smoke.sh"
-      }
-    },
     "0870cee1242ff69b43e2ebfdf8df3ab79cad1a414500e217dcdedc00172f6028": {
       "non_cloud_purpose": "Local measurement script: runs the macOS footprint tool (-p, its own pid) to read memory; no network, no model endpoint. Site: scripts/embed_unload_latency.py <module>.footprint_mb subprocess.TimeoutExpired.",
       "site": {
@@ -496,6 +488,16 @@
         "owner": "<module>.run",
         "path": "scripts/search_latency_bench.py",
         "target": "subprocess.TimeoutExpired"
+      }
+    },
+    "11a3824d187226e8cac3f6515af5f0a06d3c3819d8bee69c8041483c65229bba": {
+      "non_cloud_purpose": "Start and stop local test processes for the push gate.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "scripts/ci/local_suite.py",
+        "target": "import subprocess"
       }
     },
     "12ab97afccad3102bd0767c66e327c217703543c9c08924b540b85ed9bc6179f": {
@@ -1590,6 +1592,14 @@
         "body_sha256": "9b45b4cd58b5c06d647c8b0789be41fe8051cc2ec8c77132817703a7489b645a",
         "kind": "non_python_source",
         "path": "brain-bar/Sources/BrainBar/BrainBusClient.swift"
+      }
+    },
+    "308d9e333d866395d8bd3eadcdfb49332a54fa5927fb36919bc5dca0a2473781": {
+      "non_cloud_purpose": "Send first-turn test requests to BrainBar through the local UID-checking stdio adapter.",
+      "site": {
+        "body_sha256": "7632997da68f1feec899951a419a4ba5ec959b627b4fe3dbbfde1d17ba919a0d",
+        "kind": "non_python_source",
+        "path": "scripts/smoke/firstturn-brainlayer-smoke.sh"
       }
     },
     "30ac96d42bb27eb338d14a8cd3dd08306576ac820ff4e5928159708f1c961e3a": {
@@ -4346,6 +4356,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "7e8ebf2b779b50fea9745bbe2fc6a63c136794ad831e94fa044c62ba14e7755b": {
+      "non_cloud_purpose": "Report a failed local process look-up while a stopped test run is cleaned up.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.process_snapshot",
+        "path": "scripts/ci/local_suite.py",
+        "target": "subprocess.SubprocessError"
+      }
+    },
     "7f473b9df716b6697971d1b0573a23c86bcd4cde3438f886459a3fc4d9f0819f": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/ingest/t3.py <module>.T3Reader._connect",
       "site": {
@@ -4564,14 +4584,6 @@
         "owner": "<module>._important_usage_capacity_bytes",
         "path": "src/brainlayer/disk_space.py",
         "target": "subprocess.run"
-      }
-    },
-    "8654d9d2a981a8b329264a449c387c03d5ec4b0d9cc51b5efd83a760690c8751": {
-      "non_cloud_purpose": "Verify the owner of the local supervisor socket before requesting an update drain.",
-      "site": {
-        "body_sha256": "bf591a73fcffa51773e6c78d869a151c10a571906e7409d5f92241fadfd9e930",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
       }
     },
     "8670771ec5de78de96ff3727d306c32b3e13605688ea34ec4fda03639ba0c865": {
@@ -5312,6 +5324,16 @@
         "target": "import socket"
       }
     },
+    "9c248c838f768bfdb2fdbfe50328bcd59116f08569e9ca9d9c51fdce799b8b03": {
+      "non_cloud_purpose": "Read local process ids, parents, groups and start times with /bin/ps while a stopped test run is cleaned up.",
+      "site": {
+        "call_sha256": "1a49253e223bdabf46784c3eb9227d5ab52776596e96f0f6ba2740fb92724b5f",
+        "kind": "child_process",
+        "owner": "<module>.process_snapshot",
+        "path": "scripts/ci/local_suite.py",
+        "target": "subprocess.check_output"
+      }
+    },
     "9c307fa89e68026c119bc8f2f716968653e6e22550f11af0a71b3fbe5b774cbe": {
       "non_cloud_purpose": "Owner-only AF_UNIX supervisor JSON status/pause/resume/restart control with UID/path validation; no TCP/MCP/cloud/model send.",
       "site": {
@@ -5750,6 +5772,16 @@
         "target": "client.connect"
       }
     },
+    "a8dda8c0df98d36303263c25d067949904ee65bf3f5c20600e9db1e7a74bdf94": {
+      "non_cloud_purpose": "Keep the local test suite in one part when the memory size cannot be read.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.capable_mac",
+        "path": "scripts/ci/local_suite.py",
+        "target": "subprocess.SubprocessError"
+      }
+    },
     "a91912acc200781dc7fdc0eb419c4b963a25c5a393148adeaaf96f9d2e2d9824": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/jsonl_backup.py <module>._trash_icloud_item subprocess.CalledProcessError.",
       "site": {
@@ -6108,6 +6140,16 @@
         "owner": "<module>._clone",
         "path": "src/brainlayer/log_cap.py",
         "target": "ctypes.c_int"
+      }
+    },
+    "b1497049800130e171c62738f33a5abd5396c8072a670933d52a2e99a777b87b": {
+      "non_cloud_purpose": "Start the local test suite's watchdog and its parts on this Mac.",
+      "site": {
+        "call_sha256": "f2d75dafeef688141a7cd6cbd849b714f981301de262ae77e7aa9480b88ffc33",
+        "kind": "child_process",
+        "owner": "<module>.run_jobs",
+        "path": "scripts/ci/local_suite.py",
+        "target": "subprocess.Popen"
       }
     },
     "b15ef19c256fb21cc55d124d50e9501f785e99df0abe31780b9723135b3e67a1": {
@@ -6838,6 +6880,16 @@
         "owner": "<module>",
         "path": "scripts/ci/crash_sweep_gate.py",
         "target": "import subprocess"
+      }
+    },
+    "c358598d65e21da14554c11d501effbc1f35c2c32bfe65237826a58ac365312e": {
+      "non_cloud_purpose": "Run the local test suite in one part on this Mac.",
+      "site": {
+        "call_sha256": "35fa87017f5aaac9abde8b62c26420969677349d58d7713e921d99817b100d43",
+        "kind": "child_process",
+        "owner": "<module>.run",
+        "path": "scripts/ci/local_suite.py",
+        "target": "subprocess.run"
       }
     },
     "c38b0e75ee5d77871cf379320bc3d4d631e2ffc8adc011c2eacf60b2d1691a17": {
@@ -7618,6 +7670,14 @@
         "target": "ssl.SSLEOFError"
       }
     },
+    "e0608844a24d3c433384185dae25c909129f4c1d315124ae12f4d054f661065c": {
+      "non_cloud_purpose": "Verify the owner of the local supervisor socket before requesting an update drain.",
+      "site": {
+        "body_sha256": "3c37e380fb219426532793e1e53674690653d5c3df8f8125a93ca324163f9091",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
+      }
+    },
     "e06c05512c22b1798294495a2782ce0ce2d54ac01ed055c2c8097ed8f4caf4cd": {
       "non_cloud_purpose": "AF_UNIX client of the local BrainBar hybrid helper's embed service (one embedder per Mac); connects only to the socket the helper's embed.sock pointer names beside the local database; not an Internet model endpoint. Site: src/brainlayer/embed_service.py <module>.EmbedServiceClient.embed_passages self.request.",
       "site": {
@@ -7944,6 +8004,16 @@
         "body_sha256": "d357021c2acd594b0982115e2200bc84a9c0f0d64a6750f7c81c734a72f97368",
         "kind": "non_python_source",
         "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
+      }
+    },
+    "ea25ea924bb26ac8c534a50494ada9b590de9d1de8d837f63a76764828e1802e": {
+      "non_cloud_purpose": "Read this Mac's memory size with sysctl before the local test suite is split.",
+      "site": {
+        "call_sha256": "cb1f4a8a6f8970e5cabc016b915240140b9e58dd9d5ac58732d50f6cb18a51ba",
+        "kind": "child_process",
+        "owner": "<module>.capable_mac",
+        "path": "scripts/ci/local_suite.py",
+        "target": "subprocess.check_output"
       }
     },
     "ea3cbe84ff24dcca1786ba995ba3edb62eb4002c5c159c1f489ea1f4e5c412a1": {
@@ -8652,6 +8722,16 @@
         "owner": "<module>._sweep_verified_local_archives",
         "path": "src/brainlayer/backup_daily.py",
         "target": "subprocess.SubprocessError"
+      }
+    },
+    "fdc690bf79ad7d4eed61ba7c23f06df0568e0975f4cfeb4b22075c4c047faadb": {
+      "non_cloud_purpose": "Start the local test suite's watchdog and its parts on this Mac.",
+      "site": {
+        "call_sha256": "a2c6f2de89ad4f730988cfd8c92d1c38a8881187132c18fbf884ed60efa359a0",
+        "kind": "child_process",
+        "owner": "<module>.run_jobs",
+        "path": "scripts/ci/local_suite.py",
+        "target": "subprocess.Popen"
       }
     },
     "fe052773b013154e0b265f48da94b8e33bab53d829cd32606b221a09616a42fb": {

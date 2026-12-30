@@ -10,6 +10,7 @@ import fcntl
 import importlib.util
 import json
 import logging
+import multiprocessing
 import os
 import re
 import socket
@@ -19,6 +20,7 @@ import sys
 import threading
 import time
 from datetime import date, datetime, timedelta
+from multiprocessing import resource_tracker
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -263,7 +265,9 @@ def everything_kept(monkeypatch, caplog, db_path, record):
     kept, real_write = [], os.write
 
     def write(fd, data):
-        if threading.current_thread().name == "question-record":
+        # A lock that an earlier test left behind can be cleared away on this thread. That line is Python's.
+        python_only = fd == resource_tracker._resource_tracker._fd
+        if threading.current_thread().name == "question-record" and not python_only:
             # The row's number and its time are ours, and can look like part of an invented number.
             kept.append(re.sub(r'"n":\d+,"asked_at":"[^"]*",', "", bytes(data).decode()))
         return real_write(fd, data)
@@ -305,6 +309,21 @@ def test_no_planted_secret_is_ever_written_logged_or_shown(monkeypatch, caplog, 
     seen = counts(db_path)
     assert seen["written"] > 200 and seen["private"] > 200
     assert seen["written"] + seen["private"] == (len(found) - 1) * (1 + len(FILTERS))  # None failed.
+
+
+def test_a_lock_left_by_another_test_is_not_taken_for_a_row(monkeypatch, caplog, db_path, switched_on):
+    monkeypatch.setenv("BRAINLAYER_DB", str(db_path))
+    real_row = question_record._row
+
+    def row_after_clearing_a_lock(asked):
+        lock = multiprocessing.get_context("spawn").Lock()
+        del lock
+        return real_row(asked)
+
+    monkeypatch.setattr(question_record, "_row", row_after_clearing_a_lock)
+    monkeypatch.setitem(globals(), "planted", lambda: [("an ordinary question", [])])
+    found = everything_kept(monkeypatch, caplog, db_path, QuestionRecord(db_path))
+    assert "an ordinary question" in found[0][0] and "UNREGISTER" not in found[0][0]
 
 
 FAULTS = ["not cleaned", "cleaned after writing", "only the question cleaned", "labels not looked for"]
@@ -1371,9 +1390,9 @@ def test_file_history_still_precedes_related_notes(ask_route, monkeypatch):
     edit = {"action": "edit", "timestamp": "2026-12-20", "project": "demo"}
     monkeypatch.setattr(NotesStore, "get_file_timeline", lambda *_, **__: [edit])
     expected = (
-        "## File Timeline: harbour.py\n\nFound 1 interactions:\n\n"
+        "## File Timeline: harbour.py\n\nFound 1 interactions:\n\n### File History\n"
         "1. **edit** `harbour.py` at 2026-12-20 (session: ?, project: demo)\n"
-        "## Recall: harbour.py\n\n### File History\n- **edit** at 2026-12-20 (session: ?)\n"
+        "## Recall: harbour.py\n\n"
         f"\n### Related Knowledge\n{LINES[0]}\n{LINES[1]}"
     )
     assert ask_route(FILE, 2, {})[0] == says(expected)

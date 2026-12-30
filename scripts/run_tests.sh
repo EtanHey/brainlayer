@@ -830,8 +830,9 @@ map_changed_files_to_pytests() {
         ;;
       scripts/relabel_project_names.py)
         test_path="$TEST_ROOT/test_relabel_project_names.py"
-        if [ -f "$test_path" ]; then
+        if [ -f "$test_path" ] && [ -f "$TEST_ROOT/test_relabel_forget_undo.py" ]; then
           append_unique "$test_path"
+          append_unique "$TEST_ROOT/test_relabel_forget_undo.py"
           mapped=1
         fi
         ;;
@@ -873,11 +874,18 @@ map_changed_files_to_pytests() {
           mapped=1
         fi
         ;;
+      scripts/ci/local_suite.py|scripts/ci/local_collection.py|scripts/ci/suite_parts.py|scripts/ci/suite_part_plugin.py)
+        if [ -f "$TEST_ROOT/test_local_suite.py" ]; then
+          append_unique "$TEST_ROOT/test_local_suite.py"
+          mapped=1
+        fi
+        ;;
       scripts/ci/full_suite_receipt.py)
         test_path="$TEST_ROOT/test_full_suite_receipt.py"
         if [ -f "$test_path" ] && [ -f "$TEST_ROOT/test_full_suite_receipt_overlap.py" ]; then
           append_unique "$test_path"
           append_unique "$TEST_ROOT/test_full_suite_receipt_overlap.py"
+          [ ! -f "$TEST_ROOT/test_local_suite.py" ] || append_unique "$TEST_ROOT/test_local_suite.py"
           mapped=1
         fi
         ;;
@@ -885,6 +893,7 @@ map_changed_files_to_pytests() {
         test_path="$TEST_ROOT/test_run_tests_script.py"
         if [ -f "$test_path" ]; then
           append_unique "$test_path"
+          [ ! -f "$TEST_ROOT/test_local_suite.py" ] || append_unique "$TEST_ROOT/test_local_suite.py"
           if [ -f "$TEST_ROOT/test_full_suite_receipt.py" ]; then
             append_unique "$TEST_ROOT/test_full_suite_receipt.py"
           fi
@@ -1098,13 +1107,31 @@ if [ "${#pytest_unit_cmd[@]}" -gt 0 ]; then
       receipt_lock_held=1
     fi
     receipt_pending="$(mktemp "${TMPDIR:-/tmp}/brainlayer-suite.XXXXXXXX")" || exit 1
-    trap 'rm -f "$receipt_pending"' EXIT
+    finish_receipt_gate() {
+      local rc=$?
+      local logs="$ROOT_DIR/.build.noindex/pytest/parts-${receipt_pending##*/}"
+      if [ -d "$logs" ]; then
+        ( exec 9>&-; "${receipt_python[@]}" -I -S "$ROOT_DIR/scripts/ci/local_suite.py" --finish-logs "$logs" "$rc" )
+      fi
+      rm -f "$receipt_pending"
+    }
+    trap finish_receipt_gate EXIT
+    # The deadline reaps the group as soon as its shell exits. Both this shell
+    # and the fd-closing subshell must wait for the supervisor's bounded cleanup.
+    defer_receipt_stop() {
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+      trap 'exit 129' HUP
+    }
     receipt_tool() {
+      defer_receipt_stop
       "${receipt_python[@]}" "$helper" --root "$ROOT_DIR" --mark "$UNIT_MARK_EXPR" \
         --pending "$receipt_pending" --expected "${receipt_expected:-uncacheable}" "$@"
     }
     receipt_expected="${3:-uncacheable}"
+    defer_receipt_stop
     run_step "pytest unit suite" receipt_tool -- pytest --timeout=300 --timeout-method=thread "${pytest_unit_cmd[@]:1}"
+    trap - INT TERM HUP
   else
     run_step "pytest unit suite" "${pytest_unit_cmd[@]}"
   fi
