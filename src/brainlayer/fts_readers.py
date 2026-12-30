@@ -96,6 +96,7 @@ class Split:
         self.primary = primary
         self.observer = observer
         self.expired = expired
+        self.interrupted = threading.Event()
         self.version: int | None = None
         self.acquired = False
         self.bounds: tuple[int, int] | None = None
@@ -152,14 +153,18 @@ class Split:
         ).fetchall()[0]
         return self.bounds[0] is not None
 
+    def _stopped(self) -> bool:
+        return self.expired() or self.interrupted.is_set()
+
     def _range(self, conn: apsw.Connection, sql: str, params: tuple) -> list[tuple]:
-        if self.expired():
+        if self._stopped():
             raise ClockStopped
-        conn.set_progress_handler(self.expired, 1000, id=self)
+        conn.set_progress_handler(self._stopped, 1000, id=self)
         try:
             return list(conn.execute(sql, params))
         except apsw.Error as exc:
             if isinstance(exc, apsw.InterruptError) or "interrupted" in str(exc).lower():
+                self.interrupted.set()
                 raise ClockStopped from exc
             raise
         finally:
@@ -169,7 +174,7 @@ class Split:
         """None requests the original statement. A clock stop never requests a retry."""
         if self.version is None:
             return None
-        if self.expired():
+        if self._stopped():
             raise ClockStopped
         try:
             if self.bounds is None and not self._pin():
@@ -199,17 +204,19 @@ class Split:
                 rows = query(0, self.primary)
                 for job in jobs:
                     rows.extend(job.result())
-            if self.expired():
+            if self._stopped():
                 raise ClockStopped
             return rows
         except ClockStopped:
             raise
         except Exception:
-            logger.warning("Retrying text search on its original reader", exc_info=True)
+            # All jobs have joined. A different range may have stopped even if
+            # the first future we inspected reported an ordinary read failure.
             self.version = None
             if self.acquired:
                 self.readers.discard()
                 self.close()
-            if self.expired():
+            if self._stopped():
                 raise ClockStopped from None
+            logger.warning("Retrying text search on its original reader", exc_info=True)
             return None
