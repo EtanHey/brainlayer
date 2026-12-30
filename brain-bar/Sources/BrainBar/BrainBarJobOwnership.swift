@@ -137,7 +137,7 @@ struct BrainBarSupervisorRuntime: Codable, Sendable {
 
     var isValid: Bool {
         starts >= 0 && failures >= 0 && (pid == nil || pid! > 1)
-            && [last_run_at, next_run_at, interval, exit_timeout].compactMap { $0 }.allSatisfy { $0.isFinite && $0 >= 0 }
+            && [last_run_at, next_run_at, interval].compactMap { $0 }.allSatisfy { $0.isFinite && $0 >= 0 }
     }
 }
 

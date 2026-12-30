@@ -27,14 +27,22 @@ struct SupervisorStatusSocket: Sendable {
         guard arguments.count == 4, arguments[0] == "jobs", arguments[1] == "component", arguments[3] == "status",
               let label = Self.labels[arguments[2]], !legacyPlistMayExist(label), let line = ask(arguments[2])
         else { return nil }
-        struct Reply: Decodable { let error: String?; let components: [String: BrainBarSupervisorRuntime] }
+        struct Reply: Decodable { let components: [String: BrainBarSupervisorRuntime] }
         struct Printed: Encodable { let source = "supervisor"; let runtime: BrainBarSupervisorRuntime }
         // The command refuses the whole answer when any component in it is malformed.
-        guard let reply = try? JSONDecoder().decode(Reply.self, from: line), reply.error == nil,
-              reply.components.values.allSatisfy({ $0.isValid && $0.exit_timeout != nil }),
+        guard let raw = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any], raw["error"] == nil,
+              let rows = raw["components"] as? [String: [String: Any]], rows.values.allSatisfy(Self.hasCommandFields),
+              let reply = try? JSONDecoder().decode(Reply.self, from: line),
+              reply.components.values.allSatisfy({ $0.isValid && ($0.exit_timeout ?? -1) >= 0 }),
               let runtime = reply.components[arguments[2]],
               let printed = try? JSONEncoder().encode(Printed(runtime: runtime)) else { return nil }
         return String(decoding: printed, as: UTF8.self)
+    }
+
+    /// What decoding cannot see: a field left out against one that is null, and 3.0 against 3.
+    private static func hasCommandFields(_ row: [String: Any]) -> Bool {
+        func isInteger(_ value: Any?) -> Bool { (value as? NSNumber).map { !CFNumberIsFloatType($0) } ?? false }
+        return isInteger(row["starts"]) && (row["pid"] is NSNull || isInteger(row["pid"])) && !(row["interval"] is NSNull)
     }
 
     private func legacyPlistMayExist(_ label: String) -> Bool {
@@ -76,18 +84,18 @@ struct SupervisorStatusSocket: Sendable {
     private func readLine(_ fd: Int32, until deadline: UInt64) -> Data? {
         var line = Data()
         var buffer = [UInt8](repeating: 0, count: 8192)
-        while line.count <= 65_537, !Task.isCancelled {
+        while line.count < 65_537, !Task.isCancelled {
             let now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
             guard now < deadline else { return nil }
             var ready = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             // Short waits, so a cancelled probe is noticed.
             guard poll(&ready, 1, Int32(min((deadline - now) / 1_000_000 + 1, 20))) > 0 else { continue }
-            let count = read(fd, &buffer, buffer.count)
+            let count = read(fd, &buffer, min(buffer.count, 65_537 - line.count))
             if count < 0, errno == EAGAIN || errno == EINTR { continue }
             guard count > 0 else { return nil }
             if let end = buffer[..<count].firstIndex(of: 10) {
                 line.append(contentsOf: buffer[..<end])
-                return line.count < 65_537 ? line : nil
+                return line
             }
             line.append(contentsOf: buffer[..<count])
         }
