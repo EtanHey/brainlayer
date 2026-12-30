@@ -1303,7 +1303,10 @@ def test_launchd_all_replaces_flagged_hotlane_with_or_without_google_key(tmp_pat
     for key in ("GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"):
         monkeypatch.delenv(key, raising=False)
     fixture = _build_keg_with_checkout_decoys(tmp_path)
-    settings = "BRAINLAYER_SYSTEM_ENABLED=1\n" + ("GOOGLE_API_KEY=test-key\n" if key_present else "")
+    # The runner reads the second line well, a shell does not.
+    settings = "BRAINLAYER_SYSTEM_ENABLED=1\nBRAINLAYER_TEST_NOTE=it's\n" + (
+        "GOOGLE_API_KEY=test-key\n" if key_present else ""
+    )
     fixture["env_file"].write_text(settings)
     hotlane = fixture["home"] / "Library/LaunchAgents/com.brainlayer.hotlane-brainbar.plist"
     hotlane.parent.mkdir(parents=True)
@@ -1332,14 +1335,18 @@ def test_launchd_all_replaces_flagged_hotlane_with_or_without_google_key(tmp_pat
     )
 
 
-def test_launchd_all_stops_before_loading_without_settings(tmp_path: Path) -> None:
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_launchd_all_stops_before_loading_without_settings(tmp_path: Path, unreadable) -> None:
     fixture = _build_keg_with_checkout_decoys(tmp_path)
-    fixture["env_file"] = tmp_path / "missing.env"
+    if unreadable:
+        fixture["env_file"].chmod(0)
+    else:
+        fixture["env_file"] = tmp_path / "missing.env"
     result = _run_keg_installer(fixture, "all", tmp_path)
 
     assert result.returncode != 0
-    assert "config file not found" in result.stdout
-    assert "brainlayer setup" in result.stdout
+    assert ("config file cannot be read" if unreadable else "config file not found") in result.stdout
+    assert unreadable or "brainlayer setup" in result.stdout
     launchctl_log = tmp_path / "launchctl.log"
     home = fixture["home"]
     assert launchctl_log.read_text().splitlines() == [

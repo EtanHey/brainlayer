@@ -656,9 +656,9 @@ Configuration precedence is:
 2. Simple assignments in `~/.config/brainlayer/brainlayer.env`.
 3. Built-in defaults.
 
-The shared Python config loader ignores the repo-root `.env`. The installer checks settings syntax
-without running commands. The launchd env runner skips command substitutions such as
-`GOOGLE_API_KEY="$(op read 'op://...')"`.
+The shared Python config loader ignores the repo-root `.env`. The installer checks that the
+settings file can be read and never runs it. The launchd env runner reads simple `KEY=value` lines and
+skips command substitutions such as `GOOGLE_API_KEY="$(op read 'op://...')"`.
 
 Migration for an existing hardcoded LaunchAgent: move the existing key value into
 `~/.config/brainlayer/brainlayer.env` as a 1Password `op read` reference, using

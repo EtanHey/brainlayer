@@ -110,21 +110,19 @@ def test_total_reason_is_bounded_and_reports_omitted_failures():
     assert len(reason) <= 4096 and "+" in reason and " more" in reason
 
 
-@pytest.mark.parametrize("suffix, expected", [("", 0), (" )", 1)], ids=["command-not-run", "syntax-error"])
-def test_config_check_does_not_print_malformed_key(tmp_path, suffix, expected):
+@pytest.mark.parametrize("suffix", ["", " )"], ids=["command-not-run", "not-shell"])
+def test_config_check_does_not_print_malformed_key(tmp_path, suffix):
     source = Path(__file__).resolve().parents[1] / "scripts/launchd/install.sh"
     text = source.read_text()
     function = "verify_config_file() {" + text.split("verify_config_file() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
     env = tmp_path / "brainlayer.env"
     token = "AIza" + "x" * 35
-    # The space makes the token a shell command if sourced. A stray ')' also makes parsing fail.
+    # The space makes the token a shell command if sourced; a stray ')' is no shell at all.
     env.write_text("GOOGLE_API_KEY= " + token + suffix + "\n")
     script = tmp_path / "probe.sh"
-    script.write_text(function + 'BRAINLAYER_ENV_FILE="$1"\nverify_config_file --check-syntax\n')
+    script.write_text(function + 'BRAINLAYER_ENV_FILE="$1"\nverify_config_file\n')
     result = subprocess.run(["/bin/bash", str(script), str(env)], capture_output=True, text=True, timeout=5)
-    assert result.returncode == expected
-    if expected:
-        assert "invalid syntax" in result.stdout
+    assert result.returncode == 0
     assert token not in result.stdout + result.stderr
 
 

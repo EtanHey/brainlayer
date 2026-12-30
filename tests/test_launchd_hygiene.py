@@ -592,7 +592,7 @@ def test_launchd_installer_accepts_google_key_without_retired_enrichment_config(
     assert install_source.count('case "${1:-all}" in') == 1
     functions_only = install_source.split('case "${1:-all}" in', 1)[0]
     harness = launchd_dir / "verify-config.sh"
-    harness.write_text(functions_only + "\nverify_config_file --check-syntax\n", encoding="utf-8")
+    harness.write_text(functions_only + "\nverify_config_file\n", encoding="utf-8")
     harness.chmod(0o755)
     syntax = subprocess.run(["/bin/bash", "-n", str(harness)], capture_output=True, text=True)
     assert syntax.returncode == 0, syntax.stderr
