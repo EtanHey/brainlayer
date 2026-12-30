@@ -8088,6 +8088,16 @@
         "target": "subprocess.check_output"
       }
     },
+    "efc622549b52348508eedaf4c55975d50eab756df3d0f881115a4185fc76c854": {
+      "non_cloud_purpose": "Import the exception type for the local sysctl performance core count used to size the SQLite reader pool.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "import subprocess"
+      }
+    },
     "eff1534f83d2b845bd7c63aa0f517a01d89dd81e456f12d11e557772be9fdb4f": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/post-commit.py <module>.main",
       "site": {
@@ -8636,6 +8646,16 @@
         "owner": "<module>.peer_uid",
         "path": "src/brainlayer/socket_hygiene.py",
         "target": "ctypes.byref"
+      }
+    },
+    "ffb51cc37a4e9e7c5a82825a7b765924565244e2ae9adec174e2f64f9eeafaca": {
+      "non_cloud_purpose": "Use two SQLite readers if the local sysctl performance core count fails. No network or model call.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>._default_width",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "subprocess.SubprocessError"
       }
     }
   }

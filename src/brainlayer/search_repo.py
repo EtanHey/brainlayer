@@ -2501,7 +2501,9 @@ class SearchMixin:
                     group = getattr(self, "_fts_readers", None)
                     primary = _reader_connection()
                     if group is not None and primary_deadline is not None and hasattr(primary, "txn_state"):
-                        split = fts_readers.Split(group, self.conn, primary, lambda: time.monotonic() >= primary_deadline)
+                        split = fts_readers.Split(
+                            group, self.conn, primary, lambda: time.monotonic() >= primary_deadline
+                        )
                     try:
                         cursor.execute("BEGIN")
                         yield
@@ -2635,7 +2637,9 @@ class SearchMixin:
                     if _large(match):
                         parts = split.scan(
                             "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid BETWEEN ? AND ?",
-                            match, above + 1, to,
+                            match,
+                            above + 1,
+                            to,
                         )
                         if parts is not None:
                             return sum(row[0] for row in parts)
@@ -2655,7 +2659,10 @@ class SearchMixin:
                         parts = split.scan(
                             """SELECT rank, rowid FROM chunks_fts WHERE chunks_fts MATCH ?
                                AND rowid BETWEEN ? AND ? ORDER BY +rank, rowid LIMIT ?""",
-                            match, low, None, n,
+                            match,
+                            low,
+                            None,
+                            n,
                         )
                         if parts is not None:
                             # Any global winner is among the first n in its own range.
@@ -2688,7 +2695,10 @@ class SearchMixin:
                         parts = split.scan(
                             """SELECT rowid, rank FROM chunks_fts WHERE chunks_fts MATCH ?
                                AND rowid BETWEEN ? AND ? AND +rowid IN (SELECT value FROM json_each(?))""",
-                            match, min(rowids), max(rowids), encoded,
+                            match,
+                            min(rowids),
+                            max(rowids),
+                            encoded,
                         )
                         if parts is not None:
                             return dict(parts)

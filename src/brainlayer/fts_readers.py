@@ -32,21 +32,23 @@ def _default_width() -> int:
     return 4
 
 
-def _width() -> int:
-    try:
-        return max(1, min(4, int(os.environ["BRAINLAYER_FTS_READERS"])))
-    except (KeyError, ValueError):
-        return _default_width()
-
-
 class Readers:
     """One small cache per extra reader. A busy set simply leaves other searches serial."""
 
     def __init__(self, available_kb: int = 3 * _CACHE_KB):
-        self.max_width = 1 + available_kb // _CACHE_KB
+        # Resolve sysctl once at store setup, outside the search deadline.
+        self.default_width = _default_width()
+        self.max_width = min(4, 1 + available_kb // _CACHE_KB)
         self.lock = threading.Lock()
         self.connections: list[apsw.Connection] = []
         self.last_used = 0.0
+
+    def width(self) -> int:
+        try:
+            requested = int(os.environ.get("BRAINLAYER_FTS_READERS", self.default_width))
+        except ValueError:
+            requested = self.default_width
+        return max(1, min(self.max_width, requested))
 
     def open(self, filename: str, count: int) -> None:
         from .vector_store import skip_connection_hooks
@@ -86,16 +88,25 @@ class Split:
     averages are identical. No observer is opened for this purpose.
     """
 
-    def __init__(self, readers: Readers, observer: apsw.Connection, primary: apsw.Connection, expired: Callable[[], bool]):
+    def __init__(
+        self, readers: Readers, observer: apsw.Connection, primary: apsw.Connection, expired: Callable[[], bool]
+    ):
         self.readers = readers
+        self.width = readers.width()
         self.primary = primary
         self.observer = observer
         self.expired = expired
-        self.version = None
+        self.version: int | None = None
         self.acquired = False
-        self.bounds = None
+        self.bounds: tuple[int, int] | None = None
         try:
-            if observer is not primary and observer.readonly("main") and primary.txn_state("main") == apsw.SQLITE_TXN_NONE:
+            if (
+                self.width > 1
+                and not expired()
+                and observer is not primary
+                and observer.readonly("main")
+                and primary.txn_state("main") == apsw.SQLITE_TXN_NONE
+            ):
                 self.version = _version(observer)
         except apsw.Error:
             logger.debug("Cannot check the text search snapshot", exc_info=True)
@@ -116,14 +127,13 @@ class Split:
             self.acquired = False
 
     def _pin(self) -> bool:
-        width = min(_width(), self.readers.max_width)
-        if width == 1 or not self.readers.lock.acquire(blocking=False):
+        if not self.readers.lock.acquire(blocking=False):
             return False
         self.acquired = True
         path = Path(self.primary.filename)
         stat = path.stat()
         identity = (stat.st_dev, stat.st_ino)
-        self.readers.open(str(path), width - 1)
+        self.readers.open(str(path), self.width - 1)
         for conn in self.readers.connections:
             conn.execute("BEGIN")
             conn.execute("SELECT 1 FROM main.sqlite_schema LIMIT 1").fetchall()
@@ -139,7 +149,7 @@ class Split:
         # Two index seeks, including zero and negative rowids. A combined min/max would scan.
         self.bounds = self.primary.execute(
             "SELECT (SELECT min(id) FROM chunks_fts_docsize), (SELECT max(id) FROM chunks_fts_docsize)"
-        ).get
+        ).fetchall()[0]
         return self.bounds[0] is not None
 
     def _range(self, conn: apsw.Connection, sql: str, params: tuple) -> list[tuple]:

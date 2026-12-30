@@ -9,6 +9,27 @@ from brainlayer import fts_parts, search_profile, search_repo
 from brainlayer.vector_store import VectorStore
 
 
+@pytest.mark.parametrize(("cores", "width"), [(4, 2), (7, 2), (8, 4), (12, 4)])
+def test_reader_default_uses_mac_performance_cores(monkeypatch, cores, width):
+    from brainlayer import fts_readers
+
+    monkeypatch.setattr(fts_readers, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(fts_readers, "_performance_cores", lambda: cores)
+    monkeypatch.delenv("BRAINLAYER_FTS_READERS", raising=False)
+    fts_readers._default_width.cache_clear()
+    try:
+        group = fts_readers.Readers()
+        assert group.width() == width
+        monkeypatch.setenv("BRAINLAYER_FTS_READERS", "invalid")
+        assert group.width() == width
+        monkeypatch.setenv("BRAINLAYER_FTS_READERS", "1")
+        assert group.width() == 1
+        monkeypatch.setenv("BRAINLAYER_FTS_READERS", "9")
+        assert group.width() == 4
+    finally:
+        fts_readers._default_width.cache_clear()
+
+
 @pytest.mark.parametrize(
     "change",
     ["insert", "delete", "update", "merge", "optimize", "rank", "secure-delete", "replace-index"],
