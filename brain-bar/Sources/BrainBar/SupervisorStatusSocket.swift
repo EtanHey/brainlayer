@@ -4,6 +4,10 @@ import Foundation
 
 /// `brainlayer jobs component <name> status`, asked at the supervisor's own control socket.
 struct SupervisorStatusSocket: Sendable {
+    /// The jobs BrainBar asks about, and the plist that would still own each one.
+    private static let labels = ["watch": "com.brainlayer.watch", "drain": "com.brainlayer.drain",
+                                 "hotlane": "com.brainlayer.hotlane-brainbar"]
+
     let path: String
     let launchAgents: String
     /// For connecting, writing and reading together.
@@ -21,21 +25,21 @@ struct SupervisorStatusSocket: Sendable {
     /// The command line's own answer, or nil when only the command line can give it.
     func answer(to arguments: [String]) -> String? {
         guard arguments.count == 4, arguments[0] == "jobs", arguments[1] == "component", arguments[3] == "status",
-              let job = BrainLayerLaunchdJob(rawValue: arguments[2]), job.isContinuous,
-              !legacyPlistMayExist(job), let line = ask(job.rawValue) else { return nil }
+              let label = Self.labels[arguments[2]], !legacyPlistMayExist(label), let line = ask(arguments[2])
+        else { return nil }
         struct Reply: Decodable { let error: String?; let components: [String: BrainBarSupervisorRuntime] }
         struct Printed: Encodable { let source = "supervisor"; let runtime: BrainBarSupervisorRuntime }
         // The command refuses the whole answer when any component in it is malformed.
         guard let reply = try? JSONDecoder().decode(Reply.self, from: line), reply.error == nil,
               reply.components.values.allSatisfy({ $0.isValid && $0.exit_timeout != nil }),
-              let runtime = reply.components[job.rawValue],
+              let runtime = reply.components[arguments[2]],
               let printed = try? JSONEncoder().encode(Printed(runtime: runtime)) else { return nil }
         return String(decoding: printed, as: UTF8.self)
     }
 
-    private func legacyPlistMayExist(_ job: BrainLayerLaunchdJob) -> Bool {
+    private func legacyPlistMayExist(_ label: String) -> Bool {
         var info = stat()
-        return lstat(launchAgents + "/\(job.launchdLabel).plist", &info) == 0 || errno != ENOENT
+        return lstat(launchAgents + "/\(label).plist", &info) == 0 || errno != ENOENT
     }
 
     private static func isPrivate(_ path: String, _ kind: mode_t) -> Bool {
