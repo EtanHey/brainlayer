@@ -2378,14 +2378,6 @@
         "path": "brain-bar/Sources/BrainBarDaemon/HybridSearchHelperClient.swift"
       }
     },
-    "461d1bba0152c224f5a7218c3e4f104df88520e377e5a955301708eda0cdec77": {
-      "non_cloud_purpose": "Local read-only status question to BrainLayer's own supervisor over an owner-only Unix socket; no network.",
-      "site": {
-        "body_sha256": "f4e16bc9497ad40759261e2a4e4ae532c2831548b0fe6c9f6dcad074c31ee83c",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBarDaemon/SupervisorStatusSocket.swift"
-      }
-    },
     "467be13b80bc6a7268fcf15825d12eed132b21f11f3425713fff6041f32942da": {
       "non_cloud_purpose": "Local zstd CLI compress/decompress of the DB backup snapshot, in the caller's process group (calendar killpg reaches it), killed and reaped on any exception, raw free-space floor polled while it runs. No cloud/model sender.",
       "site": {
@@ -3134,6 +3126,14 @@
         "owner": "<module>",
         "path": "scripts/harness_probe_native.py",
         "target": "import subprocess"
+      }
+    },
+    "5d92a2707a99e53f0036c62600992cd4b16c6268367068b414e24248f29f6c0c": {
+      "non_cloud_purpose": "Local read-only status question to BrainLayer's own supervisor over an owner-only Unix socket; no network.",
+      "site": {
+        "body_sha256": "cd26f9f69832c1b56a068814d7c2193a6d6b3c81fec6526b2a86bd0799462a74",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/SupervisorStatusSocket.swift"
       }
     },
     "5de05ca5f77b450fa9a13bf0198d3f929f4a7061db76d3c08bb391c937d9b008": {
@@ -4902,14 +4902,6 @@
         "owner": "<module>",
         "path": "src/brainlayer/index_completeness.py",
         "target": "import subprocess"
-      }
-    },
-    "90a8926c4b330175e32e257b3a1a7a1491342329544d14bc19901476dd70894c": {
-      "non_cloud_purpose": "Local read-only status question to BrainLayer's own supervisor over an owner-only Unix socket; no network.",
-      "site": {
-        "body_sha256": "f4e16bc9497ad40759261e2a4e4ae532c2831548b0fe6c9f6dcad074c31ee83c",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/SupervisorStatusSocket.swift"
       }
     },
     "90a9fcfa37ea3510bc6479704251a67956eff0f35939ac78bafbda3989183a86": {
@@ -7716,6 +7708,14 @@
         "owner": "<module>._run_bounded_weekly_backup",
         "path": "src/brainlayer/maintenance.py",
         "target": "subprocess.Popen"
+      }
+    },
+    "e47c1965ff91ec8d050685fb442ee2ff61cbedd126be230caad6822c09146093": {
+      "non_cloud_purpose": "Local read-only status question to BrainLayer's own supervisor over an owner-only Unix socket; no network.",
+      "site": {
+        "body_sha256": "cd26f9f69832c1b56a068814d7c2193a6d6b3c81fec6526b2a86bd0799462a74",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/SupervisorStatusSocket.swift"
       }
     },
     "e5826fe904e7c0b1a1ae6f3974098232488e3ec727d9e5e35a62f9a3c0b22da4": {
