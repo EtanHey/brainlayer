@@ -1,5 +1,6 @@
 """A split ranking must see exactly the text index seen by the search."""
 
+import threading
 from types import SimpleNamespace
 
 import apsw
@@ -181,19 +182,74 @@ def test_small_query_opens_nothing_then_large_query_reuses_and_closes(readers):
             conn.cursor()
 
 
-def test_commit_between_readers_falls_back_to_original_snapshot(readers):
+@pytest.mark.parametrize("when", ["between-opens", "before-last-read"])
+def test_commit_between_readers_falls_back_to_original_snapshot(readers, when):
     committed = []
 
-    def write(conn, sql):
-        if conn in readers.opened and sql == "BEGIN" and not committed:
-            committed.append(True)
-            readers.writer.execute("UPDATE chunks SET content = 'red water' WHERE id = 'note1'")
+    def commit():
+        committed.append(True)
+        readers.writer.execute("UPDATE chunks SET content = 'red water' WHERE id = 'note1'")
 
-    readers.on_sql = write
-    ids, stages = _search(readers)
+    def between_opens(conn):
+        if len(readers.opened) == 2 and conn is readers.opened[1]:
+            commit()
+
+    def write(conn, sql):
+        if "sqlite_schema" in sql and len(readers.opened) == 3 and conn is readers.opened[2]:
+            assert conn.in_transaction and conn.txn_state("main") == apsw.SQLITE_TXN_NONE
+            commit()
+
+    if when == "between-opens":
+        apsw.connection_hooks.append(between_opens)
+    else:
+        readers.on_sql = write
+    try:
+        ids, stages = _search(readers)
+    finally:
+        if when == "between-opens":
+            apsw.connection_hooks.remove(between_opens)
     assert committed and ids[0] == "note1" and "ftsInterrupted" not in stages
     assert not any("MATCH ?" in sql for c, sql, _ in readers.calls if c in readers.opened)
     assert sum("ORDER BY +rank" in sql for _, sql, _ in readers.calls) == 1
+    _assert_released(readers)
+
+
+def test_commit_after_snapshot_check_does_not_change_a_later_range(readers):
+    # Make the winner in the last range disappear after the first split count.
+    readers.writer.execute("UPDATE chunks SET content = 'blue' WHERE id = 'note2399'")
+    committed = []
+
+    def write(conn, sql):
+        if conn is readers.primary and "BETWEEN" in sql and "count(*)" in sql and not committed:
+            committed.append(True)
+            readers.writer.execute("UPDATE chunks SET content = 'red water' WHERE id = 'note2399'")
+
+    readers.on_sql = write
+    ids, stages = _search(readers)
+    assert committed and ids[0] == "note2399" and "ftsInterrupted" not in stages
+    assert all(any(c is conn and "ORDER BY +rank" in sql for c, sql, _ in readers.calls) for conn in readers.opened)
+    _assert_released(readers)
+    assert "note2399" not in _search(readers)[0]
+
+
+def test_interrupted_range_takes_precedence_over_a_failed_range(readers):
+    # Two workers finish with different errors. The first future in submission order
+    # cannot turn an interrupted statement into a successful retry.
+    failures = []
+    both = threading.Barrier(2, timeout=5)
+
+    def fail(conn, sql):
+        if "ORDER BY +rank" in sql and conn in readers.opened[:2]:
+            failures.append(conn)
+            both.wait()
+            if conn is readers.opened[0]:
+                raise apsw.IOError("read failed")
+            raise apsw.InterruptError("interrupted")
+
+    readers.on_sql = fail
+    ids, stages = _search(readers)
+    assert len(failures) == 2
+    assert not ids and stages["ftsInterrupted"] == 1
     _assert_released(readers)
 
 
