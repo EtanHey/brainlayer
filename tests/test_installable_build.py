@@ -2554,6 +2554,66 @@ def test_launchd_installer_accepts_supervisor_reload_for_healed_service(tmp_path
     assert not any(command.startswith("bootstrap ") for command in commands)
 
 
+@pytest.mark.parametrize("long_answer", ["initial", "reloaded"])
+def test_load_reads_a_long_launchctl_answer_to_its_end(tmp_path: Path, long_answer: str) -> None:
+    """awk stops at the pid; under pipefail the rest of the answer then ended the installer."""
+    launchd_dir = tmp_path / "site-packages" / "brainlayer" / "launchd"
+    _copy_packaged_launchd(launchd_dir)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    state = tmp_path / "launchctl.state"
+    state.write_text("initial\n", encoding="utf-8")
+    more = tmp_path / "more-lines"
+    more.write_text(("x" * 79 + "\n") * 2500, encoding="utf-8")
+    fake_launchctl = fake_bin / "launchctl"
+    fake_launchctl.write_text(
+        """#!/usr/bin/env bash
+state="$(cat "$FAKE_LAUNCHCTL_STATE")"
+case "$1" in
+  bootout) echo reloaded > "$FAKE_LAUNCHCTL_STATE" ;;
+  bootstrap) exit 5 ;;
+  print)
+    [ "$state" = initial ] && pid=5151 || pid=5152
+    printf '%s\\n' "state = running" "pid = $pid"
+    [ "$state" != "$LONG_ANSWER" ] || cat "$FAKE_MORE_LINES"
+    ;;
+esac
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_launchctl.chmod(0o755)
+    home = tmp_path / "home"
+    plist = home / "Library" / "LaunchAgents" / "com.brainlayer.watch.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_bytes(plistlib.dumps({"Label": "com.brainlayer.watch"}))
+    Path(f"{plist}.reload-pending").touch()
+
+    result = subprocess.run(
+        [str(launchd_dir / "install.sh"), "load", "watch"],
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "HOME": str(home),
+            "BRAINLAYER_BIN": sys.executable,
+            "PYTHON_BIN": sys.executable,
+            "BRAINLAYER_LAUNCHD_UNLOAD_ATTEMPTS": "1",
+            "BRAINLAYER_LAUNCHD_UNLOAD_INTERVAL": "0",
+            "FAKE_LAUNCHCTL_STATE": str(state),
+            "FAKE_MORE_LINES": str(more),
+            "LONG_ANSWER": long_answer,
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, (result.returncode, result.stdout + result.stderr)
+    assert "reloaded before the unload poll" in result.stderr
+    assert "Loaded: com.brainlayer.watch" in result.stdout
+
+
 def test_hotlane_installer_rejects_pid_change_after_failed_bootout(tmp_path: Path) -> None:
     launchd_dir = tmp_path / "site-packages" / "brainlayer" / "launchd"
     _copy_packaged_launchd(launchd_dir)

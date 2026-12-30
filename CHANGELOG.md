@@ -3,7 +3,6 @@
 ## [Unreleased]
 
 ### Added
-- Large full-text searches can use up to four readers within the existing deadline when the Mac has idle cores. Set `BRAINLAYER_FTS_READERS=1` to use one.
 - `brain_expand` MCP tool — expand a chunk_id with N surrounding chunks for full context retrieval
 - Groq enrichment backend support (`GROQ_API_KEY`, `BRAINLAYER_GROQ_URL`, `BRAINLAYER_GROQ_MODEL`)
 - `[style]` optional extra: ChromaDB vector store as alternative backend
@@ -20,7 +19,6 @@
 - Groq rate limiter for enrichment backend (#68)
 
 ### Fixed
-- `brainlayer setup --launchd` now installs all background jobs without a Google API key.
 - BrainBar's backup busy rejection now carries a structured `error.data.brainlayer_error_code = "backup_snapshot_busy"` (`admitted: false`). The backup client treats that code, the legacy message, or an `isError` tool result that wraps either as busy, so a wrapped rejection no longer unlinks a still-running earlier VACUUM INTO target. `initialize` reports `serverInfo.backupSnapshotInProgress`. An aged, unmarked attempt from the current writer epoch is reclaimed only when BrainBar positively reports no snapshot in progress in that same epoch. A missing, unknown or restarted status keeps the attempt (Refs #1413).
 - `brain_graph.py`: replaced correlated subquery with literal `'claude_code'` — eliminates N+1 subquery on large DBs (PR #62)
 - Removed `tree-sitter>=0.21.0` from core dependencies
@@ -41,6 +39,68 @@
 - `[kg]` optional extra documented in README and Optional Extras section
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
+
+## [1.6.51] - 2026-12-31
+
+### Added
+
+- Large full-text searches can use up to four readers within the existing deadline when the Mac has idle cores. Set `BRAINLAYER_FTS_READERS=1` to use one.
+
+### Changed
+
+- Preview removal of a project relabel undo file with `--forget-undo --rollback-artifact FILE`. Add `--yes` to remove it after seven full days.
+- Searches in a short date range or a rare tag skip parts of the text index that cannot contain a match.
+- BrainBar asks the running supervisor for job status without starting a command for each check.
+- On a Mac with at least 12 processors, 32 GB of memory and room to spare, the full local check before a push runs its tests in four parts at once and verifies that every selected test ran exactly once.
+- Release checks say why they ran serially and record how many parts ran without changing which results can be reused.
+
+### Fixed
+
+- Before cloning the database, backups now ask macOS to free enough space to keep the Mac’s reserve intact. If space runs short again, they ask once more before compression.
+- The backup warning now includes the space this Mac must keep free and accounts for the next snapshot method and any raw copies left behind.
+- If an interrupted backup leaves two names for one raw copy, the next backup reserves space for it only once.
+- During a backup, the space check shows the age of the last reading and keeps any existing warning. It no longer counts the running backup's own files against the next one.
+- If the Mac cannot check the backup volume type, health uses a labelled reading up to 30 minutes old, just as it does when the check times out.
+- Python saves now warn against retrying when a failed emergency write may still save the note.
+- Python refuses notes containing NUL before writing. Older unreadable notes stay recoverable without keeping the retry worker awake.
+- A fallback search no longer warns about missing results when it found every note with the tag.
+- When you ask about a file, related notes respect your search filters alongside the edit history.
+- File answers again show the branch, plan and start time for up to five editing sessions.
+- A file search still shows related notes when the edit history cannot be read.
+- On Macs with an M1-family chip, a database backup that fails late in the evening gets its last retry while a backup still fits before midnight.
+- On the same Macs, session backups and other long jobs wait if starting them could cost the database backup that last retry. Other Macs keep their own retry times.
+- `brainlayer setup --launchd` now installs all background jobs without a Google API key.
+- `brainlayer mask-at-rest forget-undo` also removes the plan of that masking when it lies beside the undo file. It counts every other file there and leaves it alone.
+- `brainlayer flush` also keeps the refused note and every later one waiting when the store is damaged, is not a database, or changed or was interrupted during the save. If a search vector cannot be made for a waiting note, the note is stored in its turn, and gets its vector later if it is still active then.
+- `install.sh load` no longer stops halfway when macOS gives a very long answer about a job, and the BrainBar updater no longer overlooks a running backup when many processes match.
+- Repeated turns now appear in each session that recorded them. Search shows identical text once and keeps changes such as `<` versus `>` separate.
+- Short corrections such as “Stop.” keep their text and tag when they follow a long agent message.
+- A skipped answer or a submission without text clears its session’s waiting question so a later answer cannot inherit it.
+- Prompt capture now stays off when hooks are disabled or Claude runs non-interactively.
+- A broken Unicode character no longer loses the rest of a question. Stop sees only complete prompts and reports when it included one.
+- Duplicate undo names conflicting notes and keeps a survivor text correction when saved history proves which copy changed.
+- Project label repair opens the database supplied with `--db` without looking up the default store.
+- Undoing a project change keeps later tags and sighting counts. It warns and exits with an error if any notes changed or disappeared.
+- Project relabelling saves only the current batch of undo records and drops an incomplete final line after an interruption.
+- Undoing a search index repair stops if a later edit has changed the indexed words or their location.
+- Deduplication undo stops if a note has disappeared or been replaced, keeping the receipt for retry.
+- Project label undo now records the rows each batch changed and skips notes edited or replaced since then.
+- Project label repair leaves ambiguous folder names alone unless the session or a known repository confirms the spelling.
+- The health check leaves a job down if you pause it while the check is running and retries next time if a pause is in progress.
+- If a resume fails partway through, the next resume skips jobs already confirmed running.
+- The fleet watchdog lets each job's pause expire on time, even when another job stays paused longer.
+- Searches by tag or date no longer reuse a short answer that may have missed matching notes.
+- A search that stopped before checking every note with the requested tag or date now warns you even when it found nothing.
+- Interrupted split release checks now give tests a second to clean up and stop children that started a separate session.
+- When a split release check fails, it keeps the logs and names the last test each part started.
+- Split checks now look for stray build files after all parts have stopped so a sibling's temporary output cannot fail the run.
+- Search now finds new notes when another thread reuses a reader after a write.
+- Graph cleanup keeps path names that own facts, including facts moved during a merge, and shows how many it kept.
+- If Drive cleanup stops partway through, backup coverage no longer counts archives marked for removal.
+- When callers disconnect, alerts show the longest wait and only call BrainBar slow after at least 30 seconds.
+- The plugin saves permanently refused observations in quarantine, shows the file path and continues sending later events.
+- The first-turn smoke check now fails when BrainBar refuses the search, even if it listed the tool.
+- A repeated alert names the file that an acknowledgement belongs in. It said "the primary file", and an acknowledgement written elsewhere did nothing.
 
 ## [1.6.50] - 2026-12-30
 

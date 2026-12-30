@@ -392,7 +392,29 @@ def _scope_key(project: Any, content_type: Any) -> tuple[str | None, str | None]
     )
 
 
-def _scope_clause(project: Any, content_type: Any) -> tuple[str, list[Any]]:
+@dataclass(frozen=True)
+class TurnSession:
+    """The native Codex session survives a file move. Keep the file ID for rewinds."""
+
+    conversation_id: str
+    native_id: str | None = None
+
+    def matches(self) -> tuple[str, list[Any]]:
+        # Old metadata can be plain text. When a native ID is missing, use
+        # the recorded conversation; an unscoped row retains legacy dedupe.
+        native = """CASE WHEN json_valid(metadata)
+                         THEN nullif(json_extract(metadata, '$.codex_native_session_id'), '') END"""
+        legacy = "conversation_id IS NULL OR conversation_id = '' OR conversation_id = ?"
+        if self.native_id:
+            return f"coalesce(({native}) = ?, ({legacy} OR conversation_id = ?))", [
+                self.native_id,
+                self.conversation_id,
+                self.native_id,
+            ]
+        return f"({legacy} OR ({native}) IS ?)", [self.conversation_id, self.conversation_id]
+
+
+def _scope_clause(project: Any, content_type: Any, *, turn_session: TurnSession | None = None) -> tuple[str, list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
     if project is None:
@@ -405,6 +427,10 @@ def _scope_clause(project: Any, content_type: Any) -> tuple[str, list[Any]]:
     else:
         clauses.append("content_type = ?")
         params.append(str(content_type))
+    if turn_session:
+        same, bindings = turn_session.matches()
+        clauses.append(same)
+        params.extend(bindings)
     return " AND ".join(clauses), params
 
 
@@ -493,6 +519,7 @@ def find_duplicate(
     exclude_sources: tuple[str, ...] = (),
     exact_only: bool = False,
     alias_project: str | None = None,
+    turn_session: TurnSession | None = None,
 ) -> tuple[DuplicateHit | None, DedupeFields]:
     """Find the canonical row a new chunk folds into.
 
@@ -501,6 +528,8 @@ def find_duplicate(
     crosses it. It composes with any other candidate filter.
     ``exclude_sources`` removes mirror sources from both exact and near matches;
     NULL sources remain eligible for ordinary legacy-session dedupe.
+    A recovery reader with a conversation ID may skip a turn only in that
+    session. A pre-existing redirect still identifies its original writer.
     """
     fields = compute_dedupe_fields(content, created_at)
     cursor = conn.cursor()
@@ -534,7 +563,7 @@ def find_duplicate(
             )
             # Existing aliases are identity, not a reason to pick another text twin.
             return (DuplicateHit(str(hit[0]), "alias", 0) if hit else None), fields
-    scope_sql, scope_params = _scope_clause(project, content_type)
+    scope_sql, scope_params = _scope_clause(project, content_type, turn_session=turn_session)
     scope_sql = f"{scope_sql} AND {_visibility_clause(conn, hidden)}"
     if exclude_sources:
         placeholders = ", ".join("?" for _ in exclude_sources)
@@ -963,6 +992,7 @@ def merge_duplicate_chunk(
     archive_existing_duplicate: bool = False,
     ensure_schema: bool = True,
     preserve_existing_alias: bool = False,
+    keep_turn: bool = False,
 ) -> bool:
     if canonical_id == duplicate_id:
         return False
@@ -1028,12 +1058,23 @@ def merge_duplicate_chunk(
                 _invalidate_merged_vectors(cursor, canonical_id)
             if archive_existing_duplicate and not preserve_existing_alias:
                 retarget_aliases(conn, old_canonical_chunk_id=duplicate_id, new_canonical_chunk_id=canonical_id)
-            write_alias(
-                conn,
-                old_chunk_id=duplicate_id,
-                canonical_chunk_id=canonical_id,
-                preserve_existing=preserve_existing_alias,
-            )
+            if keep_turn:
+                # A redirect would send Python expansion back to the first session.
+                # Count the sighting and keep its own origin in the same savepoint.
+                from .chunk_write import insert_canonical_chunk
+
+                insert_canonical_chunk(
+                    conn,
+                    dict(incoming, aggregated_into=canonical_id, status="superseded"),
+                    on_conflict="error",
+                )
+            else:
+                write_alias(
+                    conn,
+                    old_chunk_id=duplicate_id,
+                    canonical_chunk_id=canonical_id,
+                    preserve_existing=preserve_existing_alias,
+                )
             record_dedupe_audit(
                 conn,
                 dropped_id=duplicate_id,

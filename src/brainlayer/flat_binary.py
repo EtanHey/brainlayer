@@ -548,7 +548,7 @@ def _search(
         def candidates(k: int) -> str:
             global _snapshot
             nonlocal complete
-            if tag and any(created):
+            if tag or any(created):
                 complete = k >= matrix.live
             winners = matrix.nearest(query, k)
             # A broken shadow mapping must not look like a legitimate filter
@@ -600,7 +600,7 @@ def search(
     created: tuple[str | None, str | None] = (None, None),
     n_results: int | None = None,
 ) -> tuple[list[tuple], bool, bool]:
-    """The rows, whether they took a retry, and whether the flat scan covered the requested tag/day pair.
+    """The rows, whether they took a retry, and whether the flat scan covered the requested tag or dates.
 
     Use one process-wide scan slot. Contending readers run native MATCH immediately.
     """

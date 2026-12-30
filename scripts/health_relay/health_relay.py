@@ -523,8 +523,11 @@ def _badge_facts(snap: dict):
 
 
 # Keep only numbers. Neither reason text nor a producer timestamp belongs in relay state.
+# This standalone relay also reads older alerts that called every disconnect slow.
+SLOW_PEER_WAIT_MS = 30_000
 _TRANSPORT_WAIT = re.compile(
-    r"BrainBar answered too slowly\. Callers gave up on ([0-9]{1,19}) requests "
+    r"(?:BrainBar answered too slowly\. Callers gave up on|Callers disconnected before BrainBar replied to) "
+    r"([0-9]{1,19}) requests "
     r"in 15 minutes \(longest wait ([0-9]{1,19}) (m?s)\)"
     r"(?: \(historical transport episode at [0-9T:+.Z-]{1,40}\))?"
 )
@@ -624,7 +627,7 @@ def _event_id(host_id: str, epoch: str, seq: int, issue: str) -> str:
     return f"bl-{host_id}-{epoch}-{seq}-{issue.replace(':', '.')}"
 
 
-def _sentence(label: str, issue: str, kind: str, event_id: str, wait: list[int] | None = None) -> str:
+def _sentence(label: str, issue: str, kind: str, event_id: str, wait: list[int] | None = None, inbox: str = "") -> str:
     text = next((text for pattern, text in SENTENCES if re.fullmatch(pattern, issue)), "a fault was reported")
     if (
         issue == "job-alert:mcp-transport"
@@ -635,16 +638,22 @@ def _sentence(label: str, issue: str, kind: str, event_id: str, wait: list[int] 
     ):
         count, ms = wait
         duration = f"{ms // 1000} s" if ms >= 1000 else f"{ms} ms"
-        text = f"callers gave up waiting for BrainBar on {count} requests in 15 minutes (longest wait {duration})"
+        description = (
+            "callers gave up waiting for BrainBar on"
+            if ms >= SLOW_PEER_WAIT_MS
+            else "callers disconnected before BrainBar replied to"
+        )
+        text = f"{description} {count} requests in 15 minutes (longest wait {duration})"
     if kind == "cleared":
         return f"{label}: this is over: {text}."
     if kind == "still":
-        return f"{label}, still: {text}. To stop the repeats, add this line to the primary file: ACK {event_id}"
+        return f"{label}, still: {text}. To stop the repeats, add this line to {inbox}: ACK {event_id}"
     return f"{label}: {text}."
 
 
-def _event(host: dict, issue: str, episode: dict, kind: str, clock: float, suffix: str = "") -> dict:
+def _event(cfg: dict, host: dict, issue: str, episode: dict, kind: str, clock: float, suffix: str = "") -> dict:
     """One piece of news for one destination. The machine line is what dedup and watchers rely on."""
+    ack_file = Path(cfg["inbox"]).name  # The only file whose ACK lines count.
     event_id = episode["event_id"] + suffix
     source = SOURCES.get(_source_of(issue), "transport")
     word = "CLEARED" if kind == "cleared" else "BLOCKED"
@@ -656,7 +665,7 @@ def _event(host: dict, issue: str, episode: dict, kind: str, clock: float, suffi
         "id": event_id,
         "ts": datetime.fromtimestamp(clock, timezone.utc).isoformat(timespec="seconds"),
         "line": line,
-        "plain": _sentence(host["label"], issue, kind, episode["event_id"], episode.get("transport_wait")),
+        "plain": _sentence(host["label"], issue, kind, episode["event_id"], episode.get("transport_wait"), ack_file),
         **({"transport_wait": episode["transport_wait"]} if episode.get("transport_wait") else {}),
         "host": host["id"],
         "issue": issue,
@@ -733,13 +742,13 @@ def _plan(cfg: dict, state: dict, dest: str, clock: float) -> None:
             suffix = "" if dest == "primary" else ".esc"
             if not episode["open"]:
                 if told and told["open"] and not mine and _over(cfg, hstate, issue, episode, clock):
-                    queue.append(_event(host, issue, episode, "cleared", clock, suffix + ".cleared"))
+                    queue.append(_event(cfg, host, issue, episode, "cleared", clock, suffix + ".cleared"))
                     # A crash may hide that this end arrived, so a new opening must not wait for it.
                     told["at"] = clock - cfg["flap_seconds"]
             elif told and told["seq"] == episode["seq"]:
                 due = cfg["repeat_seconds"] and _since(clock, told["at"]) >= cfg["repeat_seconds"]
                 if due and not mine and not quiet and issue in hstate["current"]:
-                    queue.append(_event(host, issue, episode, "still", clock, f"{suffix}.r{told['n'] + 1}"))
+                    queue.append(_event(cfg, host, issue, episode, "still", clock, f"{suffix}.r{told['n'] + 1}"))
             elif not any(event["seq"] == episode["seq"] for event in mine):
                 spoke = told and told["open"] and _since(clock, told["at"]) < cfg["flap_seconds"]
                 if spoke and not mine:  # An opening still owed takes this one in instead.
@@ -751,7 +760,7 @@ def _plan(cfg: dict, state: dict, dest: str, clock: float) -> None:
                     or not any(p.fullmatch(issue) for p in limits["issues"])
                 ):
                     continue
-                queue.append(_event(host, issue, episode, "blocked", clock, suffix))
+                queue.append(_event(cfg, host, issue, episode, "blocked", clock, suffix))
                 if dest == "escalation":
                     episode["escalated"] = True  # Keeps a rollback to the older relay from resending.
     _merge_openings(cfg, queue)
@@ -1152,7 +1161,7 @@ def _rebind_migrated(cfg: dict, state: dict, clock: float, primary_lines: set) -
                         # Finish a started record under its original dedup ID before rebinding.
                         continue
                     else:
-                        pending.update(_event(host, issue, rebound, "blocked", clock, ".esc"), ts=pending["ts"])
+                        pending.update(_event(cfg, host, issue, rebound, "blocked", clock, ".esc"), ts=pending["ts"])
                 episode["event_id"] = legacy_id
                 episode.pop("migrated")
 

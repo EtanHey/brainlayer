@@ -251,7 +251,8 @@ def test_audit_recursion_count_uses_cached_value_on_busy_retry_exhaustion(tmp_pa
             attempts += 1
             raise apsw.BusyError("database is locked")
 
-        monkeypatch.setattr(store, "_checkpoint_cache_data_version", lambda: 999)
+        token, version = store._reader_cache_state()
+        monkeypatch.setattr(store, "_reader_cache_state", lambda: (token, version + 1))
         monkeypatch.setattr(store, "_read_cursor", busy_read_cursor)
 
         assert store._audit_recursion_count() == 1
@@ -296,7 +297,7 @@ def test_audit_count_cache_invalidates_after_same_connection_upsert(tmp_path):
         query_embedding = [0.066] * 1024
 
         assert store._audit_recursion_count() == 0
-        assert store._audit_recursion_count_cache == 0
+        assert store._audit_recursion_count_cache == (store._reader_cache_state(), 0)
 
         audit_chunks = [
             {

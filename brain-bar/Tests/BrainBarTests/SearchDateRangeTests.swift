@@ -273,6 +273,40 @@ final class SearchDateRangeTests: XCTestCase {
         }
     }
 
+    func testPartialTagSearchKeepsOneNoticeThroughReformattingAndLocalRetry() throws {
+        let notice = "Results may be incomplete, so try a narrower tag or date range."
+        try db.insertChunk(
+            id: "local", content: "lemon from local store", sessionId: "s", project: "p", contentType: "note",
+            importance: 5, tags: "[\"common\"]"
+        )
+        for detail in ["compact", "full"] {
+            for empty in [false, true] {
+                let rows = empty ? [] : [["chunk_id": "x", "snippet": "helper hit"]]
+                let fields: [String: Any] = [
+                    "total": rows.count, "results": rows, "search_mode": "hybrid",
+                    "degraded": true, "degrade_reason": "incomplete_filter", "notice": notice,
+                ]
+                let client = RecordingHybridSearchClient(response: HybridSearchResponse(
+                    text: (empty ? "No results found." : "helper hit") + "\n" + notice,
+                    metadata: ["structuredContent": fields, "limits": ["common", NSNull(), NSNull()] as [Any]]
+                ))
+                let router = MCPRouter(profile: "core", hybridSearchClient: client)
+                router.setDatabase(db)
+                let args: [String: Any] = ["query": "citrus", "tag": "common", "detail": detail]
+                let answer = try route(router, args)
+                XCTAssertEqual(answer.meta["s"] as? String, empty ? "l" : "h")
+                XCTAssertEqual(answer.text.contains("helper hit"), !empty, answer.text)
+                XCTAssertTrue(answer.text.hasSuffix(notice), answer.text)
+                XCTAssertEqual(answer.text.components(separatedBy: notice).count, 2)
+                if empty {
+                    let full = try route(router, ["query": "lemon", "tag": "common", "num_results": 1])
+                    XCTAssertTrue(full.text.contains("lemon from local store"), full.text)
+                    XCTAssertFalse(full.text.contains(notice), full.text)
+                }
+            }
+        }
+    }
+
     func testAWrongDateIsAnErrorBeforeAnySearch() throws {
         let router = MCPRouter(profile: "core", hybridSearchClient: helper)
         router.setDatabase(db)

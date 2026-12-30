@@ -339,6 +339,68 @@ def test_tag_and_day_probe_limits(store, monkeypatch, outside, inside, shared):
         assert bool(found.get("degraded")) == (shared != 0)
 
 
+@pytest.mark.parametrize("limit", [{"tag_filter": "common"}, {"date_from": DAY}, {"date_to": DAY}])
+def test_single_filter_uncached_when_global_prefix_misses_notes(store, monkeypatch, limit):
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    outside = "2026-12-21" if "date_to" in limit else "2026-12-19"
+    with store.conn:
+        for i in range(2):
+            add(store, f"near-{i}", created_at=outside + "T09:00:00Z")
+        for i in range(3):
+            add(store, f"far-{i}", AWAY, tags=["common"], created_at=DAY + "T09:00:00Z")
+        store.build_binary_index()
+
+    def search():
+        return store.hybrid_search(QUERY, "absentword", n_results=1, brainbar_helper_fast_profile=True, **limit)
+
+    assert search()["ids"] == [[]]
+    with search_profile.collect() as repeat:
+        assert search()["ids"] == [[]]
+    assert (binary(store, 1, **limit).get("degraded"), repeat.get("c")) == (True, None)
+    assert repeat["flat"] == "reuse"
+
+    # With the whole index in reach, even a short list is complete and reusable.
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 5)
+    assert not binary(store, 5, **limit).get("degraded")
+    assert search()["ids"] == [["far-2"]]
+    with search_profile.collect() as whole:
+        assert search()["ids"] == [["far-2"]]
+    assert whole["c"] == 1
+
+
+def test_single_filter_keeps_the_same_reranking_pool(store, monkeypatch):
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 24)
+    with store.conn:
+        for i in range(25):
+            add(store, f"row-{i}", tags=["common"])
+        store.build_binary_index()
+
+    seen = []
+
+    def score(query, texts):
+        seen.extend(texts)
+        return [int(text == "synthetic row-1") for text in texts]
+
+    # The requested page is full, but fewer than 50 candidates are available for reranking.
+    found = store.hybrid_search(
+        QUERY,
+        "where do citrus trees grow",
+        n_results=3,
+        scorer=score,
+        tag_filter="common",
+        brainbar_helper_fast_profile=True,
+    )
+    assert len(seen) == 24
+    assert found["ids"][0][0] == "row-1"
+    assert not found.get("degraded")
+
+
 def test_full_global_tag_day_answer_is_cached(store, monkeypatch):
     from brainlayer import flat_binary
 
@@ -569,6 +631,108 @@ def helper(store, ask):
     return send
 
 
+@pytest.mark.parametrize("detail", ["compact", "full"])
+@pytest.mark.parametrize("nearby", [False, True])
+def test_partial_tag_day_reply_after_deadline(store, helper, monkeypatch, detail, nearby):
+    from brainlayer import flat_binary, question_record
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    inside = DAY + "T09:00:00Z"
+    outside = "2026-12-01T09:00:00Z"
+    with store.conn:
+        add(store, "outside", created_at=outside)
+        add(store, "near", created_at=inside if nearby else outside, tags=["common"] if nearby else None)
+        for i in range(2):
+            add(store, f"tag-{i}", AWAY, created_at=outside, tags=["common"])
+            add(store, f"day-{i}", AWAY, created_at=inside)
+        add(store, "wanted", AWAY, created_at=inside, tags=["common"])
+        store.build_binary_index()
+
+    filters = dict(tag="common", date_from=DAY, date_to=DAY, detail=detail, num_results=3)
+    clock = iter([0.0])
+    monkeypatch.setattr(flat_binary, "monotonic", lambda: next(clock, 0.101))
+    with question_record.lookups_of_one_answer() as lookups:
+        reply = helper("absentword", **filters)
+    assert reply["metadata"]["ms"]["tagDateTimeout"] == 1
+    fields = reply["metadata"]["structuredContent"]
+    ids = ["near"] if nearby else []
+    assert [row["chunk_id"] for row in fields["results"]] == ids
+    assert fields["search_mode"] == "hybrid" and "fallback_reason" not in fields
+    assert fields.get("degraded") is True
+    assert reply["text"].endswith(fields["notice"]) and reply["text"].count("incomplete") == 1
+    outcome = question_record._outcome(reply, lookups)
+    assert outcome["degraded"] and outcome["ids"] == ids
+
+    # Same question in budget: the overlap fits and the old reply shape has no notice.
+    again = helper("absentword", **filters)
+    complete = again["metadata"]["structuredContent"]
+    assert [row["chunk_id"] for row in complete["results"]] == [*ids, "wanted"]
+    assert set(complete) == {"query", "results", "total", "search_mode"}
+    assert "incomplete" not in again["text"]
+
+
+@pytest.mark.parametrize("limit", [{"tag": "common"}, {"date_from": DAY}, {}])
+def test_partial_notice_only_for_short_filtered_pages(store, helper, monkeypatch, limit):
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    with store.conn:
+        for i in range(3):
+            add(store, f"row-{i}", tags=["common"], created_at=DAY + "T09:00:00Z")
+        store.build_binary_index()
+    for size in (1, 3):
+        reply = helper("absentword", num_results=size, **limit)
+        fields = reply["metadata"]["structuredContent"]
+        assert [row["chunk_id"] for row in fields["results"]] == ["row-2", "row-1"][:size]
+        partial = bool(limit) and size == 3
+        assert bool(fields.get("degraded")) == partial
+        assert ("incomplete" in reply["text"]) == partial
+        assert fields["search_mode"] == "hybrid" and "fallback_reason" not in fields
+
+
+def test_partial_fan_out_counts_each_scope_but_warns_once(store, ask, monkeypatch):
+    from brainlayer import flat_binary
+    from brainlayer.mcp import search_handler
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    with store.conn:
+        for i in range(3):
+            add(store, f"row-{i}", tags=["common"])
+        store.build_binary_index()
+    content, fields = asyncio.run(
+        search_handler._brain_search(
+            query="absentword",
+            tag="common",
+            project="hybrid-test",
+            consumer="orchestrator",
+            num_results=3,
+            fan_out=True,
+            allow_helper_route=False,
+            brainbar_helper_fast_profile=True,
+        )
+    )
+    assert fields["degraded"] and fields["total"] == 2
+    assert {"raw", "project"} <= {item["scope"] for item in fields["degraded_scopes"]}
+    assert content[0].text.endswith(fields["notice"]) and content[0].text.count("incomplete") == 1
+
+
+def test_hybrid_reply_without_coverage_field_stays_unchanged(store, helper, monkeypatch):
+    add(store, "outside")
+    legacy = {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
+    monkeypatch.setattr(store, "hybrid_search", lambda **kwargs: legacy)
+    reply = helper("absentword", tag="common")
+    assert reply["text"] == "No results found."
+    assert reply["metadata"]["structuredContent"] == {
+        "query": "absentword",
+        "total": 0,
+        "results": [],
+        "search_mode": "hybrid",
+    }
+
+
 @pytest.mark.parametrize("limit", [{"date_from": DAY}, {"tag": "wanted"}], ids=lambda limit: next(iter(limit)))
 @pytest.mark.parametrize("detail", ["compact", "full"])
 @pytest.mark.parametrize("nearby", [False, True], ids=["nothing by meaning", "one note by meaning"])
@@ -698,3 +862,161 @@ def test_a_cut_among_the_operational_notes_counts_for_a_limited_search(store, he
     assert metadata.get("fts_incomplete", False) == bool(limit)
     monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS", 60_000)
     assert "fts_incomplete" not in helper("synthetic", include_operational=True, **limit)["metadata"]
+
+
+@pytest.mark.parametrize("query", ["lantern", "what broke in lantern?"])
+def test_file_notes_include_edit_session(store, ask, query):
+    add(store, "orchid")
+    store.build_binary_index()
+    store.conn.execute(
+        "INSERT INTO file_interactions(file_path, timestamp, session_id, action, project)"
+        " VALUES ('src/lantern.py', '2026-12-20T09:00:00Z', 'session-1', 'edit', 'hybrid-test')"
+    )
+    store.conn.execute(
+        "INSERT INTO session_context(session_id, project, branch, plan_name, started_at)"
+        " VALUES ('session-1', 'hybrid-test', 'fix/lantern-glow', 'glow-plan', '2026-12-20T08:00:00Z')"
+    )
+    text = "\n".join(ask(query, file_path="src/lantern.py"))
+    assert text.count("**edit**") == 1 and "orchid" in text
+    assert text.count("### Sessions That Touched This") == 1
+    assert "- session- | fix/lantern-glow | plan: glow-plan | 2026-12-20T08:00:00" in text
+
+
+@pytest.mark.parametrize("with_context", [False, True])
+def test_file_notes_empty_with_edit_history(store, ask, with_context):
+    from scripts.search_latency_bench import answer_count
+
+    store.build_binary_index()
+    store.conn.execute(
+        "INSERT INTO file_interactions(file_path, timestamp, session_id, action, project)"
+        " VALUES ('src/lantern.py', '2026-12-20T09:00:00Z', 'session-1', 'edit', 'hybrid-test')"
+    )
+    if with_context:
+        store.conn.execute(
+            "INSERT INTO session_context(session_id, project, branch) VALUES ('session-1', 'hybrid-test', 'fix/glow')"
+        )
+    text = "\n".join(ask("lantern", file_path="src/lantern.py"))
+    assert "**edit**" in text and ("fix/glow" in text) == with_context
+    assert "No related notes found" in text and "No recall data found" not in text
+    result = {"_meta": {"s": "h"}, "content": [{"type": "text", "text": text}]}
+    assert answer_count(result, "c07") == 0
+
+
+def test_file_notes_survive_broken_session_and_bound_lookups(store, ask, monkeypatch):
+    add(store, "orchid")
+    store.build_binary_index()
+    store.conn.executemany(
+        "INSERT INTO file_interactions(file_path, timestamp, session_id, action, project)"
+        " VALUES ('src/lantern.py', ?, ?, 'edit', 'hybrid-test')",
+        [(f"2026-12-20T09:00:{i:02d}Z", f"session-{i // 2}") for i in range(12)],
+    )
+    calls = []
+
+    def context(sid):
+        calls.append(sid)
+        if sid == "session-0":
+            raise RuntimeError("broken session")
+        return {"session_id": sid, "branch": f"fix/{sid}", "project": "hybrid-test"}
+
+    monkeypatch.setattr(store, "get_session_context", context)
+    text = "\n".join(ask("lantern", file_path="src/lantern.py"))
+    assert calls == [f"session-{i}" for i in range(5)]
+    assert "orchid" in text and text.count("fix/session-") == 4
+    assert text.count("**edit**") == 12
+
+
+def test_file_notes_survive_missing_history(store, helper, monkeypatch):
+    from brainlayer.mcp import search_handler
+
+    add(store, "orchid")
+    add(store, "amber", AWAY)
+    store.build_binary_index()
+    store.conn.execute(
+        "INSERT INTO file_interactions(file_path, timestamp, session_id, action, project)"
+        " VALUES ('src/lantern.py', '2026-12-20T09:00:00Z', 'session-1', 'edit', 'hybrid-test')"
+    )
+    full = helper("lantern.py")["text"]
+    assert "**edit**" in full and "orchid" in full and "amber" in full
+    store.conn.execute("ALTER TABLE file_interactions RENAME TO missing_history")
+    search_repo.clear_hybrid_search_cache()
+    partial = helper("lantern.py")
+    assert not partial.get("isError")
+    assert "Could not read the file's full history." in partial["text"]
+    assert partial["text"].split("### Related Knowledge")[1].startswith(full.split("### Related Knowledge")[1])
+    monkeypatch.setattr(search_handler, "_get_embedding_model", lambda: None)
+    assert helper("lantern.py")["isError"]
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"tag": "wanted"},
+        {"importance_min": 7},
+        {"content_type": "user_message"},
+        {"tag": "wanted", "importance_min": 7},
+    ],
+)
+@pytest.mark.parametrize("query", ["lantern", "what broke in lantern?"])
+def test_file_notes_obey_filters(store, ask, query, limits):
+    from brainlayer.mcp import search_handler
+
+    add(store, "orchid", tags=["wanted"], importance=9, content_type="user_message")
+    add(store, "amber", tags=["other"], importance=1)
+    store.build_binary_index()
+    store.conn.execute(
+        "INSERT INTO file_interactions(file_path, timestamp, session_id, action, project)"
+        " VALUES ('src/lantern.py', '2026-12-20T09:00:00Z', 'session-1', 'edit', 'hybrid-test')"
+    )
+    result = asyncio.run(
+        search_handler._brain_search(
+            query=query, file_path="src/lantern.py", consumer="orchestrator", allow_helper_route=False, **limits
+        )
+    )
+    text = "\n".join(part.text for part in result)
+    assert "**edit**" in text
+    assert "orchid" in text
+    assert "amber" not in text
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_native_tag_notice_requires_an_unseen_note(store, helper, monkeypatch, extra):
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    add(store, "one", tags=["wanted"])
+    add(store, "two", tags=["wanted"])
+    if extra:
+        add(store, "far", AWAY, tags=["wanted"])
+    store.build_binary_index()
+    with flat_binary._scan_lock:
+        reply = helper("absentword", tag="wanted", num_results=5)
+    assert reply["metadata"]["ms"]["flatFallback"] == "busy"
+    fields = reply["metadata"]["structuredContent"]
+    assert {row["chunk_id"] for row in fields["results"]} == {"one", "two"}
+    assert bool(fields.get("degraded")) == extra
+    assert ("incomplete" in reply["text"]) == extra
+    assert "stopped early" not in reply["text"]
+
+
+def test_failed_population_count_prevents_cache_hit(store, monkeypatch):
+    import apsw
+
+    add(store, "orchid")
+    store.build_binary_index()
+
+    def search():
+        with search_profile.collect() as stages:
+            found = store.hybrid_search(QUERY, "absentword", n_results=5, brainbar_helper_fast_profile=True)
+        assert found["ids"][0] == ["orchid"]
+        return stages.get("c", 0)
+
+    def fail_count():
+        raise apsw.SQLError("population unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_filtered_knn_population_bound", fail_count)
+        before = search_repo._last_knn_count_failure.get()
+        assert not search()
+        assert search_repo._last_knn_count_failure.get() is not before
+    assert not search()
+    assert search() == 1

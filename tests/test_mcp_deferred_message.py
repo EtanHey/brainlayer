@@ -132,7 +132,7 @@ def test_real_replay_finishes_before_private_paths_restore(owned_legacy_replay, 
     with owned_legacy_replay() as replay:
         assert store_handler.time.monotonic is time.monotonic
         assert store_handler.threading.Event is threading.Event
-        replay.path.write_text("synthetic pending item\n" if pending else "")
+        replay.path.write_text('{"content":"synthetic pending item"}\n' if pending else "")
 
         def flush(actual_store, embed_fn):
             assert actual_store is store
@@ -175,7 +175,7 @@ def test_real_replay_joins_successor_after_last_empty_check(owned_legacy_replay,
         nonlocal appended
         has_data = real_has_data(path)
         if not has_data and not appended:
-            path.write_text("synthetic late append\n")
+            path.write_text('{"content":"synthetic late append"}\n')
             appended = True
         return has_data
 
@@ -208,7 +208,7 @@ def test_failed_owner_joins_blocked_worker_before_paths_restore(owned_legacy_rep
     failure = None
     try:
         with owned_legacy_replay() as replay:
-            replay.path.write_text("synthetic pending item\n")
+            replay.path.write_text('{"content":"synthetic pending item"}\n')
             replay.cleanup_gates.append(gate)
             monkeypatch.setattr(store_handler, "_flush_pending_stores", lambda *_: replay.path.write_text(""))
 
@@ -374,7 +374,7 @@ def test_startup_rearms_replay_when_legacy_queue_nonempty(monkeypatch, tmp_path)
 
 
 def test_startup_replay_probe_tolerates_concurrent_queue_unlink(monkeypatch, tmp_path) -> None:
-    """A queue removed between existence and size probes must not kill replay recovery."""
+    """A queue removed before the read must not kill replay recovery."""
     from contextlib import nullcontext
 
     from brainlayer.mcp import store_handler
@@ -384,11 +384,8 @@ def test_startup_replay_probe_tolerates_concurrent_queue_unlink(monkeypatch, tmp
         name = "pending-stores.jsonl"
 
         @staticmethod
-        def exists() -> bool:
-            return True
-
-        @staticmethod
-        def stat():
+        def open(mode):
+            assert mode == "rb"
             raise FileNotFoundError("concurrent replay removed pending-stores.jsonl")
 
     calls = []
@@ -423,3 +420,73 @@ def test_queue_store_never_trims_acknowledged_entries(monkeypatch, tmp_path) -> 
     lines = path.read_text().strip().splitlines()
     assert len(lines) == store_handler._QUEUE_MAX_SIZE + 5
     assert _json.loads(lines[0])["chunk_id"] == "c0"  # oldest acknowledged entry survives
+
+
+@pytest.mark.asyncio
+async def test_nul_note_rejected_before_queue_or_writer_selection(monkeypatch):
+    from brainlayer.mcp import store_handler
+
+    route = Mock(return_value="INTERACTIVE_PRIORITY")
+    queue = Mock(side_effect=AssertionError("unexpected queue write"))
+    monkeypatch.setattr(store_handler, "_interactive_queue_reason", route)
+    monkeypatch.setattr(store_handler, "_queue_store", queue)
+    result = await store_handler._store_new(content="north.py\0south.py", memory_type="note")
+
+    assert result.is_error
+    assert "REJECTED" in result.content[0].text
+    assert "NUL" in result.content[0].text
+    route.assert_not_called()
+    queue.assert_not_called()
+
+
+def test_old_nul_note_survives_without_keepalive_after_valid_replay(owned_legacy_replay, monkeypatch):
+    from brainlayer import runtime_store
+    from brainlayer.mcp import store_handler
+    from brainlayer.vector_store import VectorStore
+
+    recovery = b'{"content":"north.py\\u0000south.py"}\r\n'
+    control = b'{"content":"The west window is closed for painting.","chunk_id":"manual-control"}\n'
+    open_writer = Mock(side_effect=VectorStore)
+    monkeypatch.setattr(runtime_store, "open_writer_store", open_writer)
+    with owned_legacy_replay() as replay:
+        replay.path.write_bytes(recovery + control)
+        assert store_handler.rearm_stranded_pending_stores()
+        assert replay.sleeping.wait(timeout=2)
+
+    open_writer.assert_called_once_with(replay.db_path)
+    assert replay.path.read_bytes() == recovery
+    with VectorStore(replay.db_path) as store:
+        assert store.conn.execute("SELECT id, content FROM chunks").fetchall() == [
+            ("manual-control", "The west window is closed for painting.")
+        ]
+    assert not store_handler._pending_store_has_data(replay.path)
+
+
+def test_replay_survives_transient_read_failure(owned_legacy_replay, monkeypatch):
+    from pathlib import Path
+
+    from brainlayer import runtime_store
+    from brainlayer.mcp import store_handler
+    from brainlayer.vector_store import VectorStore
+
+    original_open = Path.open
+    failed = False
+
+    def fail_first_read(path, mode="r", *args, **kwargs):
+        nonlocal failed
+        if path == replay.path and mode == "rb" and not failed:
+            failed = True
+            raise OSError("temporary emergency file read failure")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(runtime_store, "open_writer_store", VectorStore)
+    with owned_legacy_replay() as replay:
+        replay.path.write_text('{"content":"The south window stays open.","chunk_id":"manual-south"}\n')
+        monkeypatch.setattr(Path, "open", fail_first_read)
+        assert store_handler.rearm_stranded_pending_stores()
+        assert replay.sleeping.wait(timeout=2)
+
+    assert failed
+    assert not replay.path.exists()
+    with VectorStore(replay.db_path) as store:
+        assert store.conn.execute("SELECT id FROM chunks").fetchall() == [("manual-south",)]

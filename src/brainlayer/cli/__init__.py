@@ -795,7 +795,9 @@ def _bootstrap_label(label: str, plist_path: Path) -> None:
     install_and_verify_launchagent(label, plist_path, command_runner=_run_launchctl)
 
 
-def _bootstrap_labels_or_exit(label_plist_pairs: list[tuple[str, Path]], *, action: str) -> None:
+def _bootstrap_labels_or_exit(
+    label_plist_pairs: list[tuple[str, Path]], *, action: str, on_verified: Callable[[str], None] | None = None
+) -> None:
     from ..launchd_primitive import LaunchdVerificationError
 
     _reject_retired_labels([label for label, _path in label_plist_pairs])
@@ -807,6 +809,9 @@ def _bootstrap_labels_or_exit(label_plist_pairs: list[tuple[str, Path]], *, acti
             _bootstrap_label(label, plist_path)
         except LaunchdVerificationError as exc:
             failures.append(exc)
+        else:
+            if on_verified is not None:
+                on_verified(label)
     if not failures:
         return
 
@@ -960,6 +965,13 @@ def resume_command(
             typer.echo("No matching pause for every requested label. Check the pause sentinel.", err=True)
             raise typer.Exit(1)
         _require_launchd(selected_labels, "resume")
+
+        def release(label: str) -> None:
+            # Still under _edit_pause's lock. A later failure must not keep
+            # this verified job in the next resume's list.
+            del ends[label]
+            write_holds(resolved, payload, ends)
+
         _bootstrap_labels_or_exit(
             [
                 (
@@ -975,10 +987,8 @@ def resume_command(
                 for label in selected_labels
             ],
             action="resume",
+            on_verified=release,
         )
-        for label in selected_labels:
-            del ends[label]
-        write_holds(resolved, payload, ends)
     typer.echo(f"resumed labels={','.join(selected_labels)}")
 
 
@@ -3706,7 +3716,7 @@ def mask_forget_undo(
         None, "--owner-approval", help="Who said the undo is no longer needed, when and where. Refused without it."
     ),
 ) -> None:
-    """Remove the undo file, which holds the old values, and its key. There is no undo and no verify after it."""
+    """Remove the undo file, which holds the old values, its key and the plan beside it. No undo or verify after it."""
     from ..mask_at_rest import forget_undo
 
     try:
@@ -3714,6 +3724,8 @@ def mask_forget_undo(
     except Exception as exc:
         _refuse_at_rest(exc, "masking")
     typer.echo(json.dumps(result, sort_keys=True))
+    if result.get("changed"):
+        raise typer.Exit(1)
 
 
 @mask_app.command("verify")

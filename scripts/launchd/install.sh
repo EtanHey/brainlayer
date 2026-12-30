@@ -694,10 +694,8 @@ if isinstance(value, (int, float)) and value >= 0:
             return 0
         fi
         if [ "$supervisor_managed" -eq 1 ]; then
-            initial_pid="$(
-                printf '%s\n' "$initial_output" \
-                    | awk -F'= ' '/^[[:space:]]*pid = [0-9]+$/ { print $2; exit }'
-            )"
+            # No pipe: awk stops at the pid, and pipefail would then end the installer.
+            initial_pid="$(awk -F'= ' '/^[[:space:]]*pid = [0-9]+$/ { print $2; exit }' <<<"$initial_output")"
         fi
     else
         initially_unloaded=1
@@ -716,10 +714,7 @@ if isinstance(value, (int, float)) and value >= 0:
         fi
     done
     if [ "$confirmed_unloaded" -ne 1 ] && [ "$supervisor_managed" -eq 1 ]; then
-        current_pid="$(
-            printf '%s\n' "$unload_output" \
-                | awk -F'= ' '/^[[:space:]]*pid = [0-9]+$/ { print $2; exit }'
-        )"
+        current_pid="$(awk -F'= ' '/^[[:space:]]*pid = [0-9]+$/ { print $2; exit }' <<<"$unload_output")"
         # A supervisor win is safe only if the label was initially absent or
         # our successful bootout is followed by a fresh loaded PID.
         if [ "$initially_unloaded" -eq 1 ] \
@@ -855,10 +850,7 @@ verify_hotlane_runtime() {
     # and packaged daemon argument; this rejects disabled env-runner sleepers.
     while [ "$attempt" -le "$attempts" ]; do
         output="$(launchctl print "$domain" 2>&1 || true)"
-        pid="$(
-            printf '%s\n' "$output" \
-                | awk -F'= ' '/^[[:space:]]*pid = [0-9]+$/ { print $2; exit }'
-        )"
+        pid="$(awk -F'= ' '/^[[:space:]]*pid = [0-9]+$/ { print $2; exit }' <<<"$output")"
         process_command=""
         process_name=""
         process_matches=0

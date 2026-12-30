@@ -1415,13 +1415,18 @@ async def run_calendar(
                 return False
             current = now_fn()
             db = rows[job_schedules.DATABASE]
-            return job_schedules.overlaps_database_slot(db, current, step.timeout + shutdown_timeout) or (
+            maximum = step.timeout + shutdown_timeout
+            if job_schedules.overlaps_snapshot_retry(db, entries, current, maximum, shutdown_timeout):
+                return True
+            return job_schedules.overlaps_database_slot(db, current, maximum) or (
                 (not dispatch or job_schedules.DATABASE not in due)
                 and job_schedules.DATABASE in job_schedules.dispatch_due({job_schedules.DATABASE: db}, entries, current)
             )
 
         snapshot_recorded = False
-        for step in steps:
+        pending = list(reversed(steps))
+        while pending:
+            candidate = step = pending.pop()
             active_step = step.name
             if stop.is_set():
                 await _blocking(record, directory, event="finished", step=step.name, status="skipped", returncode=None)
@@ -1578,7 +1583,16 @@ async def run_calendar(
                                         step_started_at=time.time(),
                                         results=dict(results),
                                     )
-                                    if reserved_for_database(job_id, step):
+                                    if (
+                                        step.name == "backup-snapshot"
+                                        and job_due
+                                        and not tracked
+                                        and now_fn().astimezone(dt.UTC)
+                                        >= job_schedules.last_snapshot_start(job_due, shutdown_timeout)
+                                    ):
+                                        snapshot_expired = True
+                                        code, reason = 75, job_schedules.SNAPSHOT_TOO_LATE
+                                    elif reserved_for_database(job_id, step):
                                         code, reason = 75, "database-reservation"
                                     else:
                                         if job_due:
@@ -1690,6 +1704,12 @@ async def run_calendar(
                     snapshot_deferred=results[step.name] == "deferred",
                 )
                 snapshot_recorded = True
+                # If another wake cannot fit, retry under this custody. Re-enter all
+                # admission checks with the original step and a fresh time budget.
+                if results[step.name] == "failed" and entries[job_id].get("retry_at"):
+                    if job_id in job_schedules.dispatch_due({job_id: rows[job_id]}, entries, now_fn()):
+                        pending.append(candidate)
+                        snapshot_recorded = False
             if (
                 job_due
                 and step.name != "backup-snapshot"

@@ -172,7 +172,9 @@ def answer_count(result, question_id):
             ("## File Timeline: ", "No interactions found for ", "## Recall: ", "No recall data found for ")
         ):
             return None
-        if re.search(r"(?m)^No recall data found for '.*'\.$", text) and "\n### Related Knowledge\n" not in text:
+        if "\n### Related Knowledge\n" not in text and re.search(
+            r"(?m)^(?:No recall data found for '.*'|No related notes found)\.$", text
+        ):
             return 0
         header, _, related = text.partition("\n### Related Knowledge\n")
         if re.search(r"(?m)^## Recall: .+", header) and related.startswith("- "):

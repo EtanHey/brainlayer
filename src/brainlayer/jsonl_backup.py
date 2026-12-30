@@ -59,7 +59,7 @@ import tempfile
 import time
 import traceback
 import uuid
-from collections.abc import Iterator, Mapping, Sequence, Set
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -942,6 +942,7 @@ def _prune_drive_backups_to_trash(
     *,
     folder_parts: list[str],
     retention_policy: backup_daily.DriveRetentionPolicy,
+    before_trash: Callable[[set[str]], None],
 ) -> list[tuple[str, str]]:
     """Move old JSONL Drive archives to trash without hard-deleting them."""
     folder_id = backup_daily.ensure_drive_folder_chain(service, folder_parts)
@@ -977,6 +978,7 @@ def _prune_drive_backups_to_trash(
 
     dated.sort(key=lambda pair: pair[0], reverse=True)
     keep_ids = {item["id"] for _, item in dated[: retention_policy.keep_latest]}
+    before_trash({item["id"] for _, item in dated if item["id"] not in keep_ids})
     trashed: list[tuple[str, str]] = []
     for _, item in dated:
         if item["id"] in keep_ids:
@@ -2924,11 +2926,22 @@ def run_backup(
                 retained_state["drive_archives"] = {}
                 retained_state["local_retention_revoke_pending"] = True
                 _atomic_write_json(state_path, retained_state)
+
+            def revoke_coverage(ids: set[str]) -> None:
+                # Legacy files prove coverage by listing and checksum alone. A trash
+                # request can succeed even if its reply never reaches this process.
+                listing = retained_state.get("drive_listing", {})
+                if not ids.isdisjoint(listing):
+                    for archive_id in ids:
+                        listing.pop(archive_id, None)
+                    _atomic_write_json(state_path, retained_state)
+
             trashed = (
                 _prune_drive_backups_to_trash(
                     service,
                     folder_parts=folder_parts,
                     retention_policy=JSONL_RETENTION,
+                    before_trash=revoke_coverage,
                 )
                 if retention_enabled
                 else []

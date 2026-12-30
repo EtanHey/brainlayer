@@ -828,9 +828,14 @@ brainlayer mask-at-rest forget-undo --undo-file undo.json --apply --owner-approv
   back a version.
 - **The undo file holds the old values in readable form.** It is on disk before the
   commit, and apply names it in its output (`undo_file`), also if the run is refused after
-  that. Nothing deletes it by itself. `forget-undo` shows what would go, and removes the file
-  and its key with `--apply --owner-approval "who, when, where"`. After that neither undo nor
-  verify can run for this masking.
+  that. Nothing deletes it by itself. `forget-undo` shows what would go, and removes the file,
+  its key and its plan with `--apply --owner-approval "who, when, where"`. After that neither
+  undo nor verify can run for this masking. The plan goes only if it lies in the same folder and
+  is the plan that was applied, by its checksum. If several files there hold it, none of them
+  goes. Every other file there stays and is only counted (`other_files`), and so does a key
+  or plan that changes while the command runs (exit 1). If the undo file itself changes, nothing
+  goes. If the command stops halfway, `removed` names what is gone; a
+  second run cannot start without the undo file, so the owner removes the rest by hand.
 - Plan, key and undo file are mode 0600 and are refused where git could pick them up.
 - **verify** only reads. It searches every text column and SQLite's own samples for the
   values in the undo file, with two separate matchers, and exits 1 unless neither finds one.

@@ -463,7 +463,8 @@ busy() {
   if [ -n "${BRAINBAR_UPDATE_JOBS:-}" ]; then
     ruby -rjson -e 's=JSON.parse(File.read(ARGV[0])); exit 1 unless Time.now.to_f-s.fetch("at") < 10 && s.fetch("busy").empty?' "$BRAINBAR_UPDATE_JOBS" || return 0
   fi
-  pgrep -fl 'maintenance-calendar|maintenance_calendar|backup_daily|backup-daily' | grep -vE 'pytest|\.worktrees/|/t3/worktrees/' | grep -q .
+  # No `grep -q` at the end: it stops at its first hit, and pipefail would then read "busy" as "idle".
+  [ -n "$(pgrep -fl 'maintenance-calendar|maintenance_calendar|backup_daily|backup-daily' | grep -vE 'pytest|\.worktrees/|/t3/worktrees/')" ]
 }
 preflight() {
   if busy; then state waiting 'Will update when background jobs finish'; exit 0; fi

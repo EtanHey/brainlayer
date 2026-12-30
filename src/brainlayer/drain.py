@@ -24,13 +24,20 @@ import apsw
 import sqlite_vec
 
 from ._helpers import _is_sqlite_busy_error, serialize_f32
-from .agent_provenance import is_hidden_source_class, normalize_provenance_class, normalize_source_class
+from .agent_provenance import (
+    is_hidden_source_class,
+    normalize_provenance_class,
+    normalize_source_class,
+    resolve_source_class,
+)
+from .archive_lifecycle import lifecycle_active_sql
 from .chunk_origin import detect_chunk_origin, is_precompact_checkpoint_content
 from .chunk_write import canonical_content_hash, insert_canonical_chunk, sqlite_text
-from .content_class import classify_content_class
+from .content_class import classify_content_class, normalize_content_class
 from .dedupe import (
     DedupeFields,
     DuplicateHit,
+    TurnSession,
     ensure_dedupe_schema,
     find_duplicate,
     merge_duplicate_chunk,
@@ -745,7 +752,8 @@ def _invalidate_probes(
 ) -> None:
     if start >= len(probes):
         return
-    # A watcher changes at most its returned canonical row and its input alias.
+    # The returned row carries the resulting hashes. A shared turn carries none:
+    # read them from the row it belongs to, whose missing keys it may have filled in.
     # Other event types (rewind, supersession, hooks) can have wider effects.
     if event.get("kind") != "watcher_chunk" or not isinstance(event.get("chunk_id"), str):
         probes.clear()
@@ -753,7 +761,8 @@ def _invalidate_probes(
     if not result.chunk_id:
         return
     row = conn.execute(
-        "SELECT dedupe_hash, simhash_band_0, simhash_band_1, simhash_band_2, simhash_band_3 FROM chunks WHERE id=?",
+        """SELECT dedupe_hash, simhash_band_0, simhash_band_1, simhash_band_2, simhash_band_3 FROM chunks
+           WHERE id = (SELECT coalesce(aggregated_into, id) FROM chunks WHERE id=?)""",
         (result.chunk_id,),
     ).fetchone()
     for i in range(start, len(probes)):
@@ -773,12 +782,56 @@ def _invalidate_probes(
             probes[i] = None
 
 
+def _turn_duplicate(
+    conn: apsw.Connection, values: dict[str, Any], hit: DuplicateHit, session: TurnSession, *, has_own_row: bool
+) -> tuple[DuplicateHit | None, bool]:
+    """Keep ordinary merges within a session. Only identical cross-session turns share a search hit."""
+    same, bindings = session.matches()
+    source_class = resolve_source_class(
+        values["source_file"],
+        supplied_source_class=values.get("source_class"),
+        provenance_class=values.get("provenance_class"),
+        source=values["source"],
+    )
+    # Check the hit first: old rows may use a different content_hash scheme.
+    # The original probe has already checked the project, type and lifecycle.
+    visibility = normalize_content_class(values["content_class"])
+    eligible = """content = ? AND source_class IS ?
+                  AND CASE WHEN content_class = 'decision' THEN 'knowledge'
+                           ELSE coalesce(content_class, 'knowledge') END = ?"""
+    # Stores made before bitemporal rows have no such column, and drain never migrates.
+    if any(column[1] == "invalid_at" for column in conn.execute("PRAGMA table_info(chunks)")):
+        eligible += " AND invalid_at IS NULL"
+    if visibility == "decision":
+        visibility = "knowledge"
+    params = (values["content"], source_class, visibility)
+    target = conn.execute(
+        f"SELECT {same}, ({eligible}) FROM chunks WHERE id = ?", (*bindings, *params, hit.canonical_chunk_id)
+    ).fetchone()
+    if target and target[0]:
+        return hit, False
+    if has_own_row:
+        return None, False
+    if target and target[1]:
+        return hit, True
+    # The hash is only a seek key. Compare the bytes and the scope again.
+    row = conn.execute(
+        f"""SELECT id, {same} FROM chunks INDEXED BY idx_chunks_content_hash
+            WHERE content_hash = ? AND {eligible} AND project IS ? AND content_type IS ?
+              AND (source IS NULL OR source != 't3') AND {lifecycle_active_sql()}
+            ORDER BY created_at, id LIMIT 1""",
+        (*bindings, values["content_hash"], *params, values.get("project"), values["content_type"]),
+    ).fetchone()
+    return (DuplicateHit(row[0], "sha256", 0), not row[1]) if row else (None, False)
+
+
 def _insert_or_merge_chunk(
     conn: apsw.Connection,
     values: dict[str, Any],
     probe: _DuplicateProbe | None = None,
     *,
     alias_project: str | None = None,
+    turn_session: TurnSession | None = None,
 ) -> str:
     if "content" in values and "content_class" not in values:
         values = {
@@ -810,8 +863,44 @@ def _insert_or_merge_chunk(
     if chunk_id != probe.resolved_id:
         chunk_id = probe.resolved_id
         values = dict(values, id=chunk_id)
+    keep_turn = False
+    if turn_session and (duplicate is None or duplicate.mechanism != "alias"):
+        # A replay of the original file can arrive after the first commit but
+        # before queue retirement. The primary key beats any new text twin.
+        own = conn.execute(
+            """SELECT aggregated_into, source_end_offset, source_last_queued_at, archived_at, created_at,
+                      conversation_id = ? AND source_file = ? AND content = ? AND source = ?
+                      AND (? IS NULL OR source_class IS ?)
+               FROM chunks WHERE id=?""",
+            (
+                turn_session.conversation_id,
+                values["source_file"],
+                values["content"],
+                values["source"],
+                values.get("source_class"),
+                values.get("source_class"),
+                chunk_id,
+            ),
+        ).fetchone()
+        if own:
+            parent, offset, queued, archived, created, same_event = own
+            if same_event and parent is not None:
+                _merge_watcher_source_position(conn, chunk_id=chunk_id, incoming=values, reactivate=True)
+                return chunk_id
+            if same_event and archived is None:
+                if values["source"] == "realtime" and created == values["created_at"]:
+                    return chunk_id
+                if offset is not None and offset == values.get("source_end_offset"):
+                    # A second read of the transcript can have a fresh queue
+                    # timestamp. Keep the rewind fence, not a second sighting.
+                    if queued != values.get("source_last_queued_at"):
+                        _merge_watcher_source_position(conn, chunk_id=chunk_id, incoming=values)
+                    return chunk_id
+        if duplicate:
+            duplicate, keep_turn = _turn_duplicate(conn, values, duplicate, turn_session, has_own_row=own is not None)
     if duplicate is not None:
-        _merge_watcher_source_position(conn, chunk_id=duplicate.canonical_chunk_id, incoming=values)
+        if not keep_turn:
+            _merge_watcher_source_position(conn, chunk_id=duplicate.canonical_chunk_id, incoming=values)
         merge_duplicate_chunk(
             conn,
             canonical_id=duplicate.canonical_chunk_id,
@@ -821,8 +910,9 @@ def _insert_or_merge_chunk(
             hamming_distance_value=duplicate.hamming_distance,
             ensure_schema=False,
             preserve_existing_alias=True,
+            keep_turn=keep_turn,
         )
-        return duplicate.canonical_chunk_id
+        return chunk_id if keep_turn else duplicate.canonical_chunk_id
     _merge_watcher_source_position(conn, chunk_id=chunk_id, incoming=values, reactivate=True)
     if merge_existing_chunk_seen(conn, chunk_id=chunk_id, incoming=values, ensure_schema=False):
         return chunk_id
@@ -859,6 +949,8 @@ def _merge_watcher_source_position(
     has_archived_at = "archived_at" in cols
     if has_archived_at:
         select_cols.append("archived_at")
+    if "aggregated_into" in cols:
+        select_cols.append("aggregated_into")
     row = conn.execute(
         f"SELECT {', '.join(select_cols)} FROM chunks WHERE id = ?",
         (chunk_id,),
@@ -892,7 +984,7 @@ def _merge_watcher_source_position(
         if "archived" in cols:
             updates["archived"] = 0
         if "status" in cols:
-            updates["status"] = "active"
+            updates["status"] = "superseded" if "aggregated_into" in cols and row[-1] is not None else "active"
         if "value_type" in cols:
             updates["value_type"] = incoming.get("value_type") or "high"
     assignments = ", ".join(f"{column} = ?" for column in updates)
@@ -1483,6 +1575,9 @@ def _apply_watcher(conn: apsw.Connection, event: dict[str, Any], probe: _Duplica
         values,
         probe,
         alias_project=event.get("alias_project"),
+        turn_session=TurnSession(values["conversation_id"], metadata.get("codex_native_session_id"))
+        if values["conversation_id"]
+        else None,
     )
     _refresh_realtime_watcher_ingested_at(conn, stored_chunk_id, ingested_at)
     _record_watcher_liveness(conn, stored_chunk_id, ingested_at)
@@ -1603,6 +1698,11 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateP
             **masked_fields("content"),
         },
         probe,
+        **(
+            {"turn_session": TurnSession(session_id)}
+            if event.get("stop_turn") is True and event.get("session_id")
+            else {}
+        ),
     )
     return ApplyResult(chunk_id=stored_chunk_id)
 
@@ -1820,7 +1920,9 @@ def _insert_precomputed_embedding(
 ) -> None:
     if "chunk_vectors" not in _table_names(conn):
         return
-    canonical = conn.execute("SELECT content FROM chunks WHERE id = ?", (chunk_id,)).fetchone()
+    canonical = conn.execute(
+        "SELECT content FROM chunks WHERE id = ? AND aggregated_into IS NULL", (chunk_id,)
+    ).fetchone()
     # The precomputed vector describes the incoming event, never a merged body.
     # Changed merges invalidate in dedupe; hotlane repairs the canonical text.
     if canonical is None or canonical[0] != content:

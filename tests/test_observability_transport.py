@@ -265,6 +265,30 @@ def test_hangup_wording(tmp_path, historical, detail, slow):
         assert reason.endswith("BrainBar MCP transport: 3 dropped requests, 0 I/O errors, 0 closed connections in 900s")
 
 
+@pytest.mark.parametrize("historical", [True, False])
+@pytest.mark.parametrize("wait,duration", [(0, "0 ms"), (250, "250 ms"), (29_999, "29 s"), (30_000, "30 s")])
+def test_early_disconnect_reports_wait_without_blame(tmp_path, historical, wait, duration):
+    from brainlayer.observability_transport import report_transport_alert
+
+    path, db, payload = sample(tmp_path, drops=3)
+    payload["drop_detail"] = {"peer": 3, "server": 0, "longest_ms": wait}
+    if historical:
+        payload["incident"] = dict(payload)
+        payload["drop_detail"] = {"peer": 3, "server": 0, "longest_ms": 31000}
+    path.write_text(json.dumps(payload))
+    os.utime(path, (NOW.timestamp(), NOW.timestamp()))
+    alert = tmp_path / "alerts.json"
+    report_transport_alert(read(path, db), env={"BRAINLAYER_DB": str(db), "BRAINLAYER_JOB_ALERT_PATH": str(alert)})
+    reason = json.loads(alert.read_text())["mcp-transport"]
+    start = (
+        "BrainBar answered too slowly. Callers gave up on"
+        if wait == 30_000
+        else "Callers disconnected before BrainBar replied to"
+    )
+    assert reason.startswith(f"{start} 3 requests in 15 minutes (longest wait {duration})")
+    assert ("historical transport episode" in reason) == historical
+
+
 def test_two_hangups_do_not_open_alarm(tmp_path):
     from brainlayer.observability_transport import report_transport_alert
 

@@ -11,7 +11,7 @@ import socket
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 MCP_SOCKET_PATH = "/tmp/brainbar.sock"
 PACKAGE_HINT = "BrainLayer socket check unavailable. Update the BrainLayer package."
@@ -200,7 +200,7 @@ def handle_session_start(
     return format_additional_context(text)
 
 
-def _send_queue_batch_to_brainbar(batch: list[dict[str, Any]]) -> None:
+def _send_queue_batch_to_brainbar(batch: list[dict[str, Any]]) -> Literal["rejected"] | None:
     for event in batch:
         arguments = {
             "content": json.dumps(
@@ -217,10 +217,19 @@ def _send_queue_batch_to_brainbar(batch: list[dict[str, Any]]) -> None:
             "session_id": event.get("session_id"),
         }
         result = call_mcp_tool("brain_store", arguments)
-        # BrainBar reports a rejected store as a normal JSON-RPC result with isError: true
-        # ("nothing stored"). Raise so flush_queue keeps this batch queued instead of truncating it.
+        # Only the explicit REJECTED outcome says retrying unchanged cannot work.
+        # ERROR, a transport failure or an unrecognized error must keep its place.
         if not isinstance(result, dict) or result.get("isError"):
-            raise RuntimeError(f"brain_store rejected: {_result_text(result)}")
+            text = _result_text(result)
+            if (
+                len(batch) == 1
+                and isinstance(result, dict)
+                and result.get("isError") is True
+                and text.startswith(("✖ REJECTED:", "REJECTED:"))
+            ):
+                return "rejected"
+            raise RuntimeError(f"brain_store rejected: {text}")
+    return None
 
 
 def handle_tool_event(payload: dict[str, Any], hook_event: str, queue_path: Path | None = None) -> None:
@@ -273,7 +282,7 @@ def handle_stop(
         sleep_note = "brain_sleep unavailable"
 
     if stats.get("quarantined"):
-        hint += f" quarantined {stats['quarantined']} queue records."
+        hint += f" {queue_module.quarantine_notice(stats)}."
     if stats.get("blank_bytes", 0) > 64 * 1024 * 1024:
         hint += f"\nQueue blank prefix: {stats['blank_bytes']} bytes."
     return {"systemMessage": f"BrainLayer queued {flushed} memory events and {sleep_note}.{hint}"}

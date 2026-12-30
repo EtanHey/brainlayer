@@ -785,6 +785,92 @@ def _spot_check(conn: sqlite3.Connection, samples: list[str], written: list[str]
     return checks
 
 
+def _survivor_text_edited(conn: sqlite3.Connection, loser: str, survivor: str) -> bool:
+    """Use existing history only when it can identify which copy changed."""
+    required = {"id", "content", "source_file", "created_at", "conversation_id", "aggregated_into", "archived_at"}
+    history = {row[1] for row in conn.execute("PRAGMA table_info(_chunks_history)")}
+    present = _column_types(conn).keys()
+    written = set(WRITTEN_COLUMNS).intersection(present)
+    if not required <= present or not (required | written) <= history:
+        return False
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='chunks_bitemporal_update'"
+    ).fetchone():
+        return False
+
+    # The UPDATE trigger saves the prior row. The loser's last update
+    # must be its archive, followed by the survivor's correction.
+    def previous(note_id):
+        return conn.execute(
+            "SELECT rowid, * FROM _chunks_history WHERE id=? ORDER BY rowid DESC LIMIT 1", (note_id,)
+        ).fetchone()
+
+    archived, edited = previous(loser), previous(survivor)
+    if archived is None or edited is None or edited["rowid"] <= archived["rowid"]:
+        return False
+    if not _blank(archived["aggregated_into"]) or not _blank(archived["archived_at"]):
+        return False
+    for prior in (archived, edited):
+        current = conn.execute("SELECT * FROM chunks WHERE id=?", (prior["id"],)).fetchone()
+        if any(prior[k] != current[k] for k in ("source_file", "created_at", "conversation_id")):
+            return False
+        if prior is archived and prior["content"] != current["content"]:
+            return False
+        # DELETE also leaves history. Never overwrite a replacement's
+        # count or other saved values just because its old text matched.
+        if prior is edited and any(prior[k] != current[k] for k in written):
+            return False
+    return content_key(archived["content"]) == content_key(edited["content"])
+
+
+def _check_rollback_targets(conn: sqlite3.Connection) -> None:
+    """Recheck the merge evidence before restoring any values, including for old snapshots.
+
+    Position ids can be reused. Each freshly archived duplicate must still
+    match its survivor by the merge key and conversation at apply time.
+    An older inbound link need not share their text. It must still lead to
+    the destination of the loser it used to point at.
+    """
+    survivors = set()
+    destinations = set()
+    for row in conn.execute(
+        f"""
+        SELECT p.id AS saved_id, p.aggregated_into AS original_target, c.id, c.aggregated_into AS target,
+               c.archived_at, c.content, c.conversation_id, s.content AS survivor_content,
+               s.conversation_id AS survivor_conversation, prior.aggregated_into AS redirected_to
+        FROM {PREIMAGE_TABLE} p
+        LEFT JOIN chunks c ON c.id = p.id
+        LEFT JOIN chunks s ON s.id = c.aggregated_into
+        LEFT JOIN chunks prior ON prior.id = p.aggregated_into
+        """
+    ):
+        if row["id"] is None:
+            raise RuntimeError(f"Cannot undo deduplication: saved note {row['saved_id']!r} is missing.")
+        target = row["target"]
+        if not _blank(row["original_target"]):
+            if _blank(target) or target != row["redirected_to"]:
+                raise RuntimeError(f"Cannot undo deduplication: redirected note {row['id']!r} changed.")
+        elif _blank(target):
+            survivors.add(row["id"])
+        elif (
+            _blank(row["archived_at"])
+            or _blank(row["conversation_id"])
+            or row["conversation_id"] != row["survivor_conversation"]
+            or _blank(row["content"])
+            or (
+                content_key(row["content"]) != content_key(row["survivor_content"])
+                and not _survivor_text_edited(conn, row["id"], target)
+            )
+        ):
+            raise RuntimeError(f"Cannot undo deduplication: duplicate {row['id']!r} or survivor {target!r} changed.")
+        else:
+            destinations.add(target)
+    # A replaced loser may now look like an ordinary active row. Every
+    # survivor we wrote must have at least one archived counterpart.
+    if missing := survivors - destinations:
+        raise RuntimeError(f"Cannot undo deduplication: merge destination changed for {sorted(missing)!r}.")
+
+
 def _assert_rollback_restored_values(conn: sqlite3.Connection, tables: set[str]) -> dict[str, int]:
     """Compare restored VALUES against the earliest preimage. Counts are not enough.
 
@@ -800,10 +886,12 @@ def _assert_rollback_restored_values(conn: sqlite3.Connection, tables: set[str])
 
     columns = [r[1] for r in conn.execute(f"PRAGMA table_info({PREIMAGE_TABLE})") if r[1] != "id"]
     for row in conn.execute(
-        f"SELECT p.id, {', '.join(f'p.{c} AS pre_{c}' for c in columns)}, "
+        f"SELECT p.id, c.id AS restored_id, {', '.join(f'p.{c} AS pre_{c}' for c in columns)}, "
         f"{', '.join(f'c.{c} AS now_{c}' for c in columns)} "
-        f"FROM {PREIMAGE_TABLE} p JOIN chunks c ON c.id = p.id"
+        f"FROM {PREIMAGE_TABLE} p LEFT JOIN chunks c ON c.id = p.id"
     ):
+        if row["restored_id"] is None:
+            raise RuntimeError(f"Cannot certify rollback: restored note {row['id']!r} is missing.")
         audited["chunks_checked"] += 1
         for column in columns:
             if row[f"pre_{column}"] != row[f"now_{column}"]:
@@ -880,13 +968,16 @@ def rollback_migration(
             if completed:
                 conn.rollback()
                 return {**out, "status": "already_rolled_back"}
+            _check_rollback_targets(conn)
             columns = [r[1] for r in conn.execute(f"PRAGMA table_info({PREIMAGE_TABLE})") if r[1] != "id"]
             rows = conn.execute(f"SELECT id, {', '.join(columns)} FROM {PREIMAGE_TABLE}").fetchall()
-            conn.executemany(
+            restored = conn.executemany(
                 f"UPDATE chunks SET {', '.join(f'{c} = ?' for c in columns)} WHERE id = ?",
                 [[row[c] for c in columns] + [row["id"]] for row in rows],
             )
-            out["chunks_restored"] = len(rows)
+            if restored.rowcount != len(rows):
+                raise RuntimeError("Cannot certify rollback: the number of restored notes changed.")
+            out["chunks_restored"] = restored.rowcount
 
             if ALIAS_PREIMAGE_TABLE in tables and "chunk_id_alias" in tables:
                 # EARLIEST preimage per old_chunk_id wins. One alias row can be

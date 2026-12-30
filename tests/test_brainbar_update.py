@@ -171,7 +171,7 @@ fi
     )
     command(
         commands / "pgrep",
-        'if [ "$FAIL_STEP" = busy ] || [ -f "$TEST_PREFIX/busy" ]; then echo "123 backup_daily"; fi; exit 0\n',
+        'if [ "$FAIL_STEP" = busy ] || [ -f "$TEST_PREFIX/busy" ]; then echo "123 backup_daily"; [ -z "${MORE_LINES:-}" ] || printf "%s\\n" "$MORE_LINES"; fi; exit 0\n',
     )
     command(
         commands / "plist",
@@ -729,8 +729,9 @@ def test_prunes_and_unregisters_previous_staged_backup(install):
     assert not previous.exists()
 
 
-def test_busy_never_mutates(install):
-    result, log, root, _ = install("busy")
+@pytest.mark.parametrize("more", ["", "124 backup_daily" + ("\n124 backup_daily " + "x" * 79) * 2500])
+def test_busy_never_mutates(install, more):
+    result, log, root, _ = install("busy", MORE_LINES=more)
     assert result.returncode == 0
     assert "upgrade" not in log
     assert "waiting" in (root / "update-state").read_text()

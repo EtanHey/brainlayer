@@ -286,7 +286,21 @@ def test_flush_waiting_replays_in_order_and_leaves_active_note_for_embedding(wai
 
 
 @pytest.mark.parametrize("route", ["flush", "replay"])
-@pytest.mark.parametrize("refusal", ["writer", "io", "disk"])
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "writer",
+        "io",
+        "disk",
+        "protocol",
+        "corrupt",
+        "not-a-store",
+        "schema-changed",
+        "interrupted",
+        "denied",
+        "no-vector-extension",
+    ],
+)
 def test_waiting_replacement_stays_behind_a_note_the_store_refused(waiting, monkeypatch, capsys, route, refusal):
     import apsw
     import typer
@@ -312,6 +326,13 @@ def test_waiting_replacement_stays_behind_a_note_the_store_refused(waiting, monk
                 "writer": WriterInUseError("another writer is using the store"),
                 "io": apsw.IOError("disk I/O error"),
                 "disk": OSError(28, "No space left on device"),
+                "protocol": apsw.ProtocolError("locking protocol"),
+                "corrupt": apsw.CorruptError("database disk image is malformed"),
+                "not-a-store": apsw.NotADBError("file is not a database"),
+                "schema-changed": apsw.SchemaChangeError("database schema has changed"),
+                "interrupted": apsw.InterruptError("interrupted"),
+                "denied": apsw.PermissionsError("access permission denied"),
+                "no-vector-extension": apsw.ExtensionLoadingError("dlopen failed"),
             }[refusal]
         return real(*args, **kwargs)
 
@@ -335,6 +356,31 @@ def test_waiting_replacement_stays_behind_a_note_the_store_refused(waiting, monk
         ("manual-a", "superseded", "manual-b", 0),
         ("manual-b", "active", None, 1),
     ]
+
+
+@pytest.mark.parametrize("failing_call", [1, 2])
+def test_replacement_never_overtakes_a_note_the_embedder_failed_on(waiting, failing_call):
+    store, path = waiting
+    first = dict(content="Paint the fence green", memory_type="decision", chunk_id="manual-a", conversation_id="fence")
+    items = [first, dict(first, content="Leave the fence bare", chunk_id="manual-b", supersedes="manual-a")]
+    path.write_text("".join(json.dumps(item) + "\n" for item in items))
+    calls = []
+
+    def embed(text):
+        calls.append(text)
+        if len(calls) == failing_call:
+            raise RuntimeError("Failed to embed query: out of memory")
+        return [0.5] * 1024
+
+    assert store_handler._flush_pending_stores(store, embed) == 2
+    assert not path.exists()
+    assert store.conn.execute("SELECT id,status,superseded_by,position FROM chunks ORDER BY id").fetchall() == [
+        ("manual-a", "superseded", "manual-b", 0),
+        ("manual-b", "active", None, 1),
+    ]
+    # The note without a vector is left for the pending-embed job.
+    kept = {row[0] for row in store.conn.execute("SELECT chunk_id FROM chunk_vectors")}
+    assert ("manual-a", "manual-b")[failing_call - 1] not in kept
 
 
 @pytest.mark.parametrize("words", ["auto-tag-blocked", "database is locked", "busy", "sqlite prepare failed"])

@@ -9,8 +9,8 @@ Separate steps:
 ``undo``     puts the old fields back where the row still stands as apply left it.
 ``verify``   read-only. Searches every text column for the values themselves.
 
-The undo file is the only thing written that holds the values. ``forget_undo`` removes it
-once the owner says so; nothing else does.
+The undo file is the only thing written that holds the values. ``forget_undo`` removes it,
+its key and the plan beside it once the owner says so; nothing else does.
 """
 
 from __future__ import annotations
@@ -66,6 +66,7 @@ from .scrub_at_rest import (
 from .vector_store import serialize_f32, value_free_sqlite_logging
 
 PLAN_FORMAT = "brainlayer-mask-plan-6"  # 5 could mask a personal number, or leave the end of a value
+PLAN_FORMATS = tuple(f"brainlayer-mask-plan-{n}" for n in range(1, 7))  # apply takes the last, forget_undo all
 LEGACY_UNDO_FORMAT = "brainlayer-mask-undo-2"
 UNDO_FORMAT = "brainlayer-mask-undo-3"
 UNDO_FORMATS = (LEGACY_UNDO_FORMAT, UNDO_FORMAT)
@@ -2023,38 +2024,110 @@ def undo(
         }
 
 
+def _stamp(file: Path) -> tuple[int, ...]:
+    """Which file stands at this path, and in which state. Taken before the file is checked."""
+    where = file.lstat()
+    return where.st_dev, where.st_ino, where.st_size, where.st_mtime_ns
+
+
+def _is_plan_of(file: Path, undo_data: dict) -> bool:
+    """Whether this is the plan that the masking of this undo file applied, by its checksum."""
+    try:
+        where = file.lstat()
+        if not stat.S_ISREG(where.st_mode) or where.st_nlink != 1 or where.st_uid != os.getuid():
+            return False
+        with open(os.open(file, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
+            if not handle.read(64).startswith(b'{"format": "brainlayer-mask-plan-'):
+                return False  # whatever else lies here may be large
+        plan, plan_sha = _read_private(file, PLAN_FORMATS)
+    except (OSError, ValueError, ScrubAtRestError):
+        return False
+    return plan_sha == undo_data.get("plan_sha256") and plan.get("db") == undo_data["db"]
+
+
+def _beside_undo(undo_path: Path, undo_data: dict, known) -> tuple[dict[Path, tuple[int, ...]], int]:
+    """Each file beside the undo file that holds its plan, with its stamp, and how many others there are."""
+    with os.scandir(undo_path.parent) as entries:
+        names = {entry.name for entry in entries if not entry.is_dir(follow_symlinks=False)}
+    # Never open a store here: closing it would drop the locks SQLite holds on it in this process.
+    stores = {name for name in names if names & {f"{name}-wal", f"{name}-shm"}}
+    stores |= {name for name in names if name.endswith(("-wal", "-shm", "-journal"))}
+    stores.add(Path(undo_data["db"].get("path", "")).name)
+    others = names - {file.name for file in known}
+    plans = {}
+    for name in sorted(others - stores):
+        file = undo_path.with_name(name)
+        try:
+            stamp = _stamp(file)
+        except FileNotFoundError:
+            continue
+        if _is_plan_of(file, undo_data):
+            plans[file] = stamp
+    return plans, len(others) - len(plans)
+
+
 def forget_undo(undo_path: Path, *, apply: bool = False, owner_approval: str | None = None) -> dict:
-    """Remove the undo file and its key for good, once the owner has said so.
+    """Remove the undo file, its key and the plan beside it for good, once the owner has said so.
 
     Without ``apply`` it only says what would go. Nothing else in this module calls it.
     """
     outcome = {"removed": []}
     with _value_free(outcome):
         path = Path(undo_path).expanduser().absolute()
+        files, key_path = {path: _stamp(path)}, _key_path(path)
         data, _ = _read_private(path, UNDO_FORMATS)
-        files, key_path = [path], _key_path(path)
-        if os.path.lexists(key_path) and _read_private(key_path, KEY_FORMAT)[0]["key"] == data["key"]:
-            files.append(key_path)
+        if os.path.lexists(key_path):
+            key_stamp = _stamp(key_path)
+            if _read_private(key_path, KEY_FORMAT)[0]["key"] == data["key"]:
+                files[key_path] = key_stamp
+        plans, others = _beside_undo(path, data, files)
+        stays = []
+        if len(plans) == 1:
+            files.update(plans)
+        elif plans:  # the checksum says what they hold, not which of them the owner wants to keep
+            others += len(plans)
+            stays.append("Several files hold this plan, so none of them goes; the owner removes them.")
+        else:
+            stays.append("The plan was not found beside the undo file; if it still exists, it stays.")
+        if others:
+            stays.insert(
+                0,
+                f"{others} other file{'s' * (others != 1)} beside it cannot be shown to belong to this masking "
+                f"and stay{'s' * (others == 1)}.",
+            )
         report = {
             "files": [str(file) for file in files],
             "holds_values": len(data["values"]),
             "holds_rows": len(data["rows"]),
             "note": "After this, undo and verify cannot run for this masking. Older backups and disk snapshots "
             "can still hold a copy of these files.",
+            "other_files": others,
+            "others": " ".join(stays),
         }
         if not apply:
             return {"dry_run": True, **outcome, **report}
         if len((owner_approval or "").strip()) < MIN_APPROVAL_CHARS:
             raise ScrubAtRestError("removing the undo needs the owner's word", reason="owner-approval-required")
-        for file in files:  # the one with the values first
+        changed = 0
+        for file, stamp in files.items():  # the one with the values first
+            if _stamp(file) != stamp:
+                if file == path:  # its key must not go while the values stay
+                    raise ScrubAtRestError("the undo file changed; nothing was removed", reason="undo-file-changed")
+                changed += 1
+                continue
+            # A swap between that look and this line is accepted: the folder is the owner's own.
             os.unlink(file)
             outcome["removed"].append(str(file))
+        if changed:
+            report["others"] = " ".join(
+                [*stays, f"{changed} file{'s' * (changed != 1)} changed meanwhile and stayed; see removed."]
+            )
         folder = os.open(path.parent, os.O_RDONLY)
         try:
             os.fsync(folder)
         finally:
             os.close(folder)
-        return {"dry_run": False, **outcome, **report, "approval": owner_approval}
+        return {"dry_run": False, **outcome, **report, "changed": changed, "approval": owner_approval}
 
 
 _SPECIAL = re.compile(r"[^A-Za-z0-9_.~-]")  # what JSON or URL encoding may change

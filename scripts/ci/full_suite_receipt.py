@@ -130,6 +130,7 @@ def context(root: Path, command: list[str], mark: str) -> tuple[dict, Path, byte
         "BRAINLAYER_PREPUSH_TAG",
         "BRAINLAYER_PREPUSH_SELECT_BUDGET",
         "BRAINLAYER_PREPUSH_RELEASE_BUDGET",
+        "BRAINLAYER_PREPUSH_SERIAL",
         "BRAINLAYER_PREPUSH_CACHE_DIR",
         "BRAINLAYER_TEST_ROOT",
         "BRAINLAYER_RELEASE_SHA",
@@ -176,8 +177,10 @@ def reusable(path: Path, identity: dict, key: bytes) -> bool:
         return False
 
 
-def publish(path: Path, identity: dict, key: bytes) -> None:
+def publish(path: Path, identity: dict, key: bytes, parts: int | str | None) -> None:
     payload = {"identity": identity, "result": "passed", "completed_at": time.time()}
+    if parts is not None:
+        payload["parts"] = parts  # Signed provenance, never part of the lookup identity.
     receipt = {"payload": payload, "mac": hmac.digest(key, encoded(payload), "sha256").hex()}
     fd, temporary = tempfile.mkstemp(prefix=".pending-", dir=path.parent)
     try:
@@ -235,6 +238,20 @@ def enter_gate(root: Path, command: list[str], mark: str) -> None:
     )
 
 
+def serial_reason(root: Path) -> str | None:
+    if os.environ.get("BRAINLAYER_PREPUSH_SERIAL"):
+        return "BRAINLAYER_PREPUSH_SERIAL is set"
+    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+        return "CI"
+    if any(os.environ.get(name) for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD")):
+        return "pytest environment overrides"
+    if Path(os.environ.get("BRAINLAYER_TEST_ROOT", root / "tests")).resolve() != root / "tests":
+        return "alternate test root"
+    if not (root / "scripts/ci/local_suite.py").is_file():
+        return "local split runner unavailable"
+    return None
+
+
 def run(root: Path, command: list[str], mark: str, pending: Path, expected: str | None) -> int:
     candidate = None
     try:
@@ -248,7 +265,18 @@ def run(root: Path, command: list[str], mark: str, pending: Path, expected: str 
     if candidate and reusable(candidate[1], candidate[0], candidate[2]):
         print(f"REUSE: proven local full pytest suite for tree {candidate[0]['tree']} ({candidate[1]})", flush=True)
         return 0
-    result = subprocess.run(command, cwd=root, check=False).returncode
+    # Keep the canonical command for identity, lock and finalization. Only a
+    # miss may start collection. Small standalone copies of this runner and
+    # callers with alternate selections keep the original serial invocation.
+    reason = serial_reason(root)
+    if reason is None:
+        import local_suite
+
+        result, parts = local_suite.run(root, command, pending)
+    else:
+        print(f"Full suite serial: {reason}", flush=True)
+        parts = "serial"
+        result = subprocess.run(command, cwd=root, check=False).returncode
     if result == 0 and candidate:
         try:
             # A test, concurrent edit, environment or dependency change during
@@ -257,7 +285,7 @@ def run(root: Path, command: list[str], mark: str, pending: Path, expected: str 
             if after[0] == candidate[0]:
                 # This is not a reusable receipt. The shell runner promotes it
                 # only after registration, isolated, Bun and shell gates pass.
-                publish(pending, candidate[0], candidate[2])
+                publish(pending, candidate[0], candidate[2], parts)
             else:
                 print("full-suite receipt: provenance changed; not recorded", flush=True)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -270,11 +298,12 @@ def finalize(root: Path, mark: str, pending: Path) -> None:
         if not pending.stat().st_size:
             return  # Cache hit, unavailable context, or failed unit invocation.
         private(pending)
-        identity = json.loads(pending.read_text())["payload"]["identity"]
+        payload = json.loads(pending.read_text())["payload"]
+        identity = payload["identity"]
         command = [arg.replace("{root}", str(root)) for arg in identity["command"]]
         current, destination, key = context(root, command, mark)
         if reusable(pending, current, key):
-            publish(destination, current, key)
+            publish(destination, current, key, payload.get("parts"))
             print(f"full-suite receipt: recorded {destination}", flush=True)
         else:
             print("full-suite receipt: pending provenance invalid; not recorded", flush=True)

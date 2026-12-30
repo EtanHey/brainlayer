@@ -471,7 +471,7 @@ def test_store_memory_checkpoint_invalidates_checkpoint_count_cache(tmp_path):
         chunk_origin=CHUNK_ORIGIN_UNKNOWN,
     )
     assert store.search(query_embedding=query_embedding, n_results=1)["ids"][0] == ["normal-after-checkpoint"]
-    assert store._checkpoint_count_cache == 1
+    assert store._checkpoint_count_cache == (store._reader_cache_state(), 1)
 
     store_memory(
         store=store,
@@ -503,7 +503,7 @@ def test_external_checkpoint_write_invalidates_cached_checkpoint_count(tmp_path)
         assert reader.search(query_embedding=query_embedding, n_results=1)["ids"][0] == [
             "normal-after-external-checkpoint"
         ]
-        assert reader._checkpoint_count_cache == 1
+        assert reader._checkpoint_count_cache == (reader._reader_cache_state(), 1)
 
         _insert_chunk(
             writer,
