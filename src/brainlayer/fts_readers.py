@@ -18,6 +18,7 @@ from .hotlane_budget import _performance_cores
 from .readonly_snapshot import _source_matches
 
 logger = logging.getLogger(__name__)
+_CACHE_KB = 8192
 
 
 @lru_cache(maxsize=1)
@@ -41,7 +42,8 @@ def _width() -> int:
 class Readers:
     """One small cache per extra reader. A busy set simply leaves other searches serial."""
 
-    def __init__(self):
+    def __init__(self, available_kb: int = 3 * _CACHE_KB):
+        self.max_width = 1 + available_kb // _CACHE_KB
         self.lock = threading.Lock()
         self.connections: list[apsw.Connection] = []
         self.last_used = 0.0
@@ -56,7 +58,7 @@ class Readers:
                 conn = apsw.Connection(filename, flags=apsw.SQLITE_OPEN_READONLY)
             self.connections.append(conn)
             conn.set_busy_timeout(0)
-            conn.pragma("cache_size", -8192)
+            conn.pragma("cache_size", -_CACHE_KB)
             conn.pragma("mmap_size", 0)
 
     def discard(self) -> None:
@@ -114,7 +116,7 @@ class Split:
             self.acquired = False
 
     def _pin(self) -> bool:
-        width = _width()
+        width = min(_width(), self.readers.max_width)
         if width == 1 or not self.readers.lock.acquire(blocking=False):
             return False
         self.acquired = True
