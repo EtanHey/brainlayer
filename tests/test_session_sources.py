@@ -628,6 +628,7 @@ def test_one_night_separates_pending_files_from_unknown_sessions(home, job):
         ".t3/dev/app.sqlite",
         f"{APP_SUPPORT}/Cursor/User/globalStorage/conversation-search.db",
         ".t3/userdata/device/agent-device/sessions/a.json",
+        ".agent-device/metro-sessions/t3-0123456789abcdef01234567.json",
         f"{APP_SUPPORT}/Cursor/molten/sessions/a.json",
         f"{APP_SUPPORT}/Cursor/dune-reliability/sessions/a.json",
         ADDED_SESSIONS["grok session metadata"],

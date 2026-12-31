@@ -141,6 +141,7 @@ EXCEPTIONS: tuple[CoverageException, ...] = (
     CoverageException(".t3/fixture-scratch/*", "T3 test fixtures with invented sessions"),
     CoverageException(".vlv/voicelayer-run-tests.?*/*", "temporary homes made by VoiceLayer's test runner"),
     CoverageException(".t3/userdata/device/agent-device/sessions", "simulator requests, no conversations"),
+    CoverageException(".agent-device/metro-sessions", "Metro simulator connection details, no conversations"),
     CoverageException(
         f"{_APP_SUPPORT}/Cursor/dune-reliability", "Cursor's crash and restart records, no conversations"
     ),

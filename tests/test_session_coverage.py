@@ -1089,10 +1089,25 @@ def test_only_timeouts_can_skip_a_report_after_a_failed_run(home, tmp_path):
     assert due and "no report" in latest["error"]
 
 
+def test_metro_exception_clears_a_remembered_gap(home, tmp_path):
+    memory = tmp_path / "memory.json"
+    helper = put(home, ".agent-device/metro-sessions/t3-0123456789abcdef01234567.json", b'{"app":{"platform":"ios"}}')
+    assert measured(home, exceptions=[], memory_path=memory)["uncovered"] == {".agent-device": 1}
+    os.utime(helper, (1, 1))  # Only the previous night's record can keep this gap.
+    assert red(measured(home, memory_path=memory)) == []
+    assert helper.as_posix() not in memory.read_text()
+
+
+def test_agent_device_conversation_outside_metro_still_counts(home):
+    put(home, ".agent-device/logs/x/chat.jsonl", LINE * 2)
+    assert measured(home)["uncovered"] == {".agent-device": 1}
+
+
 @pytest.mark.parametrize(
     "folder",
     [
         ".t3/userdata/device/agent-device/sessions",
+        ".agent-device/metro-sessions",
         f"{APP_SUPPORT}/Cursor/dune-reliability",
     ],
 )
