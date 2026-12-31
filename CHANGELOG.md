@@ -40,6 +40,12 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.52] - 2027-01-01
+
+### Fixed
+
+- A connection record of the iOS simulator helper no longer turns the session backup check red. A conversation beside it still does.
+
 ## [1.6.51] - 2026-12-31
 
 ### Added

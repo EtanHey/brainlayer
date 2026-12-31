@@ -300,7 +300,7 @@ To leave something out, add a `CoverageException` with a reason; one without a r
 the folder that holds the copies, never the whole tool. A `*` or `?` stays inside one folder or file name;
 `**/` stands for any number of folders. The search skips T3 source checkouts named by a full commit and
 fixture scratch, VoiceLayer test homes, Codex plugin marketplace copies and runtime packages,
-skill-creator evaluation runs, T3 simulator requests,
+skill-creator evaluation runs, T3 simulator requests, Metro connection records in `.agent-device/metro-sessions`,
 Cursor and Grok Bot restart records, FaceTime call records and tokenlayer's
 versioned tests, live test fixtures and ratchet-live copies under `backups/after-merge-YYYYMMDDTHHMMSSZ`.
 Session files beside these folders still count.
