@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import BrainBarLifecycle
 import XCTest
 @testable import BrainBar
@@ -277,6 +278,40 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
             XCTAssertEqual(text.contains("No strong match:"), !include)
             var expected = fields
             if include { expected.removeValue(forKey: "weak_match") }
+            XCTAssertEqual(result["structuredContent"] as? NSDictionary, expected as NSDictionary)
+        }
+    }
+
+    func testWeakMatchRequiresSuccessfulEmptyFactRead() throws {
+        let path = brainBarTestTemporaryPath() + "empty-facts-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertEntity(id: "tree", type: "project", name: "Quillon")
+        let fields: [String: Any] = ["results": [["chunk_id": "one", "snippet": "orchard"]],
+                                     "total": 1, "weak_match": true]
+        let client = RecordingHybridSearchClient(response: .init(
+            text: "full answer", metadata: ["structuredContent": fields]))
+        let router = MCPRouter(profile: "full", hybridSearchClient: client)
+        router.setDatabases(write: db, read: db)
+        let args: [String: Any] = ["query": "which orchard uses Quillon today",
+                                   "detail": "compact", "include_kg": true]
+        for failed in [false, true] {
+            if failed {
+                // Shadow the relations table on this connection so preparing the facts query fails.
+                XCTAssertEqual(sqlite3_exec(db.dbHandle, "CREATE TEMP TABLE kg_relations (id TEXT)", nil, nil, nil), SQLITE_OK)
+                XCTAssertThrowsError(try db.lookupEntityFacts(entityIDs: ["tree"]))
+            } else {
+                XCTAssertTrue(try db.lookupEntityFacts(entityIDs: ["tree"]).isEmpty)
+            }
+            let reply = router.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": ["name": "brain_search", "arguments": args]])
+            let result = try XCTUnwrap(reply["result"] as? [String: Any])
+            let content = try XCTUnwrap(result["content"] as? [[String: Any]])
+            let text = try XCTUnwrap(content.first?["text"] as? String)
+            XCTAssertEqual(text.contains("No strong match:"), !failed)
+            var expected = fields
+            if failed { expected.removeValue(forKey: "weak_match") }
             XCTAssertEqual(result["structuredContent"] as? NSDictionary, expected as NSDictionary)
         }
     }

@@ -3326,6 +3326,7 @@ class SearchMixin:
         if (
             scores_by_id
             and not primary_incomplete
+            and not count_failed
             and not semantic_degraded
             and opening_id not in ids
             and max((scores_by_id.get(cid, math.inf) for cid in ids), default=math.inf) <= _RERANK_WEAK_MAX
@@ -3362,6 +3363,9 @@ class SearchMixin:
         # Only a cut primary ranking limits the answer, or with a tag or a date a cut among the
         # operational notes that were asked for. Optional probes can prevent caching too, but must
         # never trigger the user-facing notice.
+        if primary_incomplete or count_failed:
+            # For a combined search: this page, even an empty one, may lack notes.
+            result["_primary_incomplete"] = True
         if primary_incomplete:
             search_profile.observation("primaryFtsIncomplete", 1)
         # The semantic leg asks for extra candidates. The words alone can still fill the page.

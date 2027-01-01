@@ -1,6 +1,6 @@
 import hashlib
 import json
-import shutil
+import multiprocessing
 import sqlite3
 import struct
 from contextlib import closing
@@ -157,18 +157,7 @@ def test_migration_uses_subagent_attribution_and_not_chunk_role_mentions(tmp_pat
         }
 
 
-def test_migration_loads_vec0_and_purges_brain_worker_candidates(tmp_path: Path, monkeypatch) -> None:
-    # vec0 keeps one pointer per loaded file to the SQLite that loaded it last. An apsw connection still
-    # open in this process would then free its statements through Python's SQLite and crash, so this
-    # test loads its own copy. Without that copy the open apsw reader below fails at its second read.
-    apsw_reader = apsw.Connection(":memory:")
-    apsw_reader.enable_load_extension(True)
-    apsw_reader.load_extension(sqlite_vec.loadable_path())
-    apsw_reader.execute("CREATE VIRTUAL TABLE v USING vec0(id TEXT PRIMARY KEY, e FLOAT[1])")
-    apsw_reader.execute("INSERT INTO v(id, e) VALUES ('a', '[1]')")
-    assert list(apsw_reader.execute("SELECT id FROM v")) == [("a",)]
-    own_copy = shutil.copy(next(Path(sqlite_vec.__file__).parent.glob("vec0.*")), tmp_path)
-    monkeypatch.setattr(sqlite_vec, "loadable_path", lambda: str(own_copy))
+def _migrate_real_vec0_tables(tmp_path: Path) -> None:
     db_path = tmp_path / "vec0-copy.db"
     _legacy_db(db_path)
     with sqlite3.connect(db_path) as conn:
@@ -197,8 +186,26 @@ def test_migration_loads_vec0_and_purges_brain_worker_candidates(tmp_path: Path,
         conn.load_extension(sqlite_vec.loadable_path())
         assert conn.execute("SELECT chunk_id FROM chunk_vectors").fetchall() == [("cli",)]
         assert conn.execute("SELECT chunk_id FROM chunk_vectors_binary").fetchall() == [("cli",)]
-    assert list(apsw_reader.execute("SELECT id FROM v")) == [("a",)]
-    apsw_reader.close()
+
+
+def test_migration_loads_vec0_and_purges_brain_worker_candidates(tmp_path: Path) -> None:
+    # vec0 keeps one process-wide pointer to the SQLite that loaded it last. The migration loads it with
+    # Python's sqlite3, so in this process every open apsw connection would go through the wrong library
+    # and crash when it closes. The migration runs alone, like its script; the open reader checks that.
+    with closing(apsw.Connection(":memory:")) as reader:
+        reader.enable_load_extension(True)
+        reader.load_extension(sqlite_vec.loadable_path())
+        reader.execute("CREATE VIRTUAL TABLE v USING vec0(id TEXT PRIMARY KEY, e FLOAT[1])")
+        reader.execute("INSERT INTO v(id, e) VALUES ('a', '[1]')")
+        assert list(reader.execute("SELECT id FROM v")) == [("a",)]
+        child = multiprocessing.get_context("spawn").Process(target=_migrate_real_vec0_tables, args=(tmp_path,))
+        child.start()
+        child.join(120)
+        if child.is_alive():
+            child.kill()
+            child.join()
+        assert child.exitcode == 0
+        assert list(reader.execute("SELECT id FROM v")) == [("a",)]
 
 
 def test_migration_rerun_rejects_a_different_code_sha(tmp_path: Path) -> None:

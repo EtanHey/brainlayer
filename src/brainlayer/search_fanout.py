@@ -129,7 +129,7 @@ async def run_fan_out(
             degraded_scopes.append({"scope": scope.name, "reason": reason or "degraded search"})
 
         candidates = list(structured.get("results") or [])[:_CANDIDATES_PER_SCOPE]
-        if candidates and not structured.get("weak_match"):
+        if structured.get("_primary_incomplete") or (candidates and not structured.get("weak_match")):
             all_weak = False
         if scope.name == "recent":
             candidates.sort(key=lambda item: str(item.get("date") or item.get("created_at") or ""), reverse=True)

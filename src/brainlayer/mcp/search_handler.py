@@ -1597,6 +1597,7 @@ async def _fan_out_search(
         date_from=date_from,
         tag=tag,
         base_kwargs={
+            "fan_out_scope": True,
             "project": project,
             "content_type": content_type,
             "source": source,
@@ -2005,14 +2006,18 @@ async def _search(
     brainbar_helper_fast_profile: bool = False,
     consumer_scope: Any | None = None,
     card: _EntityCard | None = None,
+    fan_out_scope: bool = False,
 ):
     """Execute a hybrid search query (semantic + keyword via RRF). Retries on BusyError."""
     fallback_reason = None
     session_enrichment_degraded = False
     incomplete_filter = False
     weak_match = False
+    primary_incomplete = False
 
     def finish(text: str, structured: dict):
+        if fan_out_scope and primary_incomplete:
+            structured["_primary_incomplete"] = True
         if weak_match:
             structured["weak_match"] = True
         note_returned(structured["results"], fallback=bool(fallback_reason), cut=fallback_reason == "embed_timeout")
@@ -2245,6 +2250,7 @@ async def _search(
 
         # Read before enrichment or origin ordering can replace the result dictionary.
         weak_match = results.get("weak_match")
+        primary_incomplete = results.get("_primary_incomplete", False)
         incomplete_filter = bool((tag or date_from or date_to) and results.get("degraded"))
         if not results["documents"][0]:
             empty = {"query": query, "total": 0, "results": [], "search_mode": search_mode}

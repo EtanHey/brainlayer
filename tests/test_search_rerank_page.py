@@ -123,6 +123,81 @@ def weak_scores(query, texts):
     return [8.6] * len(texts)
 
 
+def test_weak_match_failed_count(store, monkeypatch):
+    add(store, "a", f"guide to {QUESTION}", 0)
+    add(store, "b", f"more about {QUESTION}", 1)
+    kwargs = dict(
+        query_text=QUESTION, query_embedding=[1.0] + [0.0] * 1023, project_filter="hybrid-test", scorer=weak_scores
+    )
+
+    def failed_count():
+        raise apsw.SQLError("count unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_filtered_knn_population_bound", failed_count)
+        failed = store.hybrid_search(**kwargs)
+        chunks = store.kg_hybrid_search(**kwargs)["chunks"]
+    assert len(chunks["ids"][0]) == len(failed["ids"][0]) == 2
+    assert "_primary_incomplete" not in chunks
+    assert "weak_match" not in failed
+    assert failed.pop("_primary_incomplete") is True
+    assert store.hybrid_search(**kwargs) == failed | {"weak_match": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", ["cut", "count"])
+async def test_weak_match_empty_scope_requires_complete_search(store, monkeypatch, cause):
+    with store.conn:
+        for i in range(100):
+            add(store, str(i), f"garden notes {i} about {QUESTION}", i)
+    model = OriginEmbeddingModel([1.0] + [0.0] * 1023)
+    monkeypatch.setattr(search_handler, "_get_vector_store", lambda: store)
+    monkeypatch.setattr(search_handler, "_get_embedding_model", lambda: model)
+    hybrid = store.hybrid_search
+    recent = []
+
+    def failed_count():
+        raise apsw.SQLError("count unavailable")
+
+    def search(**kwargs):
+        if kwargs["date_from"]:
+            kwargs["date_from"] = "2999-01-01"
+            with monkeypatch.context() as patch:
+                patch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", 0.0 if fail == "cut" else 60_000.0)
+                if fail == "count":
+                    patch.setattr(store, "_checkpoint_count_cache", None)
+                    patch.setattr(store, "_filtered_knn_population_bound", failed_count)
+                result = hybrid(**kwargs)
+            recent.append((result["ids"][0], result.get("_primary_incomplete")))
+            return result
+        return hybrid(**kwargs)
+
+    monkeypatch.setattr(store, "hybrid_search", search)
+    token = search_handler.helper_scorer.set(weak_scores)
+    try:
+        kwargs = dict(
+            query=QUESTION,
+            project="hybrid-test",
+            consumer="worker",
+            fan_out=True,
+            allow_helper_route=False,
+            brainbar_helper_fast_profile=True,
+        )
+        fail = cause
+        cut = await search_handler._brain_search(**kwargs)
+        fail = None
+        complete = await search_handler._brain_search(**kwargs)
+    finally:
+        search_handler.helper_scorer.reset(token)
+    assert recent == [([], True), ([], None)]
+    assert cut[1]["total"] == 5 and not cut[1]["degraded"]
+    assert "_primary_incomplete" not in cut[1]
+    check_answer(complete, True)
+    check_answer(cut, False)
+    assert complete[1] == cut[1] | {"weak_match": True}
+    assert complete[0][0].text == cut[0][0].text + "\n" + WARNING
+
+
 def test_weak_match_primary_cut_through_helper(store, tmp_path, monkeypatch):
     # Enough matches to cross the SQLite progress callback's 1,000-instruction interval.
     with store.conn:
@@ -140,6 +215,7 @@ def test_weak_match_primary_cut_through_helper(store, tmp_path, monkeypatch):
     cut = helper._handle_request(request)
     fields = cut["metadata"]["structuredContent"]
     assert cut["metadata"].get("fts_incomplete") is fields.get("fts_incomplete") is True, cut
+    assert "_primary_incomplete" not in fields
     assert "weak_match" not in fields and WARNING not in cut["text"]
     monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", 60_000.0)
     complete = helper._handle_request(request)

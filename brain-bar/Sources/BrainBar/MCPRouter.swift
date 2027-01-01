@@ -1032,7 +1032,7 @@ final class MCPRouter: @unchecked Sendable {
         )
 
         let timing = SearchTiming()
-        func localKGSection() -> String {
+        func localKGSection() throws -> String {
             let start = SearchProfileLogger.now()
             defer { timing.kgMS = SearchProfileLogger.durationMS(since: start) }
             guard args["include_kg"] as? Bool == true else { return "" }
@@ -1045,7 +1045,7 @@ final class MCPRouter: @unchecked Sendable {
             guard let first = detected.first else {
                 return ""
             }
-            let facts = (try? db.lookupEntityFacts(entityIDs: first.ids)) ?? []
+            let facts = try db.lookupEntityFacts(entityIDs: first.ids)
             if facts.isEmpty {
                 return ""
             }
@@ -1187,8 +1187,9 @@ final class MCPRouter: @unchecked Sendable {
             let rendered: String
             if args["detail"] as? String != "full", var structured,
                let results = structured["results"] as? [[String: Any]] {
-                kgSection = localKGSection()
-                if !kgSection.isEmpty, structured.removeValue(forKey: "weak_match") != nil {
+                let lookup = try? localKGSection()
+                kgSection = lookup ?? ""
+                if lookup == nil || !kgSection.isEmpty, structured.removeValue(forKey: "weak_match") != nil {
                     helperMetadata["structuredContent"] = structured
                 }
                 rendered = TextFormatter.formatSearchResults(
@@ -1223,7 +1224,7 @@ final class MCPRouter: @unchecked Sendable {
             textSection = local.text + fallback.note
             metadata = local.metadata
             // The time is up, so the facts lookup does not start either.
-            kgSection = local.timedOut ? "" : localKGSection()
+            kgSection = local.timedOut ? "" : (try? localKGSection()) ?? ""
         }
 
         let text = kgSection.isEmpty ? textSection : kgSection + "\n\n" + textSection
