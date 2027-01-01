@@ -223,6 +223,64 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
         XCTAssertFalse(text.contains("No results found."))
     }
 
+    func testWeakMatchSurvivesCompactAndFullRepliesOnce() throws {
+        let path = brainBarTestTemporaryPath() + "weak-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let warning = "No strong match: none of these notes looks like an answer, so it may not be in the memory."
+        let rows = [["chunk_id": "one", "snippet": "lantern"]]
+        for weak in [false, true] {
+            var fields: [String: Any] = ["results": rows, "total": 1]
+            if weak { fields["weak_match"] = true }
+            let suffix = weak ? "\n" + warning : ""
+            let client = RecordingHybridSearchClient(response: .init(
+                text: "full answer" + suffix, metadata: ["structuredContent": fields]))
+            let router = MCPRouter(profile: "full", hybridSearchClient: client)
+            router.setDatabases(write: db, read: db)
+            for detail in ["compact", "full"] {
+                let reply = router.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": ["name": "brain_search", "arguments": ["query": "fixture", "detail": detail]]])
+                let result = try XCTUnwrap(reply["result"] as? [String: Any])
+                XCTAssertEqual(result["structuredContent"] as? NSDictionary, fields as NSDictionary)
+                let content = try XCTUnwrap(result["content"] as? [[String: Any]])
+                let expected = detail == "full" ? "full answer" : TextFormatter.formatSearchResults(
+                    query: "fixture", results: rows.map(SearchResult.init(payload:)), total: 1, scopedProject: nil)
+                XCTAssertEqual(content.first?["text"] as? String, expected + suffix)
+            }
+        }
+    }
+
+    func testWeakMatchOmittedWhenCompactReplyShowsLocalFacts() throws {
+        let path = brainBarTestTemporaryPath() + "weak-facts-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertEntity(id: "tree", type: "project", name: "Quillon")
+        try db.insertEntity(id: "tool", type: "tool", name: "Widget")
+        try db.insertRelation(sourceId: "tree", targetId: "tool", relationType: "uses")
+        let fields: [String: Any] = ["results": [["chunk_id": "one", "snippet": "orchard"]],
+                                     "total": 1, "weak_match": true]
+        let client = RecordingHybridSearchClient(response: .init(
+            text: "full answer", metadata: ["structuredContent": fields]))
+        let router = MCPRouter(profile: "full", hybridSearchClient: client)
+        router.setDatabases(write: db, read: db)
+        for include in [true, false] {
+            let args: [String: Any] = ["query": "which orchard uses Quillon today",
+                                       "detail": "compact", "include_kg": include]
+            let reply = router.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": ["name": "brain_search", "arguments": args]])
+            let result = try XCTUnwrap(reply["result"] as? [String: Any])
+            let content = try XCTUnwrap(result["content"] as? [[String: Any]])
+            let text = try XCTUnwrap(content.first?["text"] as? String)
+            XCTAssertEqual(text.contains("uses: Widget"), include)
+            XCTAssertEqual(text.contains("No strong match:"), !include)
+            var expected = fields
+            if include { expected.removeValue(forKey: "weak_match") }
+            XCTAssertEqual(result["structuredContent"] as? NSDictionary, expected as NSDictionary)
+        }
+    }
+
     func testPrimaryWordCutSurvivesCompactFullAndMergedRepliesWithoutTiming() throws {
         let path = brainBarTestTemporaryPath() + "cut-\(UUID().uuidString).db"
         defer { removeBrainBarTestDatabase(path) }

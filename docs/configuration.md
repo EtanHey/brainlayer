@@ -1399,6 +1399,12 @@ weight. A passage can start at a match if that improves the score. Ties keep the
 previous choice with its surrounding context. For notes over 32,768 characters
 it examines the first and last 16,384 characters.
 
+For questions of five words or more, search adds “No strong match” and `weak_match: true`
+only when every note shown scored 8.6 or lower. Search skips the warning if it found an
+exact opening on the page, the word or meaning search was incomplete, or the answer
+includes stored facts or could not read them. The warning often catches a missing subject but can miss a familiar
+subject whose answer is absent. The same notes still appear in the same order.
+
 An exact opening keeps its position within its group even when only one note
 matches the words. Near copies move back only within the same group. The helper
 places quarantined notes behind ordinary notes. It treats checkpoints the same

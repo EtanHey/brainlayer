@@ -1521,10 +1521,22 @@ class _EntityCard:
         return _ranked_response(text, structured)
 
 
+_WEAK_MATCH_NOTICE = "No strong match: none of these notes looks like an answer, so it may not be in the memory."
 _INCOMPLETE_FILTER_NOTICE = "Results may be incomplete because the nearest notes may not cover every match, so try a narrower tag or date range."
 
 
 def _ranked_response(text: str, structured: dict):
+    if structured.get("weak_match"):
+        if (
+            not structured["results"]
+            or structured.get("facts")
+            or structured.get("degraded")
+            or structured.get("kg_degraded")
+            or structured.get("search_mode") == "fts_fallback"
+        ):
+            del structured["weak_match"]
+        else:
+            text += f"\n{_WEAK_MATCH_NOTICE}"
     if structured.get("session_enrichment_degraded"):
         text += "\n⚠ Session context unavailable."
     if notice := structured.get("notice"):
@@ -1998,8 +2010,11 @@ async def _search(
     fallback_reason = None
     session_enrichment_degraded = False
     incomplete_filter = False
+    weak_match = False
 
     def finish(text: str, structured: dict):
+        if weak_match:
+            structured["weak_match"] = True
         note_returned(structured["results"], fallback=bool(fallback_reason), cut=fallback_reason == "embed_timeout")
         if incomplete_filter and len(structured["results"]) < num_results:
             structured.update(degraded=True, degrade_reason="incomplete_filter", notice=_INCOMPLETE_FILTER_NOTICE)
@@ -2229,6 +2244,7 @@ async def _search(
             )
 
         # Read before enrichment or origin ordering can replace the result dictionary.
+        weak_match = results.get("weak_match")
         incomplete_filter = bool((tag or date_from or date_to) and results.get("degraded"))
         if not results["documents"][0]:
             empty = {"query": query, "total": 0, "results": [], "search_mode": search_mode}

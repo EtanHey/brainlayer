@@ -1182,16 +1182,20 @@ final class MCPRouter: @unchecked Sendable {
         let kgSection: String
         if let response = helperAnswer {
             let start = SearchProfileLogger.now()
-            let structured = response.metadata["structuredContent"] as? [String: Any]
+            var helperMetadata = response.metadata
+            let structured = helperMetadata["structuredContent"] as? [String: Any]
             let rendered: String
-            if args["detail"] as? String != "full", let structured,
+            if args["detail"] as? String != "full", var structured,
                let results = structured["results"] as? [[String: Any]] {
+                kgSection = localKGSection()
+                if !kgSection.isEmpty, structured.removeValue(forKey: "weak_match") != nil {
+                    helperMetadata["structuredContent"] = structured
+                }
                 rendered = TextFormatter.formatSearchResults(
                     query: query, results: results.map(SearchResult.init(payload:)),
                     total: structured["total"] as? Int ?? results.count,
                     scopedProject: project
                 ) + hybridSearchNotices(structured)
-                kgSection = localKGSection()
             } else {
                 rendered = hybridFullText(response, includeKG: args["include_kg"] as? Bool == true)
                 kgSection = ""
@@ -1213,7 +1217,7 @@ final class MCPRouter: @unchecked Sendable {
                 textSection = rendered
             }
             timing.formatMS = SearchProfileLogger.durationMS(since: start) - timing.kgMS
-            metadata = sanitizedHybridMetadata(response.metadata, notice: notice)
+            metadata = sanitizedHybridMetadata(helperMetadata, notice: notice)
         } else {
             let local = try searchViaBrainBarDatabase(reason: fallback.reason)
             textSection = local.text + fallback.note
@@ -1306,10 +1310,11 @@ final class MCPRouter: @unchecked Sendable {
         guard let hybridSearchClient else { return nil }
         if let readinessProvider = hybridSearchClient as? HybridSearchReadinessProviding,
            !readinessProvider.isReady {
-            if let helper = hybridSearchClient as? HybridSearchHelperClient {
-                try helper.checkLaunchCustody()
-            }
+            let helper = hybridSearchClient as? HybridSearchHelperClient
+            try helper?.checkLaunchCustody()
+            let recoveryError = helper?.recoveryError
             readinessProvider.startWarming()
+            if let recoveryError { throw recoveryError }
             return nil
         }
 
@@ -1363,6 +1368,9 @@ final class MCPRouter: @unchecked Sendable {
 
     private func hybridSearchNotices(_ structured: [String: Any]) -> String {
         var notices: [String] = []
+        if structured["weak_match"] as? Bool == true {
+            notices.append("No strong match: none of these notes looks like an answer, so it may not be in the memory.")
+        }
         if structured["search_mode"] as? String == "fts_fallback" {
             notices.append("Search mode: FTS fallback (\(structured["fallback_reason"] as? String ?? "unknown")); vector embedding was skipped.")
         }

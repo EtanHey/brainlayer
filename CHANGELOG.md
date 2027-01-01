@@ -40,6 +40,16 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.54] - 2027-01-02
+
+### Added
+
+- For a question of five words or more, search adds "No strong match" and `weak_match: true` when the reranker scores every note shown as a poor answer. It is a hint and can be wrong. Searches that were cut short, an exact opening and cards with stored facts get no such line. The notes and their order stay the same.
+
+### Fixed
+
+- BrainBar starts a new search helper by itself when the old one is lost, instead of leaving that to the next search. Until the new one is ready, searches still use the simpler search. After five short runs in a row it stops and starts one only when a search asks.
+
 ## [1.6.53] - 2027-01-01
 
 ### Added
