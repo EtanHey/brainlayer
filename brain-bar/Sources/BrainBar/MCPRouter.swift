@@ -1452,6 +1452,9 @@ final class MCPRouter: @unchecked Sendable {
         guard !content.utf8.contains(0) else {
             throw ToolError.schemaValidation("content contains an embedded NUL (U+0000)")
         }
+        guard !content.allSatisfy(\.isWhitespace) else {
+            throw ToolError.schemaValidation("content must contain non-whitespace text")
+        }
         let tags = args["tags"] as? [String] ?? []
         let importance = args["importance"] as? Int ?? 5
         let project = args["project"] as? String
@@ -1797,7 +1800,7 @@ final class MCPRouter: @unchecked Sendable {
                 return ToolOutput(text: TextFormatter.formatRecalledContext(query: "session:\(sessionId)", results: typedResults))
             }
         }
-        let stats = try db.recallStats()
+        let stats = try db.recallStats(summaryOnly: true)
         let statsText = TextFormatter.formatStats(StatsResult(payload: stats))
         guard mode != "stats" else {
             return ToolOutput(text: statsText)
@@ -1816,7 +1819,9 @@ final class MCPRouter: @unchecked Sendable {
         guard let entity = try db.lookupEntity(query: query) else {
             return ToolOutput(text: "\u{2502} No entity found for \"\(query)\"")
         }
-        return ToolOutput(text: TextFormatter.formatEntitySimple(EntityCard(lookupPayload: entity)))
+        return ToolOutput(text: TextFormatter.formatEntitySimple(
+            EntityCard(lookupPayload: entity), archived: entity["archived"] as? Bool == true
+        ))
     }
 
     private func handleBrainDigest(_ args: [String: Any]) throws -> ToolOutput {
@@ -1893,6 +1898,9 @@ final class MCPRouter: @unchecked Sendable {
             let project = (thread["project"] as? String).map { " \u{00b7} \($0)" } ?? ""
             lines.append("\u{251c}\u{2500} T3 thread: \(title)\(project) \u{00b7} \(link)")
         }
+        if let reason = target["archive_reason"] as? String {
+            lines.append("\u{251c}\u{2500} Archive reason: \(reason)")
+        }
         let targetContent = (target["content"] as? String) ?? ""
         if !targetContent.isEmpty {
             lines.append(isThinking(target)
@@ -1916,21 +1924,39 @@ final class MCPRouter: @unchecked Sendable {
     private func handleBrainTags(_ args: [String: Any]) throws -> ToolOutput {
         let db = try readDB()
         let query = args["query"] as? String
-        let limit = args["limit"] as? Int ?? 50
-        let tags = try db.listTags(query: query, limit: limit)
+        let limit = min(max(1, args["limit"] as? Int ?? 50), Int(Int32.max) - 1)
+        do {
+            let list = try db.tagList(query: query, limit: limit + 1)
+            return ToolOutput(text: Self.tagListText(list, query: query, limit: limit))
+        } catch BrainDatabase.TagListError.timeLimit {
+            return ToolOutput(text: "Tag listing stopped at its 4 s limit. Results are incomplete. Try a more specific tag query.")
+        }
+    }
+
+    static func tagListText(_ list: BrainDatabase.TagList, query: String?, limit: Int = .max) -> String {
+        let tags = list.rows
         if tags.isEmpty {
             let matchingQuery = query.map { " matching \"\($0)\"" } ?? ""
-            return ToolOutput(text: "\u{2502} No tags found" + matchingQuery)
+            return "\u{2502} No tags found" + matchingQuery
         }
         var lines: [String] = []
-        lines.append("\u{250c}\u{2500} brain_tags (\(tags.count) tags)")
-        for t in tags {
+        let shown = tags.prefix(limit)
+        lines.append("\u{250c}\u{2500} brain_tags (\(shown.count) tags)")
+        if list.raw {
+            let hint = query == nil ? "Filter by a word" : "Filter by a rarer word"
+            lines.append("│ Index counts include retired and hidden notes. \(hint) for exact counts.")
+        }
+        if list.cut { lines.append("│ List incomplete at the 4 s limit.") }
+        for t in shown {
             let name = t["tag"] as? String ?? ""
             let count = t["count"] as? Int ?? 0
             lines.append("\u{2502}  \(name) (\(count))")
         }
+        if tags.count > shown.count {
+            lines.append("\u{2502}  There are more tags. Use a narrower query.")
+        }
         lines.append("\u{2514}\u{2500}")
-        return ToolOutput(text: lines.joined(separator: "\n"))
+        return lines.joined(separator: "\n")
     }
 
     private func handleBrainSupersede(_ args: [String: Any]) throws -> ToolOutput {
@@ -1987,15 +2013,8 @@ final class MCPRouter: @unchecked Sendable {
         }
         let reason = args["reason"] as? String
         let db = try writeDB()
-        guard try db.archiveChunk(id: chunkID, reason: reason) else {
+        guard let payload = try db.archiveChunkWithReceipt(id: chunkID, reason: reason) else {
             throw ToolError.notFound("Chunk not found: \(chunkID)")
-        }
-        var payload: [String: String] = [
-            "action": "archived",
-            "chunk_id": chunkID,
-        ]
-        if let reason {
-            payload["reason"] = reason
         }
         return ToolOutput(text: jsonEncode(payload))
     }
@@ -2181,7 +2200,7 @@ final class MCPRouter: @unchecked Sendable {
         return schema
     }
 
-    private static func validate(arguments: [String: Any], for toolName: String) throws {
+    static func validate(arguments: [String: Any], for toolName: String) throws {
         guard
             let tool = toolDefinitions.first(where: { ($0["name"] as? String) == toolName }),
             let schema = tool["inputSchema"] as? [String: Any]
@@ -2190,6 +2209,14 @@ final class MCPRouter: @unchecked Sendable {
         }
 
         try validate(value: arguments, against: schema, fieldPath: "arguments")
+        // Optional nulls normally count as absent, but only omission requests removal of all tags.
+        if toolName == "brain_unsubscribe", arguments["tags"] is NSNull {
+            throw ToolError.schemaValidation("tags must be an array")
+        }
+        if toolName == "brain_ack" {
+            guard let seq = arguments["seq"] as? NSNumber, CFGetTypeID(seq) != CFBooleanGetTypeID(),
+                  seq is Int64 else { throw ToolError.schemaValidation("seq must be an integer") }
+        }
     }
 
     private static func validate(value: Any, against schema: [String: Any], fieldPath: String) throws {
@@ -2477,7 +2504,7 @@ final class MCPRouter: @unchecked Sendable {
                 "type": "object",
                 "properties": [
                     "chunk_id": ["type": "string", "description": "The chunk ID to archive"],
-                    "reason": ["type": "string", "description": "Optional reason for archiving"],
+                    "reason": ["type": "string", "description": "Optional reason, scrubbed and saved for brain_expand"],
                 ] as [String: Any],
                 "required": ["chunk_id"]
             ] as [String: Any])
@@ -2497,7 +2524,7 @@ final class MCPRouter: @unchecked Sendable {
         ],
         [
             "name": "brain_unsubscribe",
-            "description": "Remove some or all of an agent's tag subscriptions.",
+            "description": "Remove the listed tag subscriptions. Omit tags to remove all. An empty list removes none.",
             "annotations": MCPRouter.writeIdempotentAnnotations,
             "inputSchema": MCPRouter.limitedInputSchema([
                 "type": "object",

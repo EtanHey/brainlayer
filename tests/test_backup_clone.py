@@ -805,6 +805,52 @@ def test_surviving_clone_growth_is_in_gate_admission(artifact_lane, monkeypatch)
     assert backup._clone_growth_reserve_bytes(output, 1000) == 2000
 
 
+def test_old_attempt_can_reach_sweep_but_still_costs_room_if_retained(tmp_path):
+    from brainlayer import backup_daily as backup
+
+    attempt = tmp_path / ".2026-10-03.db.attempt-1-old"
+    attempt.write_bytes(b"x" * 250)
+    os.utime(attempt, (1, 1))
+    assert backup._snapshot_growth(tmp_path, 1000) == ([], 0, 0)
+    _, survivors = backup._sweep_stale_backup_attempts(tmp_path, writer_started_at=None)
+    assert backup._snapshot_growth(tmp_path, 1000, survivors) == ([], 250, 750)
+
+
+@pytest.mark.parametrize("remnant,growth", [("archive", 0), ("clone", 1000), ("attempt", 750)])
+def test_room_with_remnants(artifact_lane, monkeypatch, remnant, growth):
+    from brainlayer import backup_heavy_gate as gate
+    from brainlayer import disk_space, health_facts
+
+    backup, source, output, _ = artifact_lane
+    monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", "snapshot")
+    monkeypatch.setenv("BRAINLAYER_BACKUP_STAGING_DIR", str(output))
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB", "0")
+    monkeypatch.setattr(backup, "get_db_path", lambda: source)
+    monkeypatch.setattr(backup, "_database_logical_size_bytes", lambda _: 1000)
+    monkeypatch.setattr(clone, "supported", lambda *_: False)
+    (output / "2026-10-01.db.gz").write_bytes(b"x" * 900)
+    (output / "2026-10-02.db.gz").write_bytes(b"x" * 400)
+    if remnant == "clone":
+        folder = output / ".brainlayer-clone-recent"
+        folder.mkdir()
+        (folder / "snapshot.db").write_bytes(b"x" * 250)
+    if remnant == "attempt":
+        (output / ".2026-10-03.db.attempt-1-recent").write_bytes(b"x" * 250)
+    expected = backup.MIN_RAW_FREE_BYTES + backup.COPY_CHUNK_BYTES + 1400 + growth
+    free = expected - 1
+    monkeypatch.setattr(
+        disk_space, "measure_disk_space", lambda *a, **kw: disk_space.DiskSpace(free, free, 0, "statfs", "")
+    )
+    forecast = health_facts.disk_fact(source, output)[1]
+    refusal = gate._disk_reason("m1")
+    with pytest.raises(RuntimeError, match=rf"required={expected} "):
+        backup.create_sqlite_backup_artifact(source, output, socket_path=output / "unused.sock")
+    assert forecast == expected
+    assert refusal and "needs" in refusal
+    free += 1
+    assert gate._disk_reason("m1") is None
+
+
 @pytest.mark.parametrize("case", ["dec30", "too_little", "plenty", "statfs", "vacuum", "before_compression"])
 def test_backup_room(artifact_lane, monkeypatch, case, capsys):
     from brainlayer import backup_heavy_gate, disk_space, health_facts

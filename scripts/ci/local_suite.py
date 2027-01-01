@@ -140,6 +140,14 @@ def run_jobs(jobs, root, deadline, interrupted):
                 if child.poll() is None:
                     continue
                 del active[child]
+                if child.returncode == 5 and label.startswith("part-"):
+                    # Only an empty receipt can defer to the independent assignment check.
+                    try:
+                        evidence = json.loads(output.read_text())
+                        if evidence["exit"] == 5 and evidence["ran"] == []:
+                            continue
+                    except (OSError, ValueError, KeyError, TypeError):
+                        pass
                 if child.returncode:
                     return failure(label, log, f"exited {child.returncode}")
                 if not output.is_file():
@@ -166,6 +174,8 @@ def check(directory):
         except (ValueError, TypeError, OSError, KeyError) as exc:
             print(f"FAIL: part-{i} invalid evidence ({exc})", flush=True)
             return 1
+        if receipt.get("exit") == 5 and not receipt["ran"] and i not in where.values():
+            receipt["exit"] = 0
         receipts.append(receipt)
     issues = problems(receipts, full, "{}.{}".format(*sys.version_info), PARTS)
     for i, receipt in enumerate(receipts, 1):

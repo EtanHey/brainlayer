@@ -1753,6 +1753,7 @@ class SearchMixin:
         include_hidden_source_classes: bool = False,
         consumer_scope: ConsumerScope | None = None,
         flat_scan: bool = False,
+        page_size: int | None = None,
     ) -> Dict[str, List]:
         """Run KNN search against binary-quantized vectors."""
         cursor = self._read_cursor()
@@ -1879,7 +1880,7 @@ class SearchMixin:
 
         used_match = False
 
-        def lookup(nearest=None, everything=False):
+        def lookup(nearest=None, everything=False, *, remaining=None):
             nonlocal used_match
             used_match = nearest is None
 
@@ -1900,11 +1901,15 @@ class SearchMixin:
                     WHERE 1 {where_sql}
                     LIMIT ?
                 """
-                return list(cursor.execute(flat, [nearest(k), *filter_params, n_results]))
+                if remaining is not None and tag_filter:
+                    # Reject an untagged candidate by its mapped id before reading the note.
+                    flat = flat.replace(_TAG_CHECKED_SQL, _TAG_CHECKED_SQL.replace("c.id", "v.chunk_id"))
+                limit = remaining if remaining is not None else n_results
+                return list(cursor.execute(flat, [nearest(k), *filter_params, limit]))
 
             rows = fetch(effective_k)
-            if everything:
-                return rows, False  # Every note with the tag or date was offered, so no filter lost one.
+            if everything or remaining is not None:
+                return rows, False  # Selected rows and the final suffix each get a single SQL pass.
             source_class_filter_active = bool(getattr(self, "_has_source_class", False))
             if len(rows) < n_results and (not brainbar_helper_fast_profile or source_class_filter_active):
                 retry_k = self._effective_knn_k(
@@ -1923,7 +1928,13 @@ class SearchMixin:
             from . import flat_binary
 
             results, retried, scanned = flat_binary.search(
-                cursor, query_bytes, lookup, tag=tag_filter, created=(date_from, date_to), n_results=n_results
+                cursor,
+                query_bytes,
+                lookup,
+                tag=tag_filter,
+                created=(date_from, date_to),
+                n_results=n_results,
+                page_size=page_size,
             )
             # MATCH looks at the nearest notes of every tag and day, so it can miss some that the scan finds.
             degraded = not scanned and bool(tag_filter or date_from or date_to)
@@ -2224,6 +2235,7 @@ class SearchMixin:
                 include_hidden_source_classes=include_hidden_source_classes,
                 consumer_scope=consumer_scope,
                 flat_scan=flat_scan,
+                page_size=n_results,
             )
             search_profile.emit(
                 profile_scope,

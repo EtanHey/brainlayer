@@ -753,6 +753,51 @@ final class DatabaseTests: XCTestCase {
         )
     }
 
+    func testTrigramReadFailureCannotReportDone() throws {
+        try seedTrigramMaintenanceRows(count: 4)
+        let handle = try XCTUnwrap(db.dbHandle)
+        // Arm the interrupt at statement start, after prepare, so sqlite3_step itself fails.
+        for query in ["SELECT COUNT(*) FROM chunks", "SELECT COALESCE(MAX(rowid), 0), COUNT(*)"] {
+            var events: [BrainDatabase.TrigramMaintenanceProgress] = []
+            try query.withCString { prefix in
+                func armFailure() {
+                    sqlite3_trace_v2(handle, UInt32(SQLITE_TRACE_STMT), { _, context, statement, _ in
+                        guard let context, let statement,
+                              let sql = sqlite3_sql(OpaquePointer(statement)),
+                              String(cString: sql).hasPrefix(String(cString: context.assumingMemoryBound(to: CChar.self)))
+                        else { return 0 }
+                        sqlite3_interrupt(sqlite3_db_handle(OpaquePointer(statement)))
+                        return 0
+                    }, UnsafeMutableRawPointer(mutating: prefix))
+                }
+                defer { sqlite3_trace_v2(handle, 0, nil, nil) }
+                let firstCount = query.hasPrefix("SELECT COUNT")
+                if firstCount { armFailure() }
+                XCTAssertThrowsError(try db.triggerTrigramRebuild(batchSize: 2, progress: { event in
+                    events.append(event)
+                    if event.state == .running { armFailure() }
+                })) { error in
+                    guard case BrainDatabase.DBError.step(SQLITE_INTERRUPT) = error else {
+                        return XCTFail("Unexpected error \(error)")
+                    }
+                }
+                XCTAssertEqual(events.map(\.processed), firstCount ? [] : [2])
+            }
+        }
+    }
+
+    func testTrigramReceiptCountsOnlyRowsStillPresent() throws {
+        try seedTrigramMaintenanceRows(count: 4)
+        let result = try db.triggerTrigramRebuild(batchSize: 2, progress: { event in
+            guard event.state == .running, event.processed == 2 else { return }
+            do {
+                try sqliteExecWrite(path: self.tempDBPath, sql: "DELETE FROM chunks WHERE id='trigram-maintenance-3'")
+            } catch { XCTFail("Fixture write failed: \(error)") }
+        })
+        XCTAssertEqual(result.total, 4)
+        XCTAssertEqual(result.processed, 3)
+    }
+
     func testTriggerTrigramRebuildBackfillsInBatchesWithProgress() throws {
         try seedTrigramMaintenanceRows(count: 5)
         try sqliteExecWrite(path: tempDBPath, sql: "DELETE FROM chunks_fts_trigram")
@@ -2008,6 +2053,127 @@ final class DatabaseTests: XCTestCase {
         XCTAssertFalse(relations.isEmpty, "Should include relations")
     }
 
+    func testEntityLookupFollowsMergedParentsBeforeSubstringAndStopsAtCycles() throws {
+        try db.insertEntity(id: "notes", type: "person", name: "Ada Scribe")
+        try db.insertEntity(id: "old", type: "person", name: "Ada S")
+        try db.insertEntity(id: "middle", type: "person", name: "Former spelling")
+        try db.insertEntity(id: "live", type: "person", name: "Ada Stone")
+        try db.insertChunk(id: "memo", content: "Survivor note", sessionId: "s", project: "p",
+                           contentType: "user_message", importance: 5)
+        try db.linkEntityChunk(entityId: "live", chunkId: "memo")
+        XCTAssertEqual(sqlite3_exec(db.dbHandle, """
+            ALTER TABLE kg_entities ADD COLUMN status TEXT DEFAULT 'active';
+            ALTER TABLE kg_entities ADD COLUMN parent_id TEXT;
+            UPDATE kg_entities SET status='archived', parent_id='middle' WHERE id='old';
+            UPDATE kg_entities SET status='archived', parent_id='live' WHERE id='middle';
+            INSERT INTO kg_entity_aliases(alias, entity_id, alias_type) VALUES
+              ('Ada S', 'middle', 'merge_variant'), ('Former spelling', 'live', 'merge_variant');
+            """, nil, nil, nil), SQLITE_OK)
+        let card = try XCTUnwrap(db.getPersonContext(name: "Ada S", context: nil, numMemories: 1))
+        XCTAssertEqual(card["entity_id"] as? String, "live")
+        XCTAssertEqual(card["memory_count"] as? Int, 1)
+        XCTAssertEqual(try db.lookupEntity(query: "ada s")?["entity_id"] as? String, "live")
+        try db.insertEntity(id: "current", type: "company", name: "Ada S")
+        XCTAssertEqual(try db.lookupEntity(query: "Ada S")?["entity_id"] as? String, "current")
+        XCTAssertEqual(try db.lookupEntity(query: "Ada S", entityType: "person")?["entity_id"] as? String, "live")
+        db.exec("UPDATE kg_entities SET parent_id='old' WHERE id='middle'")
+        db.exec("UPDATE kg_entity_aliases SET entity_id='old' WHERE alias='Former spelling'")
+        XCTAssertEqual(try db.lookupEntity(query: "Former spelling")?["entity_id"] as? String, "middle")
+        XCTAssertNil(try db.lookupEntity(query: "ormer spell"))
+    }
+
+    func testEntityLookupArchivedExactAfterSurvivorAndAliasBeforeLiveSubstring() throws {
+        try db.insertEntity(id: "long", type: "person", name: "Benjamin")
+        try db.insertEntity(id: "ben", type: "person", name: "Ben")
+        try db.insertEntity(id: "alias", type: "person", name: "Benny")
+        try db.insertEntity(id: "co", type: "company", name: "Other")
+        XCTAssertEqual(sqlite3_exec(db.dbHandle, """
+            ALTER TABLE kg_entities ADD COLUMN status TEXT DEFAULT 'active';
+            ALTER TABLE kg_entities ADD COLUMN parent_id TEXT;
+            UPDATE kg_entities SET status='archived' WHERE id='ben';
+            INSERT INTO kg_entity_aliases(alias, entity_id) VALUES ('Ben', 'co');
+            """, nil, nil, nil), SQLITE_OK)
+        func person(_ name: String) throws -> String? {
+            try db.lookupEntity(query: name, entityType: "person")?["entity_id"] as? String
+        }
+        XCTAssertEqual(try person("Ben"), "ben")
+        XCTAssertEqual(try person("BEN"), "ben")
+        XCTAssertEqual(try db.lookupEntity(query: "Ben")?["entity_id"] as? String, "co")
+        XCTAssertNil(try db.lookupEntity(query: "Ben", entityType: "project"))
+        db.exec("UPDATE kg_entities SET parent_id='missing' WHERE id='ben'")
+        XCTAssertEqual(try person("Ben"), "ben")
+        db.exec("UPDATE kg_entities SET parent_id='co' WHERE id='ben'")
+        XCTAssertEqual(try person("Ben"), "ben")
+        db.exec("INSERT INTO kg_entity_aliases(alias, entity_id) VALUES ('Ben', 'alias')")
+        XCTAssertEqual(try person("Ben"), "alias")
+        db.exec("UPDATE kg_entities SET parent_id='long' WHERE id='ben'")
+        XCTAssertEqual(try person("Ben"), "alias")
+        db.exec("INSERT INTO kg_entity_aliases(alias, entity_id) VALUES ('BEN', 'long')")
+        XCTAssertEqual(try person("Ben"), "long")
+        try db.insertEntity(id: "exact", type: "person", name: "BEN")
+        XCTAssertEqual(try person("Ben"), "exact")
+    }
+
+    func testEntityLookupShowsPrunedChildInsteadOfItsHierarchyParent() throws {
+        try db.insertEntity(id: "corp", type: "company", name: "Violet Corp")
+        try db.insertEntity(id: "labs", type: "company", name: "Violet Labs")
+        XCTAssertEqual(sqlite3_exec(db.dbHandle, """
+            ALTER TABLE kg_entities ADD COLUMN status TEXT DEFAULT 'active';
+            ALTER TABLE kg_entities ADD COLUMN parent_id TEXT;
+            UPDATE kg_entities SET status='archived', parent_id='corp' WHERE id='labs';
+            """, nil, nil, nil), SQLITE_OK)
+        let pruned = try XCTUnwrap(db.lookupEntity(query: "violet labs"))
+        XCTAssertEqual(pruned["entity_id"] as? String, "labs")
+        XCTAssertEqual(pruned["archived"] as? Bool, true)
+        db.exec("INSERT INTO kg_entity_aliases(alias, entity_id) VALUES ('Old Labs', 'labs')")
+        let alias = try XCTUnwrap(db.lookupEntity(query: "Old Labs"))
+        XCTAssertEqual(alias["entity_id"] as? String, "labs")
+        XCTAssertEqual(alias["archived"] as? Bool, true)
+    }
+
+    func testEntityLookupUsesOnlyCurrentAliasesOfRequestedType() throws {
+        try db.insertEntity(id: "ada", type: "person", name: "Ada Stone")
+        try db.insertEntity(id: "co", type: "company", name: "Short Name Services")
+        XCTAssertEqual(sqlite3_exec(db.dbHandle, """
+            INSERT INTO kg_entity_aliases(alias, entity_id, valid_from, valid_to) VALUES
+              ('Short Name', 'ada', NULL, NULL), ('Short Name', 'co', NULL, NULL),
+              ('Past', 'ada', NULL, '2000-01-01'), ('Future', 'ada', '2999-01-01', NULL);
+            """, nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(try db.lookupEntity(query: "short name", entityType: "person")?["entity_id"] as? String, "ada")
+        XCTAssertEqual(try db.lookupEntity(query: "Short Name", entityType: "company")?["entity_id"] as? String, "co")
+        XCTAssertNil(try db.lookupEntity(query: "Past"))
+        XCTAssertNil(try db.lookupEntity(query: "Future"))
+        try db.insertEntity(id: "exact", type: "person", name: "SHORT NAME")
+        XCTAssertEqual(try db.lookupEntity(query: "Short Name", entityType: "person")?["entity_id"] as? String, "exact")
+    }
+
+    func testEntityLookupIgnoresObservationDatesAndRespectsReadableAliasBounds() throws {
+        try sqliteExecWrite(path: tempDBPath, sql: """
+            ALTER TABLE kg_entities ADD COLUMN valid_from TEXT;
+            INSERT INTO kg_entities(id, entity_type, name, valid_from, valid_until, expired_at) VALUES
+              ('project', 'project', 'Violet', NULL, '2000-01-01', NULL),
+              ('library', 'library', 'Quartz', 'unreadable', NULL, NULL),
+              ('expired', 'library', 'Retired', NULL, NULL, '2000-01-01'),
+              ('longer', 'library', 'Unretired', NULL, NULL, NULL),
+              ('other', 'project', 'Indigo', NULL, NULL, NULL);
+            INSERT INTO kg_entity_aliases(alias, entity_id, valid_from, valid_to) VALUES
+              ('Unknown start', 'other', 'unreadable', NULL),
+              ('Unknown end', 'other', NULL, 'unreadable'),
+              ('Ended', 'other', 'unreadable', '2000-01-01'),
+              ('Later', 'other', '2999-01-01', 'unreadable');
+            """)
+        XCTAssertEqual(try db.lookupEntity(query: "Violet")?["entity_id"] as? String, "project")
+        XCTAssertEqual(try db.lookupEntity(query: "Quartz")?["entity_id"] as? String, "library")
+        let retired = try XCTUnwrap(db.lookupEntity(query: "Retired"))
+        XCTAssertEqual(retired["entity_id"] as? String, "expired")
+        XCTAssertEqual(retired["archived"] as? Bool, true)
+        for name in ["Unknown start", "Unknown end"] {
+            XCTAssertEqual(try db.lookupEntity(query: name)?["entity_id"] as? String, "other", name)
+        }
+        XCTAssertNil(try db.lookupEntity(query: "Ended"))
+        XCTAssertNil(try db.lookupEntity(query: "Later"))
+    }
+
     func testEntityLookupNotFound() throws {
         let entity = try db.lookupEntity(query: "NonexistentEntity12345")
         XCTAssertNil(entity)
@@ -2331,6 +2497,90 @@ final class DatabaseTests: XCTestCase {
         XCTAssertEqual(try db.updateChunk(id: id, importance: 9, tags: ["violet"]), ["violet"])
         XCTAssertEqual(try sqliteCount(path: tempDBPath, sql:
             "SELECT COUNT(*) FROM chunks WHERE importance=9 AND json_extract(tags,'$[0]')='violet'"), 1)
+    }
+
+    func testOldCorrectionRefusalNamesStateAndTarget() throws {
+        let cases = [
+            ("archived_at='2025-01-01'", "is archived"),
+            ("status='archived'", "is archived"),
+            ("aggregated_into='trigram-maintenance-0'", "was folded into trigram-maintenance-0"),
+            ("status='superseded'", "was superseded"),
+            ("invalid_at='2025-01-01'", "is invalid"),
+            ("status='paused'", "is inactive"),
+            ("superseded_by='trigram-maintenance-0'", "was already superseded by trigram-maintenance-0"),
+        ]
+        try seedTrigramMaintenanceRows(count: cases.count + 2)
+        try sqliteExecWrite(path: tempDBPath, sql: "ALTER TABLE chunks ADD COLUMN invalid_at TEXT")
+        for (index, entry) in cases.enumerated() {
+            let old = "trigram-maintenance-\(index + 2)"
+            try sqliteExecWrite(path: tempDBPath, sql: "UPDATE chunks SET \(entry.0) WHERE id='\(old)'")
+            let changes = sqlite3_total_changes(db.dbHandle)
+            XCTAssertThrowsError(try db.supersedeChunk(oldChunkID: old, newChunkID: "trigram-maintenance-1"), entry.0) { error in
+                XCTAssertEqual(error.localizedDescription, "Old note \(old) \(entry.1)")
+            }
+            XCTAssertEqual(sqlite3_total_changes(db.dbHandle), changes, entry.0)
+        }
+    }
+
+    func testQueuedCorrectionOfFoldedTargetKeepsBothNotes() throws {
+        let queue = URL(fileURLWithPath: brainBarTestTemporaryPath()).appendingPathComponent("\(UUID()).jsonl")
+        setenv("BRAINBAR_PENDING_STORES_PATH", queue.path, 1)
+        defer {
+            unsetenv("BRAINBAR_PENDING_STORES_PATH")
+            try? FileManager.default.removeItem(at: queue)
+        }
+        try seedTrigramMaintenanceRows(count: 2)
+        let old = "trigram-maintenance-0"
+        let line = #"{"content":"Revised estimate","tags":[],"importance":5,"source":"mcp","queue_id":"waiting","chunk_id":"queued-note","supersedes":"\#(old)"}"#
+        try Data((line + "\n").utf8).write(to: queue)
+        try sqliteExecWrite(path: tempDBPath, sql: "UPDATE chunks SET aggregated_into='trigram-maintenance-1' WHERE id='\(old)'")
+        XCTAssertEqual(db.flushPendingStores().map { $0.storedChunk.chunkID }, ["queued-note"])
+        XCTAssertEqual(try db.getChunk(id: "queued-note")?["content"] as? String, "Revised estimate")
+        XCTAssertEqual(try sqliteCount(path: tempDBPath, sql: """
+            SELECT COUNT(*) FROM chunks WHERE id='\(old)' AND aggregated_into='trigram-maintenance-1'
+              AND status='active' AND superseded_by IS NULL AND archived_at IS NULL
+            """), 1)
+        XCTAssertTrue(db.flushPendingStores().isEmpty)
+    }
+
+    func testArchiveReasonWithNULWritesNothing() throws {
+        try seedTrigramMaintenanceRows(count: 1)
+        let changes = sqlite3_total_changes(db.dbHandle)
+        XCTAssertThrowsError(try db.archiveChunk(id: "trigram-maintenance-0", reason: "first\0second")) { error in
+            XCTAssertTrue(error.localizedDescription.contains("archive reason contains NUL"))
+        }
+        XCTAssertEqual(sqlite3_total_changes(db.dbHandle), changes)
+    }
+
+    func testConcurrentCorrectionsKeepFirstSuccessor() throws {
+        try seedTrigramMaintenanceRows(count: 3)
+        let peer = BrainDatabase(path: tempDBPath)
+        defer { peer.close() }
+        let writers = [try XCTUnwrap(db), peer]
+        let old = "trigram-maintenance-0"
+        let targets = ["trigram-maintenance-1", "trigram-maintenance-2"]
+        for writer in writers {
+            XCTAssertNil(try writer.getChunk(id: old)?["superseded_by"] as? String)
+        }
+        let conflict = expectation(description: "One stale correction")
+        DispatchQueue.concurrentPerform(iterations: 2) { index in
+            let writer = writers[index]
+            do {
+                let accepted = try writer.supersedeChunk(oldChunkID: old, newChunkID: targets[index])
+                XCTAssertTrue(accepted)
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains(targets[1 - index]), "\(error)")
+                conflict.fulfill()
+            }
+        }
+        wait(for: [conflict], timeout: 1)
+        let winner = try XCTUnwrap(try db.getChunk(id: old)?["superseded_by"] as? String)
+        let loser = try XCTUnwrap(targets.first { $0 != winner })
+        XCTAssertTrue(try peer.supersedeChunk(oldChunkID: old, newChunkID: winner))
+        XCTAssertThrowsError(try peer.supersedeChunk(oldChunkID: old, newChunkID: loser)) { error in
+            XCTAssertTrue(error.localizedDescription.contains(winner))
+        }
+        XCTAssertEqual(try db.getChunk(id: old)?["superseded_by"] as? String, winner)
     }
 
     func testAuditReplacementMustBeActiveAndAcyclic() throws {

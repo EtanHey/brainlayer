@@ -64,8 +64,9 @@ class SuitePart:
     def pytest_runtest_logfinish(self, nodeid):
         self.ran.append(nodeid)
 
-    def pytest_sessionfinish(self, exitstatus):
-        if exitstatus != pytest.ExitCode.OK:
+    def pytest_sessionfinish(self, session, exitstatus):
+        empty = exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED and session.testscollected == 0
+        if exitstatus != pytest.ExitCode.OK and not empty:
             return
         receipt = {
             "python": "{}.{}".format(*sys.version_info),

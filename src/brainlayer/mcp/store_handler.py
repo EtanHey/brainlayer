@@ -302,6 +302,22 @@ async def _brain_update(
     return _error_result(f"brain_update failed after {_RETRY_MAX_ATTEMPTS} retries: {last_err}")
 
 
+def _old_note_refusal(chunk: dict, old_id: str) -> str:
+    if (successor := chunk.get("superseded_by")) is not None:
+        return f"Old note {old_id} was already superseded by {successor}"
+    if chunk.get("archived_at") is not None or chunk.get("status") == "archived":
+        return f"Old note {old_id} is archived"
+    if (keeper := chunk.get("aggregated_into")) is not None:
+        return f"Old note {old_id} was folded into {keeper}"
+    if chunk.get("status") == "superseded":
+        return f"Old note {old_id} was superseded"
+    if chunk.get("invalid_at") is not None:
+        return f"Old note {old_id} is invalid"
+    if chunk.get("status") not in (None, "active"):
+        return f"Old note {old_id} is inactive"
+    return f"Supersede failed for: {old_id}"
+
+
 async def _brain_supersede(
     old_chunk_id: str,
     new_chunk_id: str,
@@ -317,9 +333,16 @@ async def _brain_supersede(
         try:
             store = _get_vector_store()
 
-            old_chunk = store.get_chunk(old_chunk_id)
+            old_chunk = store.get_chunk(old_chunk_id, include_archived=True, include_invalid=True)
             if not old_chunk:
                 return _error_result(f"Old chunk not found: {old_chunk_id}")
+            # Let the writer verify the exact replay on its own transaction snapshot.
+            if (
+                old_chunk.get("aggregated_into") is not None
+                or old_chunk.get("invalid_at") is not None
+                or (old_chunk.get("archived_at") is not None and old_chunk.get("superseded_by") != new_chunk_id)
+            ):
+                return _error_result(_old_note_refusal(old_chunk, old_chunk_id))
             new_chunk = store.get_chunk(new_chunk_id)
             if not new_chunk:
                 return _error_result(f"New chunk not found: {new_chunk_id}")
@@ -360,7 +383,8 @@ async def _brain_supersede(
 
             ok = store.supersede_chunk(old_chunk_id, new_chunk_id)
             if not ok:
-                return _error_result(f"Supersede failed for: {old_chunk_id}")
+                current = store.get_chunk(old_chunk_id, include_archived=True, include_invalid=True)
+                return _error_result(_old_note_refusal(current or {}, old_chunk_id))
 
             return [
                 TextContent(

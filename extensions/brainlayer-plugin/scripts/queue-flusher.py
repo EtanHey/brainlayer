@@ -76,6 +76,12 @@ def _quarantine(path, line, stats, *, rejected=False):
         output.write(line)
         output.flush()
         os.fsync(output.fileno())
+    # A previous sync failure can leave the name visible but not durable on retry.
+    directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
     if stats is not None:
         stats["quarantined"] = stats.get("quarantined", 0) + 1
         if rejected:

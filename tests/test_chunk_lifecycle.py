@@ -82,6 +82,25 @@ class TestSchemaLifecycleColumns:
 
 
 class TestSupersedeChunk:
+    @pytest.mark.parametrize("text", ["", " \t\n\u2003", "!?", "אור"])
+    def test_legacy_replacement_requires_text(self, store, mock_embed, text):
+        old = _store_chunk(store, mock_embed, "Retry once")["id"]
+        target = _store_chunk(store, mock_embed, "Replacement")["id"]
+        store.conn.execute("UPDATE chunks SET content=? WHERE id=?", (text, target))
+        assert store.supersede_chunk(old, target) is bool(text.strip())
+        assert (store.get_chunk(old) is None) is bool(text.strip())
+
+    def test_stale_correction_cannot_redirect(self, store, mock_embed):
+        old = _store_chunk(store, mock_embed, "Retry once")["id"]
+        first = _store_chunk(store, mock_embed, "Retry twice")["id"]
+        stale = _store_chunk(store, mock_embed, "Retry three times")["id"]
+        assert store.supersede_chunk(old, first)
+        assert store.supersede_chunk(old, first)
+        assert not store.supersede_chunk(old, stale)
+        assert store.get_chunk(old, include_archived=True)["superseded_by"] == first
+        assert store.archive_chunk(stale)
+        assert not store.supersede_chunk(stale, first)
+
     @pytest.mark.parametrize("case", ["self", "reverse", "chain", "superseded", "archived", "aggregated", "status"])
     def test_refuse_inactive_replacement(self, store, mock_embed, case):
         old = _store_chunk(store, mock_embed, "A violet observatory")["id"]
@@ -276,6 +295,61 @@ class TestBrainSupersedeHandler:
         data = json.loads(result[0].text)
         assert data["action"] == "superseded"
         assert data["old_chunk_id"] == old["id"]
+
+    @pytest.mark.asyncio
+    async def test_supersede_replay_and_conflict(self, mock_embed):
+        from brainlayer.mcp.store_handler import _brain_supersede
+
+        old = _store_chunk(self.store, mock_embed, "Retry once")["id"]
+        first = _store_chunk(self.store, mock_embed, "Retry twice")["id"]
+        stale = _store_chunk(self.store, mock_embed, "Retry three times")["id"]
+        result = await _brain_supersede(old, first)
+        replay = await _brain_supersede(old, first)
+        assert replay == result
+        conflict = await _brain_supersede(old, stale)
+        assert conflict.is_error and first in conflict.content[0].text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("assignment", "reason"),
+        [
+            ("archived_at='2025-01-01'", "is archived"),
+            ("status='archived'", "is archived"),
+            ("aggregated_into='keeper'", "was folded into keeper"),
+            ("status='superseded'", "was superseded"),
+            ("invalid_at='2025-01-01'", "is invalid"),
+        ],
+    )
+    async def test_old_correction_refusal_names_state(self, mock_embed, assignment, reason):
+        from brainlayer.mcp.store_handler import _brain_supersede
+
+        old = _store_chunk(self.store, mock_embed, "First estimate")["id"]
+        new = _store_chunk(self.store, mock_embed, "Corrected estimate")["id"]
+        self.store.conn.execute(f"UPDATE chunks SET {assignment} WHERE id=?", (old,))
+        result = await _brain_supersede(old, new)
+        assert result.is_error and f"Old note {old} {reason}" in result.content[0].text
+        assert self.store.conn.execute("SELECT superseded_by FROM chunks WHERE id=?", (old,)).fetchone() == (None,)
+        if reason == "is invalid":
+            assert self.store.get_chunk(old, include_archived=True) is None
+
+    @pytest.mark.asyncio
+    async def test_archived_correction_replay_keeps_first_successor(self, mock_embed):
+        from brainlayer.mcp.store_handler import _brain_supersede
+
+        old = _store_chunk(self.store, mock_embed, "First report")["id"]
+        first = _store_chunk(self.store, mock_embed, "Corrected report")["id"]
+        stale = _store_chunk(self.store, mock_embed, "Another report")["id"]
+        result = await _brain_supersede(old, first)
+        assert json.loads(result[0].text)["action"] == "superseded"
+        assert self.store.archive_chunk(old)
+        before = self.store.get_chunk(old, include_archived=True)
+        assert before["archived_at"] and before["superseded_by"] == first
+        changes = self.store.conn.total_changes()
+        assert await _brain_supersede(old, first) == result
+        conflict = await _brain_supersede(old, stale)
+        assert conflict.is_error and f"Old note {old} was already superseded by {first}" in conflict.content[0].text
+        assert self.store.conn.total_changes() == changes
+        assert self.store.get_chunk(old, include_archived=True) == before
 
     @pytest.mark.asyncio
     async def test_supersede_auto_personal_requires_confirm(self, mock_embed):

@@ -3268,10 +3268,14 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         # APSW nests a savepoint when pending_store already owns the transaction.
         with self.conn:
             cursor = self.conn.cursor()
+            replacement = cursor.execute("SELECT content FROM chunks WHERE id = ?", (new_chunk_id,)).fetchone()
+            if not replacement or not (replacement[0] or "").strip():
+                return False
             changed = list(
                 cursor.execute(
                     f"""UPDATE chunks SET superseded_by = ?1, status = 'superseded'
-                        WHERE id = ?2 AND EXISTS (
+                        WHERE id = ?2 AND {lifecycle_active_sql()}
+                        AND COALESCE(status, 'active') = 'active' {current} AND EXISTS (
                             SELECT 1 FROM chunks WHERE id = ?1 AND {lifecycle_active_sql()}
                             AND COALESCE(status, 'active') = 'active' {current}
                         ) RETURNING id""",
@@ -3279,7 +3283,11 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 )
             )
             if not changed:
-                return False
+                # A retry is a success without another write. Check on this same writer snapshot.
+                replay = cursor.execute(
+                    "SELECT 1 FROM chunks WHERE id = ? AND superseded_by = ?", (old_chunk_id, new_chunk_id)
+                ).fetchone()
+                return replay is not None
             self._delete_chunk_vector(cursor, old_chunk_id)
         from .search_repo import clear_hybrid_search_cache
 
@@ -3287,11 +3295,14 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         self._invalidate_filtered_count_caches()
         return True
 
-    def get_chunk(self, chunk_id: str, *, include_archived: bool = False) -> Optional[Dict[str, Any]]:
+    def get_chunk(
+        self, chunk_id: str, *, include_archived: bool = False, include_invalid: bool = False
+    ) -> Optional[Dict[str, Any]]:
         """Get a single active chunk by ID.
 
         Soft-deleted chunks are hidden by default: archived, superseded, aggregated,
         or non-active status rows return None unless include_archived=True.
+        Invalidated rows stay hidden unless explicitly requested for a correction diagnostic.
         """
         read_conn = self._get_read_conn()
         cursor = read_conn.cursor()
@@ -3321,8 +3332,9 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         lifecycle_clauses = []
         if not include_archived:
             lifecycle_clauses.extend(lifecycle_active_clauses_present(cols))
-        if "invalid_at" in cols:
+        if "invalid_at" in cols and not include_invalid:
             lifecycle_clauses.append("invalid_at IS NULL")
+        invalid_column = f", {col_or_null('invalid_at')}" if include_invalid else ""
         lifecycle_filter = "".join(f" AND {clause}" for clause in lifecycle_clauses)
         rows = list(
             cursor.execute(
@@ -3334,7 +3346,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                       {col_or_null("archived_at")}, {archived_expr}, {status_expr},
                       {col_or_null("brick_id")}, {col_or_null("source_uri")},
                       {col_or_null("ingested_at")}, {col_or_null("topic_cluster")},
-                      {chunk_origin_expr}, {col_or_null("content_class")}, {col_or_null("source_class")}
+                      {chunk_origin_expr}, {col_or_null("content_class")}, {col_or_null("source_class")}{invalid_column}
                FROM chunks WHERE id = ?
                {lifecycle_filter}
             """,
@@ -3368,6 +3380,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             "chunk_origin": r[20],
             "content_class": r[21],
             "source_class": r[22],
+            **({"invalid_at": r[23]} if include_invalid else {}),
         }
 
     def resolve_chunk_id(self, chunk_id: str) -> str:

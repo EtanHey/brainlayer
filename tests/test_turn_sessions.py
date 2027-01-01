@@ -151,6 +151,44 @@ def test_changed_text_is_an_independent_search_result(store, variant):
     assert store.conn.execute("SELECT count(*) FROM chunk_vectors").fetchone() == (2,)
 
 
+@pytest.mark.parametrize("reader", ["writer", "manifest"])
+def test_closer_other_session_does_not_hide_own_near_turn(store, reader):
+    words = " ".join(f"token{i}" for i in range(100))
+    a = turn(A, words.replace("token0", "changed0"))
+    b = turn(B, words.replace("token99", "changedh99"))
+    incoming = turn(B, words, source_end_offset=900)
+    for row, distance in [(a, 2), (b, 3)]:
+        assert dedupe.is_near_duplicate(row["content"], words)
+        assert (dedupe.simhash64(row["content"]) ^ dedupe.simhash64(words)).bit_count() == distance
+        drain._apply_watcher(store.conn, row)
+    if reader == "manifest":
+        assert _resolved_candidate(store.conn, incoming) == (b["chunk_id"], b["source_file"], "writer_simhash")
+    else:
+        assert drain._apply_watcher(store.conn, incoming).chunk_id == b["chunk_id"]
+        counts = list(store.conn.execute("SELECT conversation_id, seen_count FROM chunks ORDER BY rowid"))
+        assert counts == [(A, 1), (B, 2)]
+
+
+def test_replayed_own_row_beats_same_session_near_retry(store):
+    words = " ".join(f"token{i}" for i in range(100))
+    original = turn(B, words)
+    drain._apply_watcher(store.conn, original)
+    drain._apply_rewind_archive(
+        store.conn,
+        dict(
+            source_file=original["source_file"], conversation_id=B, old_offset=804, new_offset=0, rewind_detected_at=101
+        ),
+    )
+    # The closest hit belongs to A. Retrying within B would return the other wording.
+    drain._apply_watcher(store.conn, turn(A, words.replace("token0", "changed0")))
+    local = turn(B, words.replace("token99", "changedh99"), queued_at=102.0)
+    drain._apply_watcher(store.conn, local)
+    retry = dict(original, source_end_offset=910, queued_at=103.0)
+    assert drain._apply_watcher(store.conn, retry).chunk_id == original["chunk_id"]
+    assert store.get_chunk(original["chunk_id"])["content"] == words
+    assert not list(store.conn.execute("SELECT * FROM chunk_id_alias"))
+
+
 def test_stop_hook_publishes_a_turn_in_each_session(store):
     spec = importlib.util.spec_from_file_location("stop_hook", ROOT / "hooks/brainbar-stop-index.py")
     hook = importlib.util.module_from_spec(spec)
@@ -247,6 +285,80 @@ def test_codex_identity_survives_a_different_filename(store, native):
     assert _resolved_candidate(store.conn, b) is not None
 
 
+def moved(event):
+    return dict(event, chunk_id="moved", source_file="archive/moved.jsonl", conversation_id="moved", queued_at=120.0)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_moved_kept_turn_survives_queue_replay(store, reverse):
+    a = turn(A)
+    b = turn(B, metadata={"codex_native_session_id": B})
+    first, second = (moved(b), b) if reverse else (b, moved(b))
+    drain._apply_watcher(store.conn, a)
+    assert _resolved_candidate(store.conn, first) is None
+    path = queue_io.enqueue_jsonl_batch([first, second], source="watcher")
+    saved = path.read_bytes()
+    assert cycle(store) == 2
+    path.write_bytes(saved)  # Commit succeeded, queue retirement did not.
+    assert cycle(store) == 2
+    assert list(
+        store.conn.execute("SELECT id, aggregated_into, seen_count, source_end_offset FROM chunks ORDER BY rowid")
+    ) == [(a["chunk_id"], None, 2, 318), (first["chunk_id"], a["chunk_id"], 1, 804)]
+    for event in (first, second):
+        assert _resolved_candidate(store.conn, event)[0] == first["chunk_id"]
+    assert store.conn.execute("SELECT count(*) FROM dedupe_audit").fetchone() == (1,)
+
+
+def test_moved_turn_with_unchanged_conversation_refreshes_position(store):
+    a, b = pair(store)
+    copy = dict(moved(b), conversation_id=B, source_end_offset=700)
+    assert _resolved_candidate(store.conn, copy)[:2] == (b["chunk_id"], b["source_file"])
+    assert drain._apply_watcher(store.conn, copy).chunk_id == b["chunk_id"]
+    assert store.conn.execute(
+        "SELECT aggregated_into, source_end_offset, source_last_queued_at FROM chunks WHERE id=?", (b["chunk_id"],)
+    ).fetchone() == (a["chunk_id"], 700, 120.0)
+    later = dict(b, chunk_id="second", source_end_offset=999)
+    assert _resolved_candidate(store.conn, later) is None
+    assert drain._apply_watcher(store.conn, later).chunk_id == "second"
+
+
+def test_moved_turn_manifest_matches_writer(store):
+    for session in (A, B):
+        event = turn(session, metadata={"codex_native_session_id": session})
+        drain._apply_watcher(store.conn, event)
+        copy = dict(moved(event), chunk_id="new-" + session)
+        match = _resolved_candidate(store.conn, copy)
+        assert match and match[:2] == (event["chunk_id"], event["source_file"])
+        assert drain._apply_watcher(store.conn, copy).chunk_id == event["chunk_id"]
+    assert store.conn.execute(
+        "SELECT source_last_queued_at FROM chunks WHERE aggregated_into IS NOT NULL"
+    ).fetchone() == (120.0,)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"created_at": "2026-12-22T12:01:00Z", "source_end_offset": 999},
+        {"project": "pear"},
+        {"content_type": "user_message"},
+        {"source_class": "subagent"},
+        {"source_class": "agent-thinking"},
+        {"content_class": "operational"},
+        {"content": TEXT.replace("<", ">")},
+        {"metadata": {"codex_native_session_id": "other"}},
+    ],
+)
+def test_moved_turn_does_not_absorb_another_saying_or_scope(store, change):
+    a = turn(A)
+    b = turn(B, metadata={"codex_native_session_id": B})
+    for event in (a, b):
+        drain._apply_watcher(store.conn, event)
+    other = dict(moved(b), **change)
+    assert _resolved_candidate(store.conn, other) is None
+    assert drain._apply_watcher(store.conn, other).chunk_id == other["chunk_id"]
+    assert _resolved_candidate(store.conn, other)[0] == other["chunk_id"]
+
+
 def test_a_decision_and_knowledge_share_default_visibility(store):
     a = turn(A, content_class="decision")
     b = turn(B, content_class="knowledge")
@@ -294,6 +406,64 @@ def test_canonical_rewind_does_not_remove_the_other_session(store):
     assert store.get_chunk(a["chunk_id"]) is None
     assert recall(store, B) == [(b["chunk_id"], TEXT, DAY[B])]
     assert store.get_chunk(b["chunk_id"], include_archived=True)["archived_at"] is None
+
+
+def test_moved_turn_requires_a_live_end_to_its_lineage(store):
+    a, b = pair(store)
+    copy = dict(moved(b), conversation_id=B)
+    middle = turn(B, conversation_id="middle", chunk_id="middle", source_file="orchard/middle.jsonl")
+    drain._apply_watcher(store.conn, middle)
+    store.conn.execute("UPDATE chunks SET aggregated_into='middle' WHERE id=?", (b["chunk_id"],))
+    assert _resolved_candidate(store.conn, copy) == (b["chunk_id"], b["source_file"], "kept_turn")
+    if store._has_invalid_at:
+        store.conn.execute("UPDATE chunks SET invalid_at=? WHERE id=?", (DAY[B], a["chunk_id"]))
+        assert _resolved_candidate(store.conn, copy) is None
+        store.conn.execute("UPDATE chunks SET invalid_at=NULL WHERE id=?", (a["chunk_id"],))
+    for parent in ("missing", b["chunk_id"]):
+        store.conn.execute("UPDATE chunks SET aggregated_into=? WHERE id='middle'", (parent,))
+        assert _resolved_candidate(store.conn, copy) is None
+
+
+def test_moved_turn_after_target_rewind_is_searchable_once(store):
+    from types import SimpleNamespace
+
+    from brainlayer.ingest.codex_manifest import _new_receipt, _plan_window
+
+    preview = []
+
+    def plan(entries):
+        preview.extend(entries)
+        return SimpleNamespace(skipped=0, deferred_entries=[])
+
+    a = turn(A)
+    b = turn(B, metadata={"codex_native_session_id": B})
+    drain._apply_watcher(store.conn, a)
+    drain._apply_watcher(store.conn, b)
+    copy = moved(b)
+    candidate = {key: value for key, value in copy.items() if key not in {"kind", "queued_at"}}
+    candidate["value_type"] = "text"
+    assert _resolved_candidate(store.conn, copy) == (b["chunk_id"], b["source_file"], "kept_turn")
+    drain._apply_rewind_archive(
+        store.conn,
+        dict(source_file=a["source_file"], conversation_id=A, old_offset=318, new_offset=0, rewind_detected_at=101),
+    )
+    assert store.search(query_text="alarm")["ids"][0] == []
+    assert _resolved_candidate(store.conn, copy) is None
+    first = _new_receipt(1)
+    _plan_window(plan, [candidate], preview, first, store.conn, dry_run=False)
+    assert first["queued_chunk_ids"] == ["moved"]
+    assert cycle(store) == 1
+    assert store.search(query_text="alarm")["ids"][0] == ["moved"]
+    assert _resolved_candidate(store.conn, copy) == ("moved", copy["source_file"], "own_id")
+    second = _new_receipt(1)
+    _plan_window(plan, [candidate], preview, second, store.conn, dry_run=False)
+    assert second["queued"] == cycle(store) == 0
+    assert drain._apply_watcher(store.conn, copy).chunk_id == "moved"
+    assert list(store.conn.execute("SELECT id, seen_count FROM chunks ORDER BY rowid")) == [
+        (a["chunk_id"], 2),
+        (b["chunk_id"], 1),
+        ("moved", 1),
+    ]
 
 
 def test_reintroduced_turn_after_its_own_rewind_keeps_lineage(store):

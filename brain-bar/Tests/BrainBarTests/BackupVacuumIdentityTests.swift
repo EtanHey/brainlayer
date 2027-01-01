@@ -25,8 +25,8 @@ final class BackupVacuumIdentityTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
-        db.close()
-        try? FileManager.default.removeItem(at: directory)
+        guard let router, let db else { return }
+        XCTAssertEqual(finishRoutedStoreFixture(router, database: db, directory: directory), .finished)
     }
 
     private func vacuum(target: URL, expected: String?) -> [String: Any] {

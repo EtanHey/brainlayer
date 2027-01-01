@@ -86,6 +86,90 @@ def notes(document: dict) -> list[str]:
     return session_coverage.judge(document, now=datetime.now(UTC))[1]
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        b'{"app":{"platform":"ios","hostedLocally":true}}',
+        b'{"turns":[{"speaker":"human","text":"What is two plus two?"},{"speaker":"assistant","text":"Four."}]}',
+        json.dumps({"query": "a long sentence " * 20}).encode(),
+        b'{"query":"What%20is%20two%20plus%20two%3F","reply":"It%20is%20four."}',
+        rb'{"query":"hello\u0020world"}',
+    ],
+)
+def test_first_night_boundary_and_rotation(home, tmp_path, monkeypatch, content):
+    memory = tmp_path / "memory.json"
+    start = time.time()
+
+    def night(seconds):
+        when = start + seconds
+        doc = measured(home, memory_path=memory, now=when)
+        return session_coverage.judge(doc, now=datetime.fromtimestamp(when, UTC))
+
+    assert night(-DAY) == ([], [])
+    monkeypatch.setattr(session_coverage, "MAX_PEEKS_PER_TOOL", 0)
+    original = put(home, ".newtool/sessions/a.json", content)
+    note = "new and in no backup, red tomorrow if it stays: .newtool 1"
+    assert night(0) == ([], [note])
+    boundary = DAY - session_coverage.NIGHT_TOLERANCE_SECONDS
+    assert night(boundary - 1) == ([], [note])
+    original.unlink()
+    put(home, ".newtool/sessions/b.pb")
+    assert night(boundary) == (["not in the backup: .newtool 1"], [])
+    for i in range(9):
+        put(home, f".newtool/sessions/{i}.json", b'{"id":1}')
+    assert night(2 * DAY) == (["not in the backup: .newtool 10"], [])
+
+
+@pytest.mark.parametrize("change", ["lost", "broken", "legacy", "rollback", "missing time"])
+def test_first_night_cannot_restart(home, tmp_path, change):
+    memory = tmp_path / "memory.json"
+    start = time.time()
+    measured(home, memory_path=memory, now=start - DAY)
+    file = put(home, ".newtool/history/a.jsonl")
+    first = measured(home, memory_path=memory, now=start)
+    assert first["uncovered"] == {".newtool": 1}
+    assert not red(first) and notes(first)
+    measured(home, memory_path=memory, now=start + 3600)
+    if change == "lost":
+        memory.unlink()
+    elif change == "broken":
+        memory.write_text("{")
+    elif change == "legacy":
+        memory.write_text(json.dumps({"gaps": json.loads(memory.read_text())["gaps"]}))
+        file.unlink()
+        put(home, ".newtool/sessions/b.json")
+    elif change == "missing time":
+        data = json.loads(memory.read_text())
+        data["gap_since"] = {}
+        memory.write_text(json.dumps(data))
+    for elapsed in (1800 if change == "rollback" else 5400, 7200):
+        assert red(measured(home, memory_path=memory, now=start + elapsed)) == ["not in the backup: .newtool 1"]
+
+
+def test_first_night_partial_search_keeps_the_clock(home, tmp_path):
+    memory = tmp_path / "memory.json"
+    now = time.time()
+    measured(home, memory_path=memory, now=now - DAY)
+    put(home, ".newtool/sessions/a.json")
+    assert not red(measured(home, memory_path=memory, now=now))
+    late = measured(home, memory_path=memory, now=now + DAY, max_seconds=-1)
+    assert red(late) == ["not in the backup: .newtool 1"]
+
+
+def test_first_night_rotation_while_waiting_for_a_turn(home, tmp_path, monkeypatch):
+    memory = tmp_path / "memory.json"
+    now = time.time()
+    measured(home, memory_path=memory, now=now - DAY)
+    old = put(home, ".newtool/history/a.jsonl")
+    assert not red(measured(home, memory_path=memory, now=now))
+    old.unlink()
+    put(home, ".newtool/history/b.jsonl")
+    with monkeypatch.context() as limited:
+        limited.setattr(session_coverage, "MAX_PEEKS_PER_TOOL", 0)
+        assert measured(home, memory_path=memory, now=now + DAY)["unread"] == {".newtool": 1}
+    assert red(measured(home, memory_path=memory, now=now + 2 * DAY)) == ["not in the backup: .newtool 1"]
+
+
 def after_listing(monkeypatch, home, *paths, failure=None):
     original = session_coverage.iter_source_files
     calls = []
@@ -802,7 +886,10 @@ def test_a_folder_with_more_files_than_one_night_looks_into_gets_a_verdict_withi
     # Its own tool writes to the newest files all day; that must not keep the older ones out of reach.
     for number in range(20):
         put(home, f".newagent/log/{number}.jsonl", b'{"event": "y"}\n')
-    assert red(measured(home, memory_path=memory)) == ["not in the backup: .newagent 1"]
+    found = measured(home, memory_path=memory)
+    assert not red(found)
+    assert "new and in no backup, red tomorrow if it stays: .newagent 1" in notes(found)
+    assert red(measured(home, memory_path=memory, now=time.time() + DAY)) == ["not in the backup: .newagent 1"]
 
 
 @pytest.mark.parametrize("partial", ["out of time", "too many files", "folder cannot be listed", "file cannot be read"])

@@ -285,7 +285,7 @@ def test_installed_helpers_keep_their_bytes():
     import hashlib
 
     from brainlayer.launchd_install import WRAPPER
-    from brainlayer.script_copy_refresh import RELEASED_HELPERS
+    from brainlayer.script_copy_refresh import FLEET_WATCHDOG_SHA256, RELEASED_HELPERS
 
     pins = {
         "brainlayer-env-run.sh": "3eb36537c0631d6555607c8ff8eaef97b413e6a2a8e5a3252fc3c095823c0086",
@@ -293,6 +293,8 @@ def test_installed_helpers_keep_their_bytes():
         "jsonl-backup.sh": "6215e6ee60e1a794d001ad3a46fcca2177aa46c5a07e3232e3884539f08948f1",
     }
     scripts = REPO / "scripts/launchd"
+    assert FLEET_WATCHDOG_SHA256 == "0858779c9496b875a5c94849601095dc7402f0297e4fe82c2041ff516c7603c6"
+    assert hashlib.sha256((scripts / "fleet-watchdog.sh").read_bytes()).hexdigest() == FLEET_WATCHDOG_SHA256
     current = {name: hashlib.sha256((scripts / name).read_bytes()).hexdigest() for name in pins}
     assert current == pins, "Update the script pin and add the new digest to RELEASED_HELPERS"
     for name in ("BrainLayer Daemon", "BrainLayer Maintenance"):

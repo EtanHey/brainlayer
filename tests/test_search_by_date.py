@@ -19,6 +19,279 @@ DAY = CASES["day"]
 AWAY = [-x for x in QUERY]
 
 
+@pytest.mark.parametrize(
+    "filters", [{"tag_filter": "common"}, {"date_from": DAY}, {"tag_filter": "common", "date_to": DAY}]
+)
+def test_wide_scan_extends_only_short_filtered_pages(store, monkeypatch, filters):
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    with store.conn:
+        for i in range(6):
+            add(store, f"far-{i}", AWAY, tags=["common"], created_at=DAY + "T09:00:00Z")
+        store.conn.execute("UPDATE chunks SET source_class='desktop' WHERE id='far-5'")
+        store.conn.execute("UPDATE chunks SET archived_at='2026-12-01' WHERE id='far-4'")
+        store.conn.execute("UPDATE chunks SET superseded_by='far-2' WHERE id='far-3'")
+        add(store, "outside", created_at="2026-12-21T09:00:00Z" if "date_to" in filters else "2026-12-01T09:00:00Z")
+        add(store, "near", tags=["common"], created_at=DAY + "T09:00:00Z")
+        store.build_binary_index()
+
+    reader = store._get_read_conn()
+    looks = []
+
+    def trace(_cursor, sql, params):
+        if "CROSS JOIN chunks c ON v.chunk_id" in sql:
+            looks.append(len(json.loads(params[0])))
+        return True
+
+    reader.set_exec_trace(trace)
+    try:
+        assert binary(store, 3)["ids"] == [["near", "outside"]]
+        assert binary(store, 1, **filters)["ids"] == [["near"]]
+        assert looks == [2, 2]
+        found = binary(store, 3, **filters)
+        assert found["ids"] == [["near", "far-2", "far-1"]]
+        assert not found.get("degraded")
+        assert looks == [2, 2, 2, 7]
+    finally:
+        reader.set_exec_trace(None)
+    _, calls = flat_tests.reference(store, 3, **filters)
+    assert calls == [2]
+
+    monkeypatch.setattr(flat_binary, "_WIDE_K", 6)
+    monkeypatch.setattr(flat_binary, "_LAST_LIMIT", 3, raising=False)
+    short = binary(store, 3, **filters)
+    if filters == {"tag_filter": "common"}:
+        assert short["ids"] == [["near"]] and short["degraded"]
+        return
+    assert short["ids"] == [["near", "far-2"]] and short["degraded"]
+    full = binary(store, 2, **filters)
+    assert full["ids"] == short["ids"] and not full.get("degraded")
+
+
+@pytest.mark.parametrize(
+    "size,expire,expected,stages",
+    [
+        (3, "overlap", ["near", "far-2", "far-1"], ["wide"]),
+        (4, "wide", ["near"], ["wide"]),
+        (4, "overlap", ["near", "far-2", "far-1"], ["wide", "overlap"]),
+        (4, None, ["near", "far-2", "far-1", "far-0"], ["wide", "overlap"]),
+    ],
+)
+def test_wide_before_sparse_overlap(store, monkeypatch, size, expire, expected, stages):
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    monkeypatch.setattr(flat_binary, "_LAST_LIMIT", 7)
+    monkeypatch.setattr(flat_binary, "_WIDE_K", 7)
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    with store.conn:
+        for i in range(9):
+            add(store, f"tag-{i}", AWAY, tags=["common"], created_at="2026-12-01T09:00:00Z")
+            add(store, f"day-{i}", AWAY, created_at=DAY + "T09:00:00Z")
+        for i in range(6):
+            add(store, f"far-{i}", AWAY, tags=["common"], created_at=DAY + "T09:00:00Z")
+        store.conn.execute("UPDATE chunks SET source_class='desktop' WHERE id='far-5'")
+        store.conn.execute("UPDATE chunks SET archived_at='2026-12-01' WHERE id='far-4'")
+        store.conn.execute("UPDATE chunks SET superseded_by='far-2' WHERE id='far-3'")
+        add(store, "outside", created_at="2026-12-01T09:00:00Z")
+        add(store, "near", tags=["common"], created_at=DAY + "T09:00:00Z")
+        store.build_binary_index()
+
+    seen = []
+    now = 0.0
+    nearest = flat_binary._Matrix.nearest
+    probe = flat_binary._probe_tag_date_rows
+
+    def scan(matrix, query, k, skip=0):
+        nonlocal now
+        if skip:
+            seen.append("wide")
+            now = 0.26 if expire == "wide" else 0.20
+        return nearest(matrix, query, k, skip)
+
+    def overlap(conn, tag, created, limit=None):
+        nonlocal now
+        if limit is not None:
+            seen.append("overlap")
+            if expire == "overlap":
+                now = 0.26  # Within a fresh budget, past the shared deadline.
+        return probe(conn, tag, created, limit)
+
+    monkeypatch.setattr(flat_binary, "monotonic", lambda: now)
+    monkeypatch.setattr(flat_binary._Matrix, "nearest", scan)
+    monkeypatch.setattr(flat_binary, "_probe_tag_date_rows", overlap)
+    result = binary(store, size, tag_filter="common", date_from=DAY)
+    assert result["ids"] == [expected]
+    assert bool(result.get("degraded")) == (len(expected) < size)
+    assert seen == stages
+
+
+def test_last_selection_skips_oversized_tag(store, monkeypatch):
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    monkeypatch.setattr(flat_binary, "_LAST_LIMIT", 3, raising=False)
+    with store.conn:
+        for i in range(3):
+            add(store, str(i), AWAY, tags=["common"])
+        add(store, "outside")
+        add(store, "near", tags=["common"])
+        store.build_binary_index()
+    result = binary(store, 3, tag_filter="common")
+    assert result["ids"] == [["near"]] and result["degraded"]
+
+
+@pytest.mark.parametrize(
+    "filters", [{"tag_filter": "common"}, {"date_from": DAY}, {"tag_filter": "common", "date_from": DAY}]
+)
+def test_last_selection_matches_exhaustive_even_beyond_wide_prefix(store, monkeypatch, filters):
+    from brainlayer import flat_binary
+
+    with store.conn:
+        for i in range(6):
+            add(store, f"far-{i}", AWAY, tags=["common"], created_at=DAY + "T09:00:00Z")
+        store.conn.execute("UPDATE chunks SET source_class='desktop' WHERE id='far-5'")
+        store.conn.execute("UPDATE chunks SET archived_at='2026-12-01' WHERE id='far-4'")
+        store.conn.execute("UPDATE chunks SET superseded_by='far-2' WHERE id='far-3'")
+        for i in range(5):
+            add(store, f"outside-{i}", created_at="2026-12-01T09:00:00Z")
+        if len(filters) == 2:
+            # Both sides exceed even twice the final limit. Only their overlap fits.
+            for i in range(9):
+                add(store, f"tag-{i}", tags=["common"], created_at="2026-12-01T09:00:00Z")
+                add(store, f"day-{i}", created_at=DAY + "T09:00:00Z")
+        add(store, "near", tags=["common"], created_at=DAY + "T09:00:00Z")
+        store.build_binary_index()
+    expected = binary(store, 5, **filters)
+    assert expected["ids"] == [["near", "far-2", "far-1", "far-0"]]
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    monkeypatch.setattr(flat_binary, "_WIDE_K", 4)
+    monkeypatch.setattr(flat_binary, "_LAST_LIMIT", 7, raising=False)
+    assert binary(store, 5, **filters) == expected
+    assert not expected.get("degraded")
+
+
+@pytest.mark.parametrize("phase", ["count", "select", "rank"])
+def test_last_selection_timeout_preserves_reader_and_matrix(store, monkeypatch, phase):
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    monkeypatch.setattr(flat_binary, "_LAST_LIMIT", 501, raising=False)
+    with store.conn:
+        for i in range(500):
+            add(store, str(i), AWAY, tags=["common"])
+        add(store, "outside")
+        add(store, "near", tags=["common"])
+        store.build_binary_index()
+    binary(store, 1)
+    matrix = flat_binary._snapshot.matrix
+    reader = store._get_read_conn()
+    expired = False
+    nearest = flat_binary._Matrix.nearest_in
+
+    def rank(*args):
+        nonlocal expired
+        expired |= phase == "rank"
+        return nearest(*args)
+
+    def trace(_cursor, sql, params):
+        nonlocal expired
+        if phase == "count" and "LIMIT 1 OFFSET" in sql and params[-1] == 501:
+            expired = True
+        if phase == "select" and "SELECT m.rowid, m.chunk_id" in sql:
+            expired = True
+        return True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(flat_binary, "monotonic", lambda: 1.0 if expired else 0.0)
+        patch.setattr(flat_binary._Matrix, "nearest_in", rank)
+        reader.set_exec_trace(trace)
+        try:
+            result = binary(store, 3, tag_filter="common")
+            assert expired and result["ids"] == [["near"]] and result["degraded"]
+        finally:
+            reader.set_exec_trace(None)
+    assert binary(store, 3, tag_filter="common")["ids"] == [["near", "499", "498"]]
+    assert flat_binary._snapshot.matrix is matrix
+
+
+def test_wide_tag_search_caches_the_recovered_page(store, monkeypatch):
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    with store.conn:
+        for i in range(5):
+            add(store, str(i), AWAY, tags=["common"])
+        add(store, "outside")
+        add(store, "near", tags=["common"])
+        store.build_binary_index()
+
+    def search():
+        return store.hybrid_search(
+            QUERY, "absentword", n_results=3, tag_filter="common", brainbar_helper_fast_profile=True
+        )
+
+    found = search()
+    assert len(found["ids"][0]) == 3 and not found.get("degraded")
+    with search_profile.collect() as repeat:
+        assert search() == found
+    assert repeat["c"] == 1
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_wide_scan_interrupt_keeps_the_previous_page_and_reader(store, monkeypatch, external):
+    import apsw
+
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    with store.conn:
+        for i in range(150):
+            add(store, str(i), AWAY, tags=["common"])
+        add(store, "outside")
+        add(store, "near", tags=["common"])
+        store.build_binary_index()
+    reader = store._get_read_conn()
+    wide = False
+    ticks = []
+
+    def trace(_cursor, sql, params):
+        nonlocal wide
+        if "CROSS JOIN chunks c ON v.chunk_id" in sql and len(json.loads(params[0])) > 2:
+            wide = True
+        return True
+
+    def caller():
+        ticks.append(wide)
+        return external and wide
+
+    monkeypatch.setattr(flat_binary, "monotonic", lambda: 10.0 if wide and not external else 0.0)
+    reader.set_exec_trace(trace)
+    reader.set_progress_handler(caller, 100)
+    try:
+        if external:
+            with pytest.raises(apsw.InterruptError):
+                binary(store, 100, tag_filter="common")
+        else:
+            found = binary(store, 100, tag_filter="common")
+            assert found["ids"] == [["near"]] and found["degraded"]
+        assert wide and any(ticks)
+        wide = False
+        ticks.clear()
+        assert reader.execute("SELECT count(*) FROM chunks WHERE length(id)>0").fetchone() == (152,)
+        assert ticks
+    finally:
+        reader.set_progress_handler(None)
+        reader.set_exec_trace(None)
+
+
 @pytest.fixture(autouse=True)
 def clock(monkeypatch):
     monkeypatch.setenv("TZ", CASES["zone"])
@@ -321,6 +594,7 @@ def test_tag_and_day_probe_limits(store, monkeypatch, outside, inside, shared):
 
     monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
     monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    monkeypatch.setattr(flat_binary, "_WIDE_K", 2)
     with store.conn:
         for i in range(outside):
             add(store, f"outside-{i}", tags=["common"], created_at="2026-12-01T09:00:00Z")
@@ -345,6 +619,7 @@ def test_single_filter_uncached_when_global_prefix_misses_notes(store, monkeypat
 
     monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
     monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    monkeypatch.setattr(flat_binary, "_WIDE_K", 2)
     outside = "2026-12-21" if "date_to" in limit else "2026-12-19"
     with store.conn:
         for i in range(2):
@@ -363,6 +638,7 @@ def test_single_filter_uncached_when_global_prefix_misses_notes(store, monkeypat
     assert repeat["flat"] == "reuse"
 
     # With the whole index in reach, even a short list is complete and reusable.
+    monkeypatch.setattr(flat_binary, "_WIDE_K", 5)
     monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 5)
     assert not binary(store, 5, **limit).get("degraded")
     assert search()["ids"] == [["far-2"]]
@@ -437,6 +713,7 @@ def test_tag_day_deadline_keeps_reader_usable(store, monkeypatch, phase):
 
     monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 100)
     monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    monkeypatch.setattr(flat_binary, "_WIDE_K", 2)
     filters = dict(tag_filter="common", date_from=DAY, date_to=DAY)
     with store.conn:
         for i in range(150):
@@ -638,6 +915,7 @@ def test_partial_tag_day_reply_after_deadline(store, helper, monkeypatch, detail
 
     monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
     monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    monkeypatch.setattr(flat_binary, "_WIDE_K", 2)
     inside = DAY + "T09:00:00Z"
     outside = "2026-12-01T09:00:00Z"
     with store.conn:
@@ -678,6 +956,7 @@ def test_partial_notice_only_for_short_filtered_pages(store, helper, monkeypatch
 
     monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
     monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    monkeypatch.setattr(flat_binary, "_WIDE_K", 2)
     with store.conn:
         for i in range(3):
             add(store, f"row-{i}", tags=["common"], created_at=DAY + "T09:00:00Z")
@@ -698,6 +977,7 @@ def test_partial_fan_out_counts_each_scope_but_warns_once(store, ask, monkeypatc
 
     monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
     monkeypatch.setattr(search_repo, "_SQLITE_VEC_MAX_K", 2)
+    monkeypatch.setattr(flat_binary, "_WIDE_K", 2)
     with store.conn:
         for i in range(3):
             add(store, f"row-{i}", tags=["common"])
@@ -967,12 +1247,16 @@ def test_file_notes_obey_filters(store, ask, query, limits):
         "INSERT INTO file_interactions(file_path, timestamp, session_id, action, project)"
         " VALUES ('src/lantern.py', '2026-12-20T09:00:00Z', 'session-1', 'edit', 'hybrid-test')"
     )
+    store.store_session_context(
+        "session-1", "hybrid-test", branch="fix/glow", plan_name="lantern", started_at="2026-12-20T08:00:00Z"
+    )
     result = asyncio.run(
         search_handler._brain_search(
             query=query, file_path="src/lantern.py", consumer="orchestrator", allow_helper_route=False, **limits
         )
     )
     text = "\n".join(part.text for part in result)
+    assert "- session- | fix/glow | plan: lantern | 2026-12-20T08:00:00" in text
     assert "**edit**" in text
     assert "orchid" in text
     assert "amber" not in text

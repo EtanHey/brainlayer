@@ -79,7 +79,7 @@ elif ! mkdir "$LOCK" 2>/dev/null; then
     owner=$(cat "$LOCK/pid")
     if [[ "$owner" =~ ^[0-9]+$ ]] && ! kill -0 "$owner" 2>/dev/null; then
       # Reap only our known lock files. Durable unsettled state below still blocks retries.
-      rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/formula.json" "$LOCK/cask.json" "$LOCK/verified-keg" "$LOCK/verified-keg.new"
+      rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/update.err" "$LOCK/formula.json" "$LOCK/cask.json" "$LOCK/verified-keg" "$LOCK/verified-keg.new"
       if ! rmdir "$LOCK"; then
         rmdir "$ROOT/update-reaper.lock"
         echo 'Unknown lock contents; inspect update.lock before recovery.' >&2
@@ -107,7 +107,7 @@ CONSOLIDATED=0
 UNKNOWN=0
 FAILURE=""
 state() { printf '%s\n%s\n%s\n' "$OP" "$1" "${2:-}" > "$ROOT/update-state.new"; mv "$ROOT/update-state.new" "$ROOT/update-state"; }
-cleanup() { rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/formula.json" "$LOCK/cask.json" "$LOCK/verified-keg" "$LOCK/verified-keg.new"; rmdir "$LOCK"; }
+cleanup() { rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/update.err" "$LOCK/formula.json" "$LOCK/cask.json" "$LOCK/verified-keg" "$LOCK/verified-keg.new"; rmdir "$LOCK"; }
 unregister_copy() {
   local answer
   if answer=$(exec "$LSREGISTER" -u "$1" 2>&1); then return 0; fi
@@ -471,7 +471,17 @@ preflight() {
   if [ -e "$ROOT/cancel-$OP" ]; then rm -f "$ROOT/cancel-$OP"; state cancelled; exit 0; fi
 }
 # Homebrew release/tap metadata fetch; no model call.
-fetch() { brew update </dev/null; }
+fetch() {
+  local rc=0
+  brew update </dev/null 2>"$LOCK/update.err" || rc=$?
+  cat "$LOCK/update.err" >&2
+  # Homebrew utils/lock.sh calls odie with this message only for contention.
+  if [ "$rc" -eq 1 ] && grep -Fxq 'Error: Another `brew update` process is already running.' "$LOCK/update.err"; then
+    state waiting 'Will update when Homebrew finishes'
+    exit 0
+  fi
+  return "$rc"
+}
 pin() {
   brew info --json=v2 --formula etanhey/layers/brainlayer > "$LOCK/formula.json"
   brew info --json=v2 --cask etanhey/layers/brainbar > "$LOCK/cask.json"

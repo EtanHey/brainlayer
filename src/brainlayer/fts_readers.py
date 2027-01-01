@@ -98,7 +98,7 @@ class Readers:
             return None
 
     def width(self) -> int:
-        setting = os.environ.get("BRAINLAYER_FTS_READERS")
+        setting = os.environ.get("BRAINLAYER_FTS_READERS") or None
         try:
             requested = self.default_width if setting is None else int(setting)
         except ValueError:

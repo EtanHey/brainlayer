@@ -290,6 +290,7 @@ enum BrainBarPublicCoverage {
 
     /// What session_coverage.py writes before a list of tools: with a count for each, or the names alone.
     private static let counted = "not in the backup|could not be checked|in no archive for three nights"
+        + "|new and in no backup, red tomorrow if it stays"
         + "|files the next nights still have to look into|databases in a format of their own, not looked into"
         + "|links out of the home folder, not followed|left out tonight, (cannot be read|damaged, or not a database"
         + "|kept changing while it was copied|no free disk space for a copy|too large to look into|its logins could not be removed"

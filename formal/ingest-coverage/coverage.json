@@ -29,7 +29,7 @@
     },
     {
       "path": "src/brainlayer/health_facts.py",
-      "sha256": "64568dfef42553e836c9edd0e84f700e710a385077e8168b3f434eadcad0d16e"
+      "sha256": "6e102fb9738df985491282d2d48ef095672715072751ca2fb0392d7ff9df8a5d"
     },
     {
       "path": "src/brainlayer/watcher.py",

@@ -491,10 +491,10 @@ def disk_fact(db_path: Path, staging_dir: Path) -> tuple[int, int, int, int]:
     from . import backup_daily as bd
     from . import backup_heavy_gate as gate
 
-    peak, reclaim = gate._snapshot_peaks(db_path, staging_dir, full=False, strict_probe=True)
-    _, required, raw_required, free, available = gate._measure_disk(staging_dir, peak, gate.host_free_gib(gate._host()))
-    if free < raw_required and available >= required:
-        return free, raw_required, raw_required, bd.MIN_RAW_FREE_BYTES
+    peak, reclaim, size = gate._snapshot_peaks(db_path, staging_dir, full=False, strict_probe=True)
+    _, required, raw, free, available = gate._measure_disk(staging_dir, peak, gate.host_free_gib(gate._host()), size)
+    if free < raw and available >= required:
+        return free, raw, raw, bd.MIN_RAW_FREE_BYTES
     return available, required, required + (reclaim - peak), bd.MIN_RAW_FREE_BYTES
 
 

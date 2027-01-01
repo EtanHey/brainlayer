@@ -29,11 +29,11 @@ def status_command(json_output: bool = typer.Option(False, "--json", help="Print
     typer.echo(f"File: {found['file']} ({found['bytes']:,} bytes)")
     if found["problem"]:
         typer.echo(f"Problem: {found['problem']}")
-    typer.echo(
-        f"Written {found['written']}, private {found['private']}, dropped {found['dropped']}, "
-        f"failed {found['failed']}, "
-        f"left out {found['left_out']}, over the size limit {found['over_limit']}"
-    )
+    group = found["without_row"]
+    endings = ", ".join(f"{n} {state}" for state, n in group["endings"].items())
+    typer.echo(f"Written {found['written']}, without a row {group['total']}")
+    typer.echo(f"Endings: {endings}. {group['empty']} found nothing.")
+    typer.echo(found["notice"])
 
 
 def register(app: typer.Typer) -> None:

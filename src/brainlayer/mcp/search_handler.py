@@ -844,6 +844,25 @@ def _kg_facts_sql(
         return None  # The implicit route reports the failure once, even without a card.
 
 
+def _file_session_details(file_path: str, session_ids: list[str], project: str | None, consumer_scope: Any):
+    """Add context only for the scoped history, independently of the filtered notes."""
+    parts = []
+    try:
+        from ..engine import RecallResult, file_session_contexts
+
+        with _vector_store_checkout() as store:
+            summaries, incomplete = file_session_contexts(store, session_ids, tolerate_errors=True)
+        summaries = _filter_rows_for_consumer_scope(summaries, project, consumer_scope)
+        if summaries:
+            parts.append(_text_content(RecallResult(target=file_path, session_summaries=summaries).format()))
+    except Exception:
+        logger.warning("Could not read file session details", exc_info=True)
+        incomplete = True
+    if incomplete:
+        parts.append(_text_content("Could not read file session details. Try again for the full answer."))
+    return parts
+
+
 def _combined_answer(first: Any, notes: Any, missing_first: str):
     """Join successful text blocks, preserving the first error if neither lookup succeeded."""
     # Errors are PlainResult in the helper and CallToolResult in the library.
@@ -1235,6 +1254,8 @@ async def _brain_search_dispatch(
                 brainbar_helper_fast_profile=brainbar_helper_fast_profile,
                 consumer_scope=consumer_scope,
             )
+            if isinstance(history, list) and history and session_ids:
+                history.extend(_file_session_details(file_path, session_ids, project, consumer_scope))
         else:
             notes = await _recall(
                 file_notes_only=True,

@@ -7,6 +7,7 @@ import stat
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
+from ..chunk_write import canonical_content_hash
 from ..dedupe import (
     TurnSession,
     _active_clause,
@@ -14,9 +15,12 @@ from ..dedupe import (
     _existing_alias,
     _scope_clause,
     _visibility_clause,
+    can_match_near,
     find_duplicate,
+    moved_kept_turn,
     normalized_exact_hash,
     resolve_watcher_id,
+    turn_eligibility,
 )
 from ..ingest_denylist import is_denylisted
 from ..source_visibility import is_hidden_source_class
@@ -200,6 +204,39 @@ def _resolved_candidate(db, row, *, resolved_id=None):
         indexed=bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='idx_chunks_dedupe_hash'").fetchone()),
     )
     if exact is None:
+        if session and row.get("source_file"):
+            values = dict(row, content=content, content_type=row.get("content_type") or "assistant_text")
+            eligibility = turn_eligibility(db, values)
+            kept = moved_kept_turn(db, values, session, eligibility)
+            if kept:
+                return (*kept, "kept_turn")
+            if not can_match_near(content):
+                return None
+            # Only the displaced near match changes ordinary recovery. A global
+            # exact turn in another session still needs its own row.
+            hit, _ = find_duplicate(
+                db,
+                chunk_id=row["chunk_id"],
+                content=content,
+                created_at=row.get("created_at"),
+                project=row.get("project"),
+                content_type=values["content_type"],
+                hidden=is_hidden_source_class(row.get("source_class")),
+                exclude_sources=("t3",),
+            )
+            if hit and hit.near_query:
+                local = hit.near_query.best(db, content, session)
+                if local and local.canonical_chunk_id != hit.canonical_chunk_id:
+                    # A legacy exact row without dedupe keys still takes precedence.
+                    from ..drain import _turn_duplicate
+
+                    values["content_hash"] = canonical_content_hash(content)
+                    prior, _ = _turn_duplicate(db, values, hit, session, eligibility, has_own_row=False)
+                    if prior:
+                        return None
+                    return db.execute(
+                        "SELECT id, source_file, 'writer_simhash' FROM chunks WHERE id=?", (local.canonical_chunk_id,)
+                    ).fetchone()
         return None
     return db.execute("SELECT id, source_file, 'exact_hash' FROM chunks WHERE id=?", (exact,)).fetchone()
 

@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import errno
 import fcntl
+import hashlib
 import importlib.util
 import json
 import logging
@@ -72,6 +73,12 @@ def one_day_long(monkeypatch):
     monkeypatch.setattr(question_record, "date", Today)
 
 
+@pytest.fixture(autouse=True)
+def no_model_files_check(monkeypatch):
+    """A helper checks the model's files on a thread after its first answer. Its late log line is not the recorder's."""
+    monkeypatch.setattr("brainlayer.bge_folder.check_weights", lambda: None)
+
+
 @pytest.fixture
 def env_file(tmp_path, monkeypatch):
     path = tmp_path / "brainlayer.env"
@@ -108,8 +115,8 @@ def ask(record, *requests, answer=ANSWER):
 
 def counts(db_path):
     found = question_record.status(db_path)
-    names = ("written", "private", "dropped", "failed", "left_out", "over_limit")
-    return {name: found[name] for name in names if found.get(name)}
+    totals = {"written": found["written"], "without_row": found["without_row"]["total"]}
+    return {name: n for name, n in totals.items() if n}
 
 
 def files(db_path):
@@ -303,12 +310,14 @@ def leaks(found):
 
 def test_no_planted_secret_is_ever_written_logged_or_shown(monkeypatch, caplog, db_path, switched_on):
     monkeypatch.setenv("BRAINLAYER_DB", str(db_path))
-    found = everything_kept(monkeypatch, caplog, db_path, QuestionRecord(db_path))
+    record = QuestionRecord(db_path)
+    found = everything_kept(monkeypatch, caplog, db_path, record)
+    record._hourly()
     assert len(found) > 400 and len(found[-1][1]) > 250
     assert leaks(found) == []
     seen = counts(db_path)
-    assert seen["written"] > 200 and seen["private"] > 200
-    assert seen["written"] + seen["private"] == (len(found) - 1) * (1 + len(FILTERS))  # None failed.
+    assert seen["written"] > 200 and seen["without_row"] > 200
+    assert seen["written"] + seen["without_row"] == (len(found) - 1) * (1 + len(FILTERS))  # None failed.
 
 
 def test_a_lock_left_by_another_test_is_not_taken_for_a_row(monkeypatch, caplog, db_path, switched_on):
@@ -343,8 +352,8 @@ def test_the_leak_check_notices_a_broken_cleaning_step(monkeypatch, caplog, db_p
         monkeypatch.setattr(question_record, "_row", lambda asked: asked)
     if fault == "cleaned after writing":
 
-        def append_then_clean(self, folder, row):
-            real_append(self, folder, row)
+        def append_then_clean(self, row):
+            real_append(self, row)
             path = db_path.parent / "question-record" / "questions.ndjson"
             lines = path.read_text().splitlines(keepends=True)
             try:
@@ -362,15 +371,17 @@ def test_the_leak_check_notices_a_broken_cleaning_step(monkeypatch, caplog, db_p
 @pytest.mark.parametrize("question, parts", GIVES)
 def test_a_question_that_gives_a_value_is_not_kept_at_all(question, parts, db_path, switched_on):
     assert all(part in question for part in parts)
-    ask(QuestionRecord(db_path), search(question), search("an ordinary question", tag=question))
-    assert counts(db_path) == {"private": 2}
+    record = QuestionRecord(db_path)
+    ask(record, search(question), search("an ordinary question", tag=question))
+    assert record._pending.total() == 2 and not counts(db_path)
     assert rows(db_path) == []
 
 
 @pytest.mark.parametrize("question", TOPICS)
 def test_a_question_that_names_a_secret_is_not_kept_either(question, db_path, switched_on):
-    ask(QuestionRecord(db_path), search(question), search("an ordinary question", tag=question))
-    assert (counts(db_path), rows(db_path)) == ({"private": 2}, [])
+    record = QuestionRecord(db_path)
+    ask(record, search(question), search("an ordinary question", tag=question))
+    assert (record._pending.total(), rows(db_path)) == (2, [])
 
 
 @pytest.mark.parametrize("question", [*ABOUT, *ABOUT_AT_THE_END])
@@ -395,8 +406,9 @@ def test_an_ordinary_question_stays_as_asked(question, db_path, switched_on):
     ],
 )
 def test_a_label_in_the_question_and_its_value_in_a_filter_is_not_written(question, filters, db_path, switched_on):
-    ask(QuestionRecord(db_path), search(question, **filters))
-    assert (counts(db_path), rows(db_path)) == ({"private": 1}, [])
+    record = QuestionRecord(db_path)
+    ask(record, search(question, **filters))
+    assert (record._pending.total(), rows(db_path)) == (1, [])
 
 
 def test_a_failed_cleaning_step_writes_nothing_and_is_counted(monkeypatch, caplog, db_path, switched_on):
@@ -404,16 +416,18 @@ def test_a_failed_cleaning_step_writes_nothing_and_is_counted(monkeypatch, caplo
         raise ValueError(f"cannot clean {text}")
 
     monkeypatch.setattr(question_record, "clean", fail)
-    ask(QuestionRecord(db_path), search("harbour plan"), search("harbour plan two"))
+    record = QuestionRecord(db_path)
+    ask(record, search("harbour plan"), search("harbour plan two"))
     assert rows(db_path) == []
-    assert counts(db_path) == {"failed": 2}
+    assert record._pending == {"answered|1-2|no": 2} and not counts(db_path)
     assert [entry.getMessage() for entry in caplog.records] == ["question record: ValueError"]
 
 
 def test_personal_numbers_go_even_while_the_store_keeps_them(monkeypatch, db_path, switched_on):
     monkeypatch.setenv("BRAINLAYER_MASK_PERSONAL_NUMBERS", "off")
-    ask(QuestionRecord(db_path), search(f"ID {ID}"))
-    assert counts(db_path) == {"private": 1}
+    record = QuestionRecord(db_path)
+    ask(record, search(f"ID {ID}"))
+    assert record._pending.total() == 1
 
 
 def test_only_what_has_the_shape_of_a_note_id_is_kept_as_one(db_path, switched_on):
@@ -540,7 +554,7 @@ def test_a_question_that_waits_for_the_folder_is_not_written_after_the_end(
 
 
 @ENDS
-@pytest.mark.parametrize("step", ["_read_counts", "_write_all"])
+@pytest.mark.parametrize("step", ["_read_periods", "_write_all"])
 def test_the_counts_are_not_replaced_after_the_end(step, end, env_file, switched_on, db_path, monkeypatch):
     record, real = QuestionRecord(db_path), getattr(question_record, step)
     ask(record, search("before"), search(_unrecorded=True))
@@ -552,7 +566,8 @@ def test_the_counts_are_not_replaced_after_the_end(step, end, env_file, switched
         return found
 
     monkeypatch.setattr(question_record, step, and_then_it_ends)
-    ask(record, search(_unrecorded=True))
+    ask(record, *[search(_unrecorded=True)] * 4)
+    record._hourly()
     assert files(db_path) == before  # No new counts and no temporary file.
 
 
@@ -653,7 +668,7 @@ def test_no_folder_is_made_for_a_question_that_was_waiting_at_the_end(env_file, 
 def test_while_it_is_off_nothing_is_kept_for_later(env_file, db_path, caplog):
     record = QuestionRecord(db_path)
     ask(record, search("harbour plan"), search("harbour " * 1_001), search(_unrecorded=True))
-    assert (record._waiting.qsize(), dict(record._uncounted)) == (0, {})
+    assert (record._waiting.qsize(), dict(record._pending)) == (0, {})
     assert caplog.records == []
     switch(env_file, "on")
     ask(record, search("on again"))
@@ -706,7 +721,8 @@ def test_the_answer_leaves_first_and_is_the_same_byte_for_byte(helper, db_path, 
     helper._question_record._waiting.join()
     ask(helper._question_record, search())
     # The one being written, MAX_WAITING in the queue and the one after; the other 10 found it full.
-    assert counts(db_path) == {"written": question_record.MAX_WAITING + 2, "dropped": 10}
+    helper._question_record._hourly()
+    assert counts(db_path) == {"written": question_record.MAX_WAITING + 2, "without_row": 10}
 
 
 def test_settings_that_cannot_be_read_hold_no_search(helper, db_path, switched_on, monkeypatch):
@@ -804,18 +820,22 @@ def test_a_question_that_cannot_be_taken_never_raises_into_the_search(db_path, s
     record.offer({"method": "brain_search", "arguments": ["harbour"]}, ANSWER)
     ask(record, search("a plain one"))
     assert [row["query"] for row in rows(db_path)] == ["a plain one"]
-    assert counts(db_path) == {"written": 1, "failed": 3}
+    assert counts(db_path) == {"written": 1}
+    assert record._pending == {"answered|1-2|no": 2, "not known|not known|not known": 1}
     assert "harbour" not in caplog.text
     assert {entry.threadName for entry in caplog.records} == {"question-record"}  # A log is a file too.
 
 
-def test_counts_that_could_not_be_written_come_with_the_next_question(db_path, switched_on, monkeypatch):
+def test_failed_writes_wait_in_the_pool_until_the_next_hour(db_path, switched_on, monkeypatch):
     record = QuestionRecord(db_path)
     with monkeypatch.context() as patch:
         no_space(patch, None)
         ask(record, search("one"), search("two"))
     ask(record, search("three"))
-    assert counts(db_path) == {"written": 1, "failed": 2}
+    assert counts(db_path) == {"written": 1}
+    ask(record, *[search(_unrecorded=True)] * 3)
+    record._hourly()
+    assert counts(db_path) == {"written": 1, "without_row": 5}
 
 
 # 5. The file
@@ -839,7 +859,7 @@ def test_the_folder_and_the_file_are_private_from_the_first_byte(db_path, switch
     folder = db_path.parent / "question-record"
     assert {mode for path, mode in seen if path == str(folder)} == {0o700}
     assert {mode for path, mode in seen if path != str(folder)} == {0o600}
-    assert {path.name for path in folder.iterdir()} == {"questions.ndjson", "counts.json"}
+    assert {path.name for path in folder.iterdir()} == {"questions.ndjson"}
 
 
 @pytest.mark.parametrize("whole", [0, 1])
@@ -851,10 +871,12 @@ def test_the_next_row_is_whole_after_a_crash_in_the_middle_of_one(whole, db_path
     with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "w") as file:
         file.write('{"n":2,"asked_at":"2026-12-29T10:00:00+02:00","query":"half a')
     assert question_record.status(db_path)["written"] == whole
-    ask(QuestionRecord(db_path), search("after the crash"), search("and one more"))
+    record = QuestionRecord(db_path)
+    ask(record, search("after the crash"), search("and one more"))
     expected = ["before the crash"] * whole + ["after the crash", "and one more"]
     assert [(row["n"], row["query"]) for row in rows(db_path)] == list(enumerate(expected, 1))
-    assert counts(db_path) == {"written": whole + 2, "failed": 1}  # The question of the torn row.
+    assert counts(db_path) == {"written": whole + 2}
+    assert record._pending == {"not known|not known|not known": 1}
 
 
 def test_it_stops_at_its_size_limit_and_counts(db_path, switched_on, monkeypatch):
@@ -864,7 +886,8 @@ def test_it_stops_at_its_size_limit_and_counts(db_path, switched_on, monkeypatch
     path = db_path.parent / "question-record" / "questions.ndjson"
     monkeypatch.setattr(question_record, "MAX_BYTES", path.stat().st_size * 2 + 5)
     ask(record, search(), search(), search())
-    assert counts(db_path) == {"written": 2, "over_limit": 2}
+    assert counts(db_path) == {"written": 2}
+    assert record._pending == {"answered|1-2|no": 2}
     assert path.stat().st_size <= question_record.MAX_BYTES
 
 
@@ -910,8 +933,9 @@ def test_time_machine_leaves_it_out(db_path, switched_on):
     ids=["marked", "health check", "harness probe"],
 )
 def test_measuring_runs_and_the_health_check_are_left_out_and_counted(request_, db_path, switched_on):
-    ask(QuestionRecord(db_path), request_)
-    assert counts(db_path) == {"left_out": 1}
+    record = QuestionRecord(db_path)
+    ask(record, request_)
+    assert record._pending == {"answered|1-2|no": 1} and not counts(db_path)
 
 
 def script(name):
@@ -923,8 +947,9 @@ def script(name):
 
 
 def test_what_the_harness_probe_lets_an_agent_ask_is_left_out(db_path, switched_on):
-    ask(QuestionRecord(db_path), search(script("harness_probe_contract.py").QUERY))
-    assert counts(db_path) == {"left_out": 1}
+    record = QuestionRecord(db_path)
+    ask(record, search(script("harness_probe_contract.py").QUERY))
+    assert record._pending == {"answered|1-2|no": 1} and not counts(db_path)
 
 
 def test_the_transport_smoke_sends_the_mark(monkeypatch, tmp_path):
@@ -1356,7 +1381,7 @@ def ask_route(tmp_path, db_path, switched_on, monkeypatch):
     from brainlayer import engine
     from brainlayer.mcp import search_handler
 
-    def ask_one(query, hits, faults):
+    def ask_one(query, hits, faults, *, private=False):
         store = NotesStore(hits, faults)
         model = SimpleNamespace(embed_query=lambda text: time.sleep(0.3 if "late" in faults else 0) or [0.0])
         entities = [{"id": "e1", "name": "Harbour"}] if "facts" in faults else []
@@ -1380,6 +1405,9 @@ def ask_route(tmp_path, db_path, switched_on, monkeypatch):
         helper = HybridSearchHelper(tmp_path / "h.sock", db_path)
         reply = reply_of(helper, search(query, consumer="orchestrator"))
         helper._question_record._waiting.join()
+        if private:
+            assert json.loads(reply)["ok"] and not rows(db_path)
+            return reply, None
         (row,) = rows(db_path)
         return re.sub(rb'"ms":\{[^{}]*\}', b'"ms":{}', reply), row
 
@@ -1463,10 +1491,10 @@ def test_status_shows_the_counts_and_never_a_question(db_path, switched_on, monk
     assert shown.exit_code == 0
     assert "Recording questions: recording" in shown.output
     assert f"Last day: {TODAY}" in shown.output
-    assert "Written 1, private 0, dropped 0, failed 0, left out 1, over the size limit 0" in shown.output
+    assert "Written 1, without a row 0" in shown.output
     assert "harbour" not in shown.output
     as_json = json.loads(CliRunner().invoke(app, ["questions-record", "status", "--json"]).output)
-    assert (as_json["written"], as_json["left_out"], as_json["problem"]) == (1, 1, None)
+    assert (as_json["written"], as_json["without_row"]["total"], as_json["problem"]) == (1, 0, None)
 
 
 def test_status_makes_nothing_and_names_a_folder_it_cannot_trust(db_path, env_file):
@@ -1474,3 +1502,484 @@ def test_status_makes_nothing_and_names_a_folder_it_cannot_trust(db_path, env_fi
     assert list(db_path.parent.iterdir()) == []
     open_to_others(None, db_path.parent / "question-record")
     assert question_record.status(db_path)["problem"] == "not private"
+
+
+def test_private_search_leaves_no_folder(db_path, switched_on):
+    ask(QuestionRecord(db_path), search(TOPICS[0], project="invented-orchard"))
+    assert not (db_path.parent / "question-record").exists()
+
+
+def test_private_diagnostics_match_ordinary(ask_route, monkeypatch, caplog):
+    monkeypatch.setenv("BRAINLAYER_SEARCH_PROFILE", "1")
+
+    def events(query, private):
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            ask_route(query, 2, {}, private=private)
+        shape = []
+        for entry in caplog.records:
+            if entry.name == "brainlayer.search_profile":
+                event = json.loads(entry.getMessage())
+                shape.append((event["scope"], event["step"], sorted(event)))
+            else:
+                shape.append((entry.name, entry.levelno, entry.msg))
+        assert any(len(fields) and isinstance(fields, list) for _, _, fields in shape)
+        return shape
+
+    private = events("password orchard", True)
+    assert not re.search(r"password|orchard|private", caplog.text, re.I)
+    assert private == events("harbours orchard", False)
+
+
+def ends(db_path):
+    return db_path.parent / "question-record" / "without-row.json"
+
+
+@pytest.mark.parametrize("reason", ["private", "left out", "too long", "dropped", "over limit"])
+def test_no_row_changes_no_file(reason, db_path, switched_on, monkeypatch):
+    record = QuestionRecord(db_path)
+    ask(record, search())
+    folder = ends(db_path).parent
+
+    def snapshot():
+        return files(db_path), {p: (p.stat().st_mtime_ns, p.stat().st_ctime_ns) for p in [folder, *folder.iterdir()]}
+
+    before = snapshot()
+    if reason == "dropped":
+        with monkeypatch.context() as patch:
+            patch.setattr(record._waiting, "put_nowait", raising(question_record.queue.Full()))
+            record.offer(search(), ANSWER)
+        record._take(*record._missed)
+        assert record._pending == {"answered|1-2|no": 1}
+    elif reason == "over limit":
+        monkeypatch.setattr(question_record, "MAX_BYTES", (folder / "questions.ndjson").stat().st_size + 5)
+        ask(record, search())
+    else:
+        requests = {"private": search(TOPICS[0]), "left out": search(_unrecorded=True), "too long": search("x" * 8001)}
+        ask(record, requests[reason])
+    assert snapshot() == before
+
+
+def test_writer_reschedules_after_clock_set_back(monkeypatch, db_path):
+    record = QuestionRecord(db_path)
+    now = datetime.combine(TODAY, datetime.min.time()).timestamp() + 3599
+    patch_clock(monkeypatch, question_record, time=lambda: now)
+    waits = []
+
+    def get(timeout):
+        nonlocal now
+        waits.append(timeout)
+        if len(waits) == 2:
+            raise StopIteration
+        now -= 86400
+        raise question_record.queue.Empty
+
+    monkeypatch.setattr(record._waiting, "get", get)
+    monkeypatch.setattr(record, "_hourly", lambda: pytest.fail("early publication"))
+    with pytest.raises(StopIteration):
+        record._run()
+    assert waits == [1, 1]
+
+
+def test_same_endings_same_files_and_status(db_path, switched_on, monkeypatch):
+    now = time.time() + 2
+    patch_clock(monkeypatch, question_record, time=lambda: now)
+
+    def run(name, fifth):
+        nonlocal now
+        path = db_path.parent / name / db_path.name
+        path.parent.mkdir()
+        record = QuestionRecord(path)
+        ask(record, search(), search(TOPICS[0]), search(_unrecorded=True), search("x" * 8001))
+        ask(record, search(_unrecorded=True), answer={"ok": False})
+        record._hourly()
+        assert counts(path) == {"written": 1}
+
+        def snapshot():
+            status = question_record.status(path)
+            status.pop("file")
+            assert not {"private", "left_out", "dropped", "failed", "over_limit"} & status.keys()
+            return files(path), json.dumps(status)
+
+        before = snapshot()
+        ask(record, fifth)
+        assert snapshot() == before
+        now += 3600
+        record._hourly()
+        assert counts(path) == {"written": 1, "without_row": 5}
+        assert json.loads(ends(path).read_bytes())[0]["counts"] == {
+            "answered|1-2|no": 4,
+            "failed|not known|not known": 1,
+        }
+        return before, snapshot()
+
+    private = run("first", search(TOPICS[0]))
+    now -= 3600
+    assert private == run("second", search(_unrecorded=True))
+
+
+def test_both_legacy_files_are_read_only(db_path, switched_on):
+    folder = ends(db_path).parent
+    folder.mkdir(mode=0o700)
+    legacy = {
+        "counts.json": b'{"private":1,"left_out":2,"failed":3,"dropped":4,"over_limit":5}\n',
+        "private-ends.json": b'[{"from":"2026-01-01","to":"2026-01-01","counts":{"answered|none|no":5}}]',
+    }
+    for name, data in legacy.items():
+        (folder / name).touch(mode=0o600)
+        (folder / name).write_bytes(data)
+    times = {name: (folder / name).stat().st_mtime_ns for name in legacy}
+    record = QuestionRecord(db_path)
+    ask(record, *[search(_unrecorded=True)] * 5)
+    record._hourly()
+    assert {name: (folder / name).stat().st_mtime_ns for name in legacy} == times
+    assert {name: (folder / name).read_bytes() for name in legacy} == legacy
+    group = question_record.status(db_path)["without_row"]
+    assert group["total"] == 25 and group["empty"] == 5
+    assert group["endings"]["not known"] == 15 and group["endings"]["answered"] == 10
+
+
+def test_private_existing_files_unchanged(db_path, switched_on):
+    record = QuestionRecord(db_path)
+    ask(record, search(), search(_unrecorded=True))
+    ask(record, *[search(TOPICS[0])] * 5)
+    record._hourly()
+    folder = ends(db_path).parent
+
+    def snapshot():
+        return files(db_path), {p: p.stat().st_mtime_ns for p in [folder, *folder.iterdir()]}
+
+    before = snapshot()
+    ask(record, *[search(TOPICS[0])] * 6)
+    assert snapshot() == before
+
+
+def test_private_closed_counts(db_path, switched_on, caplog, monkeypatch):
+    record = QuestionRecord(db_path)
+    for n, degraded, cut in [(0, False, False), (2, True, False), (3, False, True), (6, False, False)]:
+        record.offer(
+            search(TOPICS[0]),
+            {"ok": True},
+            lookups=[
+                question_record.Lookup(
+                    question_record.State.FALLBACK if degraded else question_record.State.ANSWERED, NOTES[:1] * n, cut
+                )
+            ],
+        )
+    record.offer(search(TOPICS[0]), {}, lookups=[question_record.failed_lookup(TimeoutError(TOPICS[0]))])
+    record._waiting.join()
+    record._take(time.time(), dict(query=TOPICS[0], filters={}, answer=WORDS, cut=WORDS, returned=WORDS))
+    monkeypatch.setattr(question_record, "_ending_key", raising(ValueError(TOPICS[0])), raising=False)
+    ask(record, search(TOPICS[0]))
+    assert not caplog.records and not ends(db_path).parent.exists()
+    assert record._pending == {
+        "answered|none|no": 1,
+        "fallback|1-2|no": 1,
+        "answered|3-5|yes": 1,
+        "answered|more|no": 1,
+        "timed out|not known|yes": 1,
+        "not known|not known|not known": 2,
+    }
+
+
+def test_private_full_hour(db_path, switched_on, monkeypatch):
+    record = QuestionRecord(db_path)
+    path = ends(db_path)
+    yesterday = TODAY - timedelta(days=1)
+    monkeypatch.setitem(globals(), "TODAY", yesterday)
+    monkeypatch.setattr(record._settings, "read", lambda: (True, TODAY, 0))
+    for _ in range(4):
+        record.offer(search(TOPICS[0]), ANSWER, datetime.combine(yesterday, datetime.min.time()).timestamp())
+    record._waiting.join()
+    record._hourly()
+    assert not path.exists()
+    monkeypatch.setitem(globals(), "TODAY", yesterday + timedelta(days=1))
+    ask(record, *[search(TOPICS[0])] * 3)
+    record._hourly()
+    assert json.loads(path.read_bytes()) == [
+        {"from": str(yesterday), "to": str(TODAY), "counts": {"answered|1-2|no": 7}}
+    ]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    before = path.read_bytes()
+    os.utime(path, (1, 1))
+    restarted = QuestionRecord(db_path)
+    restarted._hourly()
+    assert path.stat().st_mtime > 1 and path.read_bytes() == before
+    ask(restarted, *[search(TOPICS[0])] * 5)
+    restarted._hourly()
+    assert counts(db_path) == {"without_row": 12}
+
+
+def test_private_every_addition_waits_for_five(db_path, switched_on):
+    record = QuestionRecord(db_path)
+    ask(record, *[search(TOPICS[0])] * 5)
+    record._hourly()
+    path = ends(db_path)
+    before = path.read_bytes()
+    os.utime(path, (1, 1))
+    ask(record, search(TOPICS[0]))
+    record._hourly()
+    assert path.stat().st_mtime > 1 and path.read_bytes() == before
+    ask(record, *[search(TOPICS[0])] * 4)
+    record._hourly()
+    assert counts(db_path) == {"without_row": 10}
+
+
+@pytest.mark.parametrize("change", ["off", "on", "expired"])
+def test_private_switch(db_path, switched_on, env_file, change, monkeypatch):
+    record = QuestionRecord(db_path)
+    ask(record, *[search(TOPICS[0])] * 5)
+    if change == "expired":
+        monkeypatch.setitem(globals(), "TODAY", TODAY + timedelta(days=1))
+    else:
+        env_file.write_text(
+            f"BRAINLAYER_RECORD_QUESTIONS={change}\nBRAINLAYER_RECORD_QUESTIONS_UNTIL={TODAY}\n# changed"
+        )
+    record._hourly()
+    assert not ends(db_path).parent.exists() and not record._pending
+
+
+def test_private_status(db_path, switched_on, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_DB", str(db_path))
+    record = QuestionRecord(db_path)
+    ends(db_path).parent.mkdir(mode=0o700)
+    old = ends(db_path).with_name("counts.json")
+    old.touch(mode=0o600)
+    old.write_text('{"private": 17}')
+    assert question_record.status(db_path)["problem"] is None
+    ask(record, *[search(TOPICS[0])] * 5, answer={"ok": True, "metadata": {"structuredContent": {"results": []}}})
+    assert counts(db_path) == {"without_row": 17}
+    record._hourly()
+    assert old.read_bytes() == b'{"private": 17}'
+    cli = CliRunner()
+    cmd = ["questions-record", "status"]
+    shown = cli.invoke(app, cmd).output
+    assert "5 answered, 0 fallback, 0 failed, 0 timed out" in shown and "5 found nothing" in shown
+    found = json.loads(cli.invoke(app, [*cmd, "--json"]).output)
+    assert found["without_row"]["total"] == 22 and found["without_row"]["endings"]["answered"] == 5
+    assert "up to an hour" in found["notice"] and "fewer than five" in shown
+    ends(db_path).write_text('[{"counts":{"invented":23}}]')
+    record._hourly()
+    assert "invented" in ends(db_path).read_text()
+    assert counts(db_path) == {"without_row": 17}
+    warning = "Counts cannot be read"
+    for args in (cmd, [*cmd, "--json"]):
+        output = cli.invoke(app, args).output
+        assert warning in output and "invented" not in output and "private-ends.json" not in output
+    assert json.loads(output)["problem"] == warning
+
+
+def test_private_documentation():
+    root = Path(__file__).parents[1]
+    assert "without-row.json" in (root / "docs/configuration.md").read_text()
+    assert "without-row.json" in (root / "CHANGELOG.md").read_text()
+
+
+def test_private_writer_wakes_on_the_hour_even_when_idle(monkeypatch, db_path, switched_on):
+    record = QuestionRecord(db_path)
+    now = datetime.combine(TODAY, datetime.min.time()).timestamp() + 3599.5
+    patch_clock(monkeypatch, question_record, time=lambda: now)
+    calls = []
+
+    def get(timeout):
+        nonlocal now
+        if calls:
+            assert timeout == 3600
+            raise StopIteration
+        assert timeout == 0.5
+        now += timeout
+        raise question_record.queue.Empty
+
+    monkeypatch.setattr(record._waiting, "get", get)
+    monkeypatch.setattr(record, "_hourly", lambda: calls.append(now))
+    with pytest.raises(StopIteration):
+        record._run()
+    assert calls == [now]
+
+
+def test_private_fifth_crash_and_two_writers(db_path, switched_on, monkeypatch):
+    path = ends(db_path)
+    first, second = QuestionRecord(db_path), QuestionRecord(db_path)
+    ask(first, *[search(TOPICS[0])] * 4)
+    first._hourly()
+    assert not path.exists()
+    ask(first, search(TOPICS[0]))
+    first._hourly()
+    before = path.read_bytes()
+    assert json.loads(before)[0]["counts"] == {"answered|1-2|no": 5}
+    ask(first, *[search(TOPICS[0])] * 5)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", raising(OSError("crash")))
+        first._hourly()
+    assert path.read_bytes() == before and first._pending.total() == 5
+    path.with_name(".without-row.json.new").write_text("interrupted")
+    ask(second, *[search(TOPICS[0])] * 5)
+    barrier = threading.Barrier(2)
+    real = fcntl.flock
+
+    def lock(fd, how):
+        assert how == fcntl.LOCK_EX
+        barrier.wait(5)
+        real(fd, how)
+
+    monkeypatch.setattr(fcntl, "flock", lock)
+    worker = threading.Thread(target=first._hourly)
+    worker.start()
+    second._hourly()
+    worker.join(10)
+    assert not worker.is_alive()
+    assert json.loads(path.read_bytes())[0]["counts"] == {"answered|1-2|no": 15}
+
+
+def test_private_switch_before_replace(db_path, env_file, switched_on, monkeypatch):
+    record = QuestionRecord(db_path)
+    ask(record, *[search(TOPICS[0])] * 5)
+    original = question_record._write_all
+
+    def change(fd, data):
+        original(fd, data)
+        env_file.write_text("BRAINLAYER_RECORD_QUESTIONS=off")
+
+    monkeypatch.setattr(question_record, "_write_all", change)
+    record._hourly()
+    assert files(db_path) == {} and not record._pending
+
+
+def test_private_bad_outcomes_are_counted_without_logging(db_path, switched_on, caplog):
+    record = QuestionRecord(db_path)
+    ask(record, search(TOPICS[0]), answer={"ok": True, "metadata": {"structuredContent": {"results": [WORDS]}}})
+    record.offer(search(TOPICS[0]), ANSWER, lookups=[question_record.Lookup(WORDS)])
+    record.offer(search(TOPICS[0] * 8001), ANSWER)
+    record._waiting.join()
+    assert not caplog.records and not ends(db_path).parent.exists()
+    assert record._pending == {"not known|not known|not known": 2, "answered|1-2|no": 1}
+
+
+def test_ordinary_row_bytes(db_path, switched_on):
+    record = QuestionRecord(db_path)
+    arrived = int(time.time()) + 2
+    record.offer(search("harbour plan", project="orchard"), ANSWER, arrived)
+    record._waiting.join()
+    stamp = datetime.fromtimestamp(arrived).astimezone().isoformat(timespec="seconds")
+    expected = (
+        f'{{"n":1,"asked_at":"{stamp}","query":"harbour plan","filters":{{"project":"orchard"}},'
+        '"returned":2,"returned_known":true,"ids":["manual-0000000000000001","manual-0000000000000002"],'
+        '"ids_left_out":0,"answer":"answered","cut":false,"degraded":false,'
+        '"describes":"the search helper\'s answer; whether it reached the agent is not known"}\n'
+    )
+    assert files(db_path) == {"questions.ndjson": expected.encode()}
+
+
+def assert_only_private_totals(db_path, n):
+    expected = [
+        {"from": str(TODAY), "to": str(TODAY), "counts": {"answered|1-2|no": n, "failed|not known|not known": n}}
+    ]
+    assert files(db_path) == {"without-row.json": json.dumps(expected, sort_keys=True).encode()}
+
+
+def test_private_table_keeps_only_counts(db_path, switched_on, caplog):
+    record = QuestionRecord(db_path)
+    questions = [q for q, _ in GIVES] + TOPICS
+    with caplog.at_level(logging.DEBUG):
+        for q in questions:
+            request = search(q, **dict.fromkeys(FILTERS, "invented-orchard"), session="invented-session")
+            ask(record, request)
+            record.offer(request, {"ok": False, "error": q}, lookups=[question_record.failed_lookup(ValueError(q))])
+            record._waiting.join()
+        record._hourly()
+    assert_only_private_totals(db_path, len(questions))
+    assert not caplog.records
+    found = question_record.status(db_path)
+    assert found["without_row"]["total"] == 2 * len(questions)
+    assert not leaks(
+        [(json.dumps(found, ensure_ascii=False), [*NOTES, "invented-orchard", "invented-session", *questions])]
+    )
+
+
+@pytest.mark.parametrize(
+    "leak",
+    [
+        TOPICS[0],
+        len(TOPICS[0]),
+        "importance_min",
+        NOTES[0],
+        "14:57:00",
+        hashlib.sha256(TOPICS[0].encode()).hexdigest(),
+        "invented-session",
+        f"error reading {TOPICS[0]}",
+    ],
+)
+def test_private_check_detects_each_leak(db_path, switched_on, leak):
+    record = QuestionRecord(db_path)
+    for answer in (ANSWER, {"ok": False}):
+        ask(record, *[search(TOPICS[0])] * 5, answer=answer)
+    record._hourly()
+    assert_only_private_totals(db_path, 5)
+    path = ends(db_path)
+    periods = json.loads(path.read_bytes())
+    periods[0]["extra"] = leak
+    path.write_text(json.dumps(periods))
+    with pytest.raises(AssertionError):
+        assert_only_private_totals(db_path, 5)
+
+
+@pytest.mark.parametrize("fault", ["symlink", "hardlink", "permissions", "truncated", "duplicate", "unknown"])
+def test_private_unsafe_or_broken_file_stays_untouched(db_path, switched_on, fault):
+    path = ends(db_path)
+    record = QuestionRecord(db_path)
+    ask(record, *[search(TOPICS[0])] * 5)
+    record._hourly()
+    if fault == "symlink":
+        other = path.rename(path.with_name("other"))
+        path.symlink_to(other)
+    elif fault == "hardlink":
+        os.link(path, path.with_name("other"))
+    elif fault == "permissions":
+        path.chmod(0o644)
+    elif fault == "truncated":
+        path.write_bytes(path.read_bytes()[:-1])
+    elif fault == "duplicate":
+        path.write_text(path.read_text().replace('"counts":', '"counts": {}, "counts":'))
+    else:
+        path.write_text(path.read_text().replace("answered", "invented"))
+    before = path.read_bytes(), path.lstat().st_ino
+    ask(record, *[search(TOPICS[0])] * 5)
+    record._hourly()
+    assert before == (path.read_bytes(), path.lstat().st_ino)
+    assert record._pending.total() == 5
+    found = question_record.status(db_path)
+    assert found["without_row"]["total"] == 0 and found["problem"] == "Counts cannot be read"
+
+
+def test_private_clock_moves_back(db_path, switched_on, monkeypatch):
+    record = QuestionRecord(db_path)
+    ask(record, *[search(TOPICS[0])] * 5)
+    monkeypatch.setitem(globals(), "TODAY", TODAY - timedelta(days=1))
+    record._hourly()
+    assert json.loads(ends(db_path).read_bytes()) == [
+        {"from": str(TODAY), "to": str(TODAY), "counts": {"answered|1-2|no": 5}}
+    ]
+    ask(record, *[search(TOPICS[0])] * 5)
+    record._hourly()
+    assert counts(db_path) == {"without_row": 10}
+
+
+def test_private_existing_period_waits_for_five_on_a_new_day(db_path, switched_on, monkeypatch):
+    record = QuestionRecord(db_path)
+    today = TODAY
+    monkeypatch.setitem(globals(), "TODAY", today - timedelta(days=1))
+    ask(record, *[search(TOPICS[0])] * 5)
+    record._hourly()
+    monkeypatch.setitem(globals(), "TODAY", today)
+    path = ends(db_path)
+    os.utime(path, (1, 1))
+    ask(record, *[search(TOPICS[0])] * 4)
+    record._hourly()
+    assert path.stat().st_mtime > 1 and counts(db_path) == {"without_row": 5}
+    ask(record, search(TOPICS[0]))
+    record._hourly()
+    assert len(json.loads(path.read_bytes())) == 2 and counts(db_path) == {"without_row": 10}
+    before = path.read_bytes(), path.stat().st_ino
+    monkeypatch.setitem(globals(), "TODAY", today + timedelta(days=1))
+    record._hourly()
+    assert before == (path.read_bytes(), path.stat().st_ino)

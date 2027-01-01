@@ -511,7 +511,7 @@ def test_disk_forecast_matches_scheduled_snapshot(tmp_path, monkeypatch, host, c
         wal = Path(f"{config.db_path}-wal").stat().st_size
         assert wal > 0
         extra = wal + (64 + 2 * 2400) * mib if clone else db_size
-        raw = compressed + extra + _gib(2) + mib + len(b"remnant")
+        raw = compressed + extra + _gib(2) + mib + db_size  # The remnant can grow to the store size.
         need = raw + host_bytes
         with monkeypatch.context() as health:
             for name in (
@@ -531,7 +531,7 @@ def test_disk_forecast_matches_scheduled_snapshot(tmp_path, monkeypatch, host, c
                 HealthCheckResult(checked_at=NOW.isoformat(), ok=True), verdict=verdict
             )
             disk = next(c for c in document["verdict"]["checks"] if c["name"] == "disk")
-            assert disk["state"] == "red" and "60.0 GiB" in disk["note"] and "63.0 GiB" in disk["note"]
+            assert disk["state"] == "red" and "60.0 GiB" in disk["note"] and f"{need / _gib(1):.1f} GiB" in disk["note"]
             assert any(
                 a["code"] == "outcome_disk" and disk["note"] in a["message"] for a in document["alerts"]["active"]
             )
@@ -661,7 +661,8 @@ def test_disk_during_backup_keeps_the_previous_reading(tmp_path, monkeypatch, or
     monkeypatch.setenv("BRAINLAYER_BACKUP_SNAPSHOT_METHOD", "vacuum")
     monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB", "0")
     monkeypatch.setattr(gate, "_host", lambda: "m1")
-    peak = max(gate._snapshot_peaks(config.db_path, stage, full=False))
+    legacy, reclaim, db_size = gate._snapshot_peaks(config.db_path, stage, full=False)
+    peak = max(legacy, reclaim)
     monkeypatch.setattr(
         bd.disk_space, "measure_disk_space", lambda *a, **kw: bd.disk_space.DiskSpace(peak, peak, 0, "fake", "now")
     )
@@ -719,7 +720,7 @@ with open(sys.argv[1], 'a+b') as lock:
 
     # The exited writer left its lock file and raw behind. Count that remnant again.
     fresh, _ = _collect(config, state)
-    assert fresh.disk_peak_bytes == peak + 1024
+    assert fresh.disk_peak_bytes == peak + max(db_size, 1024)
     assert evaluate(fresh).check("disk").state == "red"
 
 

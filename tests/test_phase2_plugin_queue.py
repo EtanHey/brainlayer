@@ -7,6 +7,7 @@ import importlib.util
 import json
 import multiprocessing
 import os
+import stat
 import sys
 import threading
 from pathlib import Path
@@ -469,6 +470,24 @@ def test_rejected_record_stays_queued_if_quarantine_fails(stop_queue, monkeypatc
     with pytest.raises(OSError):
         stop()
     assert flusher.read_queue_events(queue) == [{"tool_name": "Read"}]
+
+
+def test_quarantine_directory_sync_failure_keeps_record(stop_queue, monkeypatch):
+    _, _, queue, stop, _, _ = stop_queue
+    queue.write_bytes(b"broken\n")
+    sync = os.fsync
+
+    def fail_directory(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("directory sync failed")
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_directory)
+    for _ in range(2):
+        with pytest.raises(OSError, match="directory sync failed"):
+            stop()
+        assert queue.read_bytes() == b"broken\n"
+        assert queue.with_name("events.quarantine").read_bytes().startswith(b"broken\n")
 
 
 def test_stop_progress_quarantine_failure(stop_queue):

@@ -112,8 +112,8 @@ def _uses_reclaimable_capacity() -> bool:
     return sys.platform == "darwin"
 
 
-def _snapshot_peaks(db: Path, staging: Path, *, full: bool, strict_probe: bool = False) -> tuple[int, int]:
-    """Read-only admission peak and possible peak after the child's hole-punch probe.
+def _snapshot_peaks(db: Path, staging: Path, *, full: bool, strict_probe: bool = False) -> tuple[int, int, int]:
+    """Return admission peak, possible hole-punch peak and the store size used for both.
 
     Only current, same-volume clone support selects the clone budget. A receipt
     from a previous run cannot waive admission for the uncompressed copy.
@@ -126,13 +126,15 @@ def _snapshot_peaks(db: Path, staging: Path, *, full: bool, strict_probe: bool =
         peak = backup._peak_backup_required_bytes(
             db_size, compressed, full=full, clone_mode=True, **backup.backup_clone.budget(db)
         )
-        return peak, peak
+        return peak, peak, db_size
     peak = backup._peak_backup_required_bytes(db_size, compressed, full=full)
     reclaim = backup._peak_backup_required_bytes(db_size, compressed, full=full, reclaim_raw=True)
-    return peak, max(peak, reclaim)
+    return peak, max(peak, reclaim), db_size
 
 
-def _measure_disk(staging: Path, peak: int, floor_gib: float) -> tuple[list[tuple[Path, int]], int, int, int, int]:
+def _measure_disk(
+    staging: Path, peak: int, floor_gib: float, db_size: int = 0
+) -> tuple[list[tuple[Path, int]], int, int, int, int]:
     """Read local capacity and reserves, without taking custody or attempting cleanup."""
     from . import backup_daily as backup
 
@@ -140,10 +142,9 @@ def _measure_disk(staging: Path, peak: int, floor_gib: float) -> tuple[list[tupl
     while not volume_path.exists():
         volume_path = volume_path.parent
     use_reclaimable = _uses_reclaimable_capacity()
-    reserves = backup._clone_growth_reserves(staging, 0)
-    required, allocation = backup._backup_space_requirements(
-        peak, sum(size for _, size in reserves), math.ceil(floor_gib * 1024**3)
-    )
+    # Upload needs only existing clone reservations, with no new snapshot attempts.
+    reserves, _, growth = backup._snapshot_growth(staging, db_size, None if db_size else [])
+    required, allocation = backup._backup_space_requirements(peak, growth, math.ceil(floor_gib * 1024**3))
     space = backup.disk_space.measure_disk_space(volume_path, include_available=use_reclaimable)
     free = space.free_now_bytes
     available = space.available_bytes if use_reclaimable else free
@@ -166,13 +167,14 @@ def _disk_reason(
         backup._sweep_clones_before_admission(staging, first_probe=first_probe, deadline=deadline)
         phase = os.environ.get("BRAINLAYER_BACKUP_PHASE", "all")
         full = backup._should_run_full_verify(None)
+        db_size = 0
         if phase == "upload":
             peak = _upload_peak_bytes(staging, full=full)
         else:
             # Snapshot-only has no Drive download/restore phase.
-            peak, _ = _snapshot_peaks(backup.get_db_path(), staging, full=full and phase != "snapshot")
+            peak, _, db_size = _snapshot_peaks(backup.get_db_path(), staging, full=full and phase != "snapshot")
 
-        reserves, required, raw_required, free, available = _measure_disk(staging, peak, floor_gib)
+        reserves, required, raw_required, free, available = _measure_disk(staging, peak, floor_gib, db_size)
         if available < required or free < raw_required:
             # Upper bound of what reclaiming the dated raws can return: each raw's COW reserve plus
             # its allocated blocks (a byte copy frees them; a clone shares them and frees less).
@@ -189,7 +191,7 @@ def _disk_reason(
                 and free + reclaimable >= raw_required
                 and backup._reclaim_verified_raws_before_admission(staging, failed_proofs)
             ):
-                reserves, required, raw_required, free, available = _measure_disk(staging, peak, floor_gib)
+                reserves, required, raw_required, free, available = _measure_disk(staging, peak, floor_gib, db_size)
         if phase == "upload" and (available < required or free < raw_required):
             reclaimable = backup._archive_rotation_reclaimable(staging)
             if (

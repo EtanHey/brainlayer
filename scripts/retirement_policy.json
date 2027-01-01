@@ -2132,14 +2132,6 @@
         "target": "sqlite3.connect"
       }
     },
-    "3d1a1eaa8e35522a605402a8526f9cf2120d8d1d19c286ccd3a5808510844117": {
-      "non_cloud_purpose": "Local Unix-domain MCP server counts unanswered requests and reports aggregate wait times. No cloud endpoint or model sender.",
-      "site": {
-        "body_sha256": "d357021c2acd594b0982115e2200bc84a9c0f0d64a6750f7c81c734a72f97368",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/BrainBarServer.swift"
-      }
-    },
     "3d4cb5c1c43edc9d75ecc75d0dceedd7483a23de930feb6ac3d931c53e2b63b1": {
       "non_cloud_purpose": "Retained module dependency binding: scripts/observability_eval.py <module>",
       "site": {
@@ -3258,6 +3250,14 @@
         "target": "client.post"
       }
     },
+    "60b89b1677de19617957f0a1dd1e3c17dd21d4c30370c5ad952cced0510b47a1": {
+      "non_cloud_purpose": "Local Unix-domain MCP server counts unanswered requests and reports aggregate wait times. No cloud endpoint or model sender.",
+      "site": {
+        "body_sha256": "7139571cd3c9ff78c7d94ef5204ac6e387f342e88ded2fd32392802bbdf587ca",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/BrainBarServer.swift"
+      }
+    },
     "60c5ff4a2f8d2d8b5b830bca9e1ac3d3a957568f57162f2de06291d67a442733": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/dedupe_merge.py <module>.merge_duplicates",
       "site": {
@@ -3956,6 +3956,14 @@
         "owner": "<module>",
         "path": "src/brainlayer/maintenance.py",
         "target": "import subprocess"
+      }
+    },
+    "70f6dd53fdb4a3656c8f4370ae91d61c1ee517a7e73641b490a6eabd9701cbdd": {
+      "non_cloud_purpose": "Local Unix-domain MCP server counts unanswered requests and reports aggregate wait times. No cloud endpoint or model sender.",
+      "site": {
+        "body_sha256": "7139571cd3c9ff78c7d94ef5204ac6e387f342e88ded2fd32392802bbdf587ca",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
       }
     },
     "7141d57f75021dc180ce0891800e1ad8eb12ac3285c6d96717a0346110633c47": {
@@ -5482,6 +5490,14 @@
         "owner": "<module>._upload_requests_md5",
         "path": "src/brainlayer/backup_retention_invariant.py",
         "target": "urllib.parse.urlsplit"
+      }
+    },
+    "a024f39222a6a62fd8c2133fbb05683139d3a44cd32a0ba183d8c9f825452342": {
+      "non_cloud_purpose": "Verify the owner of the local supervisor socket before requesting an update drain.",
+      "site": {
+        "body_sha256": "4ffa440da4d8dec6c61cc3c1bc5ff91137b9c7d2ce526e25eea087bac5ceef69",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
       }
     },
     "a02ded347dbbdc50a0bbaed42dab767dc2a8e2074acee991df693ac64fc73242": {
@@ -7670,14 +7686,6 @@
         "target": "ssl.SSLEOFError"
       }
     },
-    "e0608844a24d3c433384185dae25c909129f4c1d315124ae12f4d054f661065c": {
-      "non_cloud_purpose": "Verify the owner of the local supervisor socket before requesting an update drain.",
-      "site": {
-        "body_sha256": "3c37e380fb219426532793e1e53674690653d5c3df8f8125a93ca324163f9091",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
-      }
-    },
     "e06c05512c22b1798294495a2782ce0ce2d54ac01ed055c2c8097ed8f4caf4cd": {
       "non_cloud_purpose": "AF_UNIX client of the local BrainBar hybrid helper's embed service (one embedder per Mac); connects only to the socket the helper's embed.sock pointer names beside the local database; not an Internet model endpoint. Site: src/brainlayer/embed_service.py <module>.EmbedServiceClient.embed_passages self.request.",
       "site": {
@@ -7746,6 +7754,16 @@
         "owner": "<module>",
         "path": "src/brainlayer/mcp_stdio_bridge.py",
         "target": "import socket"
+      }
+    },
+    "e247f1fd8e4fa4fc555a0a8ce0a7a4d436b847de5366b775f1ad8c079595f98a": {
+      "non_cloud_purpose": "Read-only local SQLite lookup of note text for blind packets. No network or model sender.",
+      "site": {
+        "call_sha256": "e231a91f0c3a0633443148b4a915d6045736dec5df22c972b44114b7d217c2fc",
+        "kind": "generic_send",
+        "owner": "<module>.texts",
+        "path": "scripts/question_sets.py",
+        "target": "sqlite3.connect"
       }
     },
     "e25bb7c1fe38cd16a9dcee140fa1239ba55557c17bb43e8430de83c009e90fb0": {
@@ -7996,14 +8014,6 @@
         "owner": "<module>.native_id",
         "path": "scripts/harness_probe_t3.py",
         "target": "sqlite3.connect"
-      }
-    },
-    "ea246caa345bf57f9006740263210eb742d4d9bf83e1fb372d386ed9b95fea48": {
-      "non_cloud_purpose": "Local Unix-domain MCP server counts unanswered requests and reports aggregate wait times. No cloud endpoint or model sender.",
-      "site": {
-        "body_sha256": "d357021c2acd594b0982115e2200bc84a9c0f0d64a6750f7c81c734a72f97368",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
       }
     },
     "ea25ea924bb26ac8c534a50494ada9b590de9d1de8d837f63a76764828e1802e": {
@@ -8612,6 +8622,16 @@
         "owner": "<module>",
         "path": "src/brainlayer/brainbar_activation.py",
         "target": "import subprocess"
+      }
+    },
+    "f960ccc690ec47a10b4d3e8d8e01d028f5601a74e64017a2215649832bd4aa8c": {
+      "non_cloud_purpose": "Local Counter lookup for balancing question kinds between sets. No network or model sender.",
+      "site": {
+        "call_sha256": "e1b8fcc36277c6b46169d1930956fb818d96af5c85e8ff2f6218d51d3ac10197",
+        "kind": "callable_reference",
+        "owner": "<module>.partition",
+        "path": "scripts/question_sets.py",
+        "target": "delta.get"
       }
     },
     "fa3f5b16bf754ffb6681c1b70e3c8ac635902a35a1b96c60748e62969e1ad363": {

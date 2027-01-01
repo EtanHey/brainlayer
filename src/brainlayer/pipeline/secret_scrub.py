@@ -125,6 +125,15 @@ _PROVIDER_PATTERNS = (
         ),
     ),
     _ProviderPattern("service_role", _WEB_TOKEN_RE, lambda value: web_token_kind(value) == "secret"),
+    # Alphanumeric bodies exclude word separators in setting names and slugs.
+    _ProviderPattern("elevenlabs", re.compile(r"\bsk_[0-9a-fA-F]{48}\b")),
+    _ProviderPattern("firecrawl", re.compile(r"\bfc-[0-9a-fA-F]{32}\b")),
+    _ProviderPattern("huggingface", re.compile(r"\bhf_[A-Za-z0-9]{30,}\b")),
+    _ProviderPattern("npm", re.compile(r"\bnpm_[A-Za-z0-9]{32,}\b")),
+    _ProviderPattern("linear", re.compile(r"\blin_api_[A-Za-z0-9]{36,}\b")),
+    _ProviderPattern("perplexity", re.compile(r"\bpplx-[A-Za-z0-9]{44,}\b")),
+    _ProviderPattern("xai", re.compile(r"\bxai-[A-Za-z0-9]{72,}\b")),
+    _ProviderPattern("replicate", re.compile(r"\br8_[A-Za-z0-9]{33,}\b")),
 )
 # One of these stands in every match of a family, so a plain search rules most texts out.
 # exa_labeled is missing on purpose: without its label its shape is an ordinary UUID.
@@ -149,11 +158,31 @@ _STARTS = {
     "notion": ("ntn_", "secret_"),
     "telegram_bot": (":AA",),
     "service_role": ("eyJ",),
+    "elevenlabs": ("sk_",),
+    "firecrawl": ("fc-",),
+    "huggingface": ("hf_",),
+    "npm": ("npm_",),
+    "linear": ("lin_api_",),
+    "perplexity": ("pplx-",),
+    "xai": ("xai-",),
+    "replicate": ("r8_",),
 }
-# A bot token has a fixed length, and a web token must be read to its end, so one cut
-# short by a scan window could look complete. These two are matched on the whole text;
-# every other family is windowed.
-_WHOLE_TEXT = frozenset({"telegram_bot", "service_role"})
+# A window edge can invent a word boundary or truncate a token. Use real
+# boundaries for new families and union with any wider assignment already masked.
+_WHOLE_TEXT = frozenset(
+    {
+        "telegram_bot",
+        "service_role",
+        "elevenlabs",
+        "firecrawl",
+        "huggingface",
+        "npm",
+        "linear",
+        "perplexity",
+        "xai",
+        "replicate",
+    }
+)
 _WHOLE_TEXT_PATTERNS = tuple(p for p in _PROVIDER_PATTERNS if p.provider in _WHOLE_TEXT)
 _WINDOWED_PATTERNS = tuple(p for p in _PROVIDER_PATTERNS if p.provider not in _WHOLE_TEXT)
 
@@ -169,7 +198,8 @@ _LABEL_KEYWORD = r"(?:key|token|secret|password|api|auth|access)"
 _SECRET_LABEL_PATTERN = (
     r"(?<![A-Za-z0-9_.-])"
     rf"(?=[A-Za-z0-9_.-]*?{_LABEL_KEYWORD})"
-    r"(?P<label>[A-Za-z0-9_.-]*[A-Za-z0-9_])"
+    # Keep the word before a space-separated "key" for the hex decision below.
+    r"(?P<label>(?:api|secret) +key|[A-Za-z0-9_.-]*[A-Za-z0-9_])"
     r"""(?P<label_quote>(?:\\*["'])?)\s*[=:]\s*"""
     r"""(?P<quote>(?:\\*["'])?)"""
     rf"(?P<value>[A-Za-z0-9_./+=:-]{{{MIN_ENTROPY_TOKEN_LENGTH},}})"
@@ -200,6 +230,13 @@ _ENV_REFERENCE_RE = re.compile(r"(?:process|import\.meta)\.env\.[A-Z][A-Z0-9]{0,
 _NAMESPACED_ID_RE = re.compile(r"[a-z]{1,16}:(?=[A-Za-z0-9]{1,16}:)[A-Za-z]{2,}(?:[0-9][A-Za-z]+)?:[0-9]{1,16}")
 _TOKEN_RE = re.compile(r"\b[A-Za-z0-9_./+=:-]{24,}\b")
 _HEX_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
+# A hex value can never exceed four bits per lowercase digit. Trust only a
+# complete final label word, including a camelCase boundary.
+_HEX_SECRET_LABEL_RE = re.compile(
+    r"(?:^|[_.-]|(?<=[a-z0-9])(?=[A-Z]))"
+    r"(?i:password|(?:client)?secret|(?:api|secret)(?:[_.-]| +)?key)\Z"
+)
+_HEX_STAND_IN_RE = re.compile(r"([0-9a-f])\1+|(?:0123456789abcdef)+")
 _UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
 
 
@@ -215,7 +252,7 @@ def scrub_secrets(text: str, *, providers: frozenset[str] | None = None) -> Secr
     spans: list[SecretRedaction] = []
     for start, end in windows:
         spans.extend(_provider_redactions(text[start:end], offset=start, patterns=_WINDOWED_PATTERNS))
-    whole_tokens = _provider_redactions(text, patterns=_WHOLE_TEXT_PATTERNS)
+    whole_tokens = _provider_redactions(text, patterns=_possible_providers(text, _WHOLE_TEXT_PATTERNS))
     if providers is not None:
         spans = [span for span in [*spans, *whole_tokens] if span.provider in providers]
         spans = _without_overlaps(sorted(spans, key=lambda item: (item.start, -item.end)))
@@ -325,9 +362,14 @@ def _provider_redactions(
     return redactions
 
 
+def _possible_providers(text: str, patterns: tuple[_ProviderPattern, ...]) -> tuple[_ProviderPattern, ...]:
+    """Cheap literal check for families that can be identified without a label."""
+    return tuple(p for p in patterns if any(start in text for start in _STARTS.get(p.provider, ())))
+
+
 def provider_tokens(text: str) -> list[SecretRedaction]:
     """Values that a known provider's shape gives away with no label, without overlaps."""
-    patterns = tuple(p for p in _PROVIDER_PATTERNS if any(start in text for start in _STARTS.get(p.provider, ())))
+    patterns = _possible_providers(text, _PROVIDER_PATTERNS)
     if not patterns:
         return []
     return _without_overlaps(sorted(_provider_redactions(text, patterns=patterns), key=lambda r: (r.start, -r.end)))
@@ -357,11 +399,11 @@ def _assignment_redactions(
         # alone cannot distinguish an identifier from a credential.
         if match["label"] == "stable_key" and _is_readable_name(value):
             continue
-        if match["label"] == "key" and _NAMESPACED_ID_RE.fullmatch(value):
+        if match["label"].rsplit(" ", 1)[-1] == "key" and _NAMESPACED_ID_RE.fullmatch(value):
             continue
         if _ENV_REFERENCE_RE.fullmatch(value):
             continue
-        if _is_rejected_assignment(value, value_start, value_end, existing_index):
+        if _is_rejected_assignment(match["label"], value, value_start, value_end, existing_index):
             if not match.group("label_quote") and _looks_like_path_or_url(value):
                 # Same for a rejected path ("api_key=/tmp/x:token=<secret>"):
                 # resume after its last separator. A later match there has no
@@ -411,13 +453,16 @@ def _is_readable_name(value: str) -> bool:
     return len(words) - numbered >= 3 and numbered <= 2 and camel <= 2 and long_words <= 1
 
 
-def _is_rejected_assignment(value: str, start: int, end: int, existing: _SpanIndex) -> bool:
-    return (
-        existing.overlaps(start, end)
-        or _is_join_key_like(value)
-        or _looks_like_path_or_url(value)
-        or not _is_high_entropy(value)
-    )
+def _is_rejected_assignment(label: str, value: str, start: int, end: int, existing: _SpanIndex) -> bool:
+    if existing.overlaps(start, end):
+        return True
+    if _HEX_RE.fullmatch(value):
+        return not (
+            32 <= len(value) <= 128
+            and _HEX_SECRET_LABEL_RE.search(label)
+            and not _HEX_STAND_IN_RE.fullmatch(value.lower())
+        )
+    return bool(_UUID_RE.fullmatch(value) or _looks_like_path_or_url(value) or not _is_high_entropy(value))
 
 
 def _quarantine_unlabeled_entropy(text: str, redaction_index: _SpanIndex, *, offset: int = 0) -> list[QuarantinedToken]:
