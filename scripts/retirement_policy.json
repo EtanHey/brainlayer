@@ -112,6 +112,14 @@
         "target": "socket.socket().connect"
       }
     },
+    "0347db8f3e05c300cbf62580fe297ca34bd16e506d0216630f3e0a26c343d4f0": {
+      "non_cloud_purpose": "BrainBar launches the local Python search helper and reads search replies over a Unix socket. A failed reply triggers local database search.",
+      "site": {
+        "body_sha256": "84c30f210a3d48e0396fe56dae6602a06795c2c01be8a4dea776173e2f25602d",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/HybridSearchHelperClient.swift"
+      }
+    },
     "041e3b7ae74566732035e7acf8ffc81febd89724aabf4d2417b62110aecbdbcd": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/maintenance.py <module>._git_toplevel",
       "site": {
@@ -440,14 +448,6 @@
         "owner": "<module>._rename_lock_exclusive",
         "path": "src/brainlayer/backup_heavy_gate.py",
         "target": "ctypes.CDLL"
-      }
-    },
-    "11047932b3cd1cddfa8d4790dc6e7c91907d6016170fe4220e365b10b6be6b73": {
-      "non_cloud_purpose": "BrainBar launches the local Python search helper and reads search replies over a Unix socket. A failed reply triggers local database search.",
-      "site": {
-        "body_sha256": "8957a0447a17449d2876d688a12f7fa96cd512ba1d933052b3c3f14e57acae10",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/HybridSearchHelperClient.swift"
       }
     },
     "112d687b968f7faa4aba6ceb54241306239ff28827e425fb8cfb8c914f90ef26": {
@@ -2390,14 +2390,6 @@
         "owner": "<module>.rollback_repair",
         "path": "src/brainlayer/index_completeness.py",
         "target": "sqlite3.connect"
-      }
-    },
-    "460fcc204ff381c56455684da4f330e33ba5c7da0601de9b64ccfb668232db78": {
-      "non_cloud_purpose": "The daemon links the same local Python search client. It checks the error flag on Unix socket replies before local fallback.",
-      "site": {
-        "body_sha256": "8957a0447a17449d2876d688a12f7fa96cd512ba1d933052b3c3f14e57acae10",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBarDaemon/HybridSearchHelperClient.swift"
       }
     },
     "467be13b80bc6a7268fcf15825d12eed132b21f11f3425713fff6041f32942da": {
@@ -5130,6 +5122,14 @@
         "owner": "<module>",
         "path": "src/brainlayer/drive_archive.py",
         "target": "import subprocess"
+      }
+    },
+    "96ed46d45d7a74446635611a39beb88c54e8936acb3517e18106dc4fffba82c3": {
+      "non_cloud_purpose": "The daemon links the same local Python search client. It checks the error flag on Unix socket replies before local fallback.",
+      "site": {
+        "body_sha256": "84c30f210a3d48e0396fe56dae6602a06795c2c01be8a4dea776173e2f25602d",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/HybridSearchHelperClient.swift"
       }
     },
     "96fc029fb9849f69bdac59d6787159030ac33dbf5fa5abd3051ff85b272c48c3": {

@@ -47,12 +47,24 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
     /// both use the same socket path.
     private var stopped = false
     private var ready = false
+    private var lostHelper = false
     private var warming = false
     private let scheduleWarmupRetry: (DispatchQueue, TimeInterval, DispatchWorkItem) -> Void
+    private let scheduleExitCheck: (DispatchQueue, TimeInterval, DispatchWorkItem) -> Void
     // Owned by queue. A search may warm immediately while the delayed item is pending.
     private var warmupRetry: DispatchWorkItem?
     private var fastRetryDeadline: DispatchTime?
     private var fastRetries = 0
+    // Unlike update custody, an exit pause cannot be shortened by a search.
+    private var restart: DispatchWorkItem?
+    // Count consecutive short lives, including failed requests and replacement
+    // timeouts. A handshake clears the loss signal, but only 300s clears this count.
+    private var exitCount = 0
+    private static let restartDelays: [TimeInterval] = [1, 5, 30, 60]
+    private var retiring = false
+    private var startedAt: TimeInterval = 0
+    private let uptime: () -> TimeInterval
+    private let logExit: (String) -> Void
 
     init(
         socketPath: String? = nil,
@@ -67,6 +79,13 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         scheduleWarmupRetry: @escaping (DispatchQueue, TimeInterval, DispatchWorkItem) -> Void = {
             queue, delay, item in queue.asyncAfter(deadline: .now() + delay, execute: item)
         },
+        scheduleExitCheck: @escaping (DispatchQueue, TimeInterval, DispatchWorkItem) -> Void = {
+            queue, delay, item in queue.asyncAfter(deadline: .now() + delay, execute: item)
+        },
+        uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        logExit: @escaping (String) -> Void = { message in
+            HybridSearchHelperClient.logger.error("\(message, privacy: .public)")
+        },
         peer: SocketPeer = .system
     ) {
         self.socketPath = socketPath ?? Self.defaultSocketPath()
@@ -76,6 +95,9 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         self.environment = environment
         self.updateRoot = updateRoot
         self.scheduleWarmupRetry = scheduleWarmupRetry
+        self.scheduleExitCheck = scheduleExitCheck
+        self.uptime = uptime
+        self.logExit = logExit
         self.socketIOTimeout = socketIOTimeout
         self.readinessTimeout = max(0.001, readinessTimeout)
         self.readinessProbeInterval = max(0.001, readinessProbeInterval)
@@ -179,6 +201,9 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         return nil
     }
 
+    // Tests can hold the termination callback until a search or stop has won the race.
+    var processForTesting: Process? { queue.sync { process } }
+
     var isRunning: Bool {
         if DispatchQueue.getSpecific(key: Self.queueKey) == queueID {
             return process?.isRunning == true
@@ -198,6 +223,18 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         try BrainBarKegLaunch.whileIdle(root: updateRoot) {}
     }
 
+    var recoveryError: HybridSearchHelperError? {
+        stateLock.withLock { lostHelper ? .notReady : nil }
+    }
+
+    private func markHelperLost() {
+        stateLock.withLock {
+            ready = false
+            warming = true
+            lostHelper = true
+        }
+    }
+
     func start() throws {
         try queue.sync {
             try startLocked()
@@ -211,9 +248,13 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
 
     private func warmLocked(retrying: Bool = false) {
         guard !stopped else { setWarming(false); return }
+        guard restart == nil else { return }
         do {
             try startLocked()
             pollReadinessLocked(until: .now() + readinessTimeout, yielding: retrying)
+        } catch HybridSearchHelperError.notReady {
+            // startLocked discovered an exit and already arranged the next warmup.
+            return
         } catch let blocked as BrainBarKegLaunch.Blocked {
             Self.logger.notice("[BrainBar] Hybrid search warmup deferred: \(blocked.localizedDescription, privacy: .public)")
             setWarming(false)
@@ -289,8 +330,22 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
                 do {
                     return try send(arguments: arguments)
                 } catch {
-                    if Self.shouldRestartHelper(after: error) {
-                        stopLocked()
+                    if let process, !process.isRunning {
+                        exitedLocked(process)
+                    } else if let process, Self.shouldRestartHelper(after: error) {
+                        // EOF can beat Foundation's exit notification. Return the search
+                        // error immediately, but give an exiting child time to report status.
+                        markHelperLost()
+                        let reason = HybridSearchHelperError.loggable(error)
+                        let check = DispatchWorkItem { [weak self] in
+                            guard let self, self.process === process else { return }
+                            if process.isRunning {
+                                self.retireAndRestartLocked(process, reason: reason)
+                            } else {
+                                self.exitedLocked(process)
+                            }
+                        }
+                        scheduleExitCheck(queue, 0.1, check)
                     }
                     throw error
                 }
@@ -315,9 +370,18 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
     }
 
     private func stopLocked() {
+        restart?.cancel()
+        restart = nil
         cancelRetryLocked()
         setReady(false)
         setWarming(false)
+        terminateLocked()
+        process = nil
+        retiring = false
+        unlink(socketPath)
+    }
+
+    private func terminateLocked() {
         if let process, process.isRunning {
             process.terminate()
             Self.waitForProcessExit(process, timeout: 2.0)
@@ -326,8 +390,6 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
                 Self.waitForProcessExit(process, timeout: 1.0)
             }
         }
-        process = nil
-        unlink(socketPath)
     }
 
     private static func waitForProcessExit(_ process: Process, timeout: TimeInterval) {
@@ -343,13 +405,57 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         }
     }
 
-    private func startLocked() throws {
-        guard !stopped else { throw HybridSearchHelperError.stopped }
-        if let process, process.isRunning {
-            return
+    private func retireAndRestartLocked(_ child: Process, reason: String) {
+        let seconds = Int(max(0, uptime() - startedAt))
+        logExit("[BrainBar] Hybrid search helper retired: \(reason) lived=\(seconds)s")
+        retiring = true
+        terminateLocked()
+        // Keep ownership if termination outlasts both waits. The callback finishes retirement.
+        if !child.isRunning { exitedLocked(child) }
+    }
+
+    private func exitedLocked(_ ended: Process) {
+        guard !stopped, process === ended else { return }
+        process = nil
+        markHelperLost()
+        let seconds = Int(max(0, uptime() - startedAt))
+        if retiring {
+            retiring = false
+            unlink(socketPath)
+        } else if ended.terminationReason == .exit && ended.terminationStatus == 75 {
+            logExit("[BrainBar] Hybrid search helper stopped itself after a request that hung: exit=75 lived=\(seconds)s")
+        } else {
+            let kind = ended.terminationReason == .exit ? "exit" : "signal"
+            logExit("[BrainBar] Hybrid search helper ended unexpectedly: \(kind)=\(ended.terminationStatus) lived=\(seconds)s")
         }
 
-        process = nil // Retire a dead helper even if custody prevents its replacement.
+        exitCount = seconds >= 300 ? 0 : exitCount + 1
+        guard exitCount <= Self.restartDelays.count else {
+            if exitCount == Self.restartDelays.count + 1 {
+                logExit("[BrainBar] Hybrid search helper stopped automatic restarts: count=\(exitCount)")
+            }
+            setWarming(false)
+            return
+        }
+        let delay = Self.restartDelays[max(0, exitCount - 1)]
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.restart = nil
+            self.warmLocked(retrying: true)
+        }
+        restart = item
+        scheduleWarmupRetry(queue, delay, item)
+    }
+
+    private func startLocked() throws {
+        guard !stopped else { throw HybridSearchHelperError.stopped }
+        guard restart == nil else { throw HybridSearchHelperError.notReady }
+        if let process {
+            if process.isRunning { return }
+            exitedLocked(process)
+            throw HybridSearchHelperError.notReady
+        }
+
         setReady(false)
         try Self.validateSocketPath(socketPath)
 
@@ -388,6 +494,9 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         proc.standardInput = Pipe()
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.standardError
+        proc.terminationHandler = { [weak self] ended in
+            self?.queue.async { [weak self] in self?.exitedLocked(ended) }
+        }
 
         do {
             try BrainBarKegLaunch.whileIdle(root: updateRoot) {
@@ -395,6 +504,7 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
                 try proc.run()
             }
             process = proc
+            startedAt = uptime()
             cancelRetryLocked()
             NSLog("[BrainBar] Hybrid search helper started pid=%d socket=%@", proc.processIdentifier, socketPath)
         } catch let blocked as BrainBarKegLaunch.Blocked {
@@ -462,23 +572,30 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
                 // An automatic retry must let stop and search through between probes.
                 queue.asyncAfter(deadline: .now() + readinessProbeInterval) { [weak self] in
                     guard let self, !self.stopped else { return }
-                    guard self.process === polled else {
-                        self.setWarming(false)
-                        return
-                    }
+                    guard self.process === polled else { return }
                     self.pollReadinessLocked(until: deadline, yielding: true)
                 }
                 return
             }
             Thread.sleep(forTimeInterval: readinessProbeInterval)
         }
-        Self.logger.error("[BrainBar] Hybrid search helper warmup failed: notReady")
-        stopLocked()
+        if let process, !process.isRunning {
+            exitedLocked(process)
+            return
+        }
+        // A custody retry alone does not turn a first launch into a replacement.
+        if recoveryError != nil, let process {
+            retireAndRestartLocked(process, reason: "notReady")
+        } else {
+            Self.logger.error("[BrainBar] Hybrid search helper warmup failed: notReady")
+            stopLocked()
+        }
     }
 
     private func setReady(_ isReady: Bool) {
         stateLock.lock()
         ready = isReady
+        if isReady { lostHelper = false }
         stateLock.unlock()
     }
 

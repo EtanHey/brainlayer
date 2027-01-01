@@ -53,6 +53,10 @@ _MMR_CANDIDATE_LIMIT = 50
 _RERANK_MERGED = 20
 _RERANK_CLOSEST = 10
 _RERANK_MIN_WORDS = 5
+# ettin-reranker-32m-v1, five or more words, best of five shown notes (2027-01-01).
+# Flagged 30/35 absent subjects and 3/10 graded unanswered questions.
+# With the right note shown, flagged 0/61 graded and 3/64 synthetic questions.
+_RERANK_WEAK_MAX = 8.6
 _RERANK_COPY_COSINE = 0.95
 _DEFAULT_MMR_LAMBDA = 0.7
 try:
@@ -3247,6 +3251,7 @@ class SearchMixin:
         )
         search_profile.emit(profile_scope, "rank", profile_query_id, search_profile.dur_ms(rank_started))
         rerank_failed = False
+        scores_by_id = {}
         if reranking:
             started = search_profile.now()
             try:
@@ -3295,6 +3300,8 @@ class SearchMixin:
                 )
                 ranked = [head[j] if head[j][1] == opening_id else head[next(movable)] for j in order]
                 scored = ranked + [row for row in scored[_RERANK_MERGED:] if row[1] not in added]
+                if len(query_text.split()) >= _RERANK_MIN_WORDS:
+                    scores_by_id = {row[1]: score for row, score in zip(head, scores)}
             except Exception:
                 # The helper records the cause once. Never cache a failed attempt.
                 rerank_failed = True
@@ -3314,6 +3321,17 @@ class SearchMixin:
             "metadatas": [metadatas],
             "distances": [distances],
         }
+
+        # The notice speaks for the whole page, including any tail beyond the reranked head.
+        if (
+            scores_by_id
+            and not primary_incomplete
+            and not count_failed
+            and not semantic_degraded
+            and opening_id not in ids
+            and max((scores_by_id.get(cid, math.inf) for cid in ids), default=math.inf) <= _RERANK_WEAK_MAX
+        ):
+            result["weak_match"] = True
 
         self._queue_retrieval_strengthening(ids)
 
@@ -3345,6 +3363,9 @@ class SearchMixin:
         # Only a cut primary ranking limits the answer, or with a tag or a date a cut among the
         # operational notes that were asked for. Optional probes can prevent caching too, but must
         # never trigger the user-facing notice.
+        if primary_incomplete or count_failed:
+            # For a combined search: this page, even an empty one, may lack notes.
+            result["_primary_incomplete"] = True
         if primary_incomplete:
             search_profile.observation("primaryFtsIncomplete", 1)
         # The semantic leg asks for extra candidates. The words alone can still fill the page.

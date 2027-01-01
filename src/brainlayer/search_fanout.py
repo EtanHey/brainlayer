@@ -105,6 +105,7 @@ async def run_fan_out(
     candidate_count = 0
     first_seen = 0
     degraded_scopes: list[dict[str, str]] = []
+    all_weak = True
 
     for scope in scopes:
         search_kwargs = {
@@ -128,6 +129,8 @@ async def run_fan_out(
             degraded_scopes.append({"scope": scope.name, "reason": reason or "degraded search"})
 
         candidates = list(structured.get("results") or [])[:_CANDIDATES_PER_SCOPE]
+        if structured.get("_primary_incomplete") or (candidates and not structured.get("weak_match")):
+            all_weak = False
         if scope.name == "recent":
             candidates.sort(key=lambda item: str(item.get("date") or item.get("created_at") or ""), reverse=True)
         scope_chunk_ids: set[str] = set()
@@ -168,6 +171,7 @@ async def run_fan_out(
         "total": len(results),
         "results": results,
         "fan_out": True,
+        **({"weak_match": True} if results and all_weak and not degraded_scopes else {}),
         "fan_out_scopes": [scope.name for scope in scopes],
         "fan_out_manifest": [{"scope": scope.name, **scope.overrides} for scope in scopes],
         "candidate_count": candidate_count,
