@@ -371,6 +371,19 @@ def test_idle_guard_search(readers, cpu_sample, monkeypatch):
     assert len(readers.opened) == 3 and cpu_sample.calls == 3
 
 
+def test_empty_reader_setting_preserves_idle_guard(cpu_sample, monkeypatch):
+    from brainlayer import fts_readers
+
+    group = fts_readers.Readers()
+    assert group.width() == 4
+    cpu_sample.ticks = (100, 0, 0, 0)
+    assert group.width() == 1
+    monkeypatch.setenv("BRAINLAYER_FTS_READERS", "invalid")
+    assert group.width() == 4
+    monkeypatch.setenv("BRAINLAYER_FTS_READERS", "")
+    assert group.width() == 1
+
+
 def test_idle_guard_freshness(cpu_sample, monkeypatch):
     from brainlayer import fts_readers
 

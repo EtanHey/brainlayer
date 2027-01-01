@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// One thing the status surfaces report, with a stable identity so two inputs that describe the
 /// same fault (a job alert and the calendar's failed run) collapse into one row.
@@ -846,12 +847,30 @@ struct BrainBarStatusSnapshot: Equatable, Sendable {
                      occurredAt: observation.lastRunAt)
     }
 
+    private struct DateContext: Hashable {
+        let calendar: Calendar
+        let locale: Locale?
+        let zone: TimeZone
+    }
+
+    private static let absoluteFormatters = OSAllocatedUnfairLock(initialState: [DateContext: DateFormatter]())
+
     static func absoluteDate(_ date: Date, calendar: Calendar) -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd HH:mm z"
+        // Snapshot auto-updating settings before using them as dictionary keys.
+        let fixed = calendar == .autoupdatingCurrent ? Calendar.current : calendar
+        let zone = fixed.timeZone == .autoupdatingCurrent ? TimeZone.current : fixed.timeZone
+        let locale = fixed.locale == .autoupdatingCurrent ? Locale.current : fixed.locale
+        let context = DateContext(calendar: fixed, locale: locale, zone: zone)
+        let formatter = absoluteFormatters.withLock { cache in
+            if let existing = cache[context] { return existing }
+            let value = DateFormatter()
+            value.calendar = fixed
+            value.timeZone = zone
+            value.locale = Locale(identifier: "en_US_POSIX")
+            value.dateFormat = "yyyy-MM-dd HH:mm z"
+            cache[context] = value
+            return value
+        }
         return formatter.string(from: date)
     }
 

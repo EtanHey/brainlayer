@@ -503,6 +503,9 @@ def test_cleanup_error_still_measures_space(fake_copy, monkeypatch, failure, cap
 
 
 def test_retry_out_of_space_names_dead_copy_until_next_run(fake_copy, monkeypatch):
+    from brainlayer.backup_heavy_gate import BackupGateDeferred
+
+    monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", "snapshot")
     staging, run = fake_copy
     copies = []
     now = time.time_ns()
@@ -519,6 +522,7 @@ def test_retry_out_of_space_names_dead_copy_until_next_run(fake_copy, monkeypatc
     monkeypatch.setattr(backup, "_send_brainbar_json_request", send)
     with pytest.raises(RuntimeError, match="Insufficient free space for backup retry") as error:
         run()
+    assert not isinstance(error.value, BackupGateDeferred)
     (folder,) = copies
     assert "0 unconfirmed attempts reserve 0 growth bytes" in str(error.value)
     assert f"{folder}/raw.db bytes=4096" in str(error.value)

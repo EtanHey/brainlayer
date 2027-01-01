@@ -202,10 +202,10 @@ def _interruptions(entry):
     return count if type(count) is int and count >= 0 else RECOVERY_ATTEMPTS  # Damage never adds attempts.
 
 
-def _snapshot_attempts(entry):
-    if "snapshot_attempts" not in entry:
+def _snapshot_attempts(entry, key="snapshot_attempts"):
+    if key not in entry:
         return 0
-    count = entry["snapshot_attempts"]
+    count = entry[key]
     return count if type(count) is int and count > 0 else len(SNAPSHOT_RETRY_MINUTES) + 1
 
 
@@ -282,6 +282,23 @@ def _snapshot_retry_at(due, failed, attempts):
     return max(start, min(backoff, last - SNAPSHOT_DISPATCH_RESERVE)).astimezone(due.tzinfo)
 
 
+def snapshot_room_retry(due, refused_at, previous):
+    count = _snapshot_attempts(previous, "snapshot_room_refusals") + 1
+    return count, _snapshot_retry_at(due, refused_at, min(count, len(SNAPSHOT_RETRY_MINUTES)))
+
+
+def dated_room_wait(occurrence, now, shutdown_timeout):
+    if "snapshot_room_refusals" not in occurrence:
+        return False
+    if now.astimezone(dt.UTC) >= last_snapshot_start(now, shutdown_timeout):
+        return True
+    try:
+        remaining = dt.datetime.fromisoformat(occurrence["retry_at"]).timestamp() - now.timestamp()
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return False
+    return 0 < remaining <= 60 * max(SNAPSHOT_RETRY_MINUTES)
+
+
 def mark(
     directory,
     entries,
@@ -295,6 +312,7 @@ def mark(
     retry_at=None,
     claim_snapshot=False,
     snapshot_deferred=False,
+    snapshot_room_at=None,
     snapshot_failed_at=None,
 ):
     from .drive_credentials import _atomic_write
@@ -303,15 +321,22 @@ def mark(
 
     # Count a cut when its entry is replaced, by whatever comes next, so a deferral cannot reset it.
     last, interruptions, attempts = entries.get(name), 0, 0
+    refusals = 0
     if last and last["due_at"] == due.isoformat():
         interruptions = _interruptions(last) + interrupted(last)
         attempts = _snapshot_attempts(last)
+        if name == DATABASE:
+            refusals = _snapshot_attempts(last, "snapshot_room_refusals")
     # Reserve before spawn so a restart cannot give back a start. Only a child
     # admission deferral returns its reservation. A pre-spawn guard never took one.
     if claim_snapshot:
         attempts += 1
     elif snapshot_deferred:
         attempts -= 1
+        if snapshot_room_at is not None:
+            refusals, retry_at = snapshot_room_retry(due, snapshot_room_at, last)
+            if retry_at is None:
+                status, reason = "failed", SNAPSHOT_TOO_LATE
     elif snapshot_failed_at is not None:
         retry_at = _snapshot_retry_at(due, snapshot_failed_at, attempts)
         if retry_at is None:
@@ -321,6 +346,8 @@ def mark(
     entries[name] = {"due_at": due.isoformat(), "state": status, "reason": reason}
     if attempts:
         entries[name]["snapshot_attempts"] = attempts
+    if refusals:
+        entries[name]["snapshot_room_refusals"] = refusals
     if interruptions:
         entries[name]["interruptions"] = interruptions
     if retry_at is not None:

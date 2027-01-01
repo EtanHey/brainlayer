@@ -53,11 +53,10 @@ final class RetirementRatchetTests: XCTestCase {
     func testActualTemporaryStoreDigestAndSearchRemainLocal() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let path = directory.appendingPathComponent("native.db").path
         let db = BrainDatabase(path: path)
-        defer { db.close() }
         let router = MCPRouter(profile: "full", dbPath: path)
+        defer { XCTAssertEqual(finishRoutedStoreFixture(router, database: db, directory: directory), .finished) }
         router.setDatabase(db)
         let stored = call(router, "brain_store", ["content": "NATIVE-R11 synthetic local decision",
                                                   "project": "fixture", "type": "note"])

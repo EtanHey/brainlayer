@@ -70,6 +70,26 @@ def transcripts(files: dict) -> dict:
 # 1: names
 
 
+def test_first_night_group_private_folders_only_after_deciding_which_are_red(clean):
+    doc = {**clean, "uncovered": {".alice": 2}, "new_uncovered": {".alice": 2}}
+    files = badge(doc)
+    assert transcripts(files)["state"] == GREEN
+    assert missing_sessions(doc, now=NOW) is None
+    note = "new and in no backup, red tomorrow if it stays: another tool 2"
+    assert note in json.dumps(files["verdict"])
+    pending = session_coverage.PENDING[0]
+    doc["decision_pending"] = {pending.name: pending.reason}
+    (notice,) = [n for n in badge(doc)["verdict"]["verdict"]["notes"] if n["code"] == "session_coverage"]
+    assert notice["message"] == f"not covered, decision pending: {pending.name} ({pending.reason}); {note}"
+    doc["uncovered"][".bob"] = 3
+    files = badge(doc)
+    assert transcripts(files)["gap"] == {"late": False, "files": 3, "tools": ["another tool"]}
+    assert note in json.dumps(files["verdict"])
+    assert "alice" not in json.dumps(files) and "bob" not in json.dumps(files)
+    del doc["new_uncovered"]
+    assert transcripts(badge(doc))["gap"]["files"] == 5
+
+
 def test_an_account_named_folder_is_found_but_its_name_stays_here(clean):
     home = Path(os.environ["HOME"])
     path = home / ".alice@example.test/sessions/sample.jsonl"

@@ -40,6 +40,57 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.53] - 2027-01-01
+
+### Added
+
+- Create blind packets from pooled search results and adjudicate grading disagreements.
+- Lock balanced sets of 30 and record openings and new grades.
+- Compare search results with paired ranges, missing answers and ungraded hits included.
+- Import an older graded key as a single block while excluding dropped questions.
+- Filtered file questions now show the branch, plan and start time for sessions in the file history.
+- A stalled search helper now logs only the request kind, elapsed time and deadline for every request.
+- The optional question recorder counts every search without a saved question in one group, whatever the reason, and writes it to `without-row.json` on the hour, only in groups of at least five. Status shows the total and how those searches ended, and no longer how many were private. `questions-record status --json` has `without_row` and `notice` in place of `private`, `dropped`, `failed`, `left_out` and `over_limit`. Old counts stay in the total.
+- The recorder keeps its hourly writing after the clock is set back.
+
+### Changed
+
+- Repeated backup checks reuse the retention result while both scripts and the checker stay unchanged.
+- The menu reads recent backup results with less processor time and can show a valid run despite damage elsewhere in the log.
+- `brain_tags` labels index counts after 1.5 seconds for plain lists or 3 seconds for filtered lists and marks incomplete results at 4 seconds.
+- `brain_recall` skips unused counts while showing the same summary.
+- Multiword local searches look up names and aliases together to reduce time spent scanning the store.
+- Reading a moved transcript again no longer adds a second copy of a shared turn to its session.
+- Keep a repeated message with its own session even when another session has a closer near match.
+- Keep the CPU idle check active when BRAINLAYER_FTS_READERS is empty.
+- The watchdog respects pauses renewed just before a restart.
+- Failed quarantine directory syncs leave the original record queued.
+- Narrow local test selections can leave individual parts empty without failing the run.
+- BrainBar waits when another Homebrew update is running and can retry without stopping services.
+- A replayed turn keeps its own id when a similar turn of the same session lies near it.
+- A scheduled store backup that finds too little disk space keeps its try and waits 15 minutes, then an hour each time, before it looks again.
+- The disk forecast and backup gate allow for growth of leftover clones and recent unfinished copies.
+- A tool whose sessions are in no backup is a note the first night and turns the light red from 18 hours later while any of its files stays out, even if the files change daily.
+- Short date and tag searches can find more distant matches, keep wide results if a common tag and broad dates take too long to check together, and drop the incomplete notice when every match was ranked.
+- Mask long hex values under clear secret labels while keeping ordinary IDs and checksums searchable.
+- Recognize eight more key formats without labels and preserve their public prefixes in truncated text.
+- Mask clearly labelled hex keys in stored notes while keeping short commit IDs readable.
+- Search facts now show who acts on whom when a relationship points to the name you searched for.
+- Living entries stay visible when observation dates age or cannot be read. Only readable alias dates limit when an alias works.
+- Repeating the same correction in Python now succeeds after the old note was archived, without changing either note.
+- A refused correction now explains what happened to the old note and names its successor or the note it was folded into when known.
+- Archiving a note with unreadable metadata now explains why a reason cannot be saved. Archiving without a reason still works.
+- An archived name with no current match now shows its own card marked “archived” before any partial match.
+- Looking up a merged name now returns the surviving entry and its links. Current names still take priority.
+- Entity and person cards now show who acts on whom for incoming relationships.
+- Person cards rank literal context matches first, keep other memories, and say how many requested results the preview omits.
+- Project lists show how many names are missing, and long tag lists suggest a narrower query.
+- A stale correction now names the note that already replaced the original. Repeating the same correction still succeeds.
+- Blank notes are refused before storage or queuing, and an existing blank note cannot replace another note.
+- Unsubscribe removes all tags only when you omit the list. An empty list removes none, and invalid subscription and acknowledgement requests leave the agent unchanged.
+- Trigram rebuilds now report read errors and show how many rows they actually processed.
+- BrainBar saves the archive reason with the note and shows it in `brain_expand`. The receipt and saved reason both use the same scrubbed text.
+
 ## [1.6.52] - 2027-01-01
 
 ### Fixed

@@ -29,8 +29,8 @@
       "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
     },
     "brain-bar/Sources/BrainBar/BrainDatabase.swift chunks": {
-      "statements": 19,
-      "decision": "masked: store, storeAsync, queue replay, digest and updateChunk; insertChunk has no caller"
+      "statements": 20,
+      "decision": "masked: store, storeAsync, queue replay, digest, updateChunk and archive reasons; insertChunk has no caller"
     },
     "brain-bar/Sources/BrainBar/BrainDatabase.swift injection_events": {
       "statements": 1,

@@ -123,6 +123,144 @@ final class TagFirstSearchTests: XCTestCase {
         XCTAssertEqual(try answer("imeo", tag: "area/api/v2").ids, ["mixed"])
     }
 
+    private func installTagIndex() {
+        db.exec("CREATE TABLE chunk_tags(chunk_id TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY(chunk_id,tag))")
+        db.exec("CREATE INDEX idx_chunk_tags_tag ON chunk_tags(tag)")
+        for (name, event) in [("insert", "INSERT"), ("update", "UPDATE OF tags")] {
+            db.exec("""
+                CREATE TRIGGER chunk_tags_\(name) AFTER \(event) ON chunks WHEN json_valid(new.tags) BEGIN
+                    DELETE FROM chunk_tags WHERE chunk_id=new.id;
+                    INSERT OR IGNORE INTO chunk_tags SELECT new.id,value FROM json_each(new.tags);
+                END
+                """)
+        }
+        db.exec("CREATE TRIGGER chunk_tags_update_clear AFTER UPDATE OF tags ON chunks WHEN NOT json_valid(new.tags) BEGIN DELETE FROM chunk_tags WHERE chunk_id=new.id; END")
+        db.exec("CREATE TRIGGER chunk_tags_delete AFTER DELETE ON chunks BEGIN DELETE FROM chunk_tags WHERE chunk_id=old.id; END")
+    }
+
+    private func makeRawTagFixture() {
+        installTagIndex()
+        insert([
+            ("1", "note", #"["api-a","api-b",42]"#, "p", 5),
+            ("2", "note", #"["api-b",{"a":1}]"#, "p", 5),
+            ("3", "note", #"["api-a","api-b","old"]"#, "p", 5),
+            ("4", "note", #"["api-a","old"]"#, "p", 5),
+            ("5", "note", #"["api-a","old"]"#, "p", 5),
+        ])
+        db.exec("UPDATE chunks SET archived_at='x' WHERE id IN ('3','4','5')")
+    }
+
+    func testRawTagListOrderEligibilityAndNotice() throws {
+        makeRawTagFixture()
+        let raw = try db.tagList(exactBudget: 0)
+        XCTAssertTrue(raw.raw)
+        XCTAssertFalse(raw.cut)
+        XCTAssertEqual(raw.rows.compactMap { $0["tag"] as? String }, ["api-a", "api-b"])
+        XCTAssertEqual(raw.rows.compactMap { $0["count"] as? Int }, [4, 3])
+        XCTAssertTrue(MCPRouter.tagListText(raw, query: nil).contains("retired and hidden"))
+        for query: String? in [nil, "API"] {
+            let raw = try db.tagList(query: query, exactBudget: 0)
+            XCTAssertTrue(raw.raw)
+            XCTAssertEqual(raw.rows.compactMap { $0["count"] as? Int }, [4, 3])
+            XCTAssertEqual(MCPRouter.tagListText(raw, query: query).contains("rarer word"), query != nil)
+            let exact = try db.tagList(query: query)
+            XCTAssertFalse(exact.raw)
+            XCTAssertEqual(exact.rows.compactMap { $0["tag"] as? String }, ["api-b", "api-a"])
+            XCTAssertEqual(exact.rows.compactMap { $0["count"] as? Int }, [2, 1])
+            XCTAssertFalse(MCPRouter.tagListText(exact, query: query).contains("retired"))
+        }
+    }
+
+    func testRawTagListInterruptsSecondCountWithoutMixing() throws {
+        makeRawTagFixture()
+        insert((0..<100).map { ("extra\($0)", "note", #"["api-a","api-b"]"#, "p", 5) })
+        let handle = try XCTUnwrap(db.dbHandle)
+        sqlite3_trace_v2(handle, UInt32(SQLITE_TRACE_STMT), { _, _, stmt, _ in
+            guard let stmt, let sql = sqlite3_expanded_sql(OpaquePointer(stmt)) else { return 0 }
+            defer { sqlite3_free(sql) }
+            let text = String(cString: sql)
+            if text.contains("SELECT count(*) FROM chunk_tags t INDEXED"), text.contains("'api-b'") {
+                Thread.sleep(forTimeInterval: 0.15)
+            }
+            return 0
+        }, nil)
+        defer { sqlite3_trace_v2(handle, 0, nil, nil) }
+        let list = try db.tagList(exactBudget: 0.1)
+        XCTAssertTrue(list.raw)
+        XCTAssertFalse(list.cut)
+        XCTAssertEqual(list.rows.compactMap { $0["count"] as? Int }, [104, 103])
+    }
+
+    func testRawTagListKeepsPrefixAtHardLimit() throws {
+        makeRawTagFixture()
+        let handle = try XCTUnwrap(db.dbHandle)
+        sqlite3_trace_v2(handle, UInt32(SQLITE_TRACE_ROW), { _, _, stmt, _ in
+            if let stmt, let sql = sqlite3_sql(OpaquePointer(stmt)),
+               String(cString: sql).contains("SELECT 1 FROM chunk_tags t INDEXED") {
+                Thread.sleep(forTimeInterval: 0.15)
+            }
+            return 0
+        }, nil)
+        defer { sqlite3_trace_v2(handle, 0, nil, nil) }
+        let list = try db.tagList(timeLimit: 0.1, exactBudget: 0)
+        XCTAssertTrue(list.cut)
+        XCTAssertEqual(list.rows.compactMap { $0["tag"] as? String }, ["api-a"])
+        let text = MCPRouter.tagListText(list, query: nil)
+        XCTAssertTrue(text.contains("retired and hidden"))
+        XCTAssertTrue(text.contains("incomplete"))
+    }
+
+    func testIndexedTagListChecksTextAndVisibilityBeforeLimiting() throws {
+        installTagIndex()
+        db.exec("ALTER TABLE chunks ADD COLUMN source_class TEXT")
+        insert([
+            ("one", "note", #"["z","z"," A ","a","א","42",42,12,true,"  "]"#, "p", 5),
+            ("two", "note", #"["a",42]"#, "p", 5),
+            ("bad", "note", "[", "p", 5),
+            ("obj", "note", #"{"key":"a"}"#, "p", 5),
+            ("old", "note", #"["z","A"]"#, "p", 5),
+            ("hidden", "note", #"["z","A"]"#, "p", 5),
+            ("gone", "note", #"["z","A"]"#, "p", 5),
+        ])
+        db.exec("UPDATE chunks SET archived_at='x' WHERE id='old'")
+        db.exec("UPDATE chunks SET source_class='desktop' WHERE id='hidden'")
+        db.exec("UPDATE chunks SET superseded_by='two' WHERE id='gone'")
+        let rows = try db.listTags()
+        XCTAssertEqual(rows.compactMap { $0["tag"] as? String }, ["a", " A ", "42", "z", "א"])
+        XCTAssertEqual(rows.compactMap { $0["count"] as? Int }, [2, 1, 1, 1, 1])
+        XCTAssertEqual(try db.listTags(limit: 1).first?["tag"] as? String, "a")
+        XCTAssertEqual(try db.listTags(query: "A").compactMap { $0["tag"] as? String }, ["a", " A "])
+        db.exec("DROP TRIGGER chunk_tags_delete")
+        XCTAssertEqual(try db.listTags(query: "z").first?["count"] as? Int, 2)
+    }
+
+    func testIndexedTagListDeadlineAndConcurrentWriter() throws {
+        installTagIndex()
+        insert([("1", "note", #"["a"]"#, "p", 5)])
+        let writer = BrainDatabase(path: path)
+        defer { writer.close() }
+        writer.exec("BEGIN IMMEDIATE")
+        writer.exec("UPDATE chunks SET tags='[\"b\"]' WHERE id='1'")
+        XCTAssertThrowsError(try db.listTags(timeLimit: 0)) { error in
+            guard case BrainDatabase.TagListError.timeLimit = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertEqual(try db.listTags().first?["tag"] as? String, "a")
+        writer.exec("COMMIT")
+        XCTAssertEqual(try db.listTags().first?["tag"] as? String, "b")
+    }
+
+    func testIndexedTagListPartialFillUntilWriterRepair() throws {
+        insert([("1", "note", #"["a","z"]"#, "p", 5), ("2", "note", #"["z"]"#, "p", 5)])
+        func winner() throws -> String? { try db.listTags(limit: 1).first?["tag"] as? String }
+        XCTAssertEqual(try winner(), "z")
+        installTagIndex()
+        XCTAssertEqual(try winner(), "z")
+        db.exec("INSERT INTO chunk_tags VALUES ('1','a'),('2','z')")
+        XCTAssertEqual(try winner(), "a")
+        db.exec("UPDATE chunks SET tags=tags WHERE id='1'")
+        XCTAssertEqual(try winner(), "z")
+    }
+
     func testListedSpellingFindsItsOwnNote() throws {
         insert([
             ("upper", "needle", #"["PR-2048"]"#, "p", 5),

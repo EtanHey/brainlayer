@@ -96,6 +96,8 @@ def pytest_runtest_setup(item):
         pytest.fail("invented assertion")
     if mode == "crash":
         os._exit(42)
+    if mode == "exit-five":
+        pytest.exit("assigned but stopped", returncode=5)
     if mode == "partial":
         pytest.exit("early success", returncode=0)
     if mode in ("stuck", "supervisor"):
@@ -253,7 +255,28 @@ def assert_failure_logs(repo, output):
             assert prefix + "(none)" in output
 
 
+@pytest.mark.parametrize("marker", ["one_file", "nothing_selected"])
+def test_empty_parts(tmp_path, marker):
+    lane = fixture(tmp_path)
+    path = lane[0] / "tests" / f"test_{FILES[0]}.py"
+    with path.open("a") as test:
+        test.write(
+            """
+@pytest.mark.one_file
+def test_selected(): pass
+"""
+        )
+    result, _ = gate(lane, BRAINLAYER_PYTEST_MARK_EXPR=marker)
+    if marker == "one_file":
+        assert result.returncode == 0, result.stdout
+        assert "Verified 1 tests in 4 parts" in result.stdout
+    else:
+        assert result.returncode != 0
+        assert not list((tmp_path / "cache").glob("*.json"))
+
+
 FAULTS = [
+    ("exit-five", ["part-2 exited 5"]),
     ("fail", ["part-2 exited 1", "invented assertion"]),
     ("crash", ["part-2 exited 42"]),
     ("missing", ["part-2 returned success without evidence"]),

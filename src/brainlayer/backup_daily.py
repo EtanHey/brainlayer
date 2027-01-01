@@ -1066,6 +1066,34 @@ def _clone_growth_reserves(output_dir: Path, db_size: int) -> list[tuple[Path, i
     return reserves
 
 
+def _snapshot_growth(
+    staging: Path, db_size: int, survivors: list[Path] | None = None
+) -> tuple[list[tuple[Path, int]], int, int]:
+    """Return clone reservations, existing attempt bytes and total remaining growth.
+
+    Before the writer probe, charge recent attempts. Older ones must reach the
+    locked sweep that can prove them dead. The child charges every survivor.
+    """
+    reserves = _clone_growth_reserves(staging, db_size)
+    growth = sum(size for _, size in reserves)
+    existing = 0
+    if survivors is None:
+        cutoff = time.time() - _configured_backup_attempt_max_age_seconds()
+        paths = (p for p in staging.glob(".*.db.attempt-*") if not p.name.endswith(".complete"))
+    else:
+        paths = iter(survivors)
+    for path in paths:
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        if survivors is None and info.st_mtime <= cutoff:
+            continue
+        existing += info.st_size
+        growth += max(0, db_size - info.st_size)
+    return reserves, existing, growth
+
+
 def _owned_temp_inventory(output_dir: Path) -> list[tuple[str, int]]:
     """Measure only this job's abandoned temporary directories; never follow links."""
     inventory: list[tuple[str, int]] = []
@@ -2164,17 +2192,10 @@ def create_sqlite_backup_artifact(
         writer_snapshot_idle=lambda: _brainbar_snapshot_idle_in_epoch(socket_path, writer_started_at),
     )
     db_size = _database_logical_size_bytes(db_path)
-    clone_growth_reserve = _clone_growth_reserve_bytes(output_dir, db_size)
     stale_attempts_deleted.extend(stale_clones_deleted)
-    surviving_attempt_bytes = 0
-    surviving_attempt_growth_reserve_bytes = clone_growth_reserve
-    for attempt_path in surviving_attempt_paths:
-        try:
-            attempt_size = attempt_path.stat().st_size
-        except (FileNotFoundError, OSError):
-            continue
-        surviving_attempt_bytes += attempt_size
-        surviving_attempt_growth_reserve_bytes += max(0, db_size - attempt_size)
+    _, surviving_attempt_bytes, surviving_attempt_growth_reserve_bytes = _snapshot_growth(
+        output_dir, db_size, surviving_attempt_paths
+    )
     estimated_gzip = _estimated_gzip_bytes(output_dir, db_size)
     # Only proven duplicates were reclaimed above; retained raws stay in measured free space and
     # are never budgeted as forthcoming room.
@@ -2219,10 +2240,11 @@ def create_sqlite_backup_artifact(
             else "macOS reclaimed too little purgeable space"
         )
         error_type = RuntimeError
-        if _vacuum_fallback_reason is not None:
+        if _vacuum_fallback_reason is not None or os.environ.get("BRAINLAYER_BACKUP_PHASE") == "snapshot":
             from .backup_heavy_gate import BackupGateDeferred
 
             error_type = BackupGateDeferred
+            print("SNAPSHOT_ROOM_DEFERRED", flush=True)
         raise error_type(
             f"Insufficient free space for backup in {output_dir}: "
             f"needs {required_bytes / 1e9:.1f} GB; {space.describe()}; "

@@ -9,9 +9,17 @@ from __future__ import annotations
 
 import pytest
 
-from brainlayer.pipeline.secret_scrub import scrub_secrets
+from brainlayer.pipeline.secret_scrub import provider_tokens, scrub_secrets
 
 FAMILIES = {
+    "elevenlabs": ("elevenlabs", "sk_" + "ba71dce2" * 6),
+    "firecrawl": ("firecrawl", "fc-" + "ba71dce2" * 4),
+    "huggingface": ("huggingface", "hf_" + "aB3d" * 8 + "eF"),
+    "npm": ("npm", "npm_" + "aB3d" * 9),
+    "linear": ("linear", "lin_api_" + "aB3d" * 10),
+    "perplexity": ("perplexity", "pplx-" + "aB3d" * 12),
+    "xai": ("xai", "xai-" + "aB3d" * 20),
+    "replicate": ("replicate", "r8_" + "aB3d" * 9 + "e"),
     "notion-current": ("notion", "ntn_" + "0" * 46),
     "notion-legacy": ("notion", "secret_" + "a" * 43),
     "groq": ("groq", "gsk_" + "0" * 52),
@@ -39,6 +47,7 @@ def test_token_family_is_redacted_with_its_provider(family):
     assert token not in result.text
     assert f"[REDACTED:{provider}]" in result.text
     assert [redaction.provider for redaction in result.redactions] == [provider]
+    assert provider_tokens(token) == scrub_secrets(token).redactions
 
 
 @pytest.mark.parametrize(

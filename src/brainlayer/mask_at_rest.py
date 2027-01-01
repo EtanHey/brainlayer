@@ -42,6 +42,7 @@ from .embeddings import embedding_input
 from .index_completeness import POINTER_COLUMN
 from .personal_numbers import _IBAN
 from .pipeline.secret_scrub import (
+    _HEX_RE,
     _LABEL_KEYWORD,
     _is_join_key_like,
     _is_readable_name,
@@ -80,6 +81,8 @@ UNDO_WARNING = (
 # there (220-character previews, 1,000-character queries). Counted after the part
 # of a token that is the same for everyone.
 CUT_START_CHARS = 8
+# Short commit IDs commonly share 7–12 digits with a longer hash.
+HEX_CUT_START_CHARS = 16
 # An ID, bank account, phone or card number can hold nothing else. A start of only these
 # is never proof of a value: it stays readable.
 _IN_A_NUMBER = frozenset("0123456789 -./")
@@ -87,6 +90,9 @@ _PUBLIC_PREFIX = re.compile(
     r"ctx7sk-|sk-ant-(?:[a-z]+[0-9]{2}-)?|sk-(?:proj-|svcacct-|admin-|org-)?|[sr]k_(?:live|test)_|whsec_"
     r"|A(?:KIA|SIA)|gh[opusr]_|github_pat_|xox[baprs]-|AIza(?:Sy)?|ya29\.(?:a0)?|1//0?|GOCSPX-|glpat-|sbp_"
     r"|sb_secret_|SG\.|gsk_|tskey-[a-z]+-|vc[kpi]_|ntn_|secret_"
+    # Keep sk_ after Stripe's longer prefixes. A bare lin_api_ is already eight
+    # characters, so ignoring this list would count the public start as proof.
+    r"|sk_|fc-|hf_|npm_|lin_api_|pplx-|xai-|r8_"
     # A JWT's header names only the algorithm. Alone, without a dot, it is all public.
     r"|eyJ[A-Za-z0-9_-]*\.|eyJ(?:hbGciOi|0eXAiOi|raWQiOi)[A-Za-z0-9_-]*\Z"
 )
@@ -105,9 +111,14 @@ _LABEL_WORD = re.compile(_LABEL_KEYWORD, re.I)
 # Necessary for any chosen value: a label word, a separator, then at least 20 value
 # characters (the shortest provider token). Spares most text the full rule.
 _VALUE_AFTER_SEPARATOR = re.compile(r"""[=:]\s*(?:\\*["'])?[A-Za-z0-9_./+=:-]{20}""")
+# Consume the rest of the label even if there is no assignment. Retrying
+# at each keyword in a long hyphenated name would rescan the same suffix.
 _LABELLED_VALUE = re.compile(
-    _LABEL_KEYWORD + r"""[A-Za-z0-9_.-]*(?:\\*["'])?\s*[=:]\s*(?:\\*["'])?([A-Za-z0-9_./+=:-]{20,})""", re.I
+    _LABEL_KEYWORD + r"""[A-Za-z0-9_.-]*+(?:(?:\\*["'])?\s*[=:]\s*(?:\\*["'])?([A-Za-z0-9_./+=:-]{20,}))?""",
+    re.I,
 )
+# A run can itself contain a second assignment, e.g. inside a path.
+_POSSIBLE_HEX = re.compile(r"(?:^|[=:])[0-9a-fA-F]{32,128}+(?![0-9a-fA-F])")
 _LABEL_BEFORE = re.compile(r"""([A-Za-z0-9_.-]+)(?:\\*["'])?\s*[=:]\s*(?:\\*["'])?$""")
 _REFERENCE = re.compile(
     r"example|placeholder|dummy|sample|changeme|redacted|fake|your[_-]|^op://|^https?://|^/|^\.{1,2}/|^~"
@@ -150,11 +161,15 @@ def _public_chars(value: str) -> int:
     return found.end() if found else 0
 
 
+def _head_chars(value: str) -> int:
+    return HEX_CUT_START_CHARS if _HEX_RE.fullmatch(value) else _public_chars(value) + CUT_START_CHARS
+
+
 def _proof_chars(value: str) -> int:
     """How much of the value must stand at the end of a text to say that it is the value."""
     public = _public_chars(value)
     letter = next((at for at in range(public, len(value)) if value[at] not in _IN_A_NUMBER), len(value))
-    return max(public + CUT_START_CHARS, letter + 1)
+    return max(_head_chars(value), letter + 1)
 
 
 def _mixed(value: str) -> bool:
@@ -188,6 +203,10 @@ def _is_credential(value: str, label: str, provider: str) -> bool:
         return False  # hardly more than a public start
     if provider == "exa_labeled":
         return True
+    if provider == "assignment" and _HEX_RE.fullmatch(value):
+        # Only scrub_secrets decides whether the full label warrants hex.
+        # A bare number is too ambiguous to replace everywhere in the store.
+        return not value.isdigit() and not _is_stand_in(value, provider)
     if provider != "assignment":
         # No label and no measure of randomness: real keys fail both (hex, short, in a URL).
         return not _is_stand_in(value, provider)
@@ -204,7 +223,14 @@ def _is_credential(value: str, label: str, provider: str) -> bool:
 def _may_hold_a_labelled_value(text: str) -> bool:
     if not _VALUE_AFTER_SEPARATOR.search(text):  # by far the cheaper of the two
         return False
-    return any(_mixed(run) or run.count("-") >= 4 for run in _LABELLED_VALUE.findall(text))
+    for run in _LABELLED_VALUE.findall(text):
+        if not run:
+            continue
+        if _mixed(run) or run.count("-") >= 4 or _POSSIBLE_HEX.match(run):
+            return True
+        if ("=" in run or ":" in run) and _POSSIBLE_HEX.search(run):
+            return True
+    return False
 
 
 def select_credentials(text: str) -> list[Selection]:
@@ -266,7 +292,7 @@ class _Needle:
         self.ref, self.placeholder = ref, chosen.placeholder
         units = [_unit(c) for c in chosen.value]
         public = _public_chars(chosen.value)
-        size = public + CUT_START_CHARS
+        size = _head_chars(chosen.value)
         self.missing_proof = _proof_chars(chosen.value) - size
         head = chosen.value[:size]
         self.full = re.compile("".join(units))

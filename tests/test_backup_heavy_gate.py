@@ -49,6 +49,7 @@ def admission(monkeypatch):
         # Keep simulated lane time out of stdlib time: background uploader/library
         # threads may sleep while this fixture is active (including Linux CI).
         lane_time = SimpleNamespace(
+            time=lambda: clock[0],
             monotonic=lambda: clock[0],
             sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
         )

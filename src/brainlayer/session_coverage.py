@@ -321,7 +321,7 @@ def _fingerprint(path: Path) -> list[int]:
 
 @dataclass
 class _Memory:
-    """What one night leaves for the next, by path. Losing it costs a repeated search, nothing else."""
+    """Without a previous measurement we cannot prove that a gap is new."""
 
     # path: [fingerprint, holds sessions]; None instead of yes or no for a database that is not plain SQLite
     looked: dict[str, list[Any]] = field(default_factory=dict)
@@ -331,18 +331,56 @@ class _Memory:
     unfinished: dict[str, int] = field(default_factory=dict)  # tool: nights in a row not searched to the end
     unfinished_since: dict[str, float] = field(default_factory=dict)  # tool: first incomplete search
     gaps: dict[str, list[str]] = field(default_factory=dict)  # file nothing backs up: [tool, path in its folder]
+    gap_since: dict[str, float] = field(default_factory=dict)
+    tool_since: dict[str, float] = field(default_factory=dict)
+    last_scan: float | None = None
 
     @classmethod
     def load(cls, path: Path | None) -> _Memory:
         try:
             stored = json.loads(path.read_text(encoding="utf-8")) if path else {}
-            return cls(**{name: dict(stored.get(name, {})) for name in cls.__dataclass_fields__})
+            last = stored.pop("last_scan", None)
+            if not isinstance(stored.get("gaps"), dict):
+                last = None
+            memory = cls(last_scan=last, **{k: dict(v) for k, v in stored.items() if k in cls.__dataclass_fields__})
+            if any(
+                not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(s, str) for s in pair)
+                for pair in memory.gaps.values()
+            ):
+                return cls()
+            return memory
         except (OSError, ValueError, AttributeError, TypeError):
             return cls()
 
     def save(self, path: Path | None) -> None:
         if path is not None:
             write(path, vars(self))
+
+    def new_gaps(self, gaps: dict[str, list[str]], now: float, incomplete: set[str]) -> dict[str, int]:
+        """A continuing tool keeps its earliest sight even when every filename changes."""
+        last = self.last_scan
+        night = DAY_SECONDS - NIGHT_TOLERANCE_SECONDS
+        old = now - night
+        trusted = type(last) in (int, float) and 0 <= last <= now and self.gap_since.keys() == self.gaps.keys()
+
+        def previous(stamp: Any) -> float:
+            return stamp if trusted and type(stamp) in (int, float) and 0 <= stamp <= last else old
+
+        # Include yesterday's paths before retiring them. A missing clock makes the whole tool old.
+        tools = {tool: previous(stamp) for tool, stamp in self.tool_since.items()}
+        for path, (tool, _) in self.gaps.items():
+            tools[tool] = min(tools.get(tool, old), previous(self.gap_since.get(path)))
+        paths = {}
+        counts: Counter[str] = Counter()
+        for path, (tool, _) in gaps.items():
+            since = previous(self.gap_since.get(path)) if path in self.gaps or not trusted else now
+            paths[path] = since
+            tools[tool] = min(tools.get(tool, now), since)
+            counts[tool] += 1
+        self.last_scan, self.gaps, self.gap_since = now, gaps, paths
+        # A rotation during an unfinished search is not evidence that the tool is clear.
+        self.tool_since = {tool: stamp for tool, stamp in tools.items() if tool in counts or tool in incomplete}
+        return {tool: n for tool, n in counts.items() if now - tools[tool] < night}
 
 
 @dataclass(frozen=True)
@@ -596,7 +634,7 @@ class _Search:
         for path, (tool, seen_as) in memory.gaps.items():
             if path not in self.gaps and self._still_a_gap(path, seen_as):
                 self.gaps[path] = [tool, seen_as]
-        memory.gaps = self.gaps
+        new = memory.new_gaps(self.gaps, self.now, self.partial | self.hidden | set(self.unread) | set(self.unchecked))
         # Old run counts still give the search order, but cannot tell us when a search first fell short.
         memory.unfinished_since = {
             tool: min(self.now, memory.unfinished_since.get(tool, self.now)) for tool in self.partial
@@ -607,6 +645,7 @@ class _Search:
         }
         return {
             "uncovered": dict(Counter(tool for tool, _ in self.gaps.values())),
+            "new_uncovered": new,
             "unchecked": dict(+self.unchecked),
             "unread": dict(+self.unread),
             "not_sqlite": dict(+self.not_sqlite),
@@ -817,6 +856,7 @@ def measure(
         "tools": listed.counts(),
         "second_claude_account_is_link": second_account_link(home),
         "uncovered": found["uncovered"],
+        "new_uncovered": found["new_uncovered"],
         "stale": listed.stale(),
         "unchecked": dict(Counter(found["unchecked"]) + Counter(listed.unchecked(left_out))),
         "overdue": listed.overdue(),
@@ -995,6 +1035,22 @@ def _per_tool(counts: Mapping[str, int]) -> str:
     return ", ".join(f"{tool} {counts[tool]}" for tool in sorted(counts))
 
 
+def split_gaps(document: Mapping[str, Any]) -> tuple[dict[str, int], dict[str, int]]:
+    """Separate faults before different folders can acquire the same public name."""
+    all_gaps = document["uncovered"]
+    new = document.get("new_uncovered", {})
+    if not isinstance(new, dict) or any(
+        type(n) is not int or n <= 0 or type(all_gaps[tool]) is not int or all_gaps[tool] != n
+        for tool, n in new.items()
+    ):
+        raise ValueError("invalid first-night counts")
+    return {tool: n for tool, n in all_gaps.items() if tool not in new}, new
+
+
+def new_gap_note(counts: Mapping[str, int]) -> str:
+    return f"new and in no backup, red tomorrow if it stays: {_per_tool(counts)}"
+
+
 def judge(document: Mapping[str, Any] | None, *, now: datetime, due: bool = False) -> tuple[list[str], list[str]]:
     """(what turns the health row red, what the row only has to say) for the last measurement.
 
@@ -1016,8 +1072,11 @@ def judge(document: Mapping[str, Any] | None, *, now: datetime, due: bool = Fals
                 return ["the first session coverage measurement never finished"], []
             return [], ["the first session coverage measurement is running"]
         backlog = document["backlog"]
-        if document["uncovered"]:
-            red.append(f"not in the backup: {_per_tool(document['uncovered'])}")
+        faults, new = split_gaps(document)
+        if faults:
+            red.append(f"not in the backup: {_per_tool(faults)}")
+        if new:
+            notes.append(new_gap_note(new))
         if document["unchecked"]:
             red.append(f"could not be checked: {_per_tool(document['unchecked'])}")
         if document["stale"]:

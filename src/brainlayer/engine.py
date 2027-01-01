@@ -252,6 +252,26 @@ def think(
     return result
 
 
+def file_session_contexts(
+    store: VectorStore, session_ids: list[str], *, tolerate_errors: bool
+) -> tuple[list[dict[str, Any]], bool]:
+    """Read the first five distinct sessions in history order and flag incomplete reads."""
+    summaries = []
+    incomplete = False
+    for sid in list(dict.fromkeys(session_ids))[:5]:
+        try:
+            ctx = store.get_session_context(sid)
+        except Exception:
+            if not tolerate_errors:
+                raise
+            logger.warning("Could not read file session context", exc_info=True)
+            incomplete = True
+            continue
+        if ctx:
+            summaries.append(ctx)
+    return summaries, incomplete
+
+
 def recall(
     store: VectorStore,
     embed_fn: Any | None = None,
@@ -294,16 +314,7 @@ def recall(
     # Combined answers already have a scoped timeline. A failed context lookup
     # must not prevent the independent search for related notes.
     if file_path and session_ids:
-        for sid in list(dict.fromkeys(session_ids))[:5]:
-            try:
-                ctx = store.get_session_context(sid)
-            except Exception:
-                if not file_notes_only:
-                    raise
-                logger.warning("Could not read file session context", exc_info=True)
-                continue
-            if ctx:
-                result.session_summaries.append(ctx)
+        result.session_summaries, _ = file_session_contexts(store, session_ids, tolerate_errors=file_notes_only)
 
     if file_path:
         # Search for related knowledge about this file

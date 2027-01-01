@@ -57,13 +57,14 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent(".build.noindex/search-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
         let db = BrainDatabase(path: root.appendingPathComponent("test.db").path)
-        defer { db.close() }
         let executor = ParkedExecutor()
-        defer { executor.drain() }
         let router = MCPRouter(profile: "full", hybridSearchClient: Helper(), hybridSearchBudget: 0.001,
             hybridSearchExecutor: { executor.submit($0) })
+        defer {
+            executor.drain()
+            XCTAssertEqual(finishRoutedStoreFixture(router, database: db, directory: root), .finished)
+        }
         router.setDatabases(write: db, read: db)
         for id in 1...3 {
             let response = router.handle(["jsonrpc": "2.0", "id": id, "method": "tools/call",

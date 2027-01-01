@@ -191,6 +191,14 @@ SHAPES = {
     "vercel": ("vc" + "p_", ALNUM, 24),
     "notion": ("nt" + "n_", ALNUM, 46),
     "telegram_bot": ("918273645" + ":AA", ALNUM, 33),
+    "elevenlabs": ("sk" + "_", HEX, 48),
+    "firecrawl": ("fc" + "-", HEX, 32),
+    "huggingface": ("hf" + "_", ALNUM, 34),
+    "npm": ("npm" + "_", ALNUM, 36),
+    "linear": ("lin_" + "api_", ALNUM, 40),
+    "perplexity": ("pplx" + "-", ALNUM, 48),
+    "xai": ("xai" + "-", ALNUM, 80),
+    "replicate": ("r8" + "_", ALNUM, 37),
 }
 
 
@@ -203,6 +211,75 @@ def web_token(seed: int = 40, form=json.dumps, **claims) -> str:
 
 def values_chosen(text):
     return [item.value for item in mask.select_credentials(text)]
+
+
+@pytest.mark.parametrize("size", [32, 40, 64, 128])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "VENDOR_API_KEY={v}",
+        "Client Secret: {v}.",
+        "API key: {v}",
+        "cache_key=/notes/api_key={v}",
+        '{{"apiKey": "{v}"}}',
+        r"{{\"clientSecret\": \"{v}\"}}",
+    ],
+)
+def test_labelled_hex_is_chosen(text, size):
+    value = shaped(277, "", HEX, size)
+    for spelling in (value, value.upper()):
+        assert values_chosen(text.format(v=spelling)) == [spelling]
+
+
+def test_hex_requires_a_clear_label_and_a_realistic_value():
+    value = shaped(278, "", HEX, 40)
+    for label in ("access_token", "api_key_sha256", "secret_hash", "session_id", "cache_key", "commit", "sha256"):
+        assert values_chosen(f"{label} = {value}") == []
+    uuid = "-".join((value[:8], value[8:12], value[12:16], value[16:20], value[20:32]))
+    for example in (uuid, "b" * 32, HEX * 2, "abcdef" + value, value[:31], value * 4, "09" * 20):
+        assert values_chosen(f"api_key={example}") == []
+    assert values_chosen(f"cache_key={value} password={VALUE}") == [VALUE]
+
+
+def test_labelled_hex_copies_round_trip(db):
+    value = shaped(279, "", HEX, 40)
+    add(db, "label", f"VENDOR_API_KEY={value}")
+    add(db, "copy", f"copied {value} here", source_file=f"notes/{value}/draft.md")
+    add(db, "long", f"sha256: ae{value}df83")
+    for size in (8, 12, 15, 16):
+        add_query(db, "commit " + value[:size])
+    before = dump(db)
+    at, summary, _ = run(db)
+    assert summary["values"] == 1 and summary["cut_places"] == 1
+    assert content(db, "label") == f"VENDOR_API_KEY={GONE}"
+    assert content(db, "copy") == f"copied {GONE} here"
+    assert one(db, "SELECT source_file FROM chunks WHERE id='copy'") == f"notes/{GONE}/draft.md"
+    assert content(db, "long") == f"sha256: ae{GONE}"
+    assert queries(db) == ["commit " + value[:size] for size in (8, 12, 15)] + ["commit " + GONE]
+    assert summary["number_places_left"] == 0
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    add_query(db, "cut " + value[:16])
+    assert not mask.verify(db.db_path, at.undo)["clean"]
+    db.conn.execute("DELETE FROM injection_events WHERE query=?", ("cut " + value[:16],))
+    assert undo(db, at, summary["rows"])["complete"] and dump(db) == before
+
+
+def test_labelled_hex_in_an_id_blocks_apply(db):
+    value = shaped(280, "", HEX, 64)
+    add(db, "label", f"Client Secret: {value}")
+    add(db, value, "ordinary")
+    at, summary = prepare(db)
+    assert summary["blocked_places_by_column"].get("chunks.id") == 1
+    with pytest.raises(ScrubAtRestError) as refused:
+        apply(db, at, summary["rows"])
+    assert refused.value.reason == "blocked-places"
+    assert content(db, "label") == f"Client Secret: {value}"
+
+
+def test_hex_cut_needs_a_letter_even_after_sixteen_digits():
+    value = digits(281, 16) + shaped(282, "b", HEX, 23)
+    assert spoken("number " + value[:16], value) == "number " + value[:16]
+    assert spoken("cut " + value[:17], value) == "cut " + GONE
 
 
 @pytest.mark.parametrize("text", ["the note says {v} and no more", "cache_id = {v}", "https://x.test/?q={v}&n=1"])
@@ -1427,6 +1504,7 @@ def test_an_old_sample_of_a_table_that_no_longer_holds_the_value_is_cleared(db):
 
 
 PUBLIC_STARTS = [
+    ("lin_api_", 40),
     ("sk-ant-api03-", 40),
     ("sk-proj-", 40),
     ("github_pat_", 22),

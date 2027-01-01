@@ -928,24 +928,23 @@ final class BrainBarServer: @unchecked Sendable {
                     ] as [String: Any],
                 ]
             }
+            guard ["brain_subscribe", "brain_unsubscribe", "brain_ack"].contains(toolCall.name),
+                  let paletteSession, router.isToolExposed(toolCall.name, session: paletteSession) else {
+                return router.handle(request, session: paletteSession)
+            }
+            var arguments = toolCall.arguments
+            if arguments["agent_id"] == nil { arguments["agent_id"] = arguments["subscriber_id"] }
+            do {
+                try MCPRouter.validate(arguments: arguments, for: toolCall.name)
+            } catch {
+                return toolErrorResponse(id: request["id"], message: error.localizedDescription)
+            }
             switch toolCall.name {
             case "brain_subscribe":
-                guard let paletteSession,
-                      router.isToolExposed(toolCall.name, session: paletteSession) else {
-                    return router.handle(request, session: paletteSession)
-                }
                 return handleSubscribeTool(fd: fd, id: request["id"], arguments: toolCall.arguments)
             case "brain_unsubscribe":
-                guard let paletteSession,
-                      router.isToolExposed(toolCall.name, session: paletteSession) else {
-                    return router.handle(request, session: paletteSession)
-                }
                 return handleUnsubscribeTool(id: request["id"], arguments: toolCall.arguments)
             case "brain_ack":
-                guard let paletteSession,
-                      router.isToolExposed(toolCall.name, session: paletteSession) else {
-                    return router.handle(request, session: paletteSession)
-                }
                 return handleAckTool(id: request["id"], arguments: toolCall.arguments)
             default:
                 return router.handle(request, session: paletteSession)

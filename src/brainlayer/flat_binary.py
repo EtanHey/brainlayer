@@ -23,6 +23,9 @@ from .readonly_snapshot import _source_matches
 _logger = logging.getLogger(__name__)
 _POPCOUNT = np.array([i.bit_count() for i in range(256)], dtype=np.uint8)
 _WIDTH = 128  # BIT[1024]
+_WIDE_K = 40_000
+_WIDE_BUDGET_MS = 250
+_LAST_LIMIT = 80_000
 # 136 bytes a row, only for rows that exist: 952 MiB when full. Two stores merged
 # (2.5M rows, 12,000 more a day) fit for over a year.
 _MAX_ROWS = 7_340_032
@@ -37,7 +40,7 @@ _THREADS = 3
 _PARALLEL_ROWS = 6 * _BLOCK
 _SUPPORTED = {"v0.1.6", "v0.1.9"}
 _SCHEMA = "CREATE VIRTUAL TABLE chunk_vectors_binary USING vec0(chunk_id TEXT PRIMARY KEY, embedding BIT[1024])"
-# Called with a function that names the k nearest, or with one that names every selected note and True.
+# The lookup accepts a global prefix, all selected notes, or a suffix with a remaining row limit.
 _Lookup = Callable[..., tuple[list[tuple], bool]]
 
 
@@ -162,8 +165,8 @@ class _Matrix:
         order = np.argsort(distances, kind="stable")
         return self.rowids[take[order]], distances[order]
 
-    def nearest(self, query: bytes, k: int) -> str:
-        if len(query) != _WIDTH or not 0 < k <= 4096:
+    def nearest(self, query: bytes, k: int, skip: int = 0) -> str:
+        if len(query) != _WIDTH or not 0 <= skip < k <= _WIDE_K:
             raise _Unavailable("dimensions")
         q = np.frombuffer(query, np.uint64)[:, None]
         n = int(self.starts[-1])
@@ -176,7 +179,7 @@ class _Matrix:
             wait(jobs)  # Nobody may still be reading when the next refresh writes.
         take = np.concatenate([part[0] for part in parts])
         distances = np.concatenate([part[1] for part in parts])
-        order = np.argsort(distances, kind="stable")[:k]
+        order = np.argsort(distances, kind="stable")[skip:k]
         return json.dumps(list(zip(self.rowids[take[order]].tolist(), distances[order].tolist())))
 
 
@@ -418,11 +421,11 @@ _TAG_DATE_BUDGET_MS = 100
 
 
 def _selected_rows(
-    conn: apsw.Connection, table: str, chunk_id: str, where: str, params: list
+    conn: apsw.Connection, table: str, chunk_id: str, where: str, params: list, limit: int
 ) -> list[tuple[int, int, int]] | None:
     """Where the fingerprints of these notes are, or None if there are too many notes to look up."""
     probe = f"SELECT 1 FROM {table} WHERE {where} LIMIT 1 OFFSET ?"
-    if conn.execute(probe, (*params, _SELECTED_LIMIT)).fetchone() is not None:
+    if conn.execute(probe, (*params, limit)).fetchone() is not None:
         return None
     sql = f"""
         SELECT m.rowid, m.chunk_id, m.chunk_offset FROM {table}
@@ -432,13 +435,15 @@ def _selected_rows(
     return list(conn.execute(sql, params))
 
 
-def _tag_rows(conn: apsw.Connection, tag: str) -> list[tuple[int, int, int]] | None:
-    return _selected_rows(conn, "chunk_tags t", "t.chunk_id", "t.tag = ?", [tag])
+def _tag_rows(conn: apsw.Connection, tag: str, limit: int | None = None) -> list[tuple[int, int, int]] | None:
+    return _selected_rows(conn, "chunk_tags t", "t.chunk_id", "t.tag = ?", [tag], limit or _SELECTED_LIMIT)
 
 
-def _date_rows(conn: apsw.Connection, created: tuple[str | None, str | None]) -> list[tuple[int, int, int]] | None:
+def _date_rows(
+    conn: apsw.Connection, created: tuple[str | None, str | None], limit: int | None = None
+) -> list[tuple[int, int, int]] | None:
     clauses, params = created_between("c.created_at", *created, indexed=True)
-    return _selected_rows(conn, "chunks c", "c.id", " AND ".join(clauses), params)
+    return _selected_rows(conn, "chunks c", "c.id", " AND ".join(clauses), params, limit or _SELECTED_LIMIT)
 
 
 def _tag_date_rows(
@@ -446,6 +451,10 @@ def _tag_date_rows(
 ) -> list[tuple[int, int, int]] | None:
     """One deadline for both driving probes, the overlap probe and the vector mappings."""
     deadline = monotonic() + _TAG_DATE_BUDGET_MS / 1000
+    return _within_budget(conn, deadline, lambda: _probe_tag_date_rows(conn, tag, created), "tagDateTimeout")
+
+
+def _within_budget(conn: apsw.Connection, deadline: float, work: Callable, timeout: str | None = None):
     expired = False
 
     def progress() -> bool:
@@ -457,7 +466,7 @@ def _tag_date_rows(
     handler = object()
     conn.set_progress_handler(progress, 1000, id=handler)
     try:
-        rows = _probe_tag_date_rows(conn, tag, created)
+        rows = work()
         if not progress():
             return rows
     except apsw.InterruptError:
@@ -465,25 +474,28 @@ def _tag_date_rows(
             raise
     finally:
         conn.set_progress_handler(None, id=handler)
-    search_profile.observation("tagDateTimeout", 1)
+    if timeout:
+        search_profile.observation(timeout, 1)
     return None
 
 
 def _probe_tag_date_rows(
-    conn: apsw.Connection, tag: str, created: tuple[str | None, str | None]
+    conn: apsw.Connection, tag: str, created: tuple[str | None, str | None], limit: int | None = None
 ) -> list[tuple[int, int, int]] | None:
-    """Bound the driving set too. A LIMIT on matches alone can walk millions of disjoint notes."""
+    """Bound the ordinary driving set. The final look can probe a sparse overlap until its deadline."""
     clauses, params = created_between("c.created_at", *created, indexed=True)
     dates = " AND ".join(clauses)
     # Allow two selection windows of indexed probes, still at most one of vector lookups.
-    budget = 2 * _SELECTED_LIMIT
+    budget = 2 * (limit or _SELECTED_LIMIT)
     if conn.execute(f"SELECT 1 FROM chunks c WHERE {dates} LIMIT 1 OFFSET ?", (*params, budget)).fetchone() is None:
         table = "chunks c CROSS JOIN chunk_tags t ON t.chunk_id = c.id"
     elif conn.execute("SELECT 1 FROM chunk_tags WHERE tag = ? LIMIT 1 OFFSET ?", (tag, budget)).fetchone() is None:
         table = "chunk_tags t CROSS JOIN chunks c ON c.id = t.chunk_id"
+    elif limit is not None:
+        table = "chunks c JOIN chunk_tags t ON t.chunk_id = c.id"
     else:
         return None
-    return _selected_rows(conn, table, "c.id", f"t.tag = ? AND {dates}", [tag, *params])
+    return _selected_rows(conn, table, "c.id", f"t.tag = ? AND {dates}", [tag, *params], limit or _SELECTED_LIMIT)
 
 
 def _search(
@@ -493,6 +505,7 @@ def _search(
     tag: str | None,
     created: tuple[str | None, str | None],
     n_results: int | None,
+    page_size: int | None,
 ) -> tuple[list[tuple], bool, bool]:
     global _snapshot
     if (
@@ -529,28 +542,32 @@ def _search(
                 changed = matrix.live
             rows_read = changed
 
-        # One of the two is enough: the caller's SQL still applies every filter.
-        rows = _tag_rows(conn, tag) if tag else None
-        if rows is None and any(created):
-            rows = _date_rows(conn, created)
-            if rows is None and tag:
-                rows = _tag_date_rows(conn, tag, created)
-        if rows is not None:
+        def selection(limit: int | None = None):
+            # One of the two is enough: the caller's SQL still applies every filter.
+            rows = _tag_rows(conn, tag, limit) if tag else None
+            if rows is None and any(created):
+                rows = _date_rows(conn, created, limit)
+                if rows is None and tag and limit is None:
+                    return _tag_date_rows(conn, tag, created)
+            return rows
+
+        def exact(selected):
+            global _snapshot
             try:
-                ids, distances = matrix.nearest_in(query, rows)
+                ids, distances = matrix.nearest_in(query, selected)
             except _Unavailable:
                 _snapshot = None  # Read all again next time, as below.
                 raise
             ranked = json.dumps(list(zip(ids.tolist(), distances.tolist())))
+            return lookup(lambda _k: ranked, True)
 
-        complete = True
+        looked = 0
 
-        def candidates(k: int) -> str:
+        def candidates(k: int, skip: int = 0) -> str:
             global _snapshot
-            nonlocal complete
-            if tag or any(created):
-                complete = k >= matrix.live
-            winners = matrix.nearest(query, k)
+            nonlocal looked
+            looked = k
+            winners = matrix.nearest(query, k, skip) if skip else matrix.nearest(query, k)
             # A broken shadow mapping must not look like a legitimate filter
             # miss. Check just the K rowid probes, before applying predicates.
             count = conn.execute(
@@ -560,12 +577,44 @@ def _search(
             """,
                 (winners,),
             ).fetchone()[0]
-            if count != min(k, matrix.live):
+            if count != min(k, matrix.live) - skip:
                 _snapshot = None  # a refresh would trust the rest of this matrix, so read it all again
                 raise _Unavailable("mapping")
             return winners
 
-        result = lookup(candidates) if rows is None else lookup(lambda _k: ranked, True)
+        rows = selection()
+        found, retried = lookup(candidates) if rows is None else exact(rows)
+        complete = rows is not None or not (tag or any(created)) or looked >= matrix.live
+        # A hybrid search asks for a larger reranking pool. Leave it intact if
+        # the requested page was already filled by the ordinary looks.
+        if not complete and n_results is not None and len(found) < (page_size or n_results) and looked < _WIDE_K:
+            prefix = looked
+
+            def last_look():
+                selected = selection(_LAST_LIMIT)
+                if selected is not None:
+                    return exact(selected)[0], True  # Replace the prefix, which is already in this ranking.
+                if not any(created):
+                    return None  # Scattered tag probes across the wide prefix routinely time out.
+                extra = lookup(lambda _k: candidates(_WIDE_K, prefix), remaining=n_results - len(found))[0]
+                return found + extra, looked >= matrix.live
+
+            def sparse_overlap():
+                selected = _probe_tag_date_rows(conn, tag, created, _LAST_LIMIT)
+                return exact(selected)[0] if selected is not None else None
+
+            deadline = monotonic() + _WIDE_BUDGET_MS / 1000
+            result = _within_budget(conn, deadline, last_look)
+            if result is not None:
+                found, complete = result
+                # Both sets were large. Spend only the remaining time on their
+                # intersection, keeping the wide results if the join times out.
+                still_short = not complete and len(found) < (page_size or n_results)
+                if still_short and tag and any(created) and monotonic() < deadline:
+                    matches = _within_budget(conn, deadline, sparse_overlap)
+                    if matches is not None:
+                        found, complete = matches, True
+            retried = True
         if conn.txn_state("main") != apsw.SQLITE_TXN_READ or _identity(conn) != identity:
             raise _Unavailable("snapshot")
         _snapshot = _Snapshot(matrix, identity, threading.current_thread(), weakref.ref(conn), version)
@@ -573,7 +622,7 @@ def _search(
         search_profile.observation("flat", "reuse" if state == "reuse" else "load")
         search_profile.observation("flatRows", rows_read)
         # Global candidates are ordered. Once filled, the answer cannot improve beyond this prefix.
-        return *result, complete or (n_results is not None and len(result[0]) >= n_results)
+        return found, retried, complete or (n_results is not None and len(found) >= n_results)
     finally:
         pin.close()
 
@@ -599,6 +648,7 @@ def search(
     tag: str | None = None,
     created: tuple[str | None, str | None] = (None, None),
     n_results: int | None = None,
+    page_size: int | None = None,
 ) -> tuple[list[tuple], bool, bool]:
     """The rows, whether they took a retry, and whether the flat scan covered the requested tag or dates.
 
@@ -610,7 +660,7 @@ def search(
     reason = "busy"
     if _scan_lock.acquire(blocking=False):
         try:
-            return _search(cursor.get_connection(), raw_query, lookup, tag, created, n_results)
+            return _search(cursor.get_connection(), raw_query, lookup, tag, created, n_results, page_size)
         except _Unavailable as exc:
             reason = str(exc)
         except _FAILURES as exc:

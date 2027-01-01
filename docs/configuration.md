@@ -381,6 +381,15 @@ On Macs without five-minute snapshot recovery, each database backup allows three
 15 minutes, then 60 minutes, shortening either wait to the last usable minute before local midnight.
 With the defaults this is 23:18 (2,400 seconds of work, 60 for the receipt and 16 for shutdown and margin).
 If the last chance has passed or all three starts are spent, a new snapshot waits for the next scheduled backup.
+
+On all Macs, if the snapshot child still lacks space after asking macOS to free it, the calendar
+defers the snapshot without spending a try. It waits 15 minutes after the first such refusal for
+that occurrence and 60 minutes after each later one, shortening the wait to fit before midnight.
+The dispatcher records `snapshot_room_refusals` and `retry_at` in `last_attempt`. On Macs with
+five-minute recovery, the dated snapshot record keeps the wait instead. A busy gate or a low-space
+check at the gate still allows another attempt at the next wake. Only a verified receipt counts
+as a backup for health checks.
+
 Only the scheduled snapshot step accepts today's verified archive beyond six hours. The manual full backup keeps its six-hour limit.
 
 For the database backup, the step that was cut off decides what happens:
@@ -991,7 +1000,7 @@ importance, dates) and what is known of the answer. Never the text of a note or 
 | `degraded` | A part was missing for any reason, such as the vector half with a busy model; `null` when it failed |
 | `describes` | The row is about the helper's answer. Whether it reached the agent is not known |
 
-**Private questions are not kept at all.** The whole row goes and counts as `private`. The rule does not guess
+**The recorder omits the whole row for questions it classifies as private.** The rule does not guess
 whether the word after a label is a value. It has two lists:
 
 | Words | The row goes |
@@ -1002,9 +1011,27 @@ whether the word after a label is a value. It has two lists:
 `why the token is not accepted`, `the cache key` and `exit code 75` stay. A private key, a login in an address
 and a number after an ID or account label cost the row as well. In a question that stays, provider keys and
 long random-looking tokens are replaced, whatever `BRAINLAYER_MASK_PERSONAL_NUMBERS` says. If the check or the
-cleaning fails, nothing is written and the search counts as failed. The rule has limits: plain words right
+cleaning fails, the search joins the group without a row. The rule has limits: plain words right
 after a word of the second list stay, and so do names of people and other private words. Treat the file as
 private.
+
+**Searches without a row.** While recording, the helper counts all missing rows together in memory.
+That includes private questions, requests to skip recording, recorder failures, queue overflow, the
+size limit and torn rows. It deliberately omits the reason. It counts how searches ended
+(`answered`, `fallback` for a degraded answer, `failed`, `timed out` or `not known`), how many notes
+came back (`none`, `1-2`, `3-5`, `more` or `not known`) and whether the clock cut the search short
+(`yes`, `no` or `not known`). The counts carry no question, filters, note IDs or time of day.
+
+At each full local hour the writer adds the group to the period ending today in
+`question-record/without-row.json` if at least five searches are waiting. Smaller groups wait,
+even across days and even if today's period exists. The period starts on the day of the first
+search in the pool. Once the file exists the writer replaces it every hour while recording,
+even when the counts stay the same. Status includes the old totals from `counts.json` as unknown
+endings and the periods from `private-ends.json`. Both old files stay unchanged. Status warns
+about unreadable counts and still includes the files it can read. Damage to the new file blocks
+updates until repaired.
+Stopping the helper, editing the env file or reaching the end of the last day loses pending counts,
+including groups of fewer than five that may have waited for days. Write failures can extend that gap.
 
 **Only while it is on.** A search is recorded only if it arrived after the env file's last change, so nothing
 that was asked before you switched it on gets in. Any other edit of that file costs the few searches that
@@ -1013,10 +1040,10 @@ under the folder's lock, right before the line and the counts are written. That 
 also at midnight: a line that passed it may reach the disk a moment after the end.
 
 **Never in the way.** The answer leaves first; a thread of its own reads the settings, checks, cleans and
-writes. The search itself does no file work for the record. That thread starts with the helper's first search
-on every Mac, also with recording off; it then looks at the env file once per search and forgets the question.
+writes. The search itself does no file work for the record. That thread starts when the helper begins
+serving. While recording is off it checks the env file each hour and on each search and forgets the question.
 At most 64 searches wait, and more are dropped and counted; a helper that stops loses the ones that wait. A
-crash can leave half a line: the next write removes it and counts it as failed. The file stops at 50 MB. The
+crash can leave half a line: the next successful append removes it and counts an unknown ending. The file stops at 50 MB. The
 folder is `0700` and the file `0600`, links are refused, and neither Time Machine, the nightly backup nor the
 watcher picks them up.
 
@@ -1024,13 +1051,15 @@ watcher picks them up.
 `subscriber_id`, `unread_only` or `include_hidden_source_classes`, and those BrainBar answers itself while the
 helper starts, is busy or updates, are not in the file. When BrainBar answers itself after asking the helper
 (the helper was too slow or found nothing), the line describes the helper's answer, not the one the agent got.
+Someone comparing BrainBar's log with the rows can still see when a search has no row. A rare
+ending may also match a log entry. The pooled counts do not say which gaps were private.
 
 Benches and tests are left out when they send [`brainlayer/unrecorded`](mcp-tools.md#brain_search) or ask for
 timings. `scripts/sprint_gate.py`, `scripts/harness_probe.py`, both `scripts/smoke/` clients and the health
 check send it. The search the harness probe has an agent ask is known by its text.
 
-`brainlayer questions-record status` (or `--json`) prints on or off, the last day and how many were written,
-private, dropped, failed, left out or over the size limit. Only whole lines count as written. It never
+`brainlayer questions-record status` (or `--json`) shows the recording state, last day, file size,
+any problem, whole rows written and one total without a row, broken down by ending. It never
 prints a question. To delete the record, turn it off and remove the `question-record` folder.
 
 ### Stop hook and the write queue

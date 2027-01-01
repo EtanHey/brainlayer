@@ -258,8 +258,12 @@ state file. The health sweep compares that report with the nightly log. `brainla
 - **Per tool, two integers:** session files on disk and session files in the backup. Codex plain, Codex
   compressed, Codex archived and each Claude account have their own line. One more line says whether
   the second Claude account's folder is a link. Tool names, integers and yes or no only.
-- **Red**, always by tool name:
-  - a tool folder holds recent session files that no row matches;
+- **New files outside every backup row.** The first night, the health check and menu show a note
+  with the tool and file count. At the first measurement at least 18 hours later (one day with six
+  hours of leeway), all unmatched files of that tool turn red, even if it replaces them every day.
+  Missing or damaged history, an older record without times, or a clock that moved backwards means
+  red immediately. Small JSON records in session folders follow the same rule.
+- **Other reasons for red**, always by tool name:
   - a source's newest finished session (untouched for two days) is in no archive;
   - a file or store "could not be checked": it cannot be read, or it is damaged;
   - a folder that cannot be listed, when a file of a row could be in it or its name says sessions;
@@ -293,7 +297,7 @@ The search looks at dot folders in the home folder, `.config`, `.local/share`,
 folder named for sessions, or when its first lines or its table names look like a conversation. A tool
 that keeps sessions in any other shape or place is not found. SQLite reads only a settled private copy,
 at most 2 GiB including its log and journal. A database file that is not plain SQLite, for example an encrypted
-one, cannot be looked into. In a folder named for sessions it counts as one and is red; anywhere else it is
+one, cannot be looked into. In a folder named for sessions it follows the first-night rule. Elsewhere it is
 a note with the tool's name.
 
 To leave something out, add a `CoverageException` with a reason; one without a reason is refused. Keep it to

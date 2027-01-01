@@ -28,12 +28,11 @@ from .agent_provenance import (
     is_hidden_source_class,
     normalize_provenance_class,
     normalize_source_class,
-    resolve_source_class,
 )
 from .archive_lifecycle import lifecycle_active_sql
 from .chunk_origin import detect_chunk_origin, is_precompact_checkpoint_content
 from .chunk_write import canonical_content_hash, insert_canonical_chunk, sqlite_text
-from .content_class import classify_content_class, normalize_content_class
+from .content_class import classify_content_class
 from .dedupe import (
     DedupeFields,
     DuplicateHit,
@@ -43,7 +42,9 @@ from .dedupe import (
     merge_duplicate_chunk,
     merge_existing_chunk_content,
     merge_existing_chunk_seen,
+    moved_kept_turn,
     resolve_watcher_id,
+    turn_eligibility,
 )
 from .fallback_replay import DrainGitCache, numeric_importance
 from .held_queue import UnreadableHold, read_hold
@@ -783,28 +784,19 @@ def _invalidate_probes(
 
 
 def _turn_duplicate(
-    conn: apsw.Connection, values: dict[str, Any], hit: DuplicateHit, session: TurnSession, *, has_own_row: bool
+    conn: apsw.Connection,
+    values: dict[str, Any],
+    hit: DuplicateHit,
+    session: TurnSession,
+    eligibility: tuple[str, tuple[Any, ...]],
+    *,
+    has_own_row: bool,
 ) -> tuple[DuplicateHit | None, bool]:
     """Keep ordinary merges within a session. Only identical cross-session turns share a search hit."""
     same, bindings = session.matches()
-    source_class = resolve_source_class(
-        values["source_file"],
-        supplied_source_class=values.get("source_class"),
-        provenance_class=values.get("provenance_class"),
-        source=values["source"],
-    )
     # Check the hit first: old rows may use a different content_hash scheme.
     # The original probe has already checked the project, type and lifecycle.
-    visibility = normalize_content_class(values["content_class"])
-    eligible = """content = ? AND source_class IS ?
-                  AND CASE WHEN content_class = 'decision' THEN 'knowledge'
-                           ELSE coalesce(content_class, 'knowledge') END = ?"""
-    # Stores made before bitemporal rows have no such column, and drain never migrates.
-    if any(column[1] == "invalid_at" for column in conn.execute("PRAGMA table_info(chunks)")):
-        eligible += " AND invalid_at IS NULL"
-    if visibility == "decision":
-        visibility = "knowledge"
-    params = (values["content"], source_class, visibility)
+    eligible, params = eligibility
     target = conn.execute(
         f"SELECT {same}, ({eligible}) FROM chunks WHERE id = ?", (*bindings, *params, hit.canonical_chunk_id)
     ).fetchone()
@@ -897,7 +889,18 @@ def _insert_or_merge_chunk(
                         _merge_watcher_source_position(conn, chunk_id=chunk_id, incoming=values)
                     return chunk_id
         if duplicate:
-            duplicate, keep_turn = _turn_duplicate(conn, values, duplicate, turn_session, has_own_row=own is not None)
+            eligibility = turn_eligibility(conn, values)
+            duplicate, keep_turn = _turn_duplicate(
+                conn, values, duplicate, turn_session, eligibility, has_own_row=own is not None
+            )
+            if duplicate is None and own is None and probe.hit.near_query:
+                duplicate = probe.hit.near_query.best(conn, arguments["content"], turn_session)
+            if keep_turn and values["source"] == "realtime_watcher":
+                kept = moved_kept_turn(conn, values, turn_session, eligibility)
+                if kept:
+                    # Keep the original file and conversation together for rewind.
+                    _merge_watcher_source_position(conn, chunk_id=kept[0], incoming=dict(values, source_file=kept[1]))
+                    return kept[0]
     if duplicate is not None:
         if not keep_turn:
             _merge_watcher_source_position(conn, chunk_id=duplicate.canonical_chunk_id, incoming=values)

@@ -50,6 +50,9 @@ if [ "$1" = "print-disabled" ]; then
     exit 0
 fi
 if [ "$1" = "print" ]; then
+    if [ -n "$LATE_PAUSE" ]; then
+        printf '%s' "$LATE_PAUSE" > "$HOME/.local/share/brainlayer/pause.sentinel"
+    fi
     label="${2##*/}"
     case ":$FAKE_LOADED_LABELS:" in
         *":$label:"*) exit 0 ;;
@@ -61,6 +64,28 @@ if [ "$1" = "bootstrap" ]; then
 fi
 exit 0
 """
+
+
+@needs_sentinel_tools
+@pytest.mark.parametrize("label", ["com.brainlayer.watch", "com.brainlayer.brainbar"])
+def test_late_pause(tmp_path, monkeypatch, label):
+    monkeypatch.setenv("LATE_PAUSE", json.dumps({"labels": [label]}))
+    result = _run_drill(
+        tmp_path, agent_labels=(label,), sentinel={"labels": [label], "expires_at": "2001-01-01T00:00:00Z"}
+    )
+    assert not result.enabled() and not result.bootstrapped()
+    assert "skipped" in result.log
+
+
+@needs_sentinel_tools
+def test_busy_pause_lock(tmp_path):
+    path = tmp_path / "home/.local/share/brainlayer/pause.sentinel.lock"
+    path.parent.mkdir(parents=True)
+    with path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result = _run_drill(tmp_path, agent_labels=("com.brainlayer.watch",))
+    assert not result.enabled() and not result.bootstrapped()
+    assert "skipped" in result.log
 
 
 @dataclass(frozen=True)

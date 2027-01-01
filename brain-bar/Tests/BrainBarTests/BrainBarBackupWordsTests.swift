@@ -230,6 +230,13 @@ import XCTest
         }
     }
 
+    func testFirstNightNoteTakesOnlyPublicNames() {
+        let prefix = "new and in no backup, red tomorrow if it stays: "
+        let note = prefix + "another tool 2"
+        XCTAssertEqual(BrainBarPublicCoverage.words(note, listed: true), note)
+        XCTAssertEqual(BrainBarPublicCoverage.words(prefix + ".alice 2", listed: true), BrainBarPublicCoverage.unconfirmed)
+    }
+
     /// The lines of this BrainLayer stay as they are. A file without the newer reason is from one that wrote folder names: no list.
     func testAProvenListStaysAndAnOlderFilesListGoesAsAWhole() throws {
         let sure = "some sessions are not backed up"

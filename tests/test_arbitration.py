@@ -1016,6 +1016,9 @@ def test_drain_daemon_serializes_three_concurrent_producers(tmp_path, monkeypatc
                 worker.join(timeout=5)
             assert not worker.is_alive(), f"test producer pid={worker.pid} survived cleanup"
 
+    # All producers have exited, so there is no competing writer to yield to.
+    monkeypatch.setenv("BRAINLAYER_DRAIN_POST_COMMIT_YIELD_MS", "0")
+
     # Poll-until-drained with a generous deadline. The completion signal is the
     # DB end-state (3000 rows + FTS + empty queue), NOT a fixed time window: under
     # machine saturation (many concurrent agents + enrichment competing for the

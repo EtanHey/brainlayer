@@ -38,10 +38,11 @@ enum SecretScrubber {
     static let entropyThreshold = 4.0
 
     private static let serviceRoleName = "service_role"
-    // A bot token has a fixed length, and a web token must be read to its end, so one cut
-    // short by a scan window could look complete. These two are matched on the whole text;
-    // every other family is windowed.
-    private static let wholeTextNames: Set<String> = ["telegram_bot", serviceRoleName]
+    // Use real boundaries and preserve wider assignments when adding these matches.
+    private static let wholeTextNames: Set<String> = [
+        "telegram_bot", serviceRoleName, "elevenlabs", "firecrawl", "huggingface",
+        "npm", "linear", "perplexity", "xai", "replicate",
+    ]
 
     // Same patterns, same order as _PROVIDER_PATTERNS: on an identical span the
     // earlier provider wins (e.g. anthropic over openai for sk-ant-…).
@@ -77,6 +78,15 @@ enum SecretScrubber {
         // No repeat gives characters back, because none of them can be the dot: that keeps long
         // runs of "eyJ" fast. The signature's minimum is split off, see labelPattern.
         (serviceRoleName, #"eyJ[A-Za-z0-9_-]{8,512}+\.(e[wy][A-Za-z0-9_-]{9,2049}+)\.[A-Za-z0-9_-]{16}[A-Za-z0-9_-]*+"#),
+        // Split off the minimum as in labelPattern to keep ICU's stack bounded.
+        ("elevenlabs", #"\bsk_[0-9a-fA-F]{48}\b"#),
+        ("firecrawl", #"\bfc-[0-9a-fA-F]{32}\b"#),
+        ("huggingface", #"\bhf_[A-Za-z0-9]{30}[A-Za-z0-9]*+\b"#),
+        ("npm", #"\bnpm_[A-Za-z0-9]{32}[A-Za-z0-9]*+\b"#),
+        ("linear", #"\blin_api_[A-Za-z0-9]{36}[A-Za-z0-9]*+\b"#),
+        ("perplexity", #"\bpplx-[A-Za-z0-9]{44}[A-Za-z0-9]*+\b"#),
+        ("xai", #"\bxai-[A-Za-z0-9]{72}[A-Za-z0-9]*+\b"#),
+        ("replicate", #"\br8_[A-Za-z0-9]{33}[A-Za-z0-9]*+\b"#),
     ]
 
     static var providerNames: [String] { providerPatternSources.map(\.0) }
@@ -132,8 +142,9 @@ enum SecretScrubber {
     private static let labelKeywords = ["key", "token", "secret", "password", "api", "auth", "access"]
     private static func makeLabelPattern(ending: String) -> NSRegularExpression {
         let keywords = labelKeywords.map(pythonCaseless).joined(separator: "|")
+        let spacedKey = "(?:\(pythonCaseless("api"))|\(pythonCaseless("secret"))) +\(pythonCaseless("key"))"
         let pattern = "(?<!\(labelChar))(?=\(labelChar)*?(?:\(keywords)))"
-            + "(?<label>\(labelChar)*\(labelEndChar))" + #"(?<labelquote>(?:\\*["'])?)"#
+            + "(?<label>\(spacedKey)|\(labelChar)*\(labelEndChar))" + #"(?<labelquote>(?:\\*["'])?)"#
             + "\(pythonWhitespace)*[=:]\(pythonWhitespace)*" + #"(?<quote>(?:\\*["'])?)"#
             // ICU's counted unbounded repeat exhausts its stack on long values.
             // A fixed minimum followed by a simple star uses the fast set loop.
@@ -178,6 +189,15 @@ enum SecretScrubber {
     )
     nonisolated(unsafe) private static let hexFullPattern = try! NSRegularExpression(
         pattern: #"^[0-9a-fA-F]{16,}$"#
+    )
+    // Only an unmistakable final word overrides the hex and entropy exclusions.
+    nonisolated(unsafe) private static let hexSecretLabel = try! NSRegularExpression(
+        pattern: #"(?:^|[_.-]|(?<=[a-z0-9])(?=[A-Z]))"#
+            + "(?:\(pythonCaseless("password"))|(?:\(pythonCaseless("client")))?\(pythonCaseless("secret"))"
+            + "|(?:\(pythonCaseless("api"))|\(pythonCaseless("secret")))(?:[_.-]| +)?\(pythonCaseless("key")))\\z"
+    )
+    nonisolated(unsafe) private static let hexStandIn = try! NSRegularExpression(
+        pattern: #"^(?:([0-9a-f])\1+|(?:0123456789abcdef)+)\z"#
     )
     nonisolated(unsafe) private static let uuidFullPattern = try! NSRegularExpression(
         pattern: #"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"#
@@ -390,10 +410,15 @@ enum SecretScrubber {
             let label = slice.substring(with: match.range(withName: "label"))
             let range = NSRange(location: 0, length: (value as NSString).length)
             if label == "stable_key", isReadableName(value) { continue }
-            if label == "key", namespacedID.firstMatch(in: value, range: range) != nil { continue }
+            if label == "key" || label.hasSuffix(" key"),
+               namespacedID.firstMatch(in: value, range: range) != nil { continue }
             if envReference.firstMatch(in: value, range: range) != nil { continue }
-            if index.overlaps(valueStart, valueEnd) || isJoinKeyLike(value)
-                || looksLikePathOrURL(value) || !isHighEntropy(value) {
+            let secretHex = (32...128).contains(range.length)
+                && hexFullPattern.firstMatch(in: value, range: range) != nil
+                && hexSecretLabel.firstMatch(in: label, range: NSRange(location: 0, length: (label as NSString).length)) != nil
+                && hexStandIn.firstMatch(in: value.lowercased(), range: range) == nil
+            if index.overlaps(valueStart, valueEnd)
+                || (!secretHex && (isJoinKeyLike(value) || looksLikePathOrURL(value) || !isHighEntropy(value))) {
                 if !quoted, looksLikePathOrURL(value) {
                     let lastSeparator = max(
                         (rawValue as NSString).range(of: "/", options: .backwards).location.notFoundAsMinusOne,

@@ -9,7 +9,7 @@ import logging
 import re
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -17,7 +17,7 @@ from typing import Any, Iterable
 import apsw
 import sqlite_vec
 
-from .archive_lifecycle import lifecycle_active_clauses_present
+from .archive_lifecycle import lifecycle_active_clauses_present, lifecycle_active_sql
 from .embeddings import embedding_input
 from .paths import get_db_path
 
@@ -84,6 +84,7 @@ class DuplicateHit:
     canonical_chunk_id: str
     mechanism: str
     hamming_distance: int
+    near_query: _NearQuery | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -414,6 +415,82 @@ class TurnSession:
         return f"({legacy} OR ({native}) IS ?)", [self.conversation_id, self.conversation_id]
 
 
+def turn_eligibility(conn: Any, values: dict[str, Any]) -> tuple[str, tuple[Any, ...]]:
+    """Exact text and visibility shared by the writer and archive reader."""
+    from .agent_provenance import resolve_source_class
+    from .content_class import classify_content_class, normalize_content_class
+
+    source = values.get("source", "realtime_watcher")
+    source_class = resolve_source_class(
+        values["source_file"],
+        supplied_source_class=values.get("source_class"),
+        provenance_class=values.get("provenance_class"),
+        source=source,
+    )
+    visibility = normalize_content_class(
+        values.get("content_class")
+        or classify_content_class(
+            values["content"],
+            content_type=values.get("content_type"),
+            tags=values.get("tags"),
+            source=source,
+            source_file=values["source_file"],
+            project=values.get("project"),
+        )
+    )
+    eligible = """content = ? AND source_class IS ?
+                  AND CASE WHEN content_class = 'decision' THEN 'knowledge'
+                           ELSE coalesce(content_class, 'knowledge') END = ?"""
+    if any(column[1] == "invalid_at" for column in conn.execute("PRAGMA table_info(chunks)")):
+        eligible += " AND invalid_at IS NULL"
+    return eligible, (values["content"], source_class, "knowledge" if visibility == "decision" else visibility)
+
+
+def moved_kept_turn(
+    conn: Any, values: dict[str, Any], session: TurnSession, eligibility: tuple[str, tuple[Any, ...]]
+) -> tuple[str, str] | None:
+    """Kept turns have no hash keys. A native session can span several file IDs."""
+    if not values.get("created_at") or not values.get("source_file"):
+        return None
+    eligible, params = eligibility
+    if session.native_id:
+        same, bindings = session.matches()
+    else:
+        same, bindings = "conversation_id = ?", [session.conversation_id]
+    active = lifecycle_active_sql("target")
+    if any(column[1] == "invalid_at" for column in conn.execute("PRAGMA table_info(chunks)")):
+        active += " AND target.invalid_at IS NULL"
+    # A later merge can move the target again. UNION visits each id once, even in a cycle.
+    # Few notes share a time, while one conversation can hold tens of thousands. Without a hint
+    # SQLite can choose source_class, reading every CLI turn.
+    return conn.execute(
+        f"""SELECT id, source_file FROM chunks INDEXED BY idx_chunks_created
+            WHERE created_at = ? AND {same} AND source_file != ? AND source = 'realtime_watcher'
+              AND conversation_id IS NOT NULL AND conversation_id != ''
+              AND aggregated_into IS NOT NULL AND archived_at IS NULL AND status = 'superseded'
+              AND project IS ? AND content_type IS ? AND {eligible}
+              AND EXISTS (
+                  WITH RECURSIVE lineage(id, parent, live) AS (
+                      SELECT target.id, target.aggregated_into, {active}
+                      FROM chunks target WHERE target.id = chunks.aggregated_into
+                      UNION
+                      SELECT target.id, target.aggregated_into, {active}
+                      FROM lineage JOIN chunks target ON target.id = lineage.parent
+                  )
+                  SELECT 1 FROM lineage WHERE live
+              )
+            ORDER BY rowid LIMIT 1""",
+        (
+            values["created_at"],
+            *bindings,
+            values["source_file"],
+            values.get("project"),
+            values.get("content_type") or "assistant_text",
+            *params,
+        ),
+    ).fetchone()
+
+
 def _scope_clause(project: Any, content_type: Any, *, turn_session: TurnSession | None = None) -> tuple[str, list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -507,6 +584,10 @@ def _exact_candidate(
     return None
 
 
+def can_match_near(content: str) -> bool:
+    return not _exact_only(content) and len(normalize_for_dedupe(content).split()) >= MIN_SIMHASH_TOKENS
+
+
 def find_duplicate(
     conn: Any,
     *,
@@ -583,7 +664,7 @@ def find_duplicate(
     if exact:
         return DuplicateHit(exact, "sha256", 0), fields
 
-    if exact_only or _exact_only(content) or len(normalize_for_dedupe(content).split()) < MIN_SIMHASH_TOKENS:
+    if exact_only or not can_match_near(content):
         return None, fields
 
     # The planner can prefer the project index over a multi-index OR and
@@ -620,35 +701,52 @@ def find_duplicate(
         ) AND (simhash_band_0 = ? OR simhash_band_1 = ? OR simhash_band_2 = ? OR simhash_band_3 = ?)"""
     else:
         predicate = f"{window} AND rowid IN ({' UNION ALL '.join(band_queries)})"
-    candidates = cursor.execute(
-        f"""
-        SELECT id, simhash, rowid, created_at FROM chunks NOT INDEXED
-        WHERE id != ?
+    query = _NearQuery(
+        f"""id != ?
           AND {_active_clause(conn)}
           AND {scope_sql}
           AND simhash IS NOT NULL
-          AND {predicate}
-        ORDER BY created_at ASC, id ASC
-        """,
+          AND {predicate}""",
         (chunk_id, *scope_params, *bounds, *fields.bands),
+        fields.simhash,
+        _week_bucket(created_at),
     )
-    best: DuplicateHit | None = None
-    incoming_week = _week_bucket(created_at)
-    for candidate_id, candidate_simhash, candidate_rowid, candidate_created_at in candidates:
-        if _week_bucket(candidate_created_at) != incoming_week:
-            continue
-        distance = hamming_distance(fields.simhash, candidate_simhash)
-        if distance > SIMHASH_THRESHOLD or (best is not None and distance >= best.hamming_distance):
-            continue
-        # Keep the ordered cursor open so this seek shares its read snapshot.
-        (candidate_content,) = (
-            conn.cursor().execute("SELECT content FROM chunks WHERE rowid=?", (candidate_rowid,)).fetchone()
+    return query.best(conn, content), fields
+
+
+@dataclass(frozen=True)
+class _NearQuery:
+    """Reuse the original band/time plan and scope if a turn rejects the global winner."""
+
+    predicate: str
+    params: tuple[Any, ...]
+    simhash: str
+    week: str | None
+
+    def best(self, conn: Any, content: str, session: TurnSession | None = None) -> DuplicateHit | None:
+        # The session retry reads text inline so it costs just one statement.
+        same, bindings = session.matches() if session else ("1", [])
+        payload = "content" if session else "rowid"
+        candidates = conn.cursor().execute(
+            f"""SELECT id, simhash, {payload}, created_at FROM chunks NOT INDEXED
+                WHERE {self.predicate} AND {same} ORDER BY created_at ASC, id ASC""",
+            (*self.params, *bindings),
         )
-        if not _exact_only(str(candidate_content)) and not _numeric_tokens_conflict(content, str(candidate_content)):
-            best = DuplicateHit(str(candidate_id), "simhash", distance)
-            if distance == 0:
-                break
-    return best, fields
+        best = None
+        for candidate_id, fingerprint, value, created_at in candidates:
+            if _week_bucket(created_at) != self.week:
+                continue
+            distance = hamming_distance(self.simhash, fingerprint)
+            if distance > SIMHASH_THRESHOLD or (best is not None and distance >= best.hamming_distance):
+                continue
+            if not session:
+                # Keep the ordered cursor open so this seek shares its read snapshot.
+                (value,) = conn.cursor().execute("SELECT content FROM chunks WHERE rowid=?", (value,)).fetchone()
+            if not _exact_only(str(value)) and not _numeric_tokens_conflict(content, str(value)):
+                best = DuplicateHit(str(candidate_id), "simhash", distance, self)
+                if distance == 0:
+                    break
+        return best
 
 
 def _loads_tags(value: Any) -> set[str]:

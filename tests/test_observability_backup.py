@@ -19,6 +19,36 @@ FIXTURES = Path(__file__).parent / "fixtures/observability"
 NOW = datetime(2026, 9, 13, 12, tzinfo=UTC)
 
 
+def test_retention_status_reuses_only_identical_sources(tmp_path, monkeypatch):
+    source = Path(observability_backup.jsonl_backup.__file__)
+    local = tmp_path / source.name
+    local.write_bytes(source.read_bytes())
+    daily = tmp_path / "backup_daily.py"
+    safe = source.with_name(daily.name).read_text(encoding="utf-8")
+    daily.write_text(safe, encoding="utf-8")
+    monkeypatch.setattr(observability_backup.jsonl_backup, "__file__", str(local))
+    inspect = observability_backup.inspect_jsonl_retention_invariant
+    calls = 0
+
+    def counted(source, *, backup_daily_source):
+        nonlocal calls
+        calls += 1
+        return inspect(source, backup_daily_source=backup_daily_source)
+
+    monkeypatch.setattr(observability_backup, "inspect_jsonl_retention_invariant", counted)
+    assert observability_backup._retention_status() == "PASS"
+    assert observability_backup._retention_status() == "PASS"
+    assert calls == 1
+
+    daily.rename(tmp_path / "unavailable.py")
+    assert observability_backup._retention_status() == "unknown"
+    daily.write_text(safe, encoding="utf-8")
+    assert observability_backup._retention_status() == "PASS"
+    daily.write_text(safe.replace("md5Checksum", "missingHash"), encoding="utf-8")
+    assert observability_backup._retention_status() == "FAIL"
+    assert calls == 2
+
+
 def test_chunk_stage_seconds_are_accepted_by_backup_contracts(tmp_path):
     timings = backup_daily._ChunkStageTimings().data
     env, recorder = _two_copy_env(

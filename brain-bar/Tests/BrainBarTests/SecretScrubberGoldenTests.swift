@@ -137,6 +137,15 @@ final class SecretScrubberGoldenTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 2.0)
     }
 
+    func testHexAssignmentRangePreservesLabelAndPunctuation() {
+        let value = String(repeating: "a12cB78d", count: 5)
+        let prefix = "🔒 Client Secret: "
+        let result = SecretScrubber.scrub(prefix + value + ".")
+        XCTAssertEqual(result.text, prefix + "[REDACTED:assignment].")
+        XCTAssertEqual(result.redactions.first?.start, prefix.utf16.count)
+        XCTAssertEqual(result.redactions.first?.end, prefix.utf16.count + value.utf16.count)
+    }
+
     func testEscapedLabelRunsAreFast() {
         let units = [
             ("providers", "api_key=ntn_" + String(repeating: "0", count: 46) + ":token="),

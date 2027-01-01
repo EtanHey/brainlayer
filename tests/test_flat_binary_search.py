@@ -141,6 +141,19 @@ def test_cutoff_ties_across_chunks_with_holes_and_unused_slots(tied, monkeypatch
     assert accelerated(tied, 1023, query) == expected
 
 
+def test_wide_tag_after_retry_never_raises_the_match_limit(tied, monkeypatch):
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    tied.conn.execute("""UPDATE chunks SET tags='["tail"]' WHERE id IN ('tie-4096','tie-4097','tie-4099')""")
+    native, calls = reference(tied, 3, tag_filter="tail")
+    assert calls == [400, 4096] and native["ids"] == [[]]
+    with matches(tied) as calls:
+        found = binary(tied, 3, tag_filter="tail")
+    assert calls == [] and not found.get("degraded")
+    assert found["ids"] == [["tie-4099", "tie-4097", "tie-4096"]]
+
+
 def test_filter_after_cutoff_retries_at_exact_limit(tied, monkeypatch):
     from brainlayer import flat_binary, search_profile
 

@@ -4,6 +4,7 @@
 import gzip
 import json
 import os
+import shutil
 import sqlite3
 import tarfile
 import time
@@ -179,11 +180,27 @@ def test_denied_parent_does_not_stop_the_night(home, job, monkeypatch, tmp_path)
         parent.chmod(0o700)
 
 
+def make_deep_tree(request, folder, component):
+    leaf = folder.joinpath(*([component] * (session_coverage.MAX_DEPTH + 1)))
+    leaf.mkdir(parents=True)
+
+    def cleanup():
+        # Recursive rmtree can hold more open directories than the process allows.
+        shutil.rmtree(leaf)
+        for parent in leaf.parents:
+            if parent == folder:
+                break
+            parent.rmdir()
+
+    request.addfinalizer(cleanup)
+    return leaf
+
+
 @pytest.mark.parametrize("tool", [".config", ".other"])
-def test_shared_denials_and_depth_limits_count_for_three_nights(home, job, night, tool):
+def test_shared_denials_and_depth_limits_count_for_three_nights(home, job, night, tool, request):
     folder = home / tool
-    below = "s/" * (session_coverage.MAX_DEPTH + 1) if tool == ".other" else "agent/"
-    put(home, f"{tool}/{below}sessions/a.jsonl")
+    below = make_deep_tree(request, folder, "s") if tool == ".other" else folder / "agent"
+    put(home, str((below / "sessions/a.jsonl").relative_to(home)))
     if tool != ".other":
         folder.chmod(0)
     try:
@@ -194,7 +211,9 @@ def test_shared_denials_and_depth_limits_count_for_three_nights(home, job, night
     finally:
         folder.chmod(0o700)
     if tool != ".other":
-        assert night(4)[1] == ["not in the backup: agent 1"]
+        assert night(4)[1] == []
+        assert "new and in no backup, red tomorrow if it stays: agent 1" in said(job, 3)[1]
+        assert night(5)[1] == ["not in the backup: agent 1"]
         assert tool not in job.coverage()["nights_unfinished"]
 
 
@@ -373,10 +392,12 @@ def test_new_files_every_night_never_keep_the_search_from_an_old_one(home, tmp_p
             put(home, f".newagent/log/{number}-{file}.jsonl", b'{"event": "x"}\n', age=60 - number * DAY)
         document = measured(home, memory_path=memory, now=start + number * DAY)
         seen.append(red(document))
-        assert seen[-1] or document["unread"], "nothing drops out of sight without a verdict"
+        assert seen[-1] or document["unread"] or document["new_uncovered"]
+        if number == 2:
+            assert "new and in no backup, red tomorrow if it stays: .newagent 1" in notes(document)
 
-    assert seen[2] == ["not in the backup: .newagent 1"]
-    assert seen[3] == seen[4] == seen[2], "older than a month by now, and still in no archive"
+    assert seen[2] == []
+    assert seen[3] == seen[4] == ["not in the backup: .newagent 1"]
 
 
 def test_if_time_runs_out_the_files_that_waited_longest_of_every_tool_have_had_their_turn(home):
@@ -589,8 +610,8 @@ def test_an_unlisted_apps_own_format_is_a_note_and_red_only_below_a_folder_of_se
 
 
 @pytest.mark.parametrize("end", ["listed and archived", "gone", "excepted", "nothing"])
-def test_a_known_gap_ends_with_its_file_although_the_tool_is_never_searched_to_the_end(home, tmp_path, end):
-    (home / ".newagent" / "/".join("d" * (session_coverage.MAX_DEPTH + 1))).mkdir(parents=True)
+def test_a_known_gap_ends_with_its_file_although_the_tool_is_never_searched_to_the_end(home, tmp_path, end, request):
+    make_deep_tree(request, home / ".newagent", "d")
     path = put(home, ".newagent/sessions/a.jsonl")
     memory = tmp_path / "memory.json"
     known = ["not in the backup: .newagent 1"]
