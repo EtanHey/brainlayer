@@ -997,6 +997,16 @@ def test_mask_off_keeps_original_turn_identity(route, suffix, store, tmp_path, m
     assert row[2] == scrub_for_storage(raw)[0]
 
 
+def test_mask_off_stop_replaces_a_lone_surrogate_before_hashing(store, tmp_path, monkeypatch):
+    monkeypatch.setenv(number_mask.SETTING, "off")
+    event = _run_stop_hook(tmp_path, monkeypatch, session_id="surrogate", text=BODY + "\ud800")
+    _apply_hook(store.conn, event)
+    raw = f"Assistant: {BODY}\ufffd"
+    digest = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    assert (event["content"], event["content_hash"]) == (raw, digest)
+    assert store.conn.execute("SELECT id, content FROM chunks").fetchall() == [(f"rt-surrogat-{digest}", raw)]
+
+
 def test_masked_stop_uses_sqlite_text_for_identity(on, store, tmp_path, monkeypatch):
     text = BODY + "\ud800"
     event = _run_stop_hook(tmp_path, monkeypatch, session_id="surrogate", text=text)

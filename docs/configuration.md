@@ -966,7 +966,9 @@ The first three log a line without the text. For the last one, logging is up to 
 
 With masking off, turn ids and `id_digest` stay the same, even when the writer removes a
 credential. With masking on, new hook turns use the masked text for both values. The drain
-also updates the hash in a queued watcher id when it masks the text.
+also updates the hash in a queued watcher id when it masks the text. With masking on,
+a broken character (an unpaired surrogate) in a Claude Code answer is stored as a visible
+escape such as `\ud800`; with it off, as `�`.
 
 Turning masking on leaves existing rows, session files, backups and the prompt route log
 unchanged. Other rows point to the old ids, so even a row masked in place keeps its id and
