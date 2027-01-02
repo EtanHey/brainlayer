@@ -104,6 +104,7 @@ class TableRule:
     kind_column: str = ""  # rows of a kind that is not in ``json_columns`` are left out
     kind_ends_at: str = ""  # the kind is the start of the value, up to this character
     left_out: frozenset[str] = frozenset()  # columns we know and leave out; any other one is reported as new
+    may_be_gone: bool = False  # a newer version of the app no longer has this table, and nothing is lost by it
 
     @property
     def kinds(self) -> list[str]:
@@ -112,7 +113,7 @@ class TableRule:
 
 @dataclass(frozen=True)
 class StoreRules:
-    # Without one of these the app changed its database, and a copy would prove nothing.
+    # Without one that may not be gone, the app changed its database, and a copy would prove nothing.
     tables: Mapping[str, TableRule]
     # Tables and kinds ("table: kind") we know and leave out. Any other one is reported as new.
     left_out: frozenset[str] = frozenset()
@@ -121,6 +122,9 @@ class StoreRules:
 
     def is_new(self, name: str) -> bool:
         return name not in self.left_out
+
+    def needs(self, table: str) -> bool:
+        return not self.tables[table].may_be_gone
 
 
 NO_KIND = "(no kind)"  # a key without the character that ends a kind
@@ -660,7 +664,8 @@ T3_RULES = StoreRules(
             _names("thread_id project_id title created_at updated_at archived_at deleted_at fork_run_ids_json"),
             {"payload_json": {"": _THREAD}},
             left_out=_names(
-                "default_provider provider_instance_id runtime_mode interaction_mode active_provider_thread_id"
+                "default_provider provider_instance_id runtime_mode interaction_mode active_provider_thread_id "
+                "last_sequence"
             ),
         ),
         f"{_V2}messages": TableRule(
@@ -676,7 +681,8 @@ T3_RULES = StoreRules(
             {"payload_json": _TURN_ITEMS},
             kind_column="type",
         ),
-        "orchestration_v2_turn_item_positions": TableRule(_names("thread_id turn_item_id ordinal")),
+        # T3 removed it on 2 Jan 2027 (migration 194). A step's own ``ordinal`` has the order too.
+        "orchestration_v2_turn_item_positions": TableRule(_names("thread_id turn_item_id ordinal"), may_be_gone=True),
         f"{_V2}plans": TableRule(
             _names("plan_id thread_id run_id node_id kind status"),
             {
@@ -835,7 +841,7 @@ T3_RULES = StoreRules(
         workflow_hooks workflow_mail workflow_marks workflow_opened_run_receipts workflow_pool_places
         workflow_run_references workflow_run_result_previews workflow_runs workflow_signals workflow_steps
         workflow_store workflow_triggers workflow_waits
-        agent_feedback home_widgets layout_command_approvals mcp_app_model_context pending_settle_scripts
+        agent_feedback home_widgets launch_notices layout_command_approvals mcp_app_model_context pending_settle_scripts
         provider_auto_update_releases pull_request_files_viewed pull_request_review_guides task_folders
         effect_sql_migrations
         cluster_locks cluster_messages cluster_migrations cluster_replies cluster_runner_migrations cluster_runners

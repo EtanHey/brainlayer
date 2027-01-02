@@ -309,7 +309,7 @@ T3 (`~/.t3/userdata/statev2.sqlite`), from the migrations in T3 Code's source:
 | `orchestration_v2_projection_threads` | Titles and order of conversations | Provider, name of the provider account (`provider_instance_id`), modes; in the JSON all but names, dates, branch and origin, so also a guest link and model settings |
 | `orchestration_v2_projection_messages` | Messages | `search_text`, `cjk_bigrams` (the text again); JSON fields outside the message |
 | `orchestration_v2_projection_turn_items` | Every step: messages, thinking, commands and output, file changes, searches, questions and answers | Rows of the types `secret_request` (asks for a password or key), `link_request`, `feedback_request`, `handoff_request` and `checkpoint`; in an error, the address where an account confirms its sign-in |
-| `orchestration_v2_turn_item_positions` | Order of the steps, numbers only | |
+| `orchestration_v2_turn_item_positions` | Order of the steps, numbers only. T3 removed it on 2 Jan 2027; the steps have the order themselves (`ordinal`) | |
 | `orchestration_v2_projection_plans` | Plans and to-do lists | Any other kind of plan |
 | `orchestration_v2_projection_runs` | Which answer belongs to which question | Provider, name of the provider account, model settings |
 | `orchestration_v2_projection_subagents` | What sub-agents were asked and answered | Provider, name of the provider account, delivery state |
