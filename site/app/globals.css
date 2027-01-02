@@ -112,6 +112,9 @@ body::before {
   }
 }
 
+/* The hook comes from a fallback font; give it one column like every other character. */
+.answer-hook { display: inline-block; width: 1ch; text-indent: 0; }
+
 /* ── Pipeline demo terminal ────────────────────────────────── */
 /* Long lines wrap under their own text, so a phone shows all of them. */
 .demo-terminal .dt-line { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }

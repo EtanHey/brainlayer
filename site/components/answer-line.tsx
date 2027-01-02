@@ -2,7 +2,7 @@
 export function AnswerLine({ text, first }: { text: string; first: boolean }) {
   return (
     <span className={`block pl-[5ch] -indent-[5ch] text-text-dim ${first ? "mt-3" : ""}`}>
-      {first ? "  ⎿  " : "     "}
+      {first ? <>{"  "}<span className="answer-hook">⎿</span>{"  "}</> : "     "}
       <AnswerText text={text} />
     </span>
   );

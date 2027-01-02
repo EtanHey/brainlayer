@@ -142,7 +142,7 @@ export function PipelineDemo() {
     }
 
     function answer(...lines: string[]) {
-      lines.forEach((line, i) => append((i === 0 ? "  ⎿  " : "     ") + line, "dt-answer"));
+      lines.forEach((line, i) => append((i === 0 ? '  <span class="answer-hook">⎿</span>  ' : "     ") + line, "dt-answer"));
     }
 
     async function typeIn(text: string, speed = 30) {
