@@ -956,6 +956,46 @@ def _run_stop_hook(tmp_path, monkeypatch, *, session_id, text, cwd="/work/demo")
     return json.loads(note.read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("route", ["stop", "direct", "drain"])
+@pytest.mark.parametrize("suffix", ["ordinary text", "ghp_" + "0" * 36], ids=["plain", "credential"])
+def test_mask_off_keeps_original_turn_identity(route, suffix, store, tmp_path, monkeypatch):
+    monkeypatch.setenv(number_mask.SETTING, "off")
+    session = "identity-test"
+    text = f"Please keep the original identity of this synthetic turn with {suffix}"
+    raw = f"Assistant: {text}"
+    digest = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    expected = f"rt-identity-{digest}"
+    if route == "stop":
+        event = _run_stop_hook(tmp_path, monkeypatch, session_id=session, text=text)
+        assert (event["chunk_id"], event["content_hash"]) == (expected, digest)
+        _apply_hook(store.conn, event)
+    elif route == "direct":
+        store.conn.execute("ALTER TABLE chunks ADD COLUMN chunk_id TEXT")
+        store.conn.execute("ALTER TABLE chunks ADD COLUMN session_id TEXT")
+        indexer = RealtimeIndexer(db_path=str(store.db_path), queue_dir=str(tmp_path / "queue"))
+        try:
+            assert indexer.index_response(session, text, "/work/demo") == expected
+        finally:
+            indexer.close()
+    else:
+        # 1.6.55 RealtimeIndexer queued the raw body and its digest.
+        _apply_hook(store.conn, {"session_id": session, "content": raw, "content_hash": digest})
+    row = store.conn.execute("SELECT id, metadata, content FROM chunks").fetchone()
+    assert (row[0], json.loads(row[1])["id_digest"]) == (expected, digest)
+    assert row[2] == scrub_for_storage(raw)[0]
+
+
+def test_masked_stop_uses_sqlite_text_for_identity(on, store, tmp_path, monkeypatch):
+    text = BODY + "\ud800"
+    event = _run_stop_hook(tmp_path, monkeypatch, session_id="surrogate", text=text)
+    _apply_hook(store.conn, event)
+    row_id, content, metadata = store.conn.execute("SELECT id, content, metadata FROM chunks").fetchone()
+    assert content == f"Assistant: {MASKED}\\ud800"
+    digest = hashlib.sha256(content.encode()).hexdigest()[:16]
+    assert event["content_hash"] == json.loads(metadata)["id_digest"] == digest
+    assert event["chunk_id"] == row_id == f"rt-surrogat-{digest}"
+
+
 def _store_turn_for_hash_audit(route, number, tmp_path, monkeypatch):
     """Store one synthetic turn carrying an 8-digit account number and return (row_dict, content)."""
     session_id = "sess-2058-audit"
