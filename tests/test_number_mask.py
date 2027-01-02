@@ -542,6 +542,18 @@ def test_queue_event_carries_the_mark_only_when_on(store, tmp_path, monkeypatch)
     assert ID not in json.dumps(event) and number_mask.MASKED_FIELDS_KEY in json.dumps(event)
 
 
+@pytest.mark.parametrize("tail", ["", "-queued"])
+def test_legacy_watcher_suffix_is_replaced_after_masking(on, store, tail):
+    from brainlayer.dedupe import _legacy_hash
+
+    old = _legacy_hash(BODY)[:16]
+    assert old != normalized_exact_hash(BODY)[:16]
+    event = {"kind": "watcher_chunk", "content": BODY, "chunk_id": f"rt-12345678-{old}{tail}", "created_at": WHEN}
+    _apply_event(store.conn, event)
+    expected = f"rt-12345678-{normalized_exact_hash(MASKED)[:16]}{tail}"
+    assert store.conn.execute("SELECT id, content FROM chunks").fetchall() == [(expected, MASKED)]
+
+
 def test_an_event_queued_before_the_setting_is_masked_by_the_drain(store, tmp_path, monkeypatch):
     monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(tmp_path / "queue"))
     create_flush_callback(Path(store.db_path), arbitrated=True)([entry(tmp_path / "synthetic.jsonl")])
