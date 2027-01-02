@@ -73,8 +73,6 @@ def main():
     if same_turn and not os.path.exists(pending_file):
         pending_file = again_file
 
-    # JSON permits unpaired surrogates. Replace those alone before hashing or binding.
-    response_text = re.sub(r"[\ud800-\udfff]", "\ufffd", response_text)
     try:
         prompt_text = pending_file.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -108,8 +106,13 @@ def publish_turn(payload, session_id, response_text, prompt_text):
 
     now = time.time()
     try:
-        clean, findings = secret_scrub.scrub_for_storage(content)
         marker = number_mask.masked_fields("content")
+        if not marker:
+            content = re.sub(r"[\ud800-\udfff]", "\ufffd", content)
+        clean, findings = secret_scrub.scrub_for_storage(content)
+        # Match sqlite_text without importing the database stack in the hook.
+        if marker and not clean.isascii():
+            clean = clean.encode("utf-8", "backslashreplace").decode("utf-8")
         # Keep the original turn id when only credentials were scrubbed.
         digest = hashlib.sha256((clean if marker else content).encode()).hexdigest()[:16]
         if secret_scrub.scrub_for_storage(session_id, numbers=False)[0] != session_id:
