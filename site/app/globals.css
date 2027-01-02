@@ -8,7 +8,7 @@
   --color-border-hover: #38383f;
   --color-text: #fafaf9;
   --color-text-secondary: #a8a29e;
-  --color-text-dim: #6b6660;
+  --color-text-dim: #928b84;
   --color-accent: #d4956a;
   --color-accent-bright: #e8b090;
   --color-accent-subtle: rgba(212, 149, 106, 0.08);
@@ -25,6 +25,17 @@ html {
   overflow-x: hidden;
 }
 
+/* Base layer, so an element's own focus ring utility replaces this outline
+   instead of stacking a second ring around it. */
+@layer base {
+  /* Keep focused links and controls clear of the fixed navigation. */
+  :where(a, button, [tabindex]):focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 3px;
+    scroll-margin-top: 5rem;
+  }
+}
+
 /* Hero stagger animation — CSS keyframes for reliable SSR */
 @keyframes fadeUp {
   from { opacity: 0; transform: translateY(16px); }
@@ -39,6 +50,14 @@ html {
 .hero-fade-d2 { animation-delay: 0.2s; }
 .hero-fade-d3 { animation-delay: 0.3s; }
 .hero-fade-d4 { animation-delay: 0.4s; }
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .hero-fade { opacity: 1; animation: none; }
+  .animate-pulse { animation: none; }
+  .demo-terminal .dt-cursor { animation: none; }
+  svg .kg-node, svg .kg-edge, svg .kg-label { transition: none; }
+}
 
 body {
   background: var(--color-bg);
@@ -78,26 +97,47 @@ body::before {
   background: linear-gradient(90deg, transparent, rgba(212,149,106,0.12), transparent);
 }
 
+/* The demos use their existing viewport observer for the panel entrance. */
+@media (prefers-reduced-motion: no-preference) {
+  .demo-frame {
+    transition: transform 0.8s ease-out, opacity 0.8s ease-out;
+  }
+
+  .demo-frame[data-in-view="false"] {
+    transform: translateY(24px);
+  }
+
+  #demo .demo-frame[data-in-view="false"] {
+    opacity: 0;
+  }
+}
+
+/* The hook comes from a fallback font; give it one column like every other character. */
+.answer-hook { display: inline-block; width: 1ch; text-indent: 0; }
+
 /* ── Pipeline demo terminal ────────────────────────────────── */
-.demo-terminal .dt-line { display: block; }
+/* Long lines wrap under their own text, so a phone shows all of them. */
+.demo-terminal .dt-line { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
 .demo-terminal .dt-gap { margin-top: 8px; }
+.demo-terminal .dt-stage { margin: 18px 0; height: 1px; background: var(--color-border); }
+.demo-terminal .dt-call { padding-left: 2ch; text-indent: -2ch; }
+.demo-terminal .dt-answer { padding-left: 5ch; text-indent: -5ch; }
 .demo-terminal .dt-user { color: var(--color-text); font-weight: 400; }
 
 .dt-tool { color: var(--color-accent); font-weight: 500; }
 .dt-str { color: #e8b090; }
 .dt-num { color: var(--color-teal); }
-.dt-dim { color: #4a4a52; }
+.dt-dim { color: var(--color-text-dim); }
 .dt-key { color: #a8d8a8; }
 .dt-body { color: var(--color-text-secondary); }
-.dt-border { color: #333338; }
+.dt-border { color: var(--color-text-dim); }
 .dt-tag {
-  color: #8B5CF6;
+  color: #ad91ff;
   background: rgba(139,92,246,0.1);
   padding: 1px 6px;
   border-radius: 3px;
   font-size: 11px;
 }
-.dt-score { color: var(--color-teal); font-weight: 500; }
 
 .dt-cursor {
   display: inline-block;
@@ -133,10 +173,3 @@ body::before {
   transition: opacity 0.4s ease;
 }
 .kg-label.visible { opacity: 1; }
-.kg-pulse { animation: node-pulse 1.5s ease-in-out; }
-@keyframes node-pulse {
-  0% { r: 0; opacity: 0; }
-  30% { opacity: 0.8; }
-  60% { opacity: 1; }
-  100% { opacity: 1; }
-}

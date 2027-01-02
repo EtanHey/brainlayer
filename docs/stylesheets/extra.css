@@ -31,10 +31,25 @@
 
 /* ─── Header ─── */
 [data-md-color-scheme="slate"] .md-header {
-  background-color: rgba(9, 9, 11, 0.85);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  /* Backdrop filtering here confines Material’s fixed search panel to the header. */
+  background-color: var(--md-default-bg-color);
   border-bottom: 1px solid #222228;
+}
+
+/* Material's translucent text color lets the wordmark show through on focus. */
+.md-skip:focus {
+  background-color: #fafaf9;
+  color: var(--md-default-bg-color);
+  outline: 2px solid var(--md-accent-fg-color);
+  transition: none;
+}
+
+/* Cover the whole wordmark when the drawer button replaces the logo. */
+@media screen and (max-width: 76.234375em) {
+  .md-skip:focus {
+    min-inline-size: 8.25rem;
+    text-align: center;
+  }
 }
 
 /* ─── Sidebar ─── */
@@ -125,6 +140,12 @@
 [data-md-color-scheme="slate"] .md-search__input:hover,
 [data-md-color-scheme="slate"] .md-search__input:focus {
   border-color: #d4956a;
+}
+
+/* Result snippets are part of the link, not a separate keyboard stop. */
+.md-search-result__article pre > code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* ─── Code copy button ─── */
@@ -226,7 +247,7 @@
 .header-back {
   display: inline-flex;
   align-items: center;
-  color: #6b6660;
+  color: #a8a29e;
   text-decoration: none;
   font-size: 12px;
   font-family: "Outfit", -apple-system, BlinkMacSystemFont, sans-serif;
@@ -254,7 +275,7 @@
 }
 
 .ecosystem-links a {
-  color: #6b6660 !important;
+  color: #a8a29e !important;
   text-decoration: none;
   transition: color 0.2s;
 }
@@ -266,6 +287,14 @@
 .ecosystem-links .sep {
   color: #222228;
   user-select: none;
+}
+
+.header-back:focus-visible,
+.ecosystem-links a:focus-visible,
+.md-typeset pre > code:focus-visible,
+.md-search-result__link:focus-visible {
+  outline: 2px solid var(--md-accent-fg-color);
+  outline-offset: -2px;
 }
 
 /* ─── Prevent horizontal overflow ─── */

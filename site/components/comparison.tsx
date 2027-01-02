@@ -1,7 +1,6 @@
 "use client";
 
 import { motion } from "framer-motion";
-import { PUBLIC_SITE_STATS } from "@/lib/public-stats";
 
 const without = [
   "Repeats the same mistakes every session",
@@ -12,11 +11,11 @@ const without = [
 ];
 
 const withBL = [
-  "Remembers every decision, learning, and correction",
-  `Searches ${PUBLIC_SITE_STATS.knowledgeChunksLabel} knowledge chunks with hybrid retrieval`,
+  "Keeps the decisions, learnings, and corrections that agents store",
+  "Searches your indexed sessions by meaning and by keyword",
   "Knowledge graph connects entities across sessions",
   "Cross-session memory persists through restarts",
-  "Recalls your preferences, patterns, and past work",
+  "Finds your preferences and past work when an agent asks",
 ];
 
 export function Comparison() {

@@ -38,10 +38,10 @@ export function Footer() {
             {ECOSYSTEM.map((p) => (
               <a
                 key={p.name}
-                href={p.current ? "#" : p.href}
+                href={p.current ? "/" : p.href}
                 className={`text-[13px] no-underline transition-colors ${
                   p.current
-                    ? "cursor-default font-medium text-text"
+                    ? "font-medium text-text hover:text-accent"
                     : "text-text-dim hover:text-text-secondary"
                 }`}
               >

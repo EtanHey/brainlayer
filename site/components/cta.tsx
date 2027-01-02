@@ -1,6 +1,7 @@
 "use client";
 
 import { motion } from "framer-motion";
+import { INSTALL_COMMAND } from "@/lib/public-setup";
 import { CopyBlock } from "./copy-block";
 import { PUBLIC_SITE_STATS } from "@/lib/public-stats";
 
@@ -31,9 +32,8 @@ export function Cta() {
           viewport={{ once: true }}
           transition={{ duration: 0.6, delay: 0.1 }}
         >
-          {PUBLIC_SITE_STATS.brainBarMcpTools} tools on the live BrainBar
-          surface, one local database, and a capture flow that does not lose the
-          thread.
+          {PUBLIC_SITE_STATS.brainBarMcpTools} MCP tools, one local database,
+          and notes the next session can find.
         </motion.p>
         <motion.div
           initial={{ opacity: 1, y: 12 }}
@@ -41,7 +41,7 @@ export function Cta() {
           viewport={{ once: true }}
           transition={{ duration: 0.6, delay: 0.2 }}
         >
-          <CopyBlock text="pip install brainlayer" showDollar />
+          <CopyBlock text={INSTALL_COMMAND} showDollar />
         </motion.div>
       </div>
     </section>

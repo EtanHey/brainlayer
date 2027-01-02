@@ -1,7 +1,6 @@
 "use client";
 
 import { motion } from "framer-motion";
-import { PUBLIC_SITE_STATS } from "@/lib/public-stats";
 
 export function ProblemSolution() {
   return (
@@ -36,8 +35,8 @@ export function ProblemSolution() {
             <p className="flex-1 text-[15px] leading-relaxed font-light text-text-secondary">
               <code className="text-accent text-xs">brain_search</code> combines
               bge-large embeddings with FTS5 keyword matching via Reciprocal
-              Rank Fusion. One query searches across every conversation you have
-              ever had across {PUBLIC_SITE_STATS.knowledgeChunksLabel} chunks.
+              Rank Fusion. One query covers the sessions you have indexed and the
+              notes your agents stored.
             </p>
           </motion.div>
 
@@ -52,13 +51,13 @@ export function ProblemSolution() {
               Knowledge graph
             </div>
             <h2 className="mb-3.5 font-sans text-xl font-semibold tracking-tight text-balance">
-              Entities and relations that grow over time
+              Entities, their relations and their notes
             </h2>
             <p className="flex-1 text-[15px] leading-relaxed font-light text-text-secondary">
-              <code className="text-accent text-xs">brain_digest</code> extracts
-              entities, relations, and action items from raw content.
+              <code className="text-accent text-xs">brain_digest</code> stores a
+              long text and links it to the entities the graph already knows.
               <code className="text-accent text-xs"> brain_entity</code> looks
-              up any entity in the graph with evidence and connections.
+              up a person, project, company or tool with its relations.
             </p>
           </motion.div>
 
@@ -73,13 +72,12 @@ export function ProblemSolution() {
               Persistent memory
             </div>
             <h2 className="mb-3.5 font-sans text-xl font-semibold tracking-tight text-balance">
-              Decisions, learnings, corrections &mdash; stored forever
+              Decisions, learnings and corrections, kept between sessions
             </h2>
             <p className="flex-1 text-[15px] leading-relaxed font-light text-text-secondary">
-              <code className="text-accent text-xs">brain_store</code> persists
-              any memory with auto-type detection, auto-importance scoring, and
-              per-agent scoping. Chunk lifecycle management (supersede, archive)
-              keeps knowledge current without losing history.
+              <code className="text-accent text-xs">brain_store</code> saves a
+              note with its tags, importance and project. An outdated note can be
+              replaced or archived: search stops showing it, and its text is kept.
             </p>
           </motion.div>
 
@@ -91,17 +89,18 @@ export function ProblemSolution() {
             transition={{ duration: 0.6, delay: 0.1 }}
           >
             <div className="mb-1 text-[10px] font-medium uppercase tracking-[0.12em] text-text-dim">
-              Companion App &mdash; macOS
+              The macOS app
             </div>
             <h2 className="mb-3.5 font-sans text-xl font-semibold tracking-tight text-balance">
               BrainBar
             </h2>
             <p className="flex-1 text-[15px] leading-relaxed font-light text-text-secondary">
-              Optional native Swift menu bar app. Quick capture, live dashboard,
-              knowledge graph viewer &mdash; all over a Unix socket.
+              The native Swift app that serves BrainLayer to your agents over a
+              Unix socket. Its menu bar window shows indexing, backups and
+              background jobs.
             </p>
             <p className="mt-3 text-[12px] font-light text-text-dim">
-              Requires the BrainLayer MCP server.
+              Agents need its background service. The menu bar window is optional.
             </p>
           </motion.div>
         </div>

@@ -2,96 +2,41 @@
 
 import { useEffect, useState, useRef } from "react";
 import { motion, useInView } from "framer-motion";
+import { PASSKEY_ANSWER } from "@/lib/search-answers";
+import { AnswerLine } from "./answer-line";
 
 interface Line {
-  type:
-    | "prompt"
-    | "claude"
-    | "tool"
-    | "output"
-    | "output-first"
-    | "result"
-    | "hr"
-    | "status";
+  type: "prompt" | "claude" | "tool" | "answer";
   text: string;
   gap?: boolean;
   delay: number;
 }
 
-// Matches real Claude Code output format exactly
-// Updated to reflect current BrainLayer formatter output.
 const lines: Line[] = [
-  {
-    type: "prompt",
-    text: "What changed in BrainBar this week?",
-    delay: 0,
-  },
+  { type: "prompt", text: "Why did we move login to passkeys?", delay: 0 },
   {
     type: "claude",
-    text: "I'll search the stored rollout notes.",
+    text: "I'll search for the earlier decision.",
     gap: true,
     delay: 800,
   },
   {
     type: "tool",
-    text: 'brain_search (MCP)(query: "brainbar quick capture")',
+    text: 'brain_search (MCP)(query: "passkey login decision")',
     gap: true,
     delay: 1200,
   },
-  {
-    type: "output-first",
-    text: '┌─ brain_search: "brainbar quick capture" ─ 2 results',
-    delay: 1500,
-  },
-  { type: "output", text: "│", delay: 1530 },
-  {
-    type: "output",
-    text: "├─ [1] agent-a34f46  score:0.93  imp: 9  2026-03-30",
-    delay: 1590,
-  },
-  {
-    type: "result",
-    text: "│  brainlayer       │ BrainBar now enforces a single running instance and exits immediately i…",
-    delay: 1620,
-  },
-  {
-    type: "output",
-    text: "│  tags: brainbar, single-instance, macos",
-    delay: 1650,
-  },
-  { type: "output", text: "│", delay: 1680 },
-  {
-    type: "output",
-    text: "├─ [2] agent-c82d91  score:0.88  imp: 8  2026-03-29",
-    delay: 1710,
-  },
-  {
-    type: "result",
-    text: "│  brainlayer       │ Quick capture uses the shared Unicode formatter, so search results from…",
-    delay: 1740,
-  },
-  {
-    type: "output",
-    text: "│  tags: quick-capture, formatting",
-    delay: 1770,
-  },
-  { type: "output", text: "│", delay: 1800 },
-  { type: "output", text: "└─", delay: 1830 },
+  ...PASSKEY_ANSWER.map((text, i) => ({
+    type: "answer" as const,
+    text,
+    gap: i === 0,
+    delay: 1500 + i * 60,
+  })),
   {
     type: "claude",
-    text: "BrainBar now ships the keyboard-first capture flow, a live dashboard",
+    text: "You moved to passkeys because password resets caused most support tickets. Email links stay as the fallback.",
     gap: true,
     delay: 2250,
-  },
-  {
-    type: "claude",
-    text: "popover, and single-instance startup guard. Search output is compact",
-    delay: 2350,
-  },
-  {
-    type: "claude",
-    text: "and formatted instead of raw JSON.",
-    delay: 2500,
   },
 ];
 
@@ -143,11 +88,9 @@ function RenderLine({ line }: { line: Line }) {
   if (line.type === "prompt") return null; // handled separately
 
   if (line.type === "claude") {
-    // First claude line in a group gets the ⏺ marker
     return (
-      <span className={`block ${g} text-text-secondary`}>
-        {line.gap && <span className="text-text-dim">{"⏺ "}</span>}
-        {!line.gap && <span className="text-text-dim">{"  "}</span>}
+      <span className={`block pl-[2ch] -indent-[2ch] ${g} text-text-secondary`}>
+        <span className="text-text-dim">{"⏺ "}</span>
         {line.text}
       </span>
     );
@@ -157,7 +100,7 @@ function RenderLine({ line }: { line: Line }) {
     const match = line.text.match(/^(\S+)\s+\(MCP\)\((.+)\)$/);
     if (match) {
       return (
-        <span className={`block ${g}`}>
+        <span className={`block pl-[2ch] -indent-[2ch] ${g}`}>
           <span className="text-text-dim">{"⏺ "}</span>
           <span className="font-medium text-accent">{match[1]}</span>
           <span className="text-text-dim">{" (MCP)"}</span>
@@ -173,77 +116,7 @@ function RenderLine({ line }: { line: Line }) {
     );
   }
 
-  if (line.type === "output-first") {
-    return (
-      <span className={`block ${g} text-text-dim`}>
-        {"  ⎿  "}
-        {colorizeJson(line.text)}
-      </span>
-    );
-  }
-
-  if (line.type === "output") {
-    return (
-      <span className={`block ${g} text-text-dim`}>
-        {"     "}
-        {colorizeJson(line.text)}
-      </span>
-    );
-  }
-
-  if (line.type === "result") {
-    return (
-      <span className="block text-accent-bright">
-        {"     "}
-        {line.text}
-      </span>
-    );
-  }
-
-  return <span className={`block ${g} text-text-secondary`}>{line.text}</span>;
-}
-
-function colorizeJson(text: string) {
-  if (text.includes("┌") || text.includes("├") || text.includes("└") || text === "│") {
-    return <span className="text-[#d8c1af]">{text}</span>;
-  }
-  // Split on quoted strings, colorize keys vs values
-  const parts = text.split(/("(?:[^"\\]|\\.)*")/);
-  let consumed = 0;
-  return parts.map((part, i) => {
-    if (i % 2 === 1) {
-      // Track position to handle duplicate strings correctly
-      const pos = text.indexOf(part, consumed);
-      consumed = pos + part.length;
-      const isKey = text[consumed] === ":";
-      if (isKey) {
-        return (
-          <span key={i} className="text-[#8b9eb0]">
-            {part}
-          </span>
-        );
-      }
-      return (
-        <span key={i} className="text-accent-bright">
-          {part}
-        </span>
-      );
-    }
-    // Numbers
-    const withNums = part.replace(/\b(\d+)\b/g, "\x00$1\x01");
-    if (withNums.includes("\x00")) {
-      return withNums.split(/\x00|\x01/).map((seg, j) =>
-        j % 2 === 1 ? (
-          <span key={`${i}-${j}`} className="text-teal">
-            {seg}
-          </span>
-        ) : (
-          <span key={`${i}-${j}`}>{seg}</span>
-        ),
-      );
-    }
-    return <span key={i}>{part}</span>;
-  });
+  return <AnswerLine text={line.text} first={!!line.gap} />;
 }
 
 export function Terminal() {
@@ -286,14 +159,12 @@ export function Terminal() {
   return (
     <section className="pb-24">
       <div className="mx-auto max-w-[1200px] px-6">
-        <motion.div
+        <div
+          data-in-view={isInView}
           ref={ref}
+          role="group"
           aria-label="Demo terminal showing BrainLayer search results"
-          className="relative mx-auto max-w-[820px] overflow-hidden rounded-2xl border border-white/[0.06] bg-[#0c0c0e] shadow-[0_0_80px_rgba(212,149,106,0.04)]"
-          initial={{ opacity: 1, y: 24 }}
-          whileInView={{ opacity: 1, y: 0 }}
-          viewport={{ once: true, margin: "-40px" }}
-          transition={{ duration: 0.8, ease: "easeOut" }}
+          className="demo-frame relative mx-auto max-w-[820px] overflow-hidden rounded-2xl border border-white/[0.06] bg-[#0c0c0e] shadow-[0_0_80px_rgba(212,149,106,0.04)]"
         >
           {/* Title bar */}
           <div className="flex items-center gap-[7px] border-b border-white/[0.05] bg-white/[0.03] px-[18px] py-3.5">
@@ -315,7 +186,11 @@ export function Terminal() {
           </div>
 
           {/* Body */}
-          <div className="px-[22px] pt-5 pb-4 font-mono text-[13px] leading-[1.85] min-h-[380px] whitespace-pre-wrap">
+          <div
+            role="region"
+            aria-label="Demo search output"
+            className="px-[22px] pt-5 pb-4 font-mono text-[13px] leading-[1.85] min-h-[660px] sm:min-h-[380px] whitespace-pre-wrap wrap-anywhere"
+          >
             {visibleCount >= 1 && (
               <PromptLine text={lines[0].text} active={isInView} />
             )}
@@ -346,11 +221,11 @@ export function Terminal() {
               <span>{"  ⎇ main | 🔧 7"}</span>
               <span>284,291 tokens</span>
             </div>
-            <div className="flex items-center justify-between pb-2 text-[10px] opacity-60">
+            <div className="flex items-center justify-between pb-2 text-[10px]">
               <span>{"  🤖 Opus 4.6 (1M context)"}</span>
             </div>
           </div>
-        </motion.div>
+        </div>
       </div>
     </section>
   );

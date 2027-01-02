@@ -24,7 +24,7 @@ const jetbrainsMono = JetBrains_Mono({
 
 export const metadata: Metadata = {
   title: "BrainLayer - Persistent Memory for MCP Agents",
-  description: `Local-first memory for MCP agents and BrainBar. ${PUBLIC_SITE_STATS.brainBarMcpTools}-tool live BrainBar surface, ${PUBLIC_SITE_STATS.pythonMcpTools}-tool Python transport, and keyboard-first capture.`,
+  description: `Local-first memory for MCP agents on a Mac. BrainBar serves ${PUBLIC_SITE_STATS.brainBarMcpTools} tools to search, store, and recall past sessions.`,
   metadataBase: new URL("https://brainlayer.etanheyman.com"),
   alternates: { canonical: "/" },
   icons: {
@@ -33,7 +33,7 @@ export const metadata: Metadata = {
   },
   openGraph: {
     title: "BrainLayer - Persistent Memory for MCP Agents",
-    description: `Local-first memory for MCP agents and BrainBar with a ${PUBLIC_SITE_STATS.brainBarMcpTools}-tool live surface and formatted search output.`,
+    description: `Local-first memory for MCP agents on a Mac. BrainBar serves ${PUBLIC_SITE_STATS.brainBarMcpTools} tools to search, store, and recall past sessions.`,
     url: "https://brainlayer.etanheyman.com",
     siteName: "BrainLayer",
     type: "website",
@@ -49,7 +49,7 @@ export const metadata: Metadata = {
   twitter: {
     card: "summary_large_image",
     title: "BrainLayer - Persistent Memory for MCP Agents",
-    description: `Local-first memory for MCP agents and BrainBar. ${PUBLIC_SITE_STATS.brainBarMcpTools}-tool live surface, formatted output, and keyboard-first capture.`,
+    description: `Local-first memory for MCP agents on a Mac. BrainBar serves ${PUBLIC_SITE_STATS.brainBarMcpTools} tools to search, store, and recall past sessions.`,
   },
   robots: {
     index: true,

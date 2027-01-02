@@ -64,3 +64,7 @@ markdown_extensions:
   - attr_list
   - md_in_html
   - tables
+
+# All pull request evidence lives here (pictures, recordings, logs, data, readmes); none of it is part of the manual.
+exclude_docs: |
+  /evidence/
