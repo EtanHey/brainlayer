@@ -493,22 +493,29 @@ def enqueue_hook_chunk(
     source_file: str | None = None,
     created_at: str | None = None,
     timestamp: float | None = None,
+    metadata: dict[str, Any] | None = None,
+    numbers_masked: list[str] | None = None,
     queue_dir: Path | None = None,
 ) -> Path:
     timestamp = timestamp if timestamp is not None else time.time()
     created_at = created_at or datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
+    event: dict[str, Any] = {
+        "kind": "hook_chunk",
+        "session_id": session_id,
+        "chunk_id": chunk_id,
+        "content": content,
+        "content_hash": content_hash,
+        "project": project,
+        "source_file": source_file,
+        "created_at": created_at,
+        "timestamp": timestamp,
+    }
+    if metadata:
+        event["metadata"] = metadata
+    if numbers_masked is not None:
+        event["numbers_masked"] = numbers_masked
     return enqueue_jsonl(
-        {
-            "kind": "hook_chunk",
-            "session_id": session_id,
-            "chunk_id": chunk_id,
-            "content": content,
-            "content_hash": content_hash,
-            "project": project,
-            "source_file": source_file,
-            "created_at": created_at,
-            "timestamp": timestamp,
-        },
+        event,
         source="hook",
         queue_dir=queue_dir,
     )

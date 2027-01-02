@@ -37,12 +37,14 @@ from .dedupe import (
     DedupeFields,
     DuplicateHit,
     TurnSession,
+    _legacy_hash,
     ensure_dedupe_schema,
     find_duplicate,
     merge_duplicate_chunk,
     merge_existing_chunk_content,
     merge_existing_chunk_seen,
     moved_kept_turn,
+    normalized_exact_hash,
     resolve_watcher_id,
     turn_eligibility,
 )
@@ -677,6 +679,73 @@ def _lookup_duplicate(conn: apsw.Connection, arguments: dict[str, Any], *, watch
     return _DuplicateProbe(arguments, chunk_id, *find_duplicate(conn, **dict(arguments, chunk_id=chunk_id)))
 
 
+_HOOK_RT_CHUNK_ID_RE = re.compile(r"^rt-.{1,8}-[0-9a-f]{16}$")
+
+
+def _hook_content(event: dict[str, Any], raw: str) -> tuple[str, dict, bool]:
+    """Only a number mask can invalidate a queued turn id. Always scrub credentials."""
+    clean, findings = scrub_for_storage(raw, numbers=False)
+    if "content" in (event.get(MASKED_FIELDS_KEY) or ()):
+        return sqlite_text(clean), findings, True
+    masked = mask_for_storage(clean)
+    return sqlite_text(masked), findings, masked != clean
+
+
+def _hook_identity(
+    event: dict[str, Any],
+    *,
+    raw_content: str,
+    content: str,
+    recompute: bool,
+) -> tuple[str, str, str]:
+    """Return ``(session_id, id_digest, chunk_id)`` for a hook event.
+
+    When personal-number masking changed ``content`` (or a producer
+    marked ``content`` as masked), derive ``id_digest`` and any ``rt-`` chunk id
+    from the stored text so a masked number cannot be guessed back from a raw-text
+    hash carried by an older hook or a pre-setting queue line.
+    """
+    session_id = event.get("session_id") or "unknown"
+    content_digest = hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    raw_digest = hashlib.sha256(raw_content.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    supplied_digest = event.get("content_hash")
+    supplied_chunk_id = event.get("chunk_id")
+    if recompute:
+        id_digest = content_digest
+        if not supplied_chunk_id or (
+            isinstance(supplied_chunk_id, str)
+            and (
+                _HOOK_RT_CHUNK_ID_RE.fullmatch(supplied_chunk_id)
+                or (
+                    isinstance(supplied_digest, str)
+                    and supplied_digest
+                    and supplied_chunk_id.endswith(f"-{supplied_digest}")
+                )
+                or supplied_chunk_id.endswith(f"-{raw_digest}")
+            )
+        ):
+            chunk_id = f"rt-{str(session_id)[:8]}-{id_digest}"
+        else:
+            chunk_id = supplied_chunk_id
+    else:
+        id_digest = supplied_digest or content_digest
+        chunk_id = supplied_chunk_id or f"rt-{str(session_id)[:8]}-{id_digest}"
+    return session_id, id_digest, chunk_id
+
+
+def _watcher_chunk_id_after_mask(chunk_id: str, *, before_mask: str, after_mask: str) -> str:
+    """Recompute a watcher row's hash suffix when drain-time masking changed its text."""
+    if after_mask == before_mask:
+        return chunk_id
+    queued_suffix = "-queued" if chunk_id.endswith("-queued") else ""
+    base = chunk_id[: -len(queued_suffix)] if queued_suffix else chunk_id
+    old_hash = normalized_exact_hash(before_mask)[:16]
+    if base.endswith(f"-{old_hash}") or base.endswith(f"-{_legacy_hash(before_mask)[:16]}"):
+        new_hash = normalized_exact_hash(after_mask)[:16]
+        return f"{base[:-16]}{new_hash}{queued_suffix}"
+    return chunk_id
+
+
 def _probe_event(conn: apsw.Connection, event: dict[str, Any]) -> _DuplicateProbe | None:
     """Speculate only on stable queue inputs. Apply checks the actual arguments again."""
     event = _event_payload(event)
@@ -689,7 +758,13 @@ def _probe_event(conn: apsw.Connection, event: dict[str, Any]) -> _DuplicateProb
         return None
     if kind == "watcher_chunk":
         if "content" not in (event.get(MASKED_FIELDS_KEY) or ()):
+            before_mask = content
             content = mask_for_storage(content)
+            chunk_id = _watcher_chunk_id_after_mask(
+                chunk_id,
+                before_mask=sqlite_text(before_mask),
+                after_mask=sqlite_text(content),
+            )
         content_type = event.get("content_type") or "assistant_text"
         hidden = is_hidden_source_class(normalize_source_class(event.get("source_class")))
     elif kind == "store_memory":
@@ -697,9 +772,14 @@ def _probe_event(conn: apsw.Connection, event: dict[str, Any]) -> _DuplicateProb
         created_at = _event_created_at(event)
         content_type = event.get("memory_type", "note")
     elif kind == "hook_chunk":
-        content = scrub_for_storage(
-            str(event["content"]), numbers="content" not in (event.get(MASKED_FIELDS_KEY) or ())
-        )[0]
+        raw_content = str(event["content"])
+        content, _, recompute = _hook_content(event, raw_content)
+        _, _, chunk_id = _hook_identity(
+            event,
+            raw_content=raw_content,
+            content=content,
+            recompute=recompute,
+        )
         content_type = "assistant_text"
         if not created_at and event.get("timestamp") is not None:
             created_at = datetime.fromtimestamp(float(event["timestamp"]), timezone.utc).isoformat()
@@ -1514,9 +1594,16 @@ def _apply_watcher(conn: apsw.Connection, event: dict[str, Any], probe: _Duplica
         return ApplyResult()
     # Events queued before the setting was turned on are masked before dedupe sees them.
     already_masked = event.get(MASKED_FIELDS_KEY) or ()
+    before_mask = content
     if "content" not in already_masked:
         content = mask_for_storage(content)
     content = sqlite_text(content)
+    if "content" not in already_masked:
+        chunk_id = _watcher_chunk_id_after_mask(
+            chunk_id,
+            before_mask=sqlite_text(before_mask),
+            after_mask=content,
+        )
     source_file = event.get("source_file") or "realtime-watcher"
     recursive_reason = recursive_mcp_output_reason(
         content,
@@ -1629,20 +1716,20 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateP
     if raw_content is None:
         logger.warning("Skipping malformed hook event without content")
         return ApplyResult()
-    content = str(raw_content)
-    if not content.strip():
+    raw_text = str(raw_content)
+    if not raw_text.strip():
         logger.warning("Skipping malformed hook event with empty content")
         return ApplyResult()
-    # A legacy queue line may still need both passes. Always check secrets again.
-    already_masked = event.get(MASKED_FIELDS_KEY) or ()
-    content, scrub_metadata = scrub_for_storage(content, numbers="content" not in already_masked)
+    content, scrub_metadata, recompute = _hook_content(event, raw_text)
     scrub_metadata = merge_scrub_metadata(scrub_metadata, event.get("metadata") or {})
-    content = sqlite_text(content)
     # Truncated digest that NAMES the chunk (id suffix + queue key). It is not a
     # content hash: the content_hash column is filled by the canonical contract.
-    id_digest = event.get("content_hash") or hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16]
-    session_id = event.get("session_id") or "unknown"
-    chunk_id = event.get("chunk_id") or f"rt-{str(session_id)[:8]}-{id_digest}"
+    session_id, id_digest, chunk_id = _hook_identity(
+        event,
+        raw_content=raw_text,
+        content=content,
+        recompute=recompute,
+    )
     source_file = event.get("source_file") or "realtime-hook"
     recursive_reason = recursive_mcp_output_reason(
         content,
