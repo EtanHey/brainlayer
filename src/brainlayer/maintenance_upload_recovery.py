@@ -34,6 +34,7 @@ def pending_upload_step(plan, directory):
     ):
         raise ValueError("Invalid upload recovery attempts")
     exhausted = False
+    require_lock = backup.backup_lock.mode() != "off"
     for receipt in reversed(list(latest.values())):
         path = Path(receipt["snapshot"])
         artifact = receipt.get("local_artifact")
@@ -50,6 +51,9 @@ def pending_upload_step(plan, directory):
             or not isinstance(artifact.get("sha256"), str)
             or artifact.get("size") != path.stat().st_size
         ):
+            continue
+        if require_lock and not path.name.endswith(backup.backup_lock.SUFFIX):
+            print(f"Backup lock enabled. Pending readable backup {path.name} stays local and is not sent.", flush=True)
             continue
         # Identity is verified again by the upload child under its staging lock. The selector
         # uses the durable verification, never spends minutes hashing on the calendar heartbeat.

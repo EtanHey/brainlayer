@@ -1681,6 +1681,7 @@ def health_check_command(
         envvar="BRAINLAYER_BADGE_STATE_PATH",
         help="BrainBar badge state path; defaults beside the resolved database.",
     ),
+    private_projects: bool = typer.Option(False, "--private", help="Show unusual project names locally (text only)."),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
 ) -> None:
     """Run the lightweight BrainLayer stability health-check."""
@@ -1700,6 +1701,7 @@ def health_check_command(
             HealthCheckConfig(
                 db_path=resolved_db_path,
                 state_path=state_path.expanduser(),
+                private_projects=private_projects and not json_output,
                 badge_state_path=(
                     badge_state_path.expanduser()
                     if badge_state_path is not None
@@ -1741,6 +1743,9 @@ def health_check_command(
             rprint(f"[yellow]action[/] {action}")
         for note in [*result.session_coverage_notes, *filter(None, [result.fast_search_note])]:
             rprint(f"[yellow]note[/] {note}")
+        if result.project_name_note:
+            names = json.dumps(result.private_project_names) if result.private_project_names else ""
+            typer.echo(f"{result.project_name_note} {names}".rstrip())
         for line in coverage_lines(result.session_coverage):
             typer.echo(line)
     raise typer.Exit(0 if result.ok else 1)
@@ -4096,6 +4101,7 @@ def plan_linking(
     repo_root: str = typer.Option(None, "--repo", help="Repo root path (auto-detected)"),
 ) -> None:
     """Link sessions to active plans (Phase 8c)."""
+    from .._helpers import escape_like
     from ..vector_store import VectorStore
 
     db_path = get_db_path()
@@ -4109,8 +4115,8 @@ def plan_linking(
                 cursor = store.conn.cursor()
                 rows = list(
                     cursor.execute(
-                        "SELECT session_id FROM session_context WHERE session_id LIKE ?",
-                        (f"{session_query}%",),
+                        "SELECT session_id FROM session_context WHERE session_id LIKE ? ESCAPE '\\'",
+                        (f"{escape_like(session_query)}%",),
                     )
                 )
                 if len(rows) == 1:

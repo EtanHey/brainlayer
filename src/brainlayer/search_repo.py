@@ -19,7 +19,7 @@ import apsw
 import numpy as np
 
 from . import fts_parts, fts_readers, fts_tagged, search_profile
-from ._helpers import _escape_fts5_query, _is_sqlite_busy_error, serialize_f32
+from ._helpers import _escape_fts5_query, _is_sqlite_busy_error, escape_like, serialize_f32
 from .agent_profiles import boost_weight, source_weight, validate_agent_profile
 from .archive_lifecycle import lifecycle_active_clauses
 from .chunk_origin import CHUNK_ORIGIN_PRECOMPACT_CHECKPOINT, is_precompact_checkpoint_content
@@ -1370,8 +1370,8 @@ class SearchMixin:
                 where_clauses.append("c.source_file LIKE ? ESCAPE '\\'")
                 filter_params.append(source_file_filter_like)
             if correction_category:
-                where_clauses.append("c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ?)")
-                filter_params.append(f"correction:{correction_category}%")
+                where_clauses.append("c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ? ESCAPE '\\')")
+                filter_params.append(f"correction:{escape_like(correction_category)}%")
             content_class_clause, content_class_params = _content_class_where(
                 _content_class_expr(self, "c"),
                 query_text=query_text,
@@ -1457,8 +1457,8 @@ class SearchMixin:
 
         elif query_text is not None:
             # Text search using LIKE
-            where_clauses = ["content LIKE ?"]
-            params = [f"%{query_text}%"]
+            where_clauses = ["content LIKE ? ESCAPE '\\'"]
+            params = [f"%{escape_like(query_text)}%"]
 
             if entity_id:
                 where_clauses.append("id IN (SELECT chunk_id FROM kg_entity_chunks WHERE entity_id = ?)")
@@ -1498,8 +1498,8 @@ class SearchMixin:
                 where_clauses.append("source_file LIKE ? ESCAPE '\\'")
                 params.append(source_file_filter_like)
             if correction_category:
-                where_clauses.append("id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ?)")
-                params.append(f"correction:{correction_category}%")
+                where_clauses.append("id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ? ESCAPE '\\')")
+                params.append(f"correction:{escape_like(correction_category)}%")
             content_class_clause, content_class_params = _content_class_where(
                 _content_class_expr(self),
                 query_text=query_text,
@@ -1810,8 +1810,8 @@ class SearchMixin:
             where_clauses.append("c.source_file LIKE ? ESCAPE '\\'")
             filter_params.append(source_file_filter_like)
         if correction_category:
-            where_clauses.append("c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ?)")
-            filter_params.append(f"correction:{correction_category}%")
+            where_clauses.append("c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ? ESCAPE '\\')")
+            filter_params.append(f"correction:{escape_like(correction_category)}%")
         content_class_clause, content_class_params = _content_class_where(
             _content_class_expr(self, "c"),
             query_text=query_text,
@@ -2367,8 +2367,8 @@ class SearchMixin:
                 fts_extra.append("AND c.source_file LIKE ? ESCAPE '\\'")
                 fts_filter_params.append(source_file_filter_like)
             if correction_category:
-                fts_extra.append("AND c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ?)")
-                fts_filter_params.append(f"correction:{correction_category}%")
+                fts_extra.append("AND c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ? ESCAPE '\\')")
+                fts_filter_params.append(f"correction:{escape_like(correction_category)}%")
             content_class_clause, content_class_params = _content_class_where(
                 _content_class_expr(self, "c"),
                 query_text=query_text,
@@ -2396,8 +2396,8 @@ class SearchMixin:
                 fts_extra.append(f"AND {temporal_clause}")
             if filter_meta_noise:
                 for pattern in META_NOISE_PATTERNS_CASEFOLDED:
-                    fts_extra.append("AND LOWER(c.content) NOT LIKE ?")
-                    fts_filter_params.append(f"%{pattern}%")
+                    fts_extra.append("AND LOWER(c.content) NOT LIKE ? ESCAPE '\\'")
+                    fts_filter_params.append(f"%{escape_like(pattern)}%")
             if not include_archived:
                 for clause in lifecycle_active_clauses("c"):
                     fts_extra.append(f"AND {clause}")
@@ -2930,8 +2930,8 @@ class SearchMixin:
                 recent_extra.append("AND source_file LIKE ? ESCAPE '\\'")
                 recent_params.append(source_file_filter_like)
             if correction_category:
-                recent_extra.append("AND id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ?)")
-                recent_params.append(f"correction:{correction_category}%")
+                recent_extra.append("AND id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ? ESCAPE '\\')")
+                recent_params.append(f"correction:{escape_like(correction_category)}%")
             content_class_clause, content_class_params = _content_class_where(
                 _content_class_expr(self),
                 query_text=query_text,
@@ -2958,8 +2958,8 @@ class SearchMixin:
                 recent_extra.append(f"AND {temporal_clause}")
             if filter_meta_noise:
                 for pattern in META_NOISE_PATTERNS_CASEFOLDED:
-                    recent_extra.append("AND LOWER(content) NOT LIKE ?")
-                    recent_params.append(f"%{pattern}%")
+                    recent_extra.append("AND LOWER(content) NOT LIKE ? ESCAPE '\\'")
+                    recent_params.append(f"%{escape_like(pattern)}%")
             if not include_archived:
                 for clause in lifecycle_active_clauses():
                     recent_extra.append(f"AND {clause}")

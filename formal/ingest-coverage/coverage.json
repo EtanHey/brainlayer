@@ -1,4 +1,5 @@
 {
+  "project_note": "Daily project counts are advisory only. No issue, heal, badge or ingest transition changes.",
   "backup_space_note": "1.6.51 round 2. Health can reuse the last disk reading while a backup runs or a volume probe fails. IngestCoverage.Tick still reads the same watcher heartbeat, completed poll and unfinished work clocks.",
   "release_1647_join_note": "2026-12-29 release 1.6.47 join: watcher.py re-read at the moved lines. A compressed archive the queue refuses before its first read now counts its size as lag instead of 0 until the shared queue reports room once in a poll. The model reads lag as an input, so this can only raise the watcher's severity earlier; admission, offsets and confirmation are unchanged.",
   "peer_uid_note": "The BrainBar canary treats a refused peer as a transport error. No watcher progress, ingest census or coverage transitions change.",
@@ -41,7 +42,7 @@
     },
     {
       "path": "src/brainlayer/health_check.py",
-      "sha256": "baddf05341e88a15aaf3366006a73aa851e9f16905dee14b9fe251edd2698830"
+      "sha256": "913251d5bb176781b6f7064ea58f1ed7998c6f1f3975b673d6a3ff00ba1384b5"
     }
   ],
   "transcript_run_note": "2026-12-26 QA3. health_check.py:1821-1826 pairs transcript coverage with the latest completed run. The watcher_stalled emission at 2168 and census, ingest facts, clocks and verdict transitions are unchanged.",

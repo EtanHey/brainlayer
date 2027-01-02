@@ -61,7 +61,7 @@ _SOURCES = {
     "Grok": ("grok",),
     "Kiro": ("kiro", "kiro-cli"),
     "OpenCode": ("opencode",),
-    "T3 Code": ("t3", "t3 database", "t3 provider"),
+    "T3 Code": ("t3", "t3 database", "t3 attachments", "t3 provider"),
     "Zed": ("zed",),
 }
 PUBLIC_TOOLS = tuple(_SOURCES)

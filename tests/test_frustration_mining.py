@@ -9,6 +9,17 @@ from pathlib import Path
 import pytest
 
 
+def test_literal_term_before_limit():
+    from brainlayer.pipeline.frustration_mining import find_matching_chunks
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE chunks(id, content)")
+    conn.executemany("INSERT INTO chunks VALUES (?, 'oldXlib')", [(i,) for i in range(20)])
+    conn.execute("INSERT INTO chunks VALUES ('target', 'old_lib')")
+    assert find_matching_chunks(conn, "old_lib", limit=1) == ["target"]
+    conn.close()
+
+
 @pytest.fixture
 def frustration_db(tmp_path: Path) -> Path:
     db_path = tmp_path / "frustration.db"

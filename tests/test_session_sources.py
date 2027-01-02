@@ -11,6 +11,7 @@ import time
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -243,6 +244,9 @@ def test_rows_keep_their_place_because_archives_name_them_by_position():
         "claude transcripts",
         "editor chats",
         "antigravity cli summaries",
+        "t3 database",
+        "t3 attachments",
+        "cursor app database",
     ], "append a new row at the end: a row that moves makes every old archive name the wrong tool"
 
 
@@ -536,6 +540,39 @@ def test_the_backlog_starts_only_with_time_left_in_the_jobs_own_limit(home, job,
     assert len(job.backlog_rows()) == expected_parts
 
 
+@pytest.mark.parametrize(
+    "hour, limit, least, most",
+    [
+        (6, "7200", 3600, 4500),
+        (19, "7200", 3600, 4500),
+        (20, "7200", 2640, 2700),
+        (23, "7200", 2640, 2700),
+        (5, "7200", 2640, 2700),
+        (14, "3600", 3240, 3300),
+    ],
+)
+def test_time_for_the_parts_after_the_nightly_run(home, job, monkeypatch, hour, limit, least, most):
+    """An hour by day for a large weekly copy, no more than before at night, and never past the job's own limit."""
+    given, drain = [], jsonl_backup._drain_backlog
+
+    def watch(*args, seconds, **kwargs):
+        given.append(seconds)
+        return drain(*args, seconds=seconds, **kwargs)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return super().now(tz).replace(hour=hour)
+
+    monkeypatch.setattr(jsonl_backup, "_drain_backlog", watch)
+    monkeypatch.setattr(jsonl_backup, "dt", SimpleNamespace(**(vars(jsonl_backup.dt) | {"datetime": Clock})))
+    monkeypatch.setenv(jsonl_backup.backup_daily.BACKUP_TIMEOUT_ENV, limit)
+
+    assert jsonl_backup.main() == 0
+
+    assert len(given) == 1 and least <= given[0] <= most
+
+
 def test_the_nightly_logs_last_row_stays_the_nightly_run(home, job):
     from brainlayer.health_check import inspect_jsonl_backup_health
 
@@ -640,12 +677,12 @@ def test_one_night_separates_pending_files_from_unknown_sessions(home, job):
     report = job.coverage()
     assert report["uncovered"] == {}
     assert set(report["decision_pending"]) == {
-        "t3 attachments",
         "t3 development database",
         "cursor conversation search",
         "cursor cloud chats",
     }
-    assert len(job.stored()) == 3
+    assert len(job.stored()) == 4
+    assert report["tools"]["t3 attachments"]["in_backup"] == 1
     put(home, ".t3/userdata/attachments-wal/sessions/a.jsonl")
     put(home, ".newagent/sessions/a.jsonl")
     assert jsonl_backup.main() == 0

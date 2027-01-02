@@ -35,6 +35,27 @@ def _store_chunk(store, mock_embed, content, **kwargs):
     )
 
 
+@pytest.mark.parametrize(("needle", "other"), [("100%", "1000"), ("a_b", "axb"), (r"a\_b", r"a\xb")])
+def test_literal_text_search(store, mock_embed, needle, other):
+    match = _store_chunk(store, mock_embed, f"First item contains {needle} exactly")
+    _store_chunk(store, mock_embed, f"Another distinct record contains {other} instead")
+    assert store.search(query_text=needle)["ids"] == [[match["id"]]]
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_literal_category_prefix(store, mock_embed, hybrid):
+    match = _store_chunk(store, mock_embed, "CategoryProbe first example", tags=["correction:a_one"])
+    _store_chunk(store, mock_embed, "CategoryProbe different record", tags=["correction:ab"])
+    search = store.hybrid_search if hybrid else store.search
+    assert search(query_text="CategoryProbe", query_embedding=None, correction_category="a_")["ids"] == [[match["id"]]]
+
+
+def test_literal_noise_marker(store, mock_embed):
+    match = _store_chunk(store, mock_embed, "MarkerProbe documentation about brainXsearch(")
+    result = store.hybrid_search(query_text="MarkerProbe", query_embedding=None, filter_meta_noise=True)
+    assert result["ids"] == [[match["id"]]]
+
+
 def test_archived_at_is_hidden_and_include_archived_shows_it(store, mock_embed):
     result = _store_chunk(store, mock_embed, "UniqueCollapseToken archived_at hide")
     store.archive_chunk(result["id"])

@@ -52,6 +52,8 @@ def flush(home, source):
         ("Gits/new.site/.worktrees/r42/src", "new.site", True),
         ("Gits/site.com/docs/page", "manual", True),
         ("Gits/site.com/docs", "manual", False),
+        (".t3/scratch/2027-01-01-secret-title", "t3-scratch", False),
+        (".t3/scratch/2027-01-01-secret-title", "t3-scratch", True),
         (".t3/worktrees/Gits/t3-01234567-abcdef0123456789/site.com", "website", False),
     ],
 )
@@ -78,6 +80,7 @@ def test_claude_folder(home, relative, expected, has_cwd):
         (f".t3/worktrees/Gits/{SLUG}/site.com/docs/src", "manual"),
         ("Gits/site.com/.worktrees/lane/docs", "manual"),
         ("elsewhere/src", "src"),
+        (".t3/scratch/2027-01-01-secret-title", "t3-scratch"),
     ],
 )
 def test_codex_session(home, relative, expected):
@@ -106,6 +109,37 @@ def test_stop_and_indexer(home):
     run_hook(home, TEXT, cwd=cwd).check_returncode()
     assert json.loads(next((home / ".brainlayer/queue").glob("*.jsonl")).read_text())["project"] == "website"
     assert RealtimeIndexer._extract_project(cwd) == "website"
+
+
+def test_scratch_after_cd(home):
+    from brainlayer.note_project import encoded_project, repository_project
+
+    cwd = "/home/guest/.t3/scratch/2027-01-01-secret-title"
+    source = home / "projects" / encode_folder(cwd) / "session.jsonl"
+    assert hook_project(home, home / "Gits/other", source) == "t3-scratch"
+    assert RealtimeIndexer._extract_project(cwd) == "t3-scratch"
+    assert encoded_project(encode_folder(cwd)[1:]) == "t3-scratch"
+    assert repository_project("~/.t3/scratchpad/chat") is None
+    assert repository_project("~/Gits/example/.t3/scratch/chat") == "example"
+
+
+def test_exact_folder_only(home, monkeypatch):
+    from brainlayer import note_project
+
+    root = home / "Gits"
+    root.mkdir()
+    folder = GUEST + "-Gits-river-shop"
+    monkeypatch.setattr(note_project, "monotonic", lambda: 0, raising=False)
+    assert note_project.encoded_project(folder) is None
+    (root / "river.shop").mkdir()
+    (root / "river_shop").touch()
+    monkeypatch.setattr(note_project, "monotonic", lambda: 3600)
+    assert note_project.encoded_project(folder) == "river.shop"
+    assert note_project.encoded_project(folder + "-src") is None
+    assert note_project.encoded_project(folder + "--worktrees-lane") is None
+    (root / "river-shop").mkdir()
+    monkeypatch.setattr(note_project, "monotonic", lambda: 7200)
+    assert note_project.encoded_project(folder) is None
 
 
 def test_invalid_session(home):
@@ -270,13 +304,17 @@ def test_unrecognized_and_ambiguous_encoded_names(home):
     assert encoded_project(GUEST + "-Gits-site-com") is None
 
 
-def test_batch_index_keeps_launch_project(home, monkeypatch):
+@pytest.mark.parametrize(
+    "relative,expected",
+    [(".t3/worktrees/bright.site/t3-abcdef12", "bright.site"), (".t3/scratch/2027-01-01-title", "t3-scratch")],
+)
+def test_batch_index_keeps_launch_project(home, monkeypatch, relative, expected):
     from typer.testing import CliRunner
 
     from brainlayer import index_new
     from brainlayer.cli import app
 
-    cwd = str(home / ".t3/worktrees/bright.site/t3-abcdef12")
+    cwd = str(home / relative)
     source = home / "projects"
     folder = source / re.sub(r"[^a-zA-Z0-9]", "-", cwd)
     folder.mkdir(parents=True)
@@ -298,7 +336,7 @@ def test_batch_index_keeps_launch_project(home, monkeypatch):
     monkeypatch.setattr(index_new, "index_chunks_to_sqlite", capture)
     result = CliRunner().invoke(app, ["index", str(source), "--force"])
     assert result.exit_code == 0, result.output
-    assert projects == ["bright.site"]
+    assert projects == [expected]
 
 
 def hook_project(home, cwd, source):

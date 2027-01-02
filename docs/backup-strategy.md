@@ -15,9 +15,12 @@ Target folder, under `Brain Drive/06_ARCHIVE/backups/`:
 
 `BRAINLAYER_BACKUP_DRIVE_FOLDER` names another folder. The file is `YYYY-MM-DD.db.zst`, or `YYYY-MM-DD.db.gz` for gzip.
 
-Encryption posture:
-
-BrainLayer does not encrypt backups itself. They are encrypted in transit by HTTPS and at rest by Google's infrastructure. Google holds the provider-side encryption keys. The database can contain user messages, code snippets, file paths, and agent memory, so client-side encryption should be added before upload if the threat model requires protection from the Drive account/provider layer. Recommended upgrade path: encrypt the compressed snapshot with `age` or GPG using a key stored in 1Password, then upload it with an added `.age` or `.gpg` ending and document the recovery key location.
+**Backup lock.** With `BRAINLAYER_BACKUP_LOCK` unset or `off`, Drive receives a readable compressed database.
+With `on`, BrainLayer opens and checks the encrypted `.db.zst.age` file locally before sending it.
+With `trial`, it also sends a readable Sunday copy after the encrypted upload verifies.
+If Drive reports a different checksum, the next run replaces only the damaged copy.
+If you turn the lock off while a raw database sits beside its encrypted archive, cleanup keeps the raw file
+on subsequent nights because it cannot prove the archive opens. Allow up to 18 GB for that file.
 
 Schedule:
 
@@ -31,6 +34,7 @@ Retention (owner ruling, 2026-11-22):
 **Drive backups stay unchanged.** Nothing on Drive is trashed, moved, renamed or
 permanently deleted by retention. Additive uploads remain a separate operation.
 `BRAINLAYER_BACKUP_DRIVE_RETENTION` cannot enable remote cleanup.
+After the lock is enabled, the newest readable copy stays on Drive indefinitely because retention protects the last verified copy of each kind.
 
 **Local copies:** keep the newest **3 verified compressed daily snapshots on the M1**,
 or **1 on the M4**. A local archive can go only when Drive currently holds the **same
@@ -170,11 +174,11 @@ folder inside every archive ever made, so rows are never moved, removed or inser
 - Transcripts are stored as they are on disk. A `.jsonl.zst` is stored under its own name, still
   compressed; a restore decompresses it.
 - **SQLite stores.** The first twelve rows keep their raw files: database, `-wal` and `-shm`, byte for
-  byte. Every later row archives one clean file per store instead. The job never opens the tool's own
+  byte. Every later row, except T3's database and the Cursor app's (below), archives one clean file per store instead. The job never opens the tool's own
   file: it copies the database with its log, copies again if either changed meanwhile, checks the copy,
   takes the logins out and writes what is left into one compact file. To restore, put that file in
   the store's place, with no `-wal` or `-shm` beside it. The archive records what the live store looked
-  like at that moment, so a store in use is archived every night it changed.
+  like at that moment, so a store in use is archived every night it changed (T3's database: once a week).
 - **Other files in use.** A run passes over a file written in the last ten minutes, once. The next run
   takes it, in use or not, so a session that never rests is archived every second night. The copy may end
   in the middle of a line; the lines before it are whole, and the file goes again once it has grown.
@@ -219,19 +223,152 @@ folder inside every archive ever made, so rows are never moved, removed or inser
 - Store and coverage copies have private, marked folders. After a day the job removes a leftover
   folder only when the marker matches that folder and every entry is an expected regular file.
   It names unmarked or unexpected folders on stderr and leaves them in place.
+  Private T3 and Cursor chat copies have a separate folder prefix. The next job checks and removes
+  these under the staging lock without waiting a day. If that fails, stores wait while plain files continue.
+
+### T3's database and the Cursor app's state file
+
+The nightly job backs up conversations held only by T3 and the Cursor app. Chats run in T3 through
+Claude Code, Codex, Cursor's command line tool, Grok or Antigravity also have their own session files.
+The backup already included those files.
+
+Both apps keep sign-ins beside conversations. Before writing any chat, the job reads known sign-in
+settings from the private copy, including Cursor's composer keys. It replaces matching values in kept
+fields with `[removed]`. An unreadable sign-in source leaves that store out and turns the check red.
+T3 session labels, device details and account identifiers do not count as credentials. Cursor settings
+named for credentials and `secret://` entries count. For an unfamiliar `cursorAuth/` setting, the job
+checks each string inside JSON separately and takes only strings of at least 16 characters with no
+whitespace or `@`. A whole credential under eight characters is skipped.
+At eight through fifteen characters it must stand alone, with no adjacent letter, digit, underscore
+or hyphen. Encoded forms follow the original length. Inside structured settings only strings of at
+least 16 characters count. Other credentials pasted into a chat and attached files may remain sensitive.
+
+The file `src/brainlayer/store_rules.py` names the tables, kinds of rows,
+columns and JSON fields that carry conversations. A new, empty file is made and only those are written
+into it, in tables that the job describes itself: a default or a check in the app's own description of a
+table can hold a value too. What is not named is never written, so its bytes are not in free pages either.
+Other tables, search tables, indexes and triggers are not there. A table, kind of row or column that a later
+version adds stays out until someone adds it to the rules; the check counts the rows left out by table or
+kind and says which of these names are new, never a value. The same note gives each table's count of
+distinct unrecognized JSON field names. A new object counts once, however many rows or keys it has.
+The note excludes deliberate omissions and arbitrary tool keys. It shows no JSON field names or values.
+T3 handoff history keeps attached review comments and leaves out separate excerpts of terminal output,
+diffs and page captures.
+
+The input and output of tools can have any shape. There only fields with a known name are kept (`text`,
+`command`, `output` and so on), and of their text not what looks like a sign-in: the values the scrubber of
+the memory pipeline finds, request headers, and what a label such as `token=` stands before. The same goes
+for terminal lines, page elements and comments attached to a T3 message. The check counts what was taken
+out ("values taken out"). An ordinary value under an unknown name is lost from the copy as well.
+
+**What can still be inside: what a person typed or pasted into a chat, what an agent wrote, what a command
+printed, and what is in an attached file, keys and passwords included.** The archives of all other tools
+have such text too, because their session files are archived as they are.
+An 8–15 character code can remain next to a hyphen, underscore, digit or letter in any alphabet, including Hebrew.
+If a webhook secret is an ordinary word of that length, every standalone use of that word becomes `[removed]`.
+When a short credential and a long one overlap, removing the short match can leave the tail of the long one.
+
+**All or nothing.** A store is left out for the night, and the check is red ("could not be checked"), when
+one of its tables or columns with conversations is gone, when one value in them cannot be read, or when a
+message, an answer, a command, a plan or a summary has no text field any more. That holds wherever a message
+sits: older Cursor chats keep theirs inside the conversation itself (`conversation`, `conversationMap`), and T3
+keeps some inside a handoff, a notification or a question. The last good copy stays on Drive. The log names the table and the kind of row. No share of broken rows is allowed. A row of Cursor's
+that has no value at all is not a broken one; such rows are counted ("without content").
+
+How the live file is read: like every other store. The database and its write-ahead file (`-wal`) are
+copied, copied again if either changed meanwhile, and SQLite opens only the copy, which then has the rows
+that were still in the write-ahead file. T3 and Cursor are never locked. On the same disk the copy is a
+clone, which takes no space. Where the disk refuses a clone, a full copy is made only if the reserve of the
+backup's disk rule stays free after it (45 GiB on the M4, measured right before); otherwise the check says
+"no free disk space for a copy" and the next night tries again. When the file never rests for one copy (five attempts in about four seconds),
+it is left out that night and tried again the next. The new file stops where half of the free room for
+old files ends, measured after the first copy.
+
+**T3's database goes up once a week.** It changes all day, and every copy is a whole new one. The week starts
+at the last upload that Drive confirmed, not on a fixed weekday (seven days, less twelve hours, because one
+night's run can start earlier than another's). So a Mac that was off catches up on its first night, and a
+copy that failed is tried again the next night. The check counts T3 as backed up with last week's copy and
+prints the date. A night on which the copy was due and did not go up is named; it is red as "weekly copy is
+due" from the third such night. A last upload with a date in the future (the clock ran ahead that night) does
+not count: a new copy is due now, and the check says so. To send it before its week is over, run the job by hand:
+
+```bash
+BRAINLAYER_JSONL_BACKUP_WEEKLY_NOW=1 \
+BRAINLAYER_PYTHON=/opt/homebrew/opt/brainlayer/libexec/venv/bin/python \
+~/.local/lib/brainlayer/jsonl-backup.sh
+```
+
+A database larger than one
+part still goes at most once in twelve hours. T3's attachments and Cursor's file have no such rhythm: they
+go up on the night after something in them is new.
+
+T3 (`~/.t3/userdata/statev2.sqlite`), from the migrations in T3 Code's source:
+
+| Table | Why it is in | What is not in the copy |
+|---|---|---|
+| `orchestration_v2_projection_threads` | Titles and order of conversations | Provider, name of the provider account (`provider_instance_id`), modes; in the JSON all but names, dates, branch and origin, so also a guest link and model settings |
+| `orchestration_v2_projection_messages` | Messages | `search_text`, `cjk_bigrams` (the text again); JSON fields outside the message |
+| `orchestration_v2_projection_turn_items` | Every step: messages, thinking, commands and output, file changes, searches, questions and answers | Rows of the types `secret_request` (asks for a password or key), `link_request`, `feedback_request`, `handoff_request` and `checkpoint`; in an error, the address where an account confirms its sign-in |
+| `orchestration_v2_turn_item_positions` | Order of the steps, numbers only | |
+| `orchestration_v2_projection_plans` | Plans and to-do lists | Any other kind of plan |
+| `orchestration_v2_projection_runs` | Which answer belongs to which question | Provider, name of the provider account, model settings |
+| `orchestration_v2_projection_subagents` | What sub-agents were asked and answered | Provider, name of the provider account, delivery state |
+| `orchestration_v2_projection_context_handoffs` | The summary one agent gave the next | |
+| `projection_projects` | Name and folder of the project | Scripts, model settings, icon and all other settings |
+| `projection_threads`, `projection_thread_messages` | Conversations of T3's first version | Model settings, modes, pull request links and view settings |
+
+None of these tables is where T3 keeps a sign-in. Those are in `auth_pairing_links` (pairing codes),
+`auth_sessions`, `auth_connect_devices`, `peer_environment_links`, `issue_tracker_accounts` and
+`scheduled_tasks` (webhook token and secret), and all of them stay out. So do the event log and the queues
+(`orchestration_v2_events`, `orchestration_events`, `..._effect_outbox`), which repeat the conversations
+with everything else mixed in. T3's provider sign-ins are files, which this row does not match.
+
+Cursor (`~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`): of the table `cursorDiskKV`
+the keys `composerData:` (a conversation), `composerConvHeaders:` (the order of its messages) and `bubbleId:`
+(a message with its thinking and tool calls). From `composerData` the two encryption keys
+(`blobEncryptionKey`, `speculativeSummarizationEncryptionKey`) and every field not named stay out. The table
+`ItemTable`, where Cursor keeps its access tokens and account address, stays out. Also out: `agentKv:`
+(raw prompts sent to the model), checkpoints and editor state. Cursor publishes no description of this file;
+the names come from [Doubleagent](https://seanthegeek.net/doubleagent/research/cursor.html),
+[cursaves](https://github.com/Callum-Ward/cursaves/blob/main/docs/how-cursor-stores-chats.md),
+[convoptics](https://github.com/brenoneill/convoptics/blob/main/docs/cursor-schema.md) and
+[cocomem](https://github.com/cocoindex-io/cocomem/blob/main/specs/session_formats.md).
+
+T3's attachments (`~/.t3/userdata/attachments`) are archived as they are. A message names its files by `id`,
+which is how the file is named. Only real files in that folder go: a link, a file in a linked folder and any
+SQLite file stay out and are counted. No other row archives T3's or Cursor's database either, whatever a
+link or a second name for it is called.
+
+**Switched on by the release that brings it.** These three rows have no switch of their own. The pull request
+that adds them is the gate: it is merged only after the owner's own yes, and that yes means "in the nightly
+backup from the next release on". To stop them again, their rows have to be taken out of the nightly run by a
+change in the code and a new release; `BRAINLAYER_LAUNCHD_JSONL_BACKUP_ENABLED=0` stops the backup of all tools.
+The target is four weekly T3 copies. Beyond four, the check reports the verified copies still listed
+on Drive and their combined size before compression. Only the owner can approve removing an old one.
+Even with transcript cleanup enabled, the job keeps chat archives. With chat sources configured,
+cleanup also keeps archives without a verified receipt identifying them as free of app chats.
+
+**To restore:** unpack the archive into an empty folder and open the file with any SQLite reader. It has the
+conversations as the rules above name them, and it is not a file to put in T3's or Cursor's place: their
+settings and T3's list of applied migrations are not in it. The check therefore speaks of "a part copy on
+Drive" for these two, not of a backup.
+
+`tests/test_store_rules.py` archives invented stores and compares every conversation row after a restore. It
+also plants a sign-in in every other place and searches the archive for each of them.
+`tests/test_store_leaks.py` has the ways out and the silent losses that a review found.
 
 ### Old files of an added source
 
 The first run after a source is added would otherwise carry years of files at once. The nightly run
 takes its normal files, plus each added source's newest finished file and the files of the last two
 days (up to one part's size). After that run is uploaded and verified, the same job takes up to three
-parts of older files, newest first, T3's provider folders before all others.
+parts of older files, newest first, T3's provider folders before all others and the two stores with rules last.
 
 | Limit | Value | Setting |
 |---|---|---|
 | One part, before compression | 1 GiB | `BRAINLAYER_JSONL_BACKUP_BACKLOG_PART_BYTES` |
 | Parts per run | 3 | |
-| Time for all parts | 45 min, and never past the job's own limit | `BRAINLAYER_BACKUP_TIMEOUT_SECONDS` |
+| Time for all parts | 75 min by day, 45 min from 20:00 to 06:00 (later jobs wait behind this one and have a window around 04:00), and never past the job's own limit | `BRAINLAYER_BACKUP_TIMEOUT_SECONDS` |
 | Free disk left after a part | 45 GiB on an M4, 15 GiB elsewhere, and always 2 GiB of raw free space | |
 
 The space check allows for the whole archive, tar and compression overhead, and the largest simultaneous
@@ -290,7 +427,8 @@ state file. The health sweep compares that report with the nightly log. `brainla
   night looks into 500 files per tool: half for those that waited longest, half for new ones; a waiting file
   keeps its place when it grows old), what was left out tonight because it kept changing or found no room,
   a Drive listing that failed tonight, links out of the home folder, databases that are not plain SQLite,
-  an emptied login table whose name also says chats, and stores that wait for a decision.
+  an emptied login table whose name also says chats, new names in T3's or Cursor's store, and stores that
+  wait for a decision.
 
 The search looks at dot folders in the home folder, `.config`, `.local/share`,
 `Library/Application Support` and T3's provider folder. A file counts as a session when it sits in a
@@ -315,10 +453,8 @@ session files.
 **Not backed up, decision pending** — the check names each of these when present and leaves it out
 of discovery while the decision is pending.
 
-- T3's `~/.t3/userdata/state*.sqlite`, development copies in `~/.t3/dev/*.sqlite` and message attachments
-  in `~/.t3/userdata/attachments` belong together. The database holds login sessions and is too large for daily archives.
-- Cursor's `state.vscdb` holds logins alongside chats. Its `conversation-search.db` index and the `molten` folder,
-  a local copy of chats with Cursor's cloud agents, share that decision.
+- T3's first database (`~/.t3/userdata/state.sqlite`) and development databases (`~/.t3/dev/*.sqlite`).
+- Cursor's conversation search index and its local copies of cloud chats in `molten`.
 - Codex seems to build `~/.codex/thread_history_*.sqlite` from session files. Verify that and coverage of
   older sessions before deciding to leave it out.
 

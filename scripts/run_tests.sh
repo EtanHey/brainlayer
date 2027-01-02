@@ -185,7 +185,7 @@ map_changed_files_to_pytests() {
   changed_source_unmapped=0
   changed_files_seen=0
   changed_files_scope_error=""
-  local scan_writers=0 scan_imports=0
+  local scan_writers=0 scan_imports=0 scan_faults=0
   local changed rel test_path module_name mapped changed_list detect_rc=0
   local init_version_test init_build_sha_test
   # Command substitution, not process substitution: `done < <(changed_files)` throws away the exit
@@ -206,6 +206,7 @@ map_changed_files_to_pytests() {
     case "$changed" in
       src/brainlayer/*.py|scripts/*.py) scan_writers=1; scan_imports=1 ;;
       hooks/*.py) scan_writers=1 ;;
+      scripts/*.sh|brain-bar/*.sh|.githooks/*|brain-bar/Sources/*.swift) scan_faults=1 ;;
       tests/conftest.py)
         append_unique "$TEST_ROOT/test_app_bundle_hygiene.py"
         append_unique "$TEST_ROOT/test_git_env_containment.py"
@@ -740,10 +741,24 @@ map_changed_files_to_pytests() {
           done
         fi
         ;;
-      src/brainlayer/backup_sources.py|src/brainlayer/session_stores.py)
+      src/brainlayer/backup_sources.py|src/brainlayer/session_stores.py|src/brainlayer/store_rules.py)
         # The table and the store copies that the backup job and the coverage check share.
         mapped=1
-        for rel in test_session_sources.py test_session_stores.py test_session_coverage.py test_session_gaps.py test_backup_nights.py test_jsonl_backup.py; do
+        for rel in test_store_rules.py test_store_signins.py test_store_leaks.py test_session_sources.py test_session_stores.py test_session_coverage.py test_session_gaps.py test_backup_nights.py test_jsonl_backup.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
+        done
+        ;;
+      src/brainlayer/backup_lock.py)
+        # The locked store backup: settings, keys, the check before the upload, receipts and retries.
+        mapped=1
+        for rel in test_backup_age.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
+        done
+        ;;
+      src/brainlayer/preview.py)
+        # Read-only previews of the maintenance scripts.
+        mapped=1
+        for rel in test_script_readonly_uris.py; do
           if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
         done
         ;;
@@ -955,6 +970,9 @@ map_changed_files_to_pytests() {
     append_unique "$TEST_ROOT/test_chunk_write_contract.py::test_no_unstripped_sha256_is_written_to_content_hash"
     append_unique "$TEST_ROOT/test_chunk_write_contract.py::test_no_truncated_content_hash_schemes_remain_in_production_code"
     append_unique "$TEST_ROOT/test_db_shrink.py::test_no_physical_delete_mechanism_anywhere_in_production_code"
+  fi
+  if [ "$scan_writers" -eq 1 ] || [ "$scan_faults" -eq 1 ]; then
+    append_unique "$TEST_ROOT/test_past_fault_lints.py"
   fi
   if [ "$scan_imports" -eq 1 ]; then
     append_unique "$TEST_ROOT/test_retirement_import_sweep.py"

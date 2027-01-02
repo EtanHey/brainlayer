@@ -49,7 +49,7 @@ from .dedupe import (
     resolve_watcher_id,
 )
 from .ingest_guard import recursive_mcp_output_reason
-from .note_project import encoded_project, repository_project, session_folder
+from .note_project import encoded_project, folder_epoch, repository_project, session_folder
 from .number_mask import mask_for_storage, masked_fields
 from .paths import get_db_path
 from .pipeline.chunk import Chunk, chunk_content, line_spans
@@ -537,6 +537,7 @@ def create_flush_callback(
     store = None if arbitrated else VectorStore(db_path or get_db_path())
     liveness_schema_ready = False
     source_projects: dict[str, tuple[str, str]] = {}
+    project_epoch = folder_epoch()
     resolved_source_identities: dict[str, tuple[int, int, int]] = {}
     unresolved_source_versions: dict[str, tuple[int, int] | None] = {}
     agy_gate = AgyAttributionGate(Path(db_path or get_db_path()).expanduser().parent / STATE_FILE_NAME)
@@ -586,7 +587,12 @@ def create_flush_callback(
         """Process raw JSONL entries through pipeline and insert into DB."""
         import time as _time
 
-        nonlocal pending_publication
+        nonlocal pending_publication, project_epoch
+        if project_epoch != (current_epoch := folder_epoch()):
+            # A previously unknown encoded folder may now have a unique local match.
+            source_projects.clear()
+            resolved_source_identities.clear()
+            project_epoch = current_epoch
         flush_start = _time.monotonic()
         metrics = IngestMetrics("watcher", "realtime", entries)
         if pending_publication is not None:

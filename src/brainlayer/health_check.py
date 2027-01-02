@@ -17,7 +17,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -226,6 +226,8 @@ class HealthCheckConfig:
         )
     )
 
+    private_projects: bool = False
+
     def __post_init__(self) -> None:
         self.t3_health_path = resolve_t3_health_path(self.db_path, self.t3_health_path)
 
@@ -292,6 +294,8 @@ class HealthCheckResult:
     jsonl_backup: JsonlBackupHealth | None = None
     session_coverage: dict[str, Any] | None = None  # the backup job's last measurement; None: none yet
     session_coverage_notes: list[str] = field(default_factory=list)  # shown, but not a fault
+    project_name_note: str | None = None
+    private_project_names: list[str] = field(default_factory=list)
     fast_search_note: str | None = None  # shown, but not a fault: an issue would hold a tripped heal for months
     unindexed_agents: list[str] | None = None  # found this check; None: the process table was not read
     agent_census_incomplete: list[str] = field(default_factory=list)  # agents not measured this check
@@ -299,6 +303,7 @@ class HealthCheckResult:
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload.pop("canary_latency_seconds")
+        payload.pop("private_project_names")
         return payload
 
 
@@ -815,6 +820,39 @@ def sample_missing_embeddings(
         age_seconds=max(0, monotonic_fn() - started) if measured else None,
         reason=reason,
     )
+
+
+_ODD_PROJECT = re.compile(r"^-?(?:Users|home)-|--worktrees-|^t3-[0-9a-fA-F]{8}(?:-|$)|^\d{4}-\d{2}-\d{2}[-_ ].|/")
+
+
+def project_note(db_path, state, now, *, private=False, deadline, clock=time.monotonic):
+    """Cache only counts across scheduled ticks. A private local request reads names afresh."""
+    day = now.astimezone(UTC).date().isoformat()
+    cached = state.get("project_counts")
+    if not private and isinstance(cached, dict) and cached.get("day") == day:
+        return cached.get("note"), []
+    unavailable = "Unusual projects in 24h: unavailable"
+    if clock() >= deadline:
+        return unavailable, []
+    try:
+        conn = sqlite3.connect(readonly_uri(db_path.expanduser()), uri=True, timeout=0.05)
+        try:
+            conn.set_progress_handler(lambda: int(clock() >= deadline), 1000)
+            start = now.astimezone(UTC) - timedelta(days=1)
+            rows = conn.execute(
+                """SELECT project, count(*) FROM chunks INDEXED BY idx_chunks_created
+                   WHERE created_at >= ? AND julianday(created_at) BETWEEN julianday(?) AND julianday(?)
+                   AND project IS NOT NULL GROUP BY project""",
+                (start.date().isoformat(), start.isoformat(), now.isoformat()),
+            )
+            odd = {name: count for name, count in rows if isinstance(name, str) and _ODD_PROJECT.search(name)}
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return unavailable, []
+    note = f"Unusual projects in 24h: {len(odd)} names, {sum(odd.values())} notes"
+    state["project_counts"] = {"day": day, "note": note}
+    return note, sorted(odd) if private else []
 
 
 def _fast_search_note(
@@ -1407,7 +1445,7 @@ def _jsonl_backup_attempt_time(payload: dict[str, Any]) -> datetime | None:
     pattern = r"claude-jsonl-(\d{4}-\d{2}-\d{2})\.tar\.gz$"
     if not isinstance(artifact, str):
         artifact = payload.get("snapshot")
-        pattern = r"(?:^|/)(\d{4}-\d{2}-\d{2})\.db\.(?:gz|zst)$"
+        pattern = r"(?:^|/)(\d{4}-\d{2}-\d{2})\.db\.(?:gz|zst(?:\.age)?)$"
     if not isinstance(artifact, str):
         return None
     legacy_date = re.search(pattern, artifact)
@@ -2122,6 +2160,14 @@ def _run_health_check_locked(
         monotonic_fn=monotonic_fn,
     )
 
+    result.project_name_note, result.private_project_names = project_note(
+        config.db_path,
+        state,
+        now,
+        private=config.private_projects,
+        deadline=min(read_deadline_at, monotonic_fn() + 0.25),
+        clock=monotonic_fn,
+    )
     hotlane_sample_advanced, hotlane_progressed = _hotlane_progress_sample(state, result.missing_vectors, now)
     if hotlane_progressed:
         for issue_code in ("missing_embeddings_climbing", "missing_embeddings_not_draining"):

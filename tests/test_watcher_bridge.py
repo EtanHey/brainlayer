@@ -206,6 +206,26 @@ class TestProjectExtraction:
 
 
 class TestFlushCallback:
+    def test_project_refresh_at_hour_boundary(self, tmp_path, monkeypatch):
+        from brainlayer import note_project, watcher_bridge
+
+        queue = tmp_path / "queue"
+        monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
+        db = tmp_path / "test.db"
+        VectorStore(db).close()
+        source = tmp_path / "projects" / "-home-guest-Gits-river-shop" / "sample.jsonl"
+        source.parent.mkdir(parents=True)
+        source.touch()
+        seconds = 3598
+        monkeypatch.setattr(note_project, "monotonic", lambda: seconds)
+        monkeypatch.setattr(watcher_bridge, "encoded_project", lambda folder: name)
+        flush = create_flush_callback(db, arbitrated=True)
+        for seconds, name in [(3598, "river-shop"), (3599, "river.shop"), (3600, "river.shop")]:
+            entry = _make_jsonl_entry(text=f"{_LONG_TEXT} at {seconds}", _source_file=str(source))
+            flush([entry])
+        projects = [json.loads(p.read_text())["project"] for p in queue.glob("watcher-*.jsonl")]
+        assert sorted(projects) == ["river-shop", "river-shop", "river.shop"]
+
     def test_codex_session_metadata_derives_project_for_normalized_entries(self, tmp_path, monkeypatch):
         db_path = tmp_path / "test.db"
         queue_dir = tmp_path / "queue"

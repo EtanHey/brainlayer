@@ -548,6 +548,82 @@ def test_cleanup_keeps_and_names_unmarked_folders(home, job, capsys):
     assert all(path.parent.name in errors for path in files)
 
 
+def test_only_owned_copy_folders_are_removed_even_when_fresh(tmp_path, capsys):
+    import fcntl
+
+    for age, name in ((2 * DAY, ".store-old"), (HOUR, ".store-abc123_x"), (2 * DAY, ".store-1234abcd")):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "raw.db").write_bytes(b"copy")
+        os.utime(folder, (time.time() - age,) * 2)
+    (tmp_path / ".store-1234abcd" / "other").touch()
+    chat = tmp_path / ".store-chat-abc123_x"
+    chat.mkdir()
+    (chat / session_stores._OWNER).write_bytes(session_stores._owner(chat, chat.lstat()))
+    (chat / "raw.db").write_bytes(b"private")
+    (tmp_path / ".store-symlink0").symlink_to(tmp_path / ".store-old", target_is_directory=True)
+    nested = tmp_path / "other" / ".store-1234abcd"
+    nested.mkdir(parents=True)
+    with (tmp_path / ".jsonl-backup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        jsonl_backup._cleanup_stale_staging_temps(tmp_path)
+        assert (chat / "raw.db").exists()
+
+    jsonl_backup._cleanup_stale_staging_temps(tmp_path)
+
+    assert not chat.exists()
+    assert (tmp_path / ".store-abc123_x" / "raw.db").exists()
+    assert nested.exists() and (tmp_path / ".store-symlink0").is_symlink()
+    assert (tmp_path / ".store-old" / "raw.db").exists()
+    assert (tmp_path / ".store-1234abcd" / "other").exists()
+    warnings = capsys.readouterr().err
+    assert all(name in warnings for name in (".store-old", ".store-symlink0", ".store-1234abcd"))
+
+
+def test_other_owner_and_linked_files_are_left_and_named(tmp_path, monkeypatch, capsys):
+    other = tmp_path / ".store-abcdefgh"
+    linked = tmp_path / ".store-01234567"
+    other.mkdir()
+    linked.mkdir()
+    (other / "raw.db").write_bytes(b"keep")
+    (linked / "raw.db").symlink_to(other / "raw.db")
+    original = Path.lstat
+
+    def foreign(path):
+        info = original(path)
+        if path == other:
+            return os.stat_result((*info[:4], info.st_uid + 1, *info[5:]))
+        return info
+
+    monkeypatch.setattr(Path, "lstat", foreign)
+    jsonl_backup._cleanup_stale_staging_temps(tmp_path)
+    assert (linked / "raw.db").is_symlink() and (other / "raw.db").read_bytes() == b"keep"
+    errors = capsys.readouterr().err
+    assert other.name in errors and linked.name in errors
+
+
+def test_an_owned_copy_that_cannot_be_removed_stops_stores_but_not_plain_files(home, job, monkeypatch, capsys):
+    folder = job.staging / ".store-chat-1234abcd"
+    folder.mkdir(parents=True)
+    (folder / session_stores._OWNER).write_bytes(session_stores._owner(folder, folder.lstat()))
+    (folder / "raw.db").write_bytes(b"invented-token-leftover")
+    put(home, ".grok/sessions/s.sqlite")
+    put(home, ".grok/sessions/a.jsonl")
+    original = os.unlink
+
+    def refuse(path, *args, **kwargs):
+        if Path(path).name == "raw.db":
+            raise PermissionError("invented refusal")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", refuse)
+    monkeypatch.setattr(session_stores, "clean_copy", lambda *a, **k: pytest.fail("started a new store"))
+    assert jsonl_backup.main() == 0
+    assert list(job.stored().values()) == [b".grok/sessions/a.jsonl"]
+    assert "leftover" in str(job.nightly_rows()[-1]["left_out"])
+    assert ".store-chat-1234abcd" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(("prefix", "database"), [(".store-", "clean.db"), (".coverage-", "store.db")])
 def test_only_old_intact_copy_folders_are_removed(home, job, monkeypatch, capsys, prefix, database):
     job.staging.mkdir()

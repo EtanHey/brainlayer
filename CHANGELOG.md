@@ -40,6 +40,32 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.55] - 2027-01-02
+
+### Added
+
+- T3 chats go into the session backup weekly; new T3 attachments and Cursor chats go nightly. Only named fields are copied, and the app's own sign-in values are taken out. A store whose sign-in settings cannot be read is held back with a warning.
+- Health checks report the number and size of T3 chat copies beyond the newest four, and how many unfamiliar fields a chat store has. Older copies stay until the owner approves their removal.
+- Daily database backups can be locked with age encryption and are opened once on this Mac before the upload. Off by default. A trial mode also sends a readable copy on Sundays.
+- BrainBar, backup health and restore checks recognize locked backups.
+- Health checks count unusual project names daily. `brainlayer health-check --private` shows them on this Mac.
+- Question sets record an answer that changed, with the day from which the new one holds, and can score a saved run again by that day's answers.
+
+### Changed
+
+- Blind question sheets show dates and keep each question together. A set can be locked only when its answers are settled; an open question can be dropped with a reason.
+- Search scores show current answers, hits by grade only and outdated answers side by side. Older keys keep their scores.
+- Scoring with judgments needs a threshold of at least 2, and a third grading round refuses changes to saved first votes.
+- T3 scratch chats appear together under `t3-scratch`, and new notes get the spelling of the one local repository their folder name fits.
+
+### Fixed
+
+- A damaged copy on Drive is replaced once. A second mismatch raises an alert and keeps the local backup.
+- Text, tag, person, session, correction and git searches take percent signs and underscores literally, so unrelated notes no longer crowd out the wanted ones.
+- The prompt hook's fallback skips archived, replaced and merged notes.
+- Hooks and backup counts open a database whose path contains `#`, `?` or `%`.
+- Previews of five maintenance scripts leave a missing or older database as it is and say why they cannot run.
+
 ## [1.6.54] - 2027-01-02
 
 ### Added

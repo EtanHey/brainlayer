@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from brainlayer.paths import DEFAULT_DB_PATH
 from brainlayer.pipeline.entity_resolution import EntityFactCollision, merge_entities
+from brainlayer.preview import preview_errors
 from brainlayer.vector_store import VectorStore
 
 
@@ -105,7 +106,7 @@ def run_dedup(db_path: Path, dry_run: bool = False) -> dict:
     print(f"Database: {db_path}")
     print(f"Mode: {'DRY RUN' if dry_run else 'LIVE'}\n")
 
-    store = VectorStore(db_path)
+    store = VectorStore(db_path, readonly=dry_run)
     before = get_stats(store)
     print(f"Before: {json.dumps(before, indent=2)}")
 
@@ -219,7 +220,8 @@ def main():
                 shutil.copy2(wal, Path(str(backup_path) + suffix))
         print("Backup complete.\n")
 
-    report = run_dedup(db_path, dry_run=args.dry_run)
+    with preview_errors(db_path, args.dry_run):
+        report = run_dedup(db_path, dry_run=args.dry_run)
 
     # Write report to stdout as JSON for scripting
     print(f"\n{'=' * 60}")
