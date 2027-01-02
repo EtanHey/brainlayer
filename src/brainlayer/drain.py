@@ -37,6 +37,7 @@ from .dedupe import (
     DedupeFields,
     DuplicateHit,
     TurnSession,
+    _legacy_hash,
     ensure_dedupe_schema,
     find_duplicate,
     merge_duplicate_chunk,
@@ -739,7 +740,7 @@ def _watcher_chunk_id_after_mask(chunk_id: str, *, before_mask: str, after_mask:
     queued_suffix = "-queued" if chunk_id.endswith("-queued") else ""
     base = chunk_id[: -len(queued_suffix)] if queued_suffix else chunk_id
     old_hash = normalized_exact_hash(before_mask)[:16]
-    if base.endswith(f"-{old_hash}"):
+    if base.endswith(f"-{old_hash}") or base.endswith(f"-{_legacy_hash(before_mask)[:16]}"):
         new_hash = normalized_exact_hash(after_mask)[:16]
         return f"{base[:-16]}{new_hash}{queued_suffix}"
     return chunk_id
