@@ -629,7 +629,9 @@ def count_signins(store: Path, scratch: Path, rules: StoreRules, *, seconds: flo
                     for table, rule in rules.tables.items():
                         check()
                         if table not in tables:
-                            raise LeftOut(NEW_SHAPE)
+                            if rules.needs(table):
+                                raise LeftOut(NEW_SHAPE)
+                            continue
                         _, columns = _projection(connection, table, rule)
                         kind, where, _ = _selection(rule)
                         rows = matches = 0
@@ -656,7 +658,7 @@ def _copy_by_rules(raw: Path, clean: Path, rules: StoreRules, room: int) -> tupl
         connection.execute(f"PRAGMA max_page_count={max(1, room // page_bytes)}")  # Beyond it: "disk is full".
         connection.execute("ATTACH DATABASE ? AS live", (str(raw),))
         tables = _ordinary_tables(connection, "live")
-        if not rules.tables.keys() <= set(tables):
+        if any(rules.needs(table) for table in rules.tables.keys() - set(tables)):
             raise LeftOut(NEW_SHAPE)
         keeper = _keeper(connection, rules, tables)
         not_copied: Counter[str] = Counter()

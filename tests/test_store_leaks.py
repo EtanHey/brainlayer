@@ -187,8 +187,10 @@ def test_nothing_of_the_sources_own_schema_is_in_the_copy(tmp_path, make, rules,
     assert SIGN_IN.encode() not in content
     with closing(sqlite3.connect(restored(content, tmp_path / "empty"))) as connection:
         tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master")}
-        assert tables == set(rules.tables), "only the tables with conversations, and no index or trigger"
-        for table, rule in rules.tables.items():
+        # The invented store has T3's shape since 2 January, without the table that can be gone.
+        assert tables == set(filter(rules.needs, rules.tables)), "only conversations, and no index or trigger"
+        for table in tables:
+            rule = rules.tables[table]
             columns = {name for _, name, *_ in connection.execute(f"PRAGMA table_info({table})")}
             assert columns == rule.columns | set(rule.json_columns)
 

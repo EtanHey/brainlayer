@@ -129,7 +129,6 @@ CONVERSATION = {
             "history": {"coverage": "full", "messages": [{"role": "user", "text": "Why?"}]},
         }
     ],
-    "orchestration_v2_turn_item_positions": [None],
     "projection_projects": [None],
     "projection_threads": [None],
     "projection_thread_messages": [[{"type": "image", "id": "a0", "name": "first.png"}]],
@@ -204,7 +203,10 @@ def conversation_rows(store: Path, rules: store_rules.StoreRules) -> dict[str, l
     found = {}
     with closing(sqlite3.connect(store)) as connection:
         assert connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        there = set(session_stores._ordinary_tables(connection, "main"))
         for table, rule in rules.tables.items():
+            if table not in there and not rules.needs(table):
+                continue
             columns = sorted(rule.columns | set(rule.json_columns))
             found[table] = [
                 tuple(json.loads(value) if name in rule.json_columns else value for name, value in zip(columns, row))
@@ -552,6 +554,24 @@ def test_what_nobody_knows_is_counted_and_named_but_never_by_its_value(home, job
     assert any("a_table_of_tomorrow" in note for note in notes)
     assert any("cursor app database" in note and "cursorDiskKV: 5 unknown JSON fields" in note for note in notes)
     assert any("ItemTable 5" in line for line in session_coverage.coverage_lines(document))
+
+
+def test_a_t3_store_from_before_2_january_keeps_its_table_of_positions(tmp_path):
+    """T3 removed the table (migration 194). Both shapes are copied, and the steps have the order themselves."""
+    live, positions = make_t3(tmp_path / "live.sqlite"), "orchestration_v2_turn_item_positions"
+    now = conversation_rows(restored(copied(live, tmp_path / "scratch", T3_RULES)[1], tmp_path / "now"), T3_RULES)
+    assert positions not in now and "ordinal" in T3_RULES.tables[f"{V2}turn_items"].columns
+    with closing(sqlite3.connect(live)) as connection:
+        connection.execute(f"CREATE TABLE {positions} (thread_id TEXT, turn_item_id TEXT, ordinal INTEGER)")
+        connection.execute(f"INSERT INTO {positions} VALUES ('t', 'i', 1000001)")
+        connection.commit()
+    before = restored(copied(live, tmp_path / "scratch", T3_RULES)[1], tmp_path / "before")
+    assert conversation_rows(before, T3_RULES) == {**now, positions: [(1000001, "t", "i")]}
+
+
+def test_only_the_table_of_positions_can_be_gone():
+    assert [name for name in T3_RULES.tables if not T3_RULES.needs(name)] == ["orchestration_v2_turn_item_positions"]
+    assert all(CURSOR_RULES.needs(name) for name in CURSOR_RULES.tables)
 
 
 def test_every_table_of_the_t3_source_is_known(tmp_path):
