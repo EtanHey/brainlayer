@@ -3,7 +3,7 @@
 import { useRef, useEffect, useCallback } from "react";
 import { useInView } from "framer-motion";
 import { PUBLIC_SITE_STATS } from "@/lib/public-stats";
-import { PIPELINE_ANSWER } from "@/lib/search-answers";
+import { PIPELINE_ANSWER, PIPELINE_NOTE } from "@/lib/search-answers";
 
 /* ── Graph data ─────────────────────────────────────────────── */
 
@@ -51,7 +51,11 @@ const edges: [string, string][] = [
 
 /* ── Helpers ────────────────────────────────────────────────── */
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+interface Run {
+  cancelled: boolean;
+  timers: Set<ReturnType<typeof setTimeout>>;
+}
+
 const esc = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
@@ -73,18 +77,17 @@ export function PipelineDemo() {
   const svgRef = useRef<SVGSVGElement>(null);
   const layoutRef = useRef<HTMLDivElement>(null);
   const sessionLabelRef = useRef<HTMLSpanElement>(null);
-  const sessionIdRef = useRef<HTMLSpanElement>(null);
+  const sessionProjectRef = useRef<HTMLSpanElement>(null);
   const entityCountRef = useRef<HTMLSpanElement>(null);
   const dsChunksRef = useRef<HTMLSpanElement>(null);
   const dsToolRef = useRef<HTMLSpanElement>(null);
   const dsStatusRef = useRef<HTMLSpanElement>(null);
-  const cancelledRef = useRef(false);
 
   const isInView = useInView(sectionRef, { once: true, margin: "-80px" });
 
   /* ── Imperative animation engine ───────────────────────── */
 
-  const runAnimation = useCallback(async () => {
+  const runAnimation = useCallback(async (run: Run) => {
     const t = terminalRef.current;
     const s = svgRef.current;
     const l = layoutRef.current;
@@ -94,45 +97,65 @@ export function PipelineDemo() {
     const svg: SVGSVGElement = s;
     const layout: HTMLDivElement = l;
 
-    const cancelled = () => cancelledRef.current;
-    const guardSleep = async (ms: number) => {
-      if (!reducedMotion) await sleep(ms);
-      if (cancelled()) throw new Error("cancelled");
-    };
+    const reducedMotion = window.matchMedia(
+      "(prefers-reduced-motion: reduce)",
+    ).matches;
 
-    function append(html: string) {
+    // Every timer is kept on the run, so leaving the demo can clear it.
+    function later(fn: () => void, ms: number) {
+      const timer = setTimeout(() => {
+        run.timers.delete(timer);
+        fn();
+      }, ms);
+      run.timers.add(timer);
+    }
+
+    async function pause(ms: number) {
+      await (reducedMotion ? null : new Promise<void>((done) => later(done, ms)));
+      if (run.cancelled) await new Promise(() => {}); // the demo was left: go no further
+    }
+
+    function append(html: string, kind = "") {
       const span = document.createElement("span");
-      span.className = "dt-line";
+      span.className = "dt-line " + kind;
       span.innerHTML = html;
       terminal.appendChild(span);
     }
 
     function gap() {
-      const span = document.createElement("span");
-      span.className = "dt-line dt-gap";
-      terminal.appendChild(span);
+      append("", "dt-gap");
     }
 
-    function call(name: string, args: string) {
-      append(dim("⏺") + " " + tool(name) + dim(" (MCP)") + "(" + args + ")");
+    // With reduced motion nothing is cleared: all stages stay as one transcript.
+    function nextStage(label: string, project: string, toolName: string, status: string) {
+      if (!reducedMotion) terminal.innerHTML = "";
+      else if (terminal.childElementCount > 0) append("", "dt-stage");
+      if (sessionLabelRef.current)
+        sessionLabelRef.current.textContent = reducedMotion ? "Session 1, then session 2" : label;
+      if (sessionProjectRef.current)
+        sessionProjectRef.current.textContent = reducedMotion ? "" : project;
+      updateStats(null, toolName, status);
+    }
+
+    function call(name: string, ...args: string[]) {
+      append(dim("⏺") + " " + tool(name) + dim(" (MCP)") + "(" + args.join(", ") + ")", "dt-call");
+    }
+
+    function answer(...lines: string[]) {
+      lines.forEach((line, i) => append((i === 0 ? "  ⎿  " : "     ") + line, "dt-answer"));
     }
 
     async function typeIn(text: string, speed = 30) {
-      const span = document.createElement("span");
-      span.className = "dt-line dt-user";
-      terminal.appendChild(span);
-      if (reducedMotion) {
-        span.textContent = text;
-        return;
+      append("", "dt-user");
+      const span = terminal.lastElementChild!;
+      if (!reducedMotion) {
+        for (let i = 0; i <= text.length; i++) {
+          span.innerHTML = esc(text.slice(0, i)) + '<span class="dt-cursor"></span>';
+          await pause(speed + Math.random() * speed * 0.5);
+        }
+        await pause(200);
       }
-      const cursor = '<span class="dt-cursor"></span>';
-      for (let i = 0; i <= text.length; i++) {
-        if (cancelled()) throw new Error("cancelled");
-        span.innerHTML = esc(text.slice(0, i)) + cursor;
-        await sleep(speed + Math.random() * speed * 0.5);
-      }
-      await sleep(200);
-      span.innerHTML = esc(text);
+      span.textContent = text;
     }
 
     function resetGraph() {
@@ -198,7 +221,7 @@ export function PipelineDemo() {
       const orig = node.getAttribute("fill")!;
       node.setAttribute("fill", "#e8b090");
       node.setAttribute("r", String(parseFloat(node.getAttribute("r")!) + 3));
-      setTimeout(() => {
+      later(() => {
         node.setAttribute("fill", orig);
         node.setAttribute("r", String(parseFloat(node.getAttribute("r")!) - 3));
       }, 2000);
@@ -232,11 +255,6 @@ export function PipelineDemo() {
         entityCountRef.current.textContent = n + " entities";
     }
 
-    function setSession(label: string, id?: string) {
-      if (sessionLabelRef.current) sessionLabelRef.current.textContent = label;
-      if (id && sessionIdRef.current) sessionIdRef.current.textContent = id;
-    }
-
     /* ── Run one full cycle ────────────────────────────── */
 
     async function runCycle() {
@@ -249,144 +267,126 @@ export function PipelineDemo() {
       edges.forEach((_, i) => drawEdge(i));
       setEntityCount(nodes.length);
 
-      // Phase 1: Store a decision
-      setSession("Session 1, storing", "sess-a7f3c");
-      updateStats(null, "brain_store", "storing");
-
+      // Stage 1: store a decision
+      nextStage("Session 1, storing", "6pm-mini", "brain_store", "storing");
       append(dim("$") + " " + body("Claude Code, 6pm-mini project"));
       gap();
-      await guardSleep(500);
+      await pause(500);
 
       await typeIn("Store this architecture decision.", 30);
       gap();
-      await guardSleep(300);
+      await pause(300);
 
-      call("brain_store", key("content") + ": ..., " + key("importance") + ": " + num("8"));
-      append("     " + str('"Chose twin-primary extraction over'));
-      append("      " + str("broker-primary. Twins extract during"));
-      append("      " + str('the conversation."'));
+      // The answer prints these tags, and the later search prints this project.
+      call(
+        "brain_store",
+        key("content") + ": " + str(`"${PIPELINE_NOTE}"`),
+        key("tags") + ": [" + str('"decision"') + ", " + str('"6pm"') + "]",
+        key("importance") + ": " + num("8"),
+        key("project") + ": " + str('"6pm-mini"'),
+      );
       gap();
-      await guardSleep(700);
+      await pause(700);
 
-      append("  ⎿  " + body("✔ STORED → ") + str("brainbar-a4f82c19-3d7"));
-      append("     " + body("─ new memory written [tags: ") + tag("decision") + body(", "));
-      append("     " + tag("6pm") + body("]. Nothing further to do."));
+      answer(
+        body("✔ STORED → ") + str("brainbar-a4f82c19-3d7") + body(" ─ new memory written [tags: ") +
+          tag("decision") + body(", ") + tag("6pm") + body("]. Nothing further to do."),
+      );
       updateStats(baseChunks, null, "stored");
-      await guardSleep(3500);
+      await pause(3500);
 
-      // Phase 2: New session searches
-      terminal.innerHTML = "";
-      setSession("Session 2, searching", "sess-e92b1");
-      updateStats(null, "brain_search", "searching");
-
-      append(dim("$") + " " + body("New session, different project"));
+      // Stage 2: a new session finds it
+      nextStage("Session 2, searching", "another project", "brain_search", "searching");
+      append(dim("$") + " " + body("New session, another project"));
       gap();
-      await guardSleep(500);
+      await pause(500);
 
       await typeIn("What approach did we use for extraction?", 28);
       gap();
-      await guardSleep(300);
+      await pause(300);
 
       call("brain_search", key("query") + ": " + str('"extraction architecture"'));
       gap();
-      await guardSleep(500);
+      await pause(500);
 
       highlightNode("extract");
       highlightNode("twin");
-      PIPELINE_ANSWER.forEach((line, i) =>
-        append((i === 0 ? "  ⎿  " : "     ") + (line.startsWith("P: ") ? str(esc(line)) : body(esc(line)))),
-      );
+      answer(...PIPELINE_ANSWER.map((line) => (line.startsWith("P: ") ? str : body)(esc(line))));
       updateStats(null, null, "found");
-      await guardSleep(3500);
+      await pause(3500);
 
-      // Phase 3: brain_recall
-      terminal.innerHTML = "";
-      setSession("Session 2, recalling");
-      updateStats(null, "brain_recall", "recalling");
-
-      await typeIn("Show me what that session said.", 28);
+      // Stage 3: open the note by the ID the search returned
+      nextStage("Session 2, opening the note", "another project", "brain_expand", "opening");
+      await typeIn("Open that note.", 28);
       gap();
-      await guardSleep(300);
+      await pause(300);
 
-      call(
-        "brain_recall",
-        key("mode") + ": " + str('"context"') + ", " + key("session_id") + ": " + str('"sess-a7f3c"'),
+      call("brain_expand", key("chunk_id") + ": " + str('"brainbar-a4f82c19-3d7"'));
+      gap();
+      await pause(400);
+
+      answer(
+        bdr("┌─") + body(" brain_expand: brainbar-a4f82c19-3d7"),
+        bdr("├─") + body(" Target"),
+        bdr("│") + " " + str(PIPELINE_NOTE),
+        bdr("└─"),
       );
-      gap();
-      await guardSleep(400);
+      updateStats(null, null, "opened");
+      highlightNode("decision");
+      await pause(3000);
 
-      append("  ⎿  " + body('## Recalled context for "session:sess-a7f3c"'));
-      gap();
-      append("     " + body("### Chunk 1 - 6pm-mini"));
-      append("     " + body("- ID: brainbar-a4f82c19-3d7"));
-      append("     " + str("Chose twin-primary extraction over"));
-      append("     " + str("broker-primary. Twins extract during"));
-      append("     " + str("the conversation."));
-      updateStats(null, null, "recalled");
-      highlightNode("session");
-      await guardSleep(3000);
-
-      // Phase 4: brain_digest
-      terminal.innerHTML = "";
-      setSession("Session 2, digesting");
-      updateStats(null, "brain_digest", "digesting");
-
+      // Stage 4: brain_digest is outside the default tools, so the session asks for all of them first
+      nextStage("Session 2, digesting", "another project", "expand_palette", "opening tools");
       await typeIn("Digest this architecture doc.", 28);
       gap();
-      await guardSleep(300);
+      await pause(300);
 
+      call("expand_palette");
+      gap();
+      await pause(400);
+      answer(body("Expanded BrainLayer tool palette."));
+      gap();
+      await pause(900);
+
+      updateStats(null, "brain_digest", "digesting");
       call("brain_digest", key("content") + ": " + str('"<2400 words>"'));
       gap();
-      await guardSleep(700);
+      await pause(700);
 
-      append("  ⎿  " + bdr("┌─") + " " + body("brain_digest (digest)"));
-      append("     " + bdr("│") + " " + body("Chunks: ") + num("1") + body("  Entities: ") + num("3") + body("  Relations: ") + num("0"));
-      append("     " + bdr("└─"));
+      answer(
+        bdr("┌─") + body(" brain_digest (digest)"),
+        bdr("│") + body(" Chunks: ") + num("1") + body("  Entities: ") + num("3") + body("  Relations: ") + num("0"),
+        bdr("└─"),
+      );
       highlightNode("auth");
       highlightNode("convex");
       highlightNode("broker");
       baseChunks++;
       updateStats(baseChunks, null, "digested");
-      await guardSleep(3000);
+      await pause(3000);
 
       updateStats(null, null, "idle");
-      await guardSleep(1500);
+      await pause(1500);
     }
 
     /* ── Animation loop ───────────────────────────────── */
 
-    const reducedMotion =
-      typeof window !== "undefined" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-    if (reducedMotion) {
-      try {
-        await runCycle();
-      } catch {
-        /* cancelled */
-      }
-      return;
-    }
-
-    while (!cancelled()) {
-      try {
-        layout.style.opacity = "1";
-        await runCycle();
-        if (cancelled()) break;
-        layout.style.opacity = "0.15";
-        await guardSleep(1200);
-      } catch {
-        break;
-      }
-    }
+    do {
+      layout.style.opacity = "1";
+      await runCycle();
+      if (reducedMotion) return;
+      layout.style.opacity = "0.15";
+      await pause(1200);
+    } while (true);
   }, []);
 
   useEffect(() => {
     if (!isInView) return;
-    cancelledRef.current = false;
-    runAnimation();
+    const run: Run = { cancelled: false, timers: new Set() };
+    runAnimation(run);
     return () => {
-      cancelledRef.current = true;
+      run.cancelled = true;
+      run.timers.forEach(clearTimeout);
     };
   }, [isInView, runAnimation]);
 
@@ -401,7 +401,7 @@ export function PipelineDemo() {
         </h2>
         <p className="mx-auto mb-14 max-w-[720px] text-center text-[15px] leading-relaxed font-light text-text-secondary">
           An example run: store a decision, find it from another session, open
-          the session it came from, and digest a document.
+          the note in full, and digest a document.
         </p>
 
         <div
@@ -432,16 +432,15 @@ export function PipelineDemo() {
                 >
                   Session 1, storing
                 </span>
-                <span ref={sessionIdRef} className="text-text-dim">
-                  sess-a7f3c
+                <span ref={sessionProjectRef} className="text-text-dim">
+                  6pm-mini
                 </span>
               </div>
               <div
                 ref={terminalRef}
                 role="region"
                 aria-label="Pipeline demo output"
-                tabIndex={0}
-                className="demo-terminal min-w-0 flex-1 overflow-x-auto overflow-y-hidden whitespace-pre px-[18px] py-4 font-mono text-[12.5px] leading-[1.8]"
+                className="demo-terminal min-h-[384px] min-w-0 flex-1 overflow-hidden md:min-h-0 px-[18px] py-4 font-mono text-[12.5px] leading-[1.8]"
               />
             </div>
 

@@ -34,11 +34,6 @@ html {
     outline-offset: 3px;
     scroll-margin-top: 5rem;
   }
-
-  /* Keep all four edges inside the terminals' clipped frames. */
-  [role="region"]:focus-visible {
-    outline-offset: -3px;
-  }
 }
 
 /* Hero stagger animation — CSS keyframes for reliable SSR */
@@ -102,7 +97,7 @@ body::before {
   background: linear-gradient(90deg, transparent, rgba(212,149,106,0.12), transparent);
 }
 
-/* Both demos use their existing viewport observer for the panel entrance. */
+/* The demos use their existing viewport observer for the panel entrance. */
 @media (prefers-reduced-motion: no-preference) {
   .demo-frame {
     transition: transform 0.8s ease-out, opacity 0.8s ease-out;
@@ -118,8 +113,12 @@ body::before {
 }
 
 /* ── Pipeline demo terminal ────────────────────────────────── */
-.demo-terminal .dt-line { display: block; }
+/* Long lines wrap under their own text, so a phone shows all of them. */
+.demo-terminal .dt-line { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
 .demo-terminal .dt-gap { margin-top: 8px; }
+.demo-terminal .dt-stage { margin: 18px 0; height: 1px; background: var(--color-border); }
+.demo-terminal .dt-call { padding-left: 2ch; text-indent: -2ch; }
+.demo-terminal .dt-answer { padding-left: 5ch; text-indent: -5ch; }
 .demo-terminal .dt-user { color: var(--color-text); font-weight: 400; }
 
 .dt-tool { color: var(--color-accent); font-weight: 500; }

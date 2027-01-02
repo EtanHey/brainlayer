@@ -19,9 +19,13 @@ export const DATE_ANSWER = [
   "P: Store dates as ISO 8601 in UTC. Convert to local time only in the interface.",
 ];
 
+// The note the pipeline demo stores, finds and opens. It is shorter than a preview's 200 characters.
+export const PIPELINE_NOTE =
+  "Chose twin-primary extraction over broker-primary. Twins extract during the conversation.";
+
 export const PIPELINE_ANSWER = [
   '## "extraction architecture" 1/1',
   SEARCH_LEGEND,
   "- ID: brainbar-a4f82c19-3d7|0.0312|6pm-mini|2026-11-14|brainbar-store",
-  "P: Chose twin-primary extraction over broker-primary. Twins extract during the conversation.",
+  `P: ${PIPELINE_NOTE}`,
 ];

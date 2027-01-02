@@ -55,5 +55,5 @@ test("the demo's store call sends the tags and project that later answers print"
 });
 
 test("the demo never uses a session ID, because no answer on the page gives one", () => {
-  expect(demo).not.toMatch(/session_id|sess-/);
+  expect(demo.match(/session_id|sess-\w+/g) ?? []).toEqual([]);
 });
