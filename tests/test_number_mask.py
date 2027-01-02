@@ -1231,6 +1231,10 @@ def test_a_masked_turn_stored_before_the_change_keeps_its_id_and_merges(on, stor
     _apply_hook(store.conn, event)
     assert store.conn.execute("SELECT id, content, seen_count FROM chunks").fetchall() == [(old_id, masked_turn, 2)]
 
+    # A 1.6.55 Stop line carries masked text but still names the raw turn.
+    _apply_hook(store.conn, {**event, "chunk_id": old_id, "content_hash": raw_digest})
+    assert store.conn.execute("SELECT id, content, seen_count FROM chunks").fetchall() == [(old_id, masked_turn, 3)]
+
     # 2. Standalone RealtimeIndexer DB row created before this change (old raw-hash chunk_id, masked content).
     direct_db = tmp_path / "direct-legacy.db"
     indexer = RealtimeIndexer(db_path=str(direct_db), queue_dir=str(tmp_path / "q"))
