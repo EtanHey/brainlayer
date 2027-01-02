@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
 
 import apsw
 import sqlite_vec
@@ -681,16 +681,25 @@ def _lookup_duplicate(conn: apsw.Connection, arguments: dict[str, Any], *, watch
 _HOOK_RT_CHUNK_ID_RE = re.compile(r"^rt-.{1,8}-[0-9a-f]{16}$")
 
 
+def _hook_content(event: dict[str, Any], raw: str) -> tuple[str, dict, bool]:
+    """Only a number mask can invalidate a queued turn id. Always scrub credentials."""
+    clean, findings = scrub_for_storage(raw, numbers=False)
+    if "content" in (event.get(MASKED_FIELDS_KEY) or ()):
+        return sqlite_text(clean), findings, True
+    masked = mask_for_storage(clean)
+    return sqlite_text(masked), findings, masked != clean
+
+
 def _hook_identity(
     event: dict[str, Any],
     *,
     raw_content: str,
     content: str,
-    already_masked: Iterable[str],
+    recompute: bool,
 ) -> tuple[str, str, str]:
     """Return ``(session_id, id_digest, chunk_id)`` for a hook event.
 
-    When scrubbing or personal-number masking changed ``content`` (or a producer
+    When personal-number masking changed ``content`` (or a producer
     marked ``content`` as masked), derive ``id_digest`` and any ``rt-`` chunk id
     from the stored text so a masked number cannot be guessed back from a raw-text
     hash carried by an older hook or a pre-setting queue line.
@@ -698,7 +707,6 @@ def _hook_identity(
     session_id = event.get("session_id") or "unknown"
     content_digest = hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16]
     raw_digest = hashlib.sha256(raw_content.encode("utf-8", "surrogatepass")).hexdigest()[:16]
-    recompute = content != sqlite_text(raw_content) or "content" in already_masked
     supplied_digest = event.get("content_hash")
     supplied_chunk_id = event.get("chunk_id")
     if recompute:
@@ -764,13 +772,12 @@ def _probe_event(conn: apsw.Connection, event: dict[str, Any]) -> _DuplicateProb
         content_type = event.get("memory_type", "note")
     elif kind == "hook_chunk":
         raw_content = str(event["content"])
-        already_masked = event.get(MASKED_FIELDS_KEY) or ()
-        content = sqlite_text(scrub_for_storage(raw_content, numbers="content" not in already_masked)[0])
+        content, _, recompute = _hook_content(event, raw_content)
         _, _, chunk_id = _hook_identity(
             event,
             raw_content=raw_content,
             content=content,
-            already_masked=already_masked,
+            recompute=recompute,
         )
         content_type = "assistant_text"
         if not created_at and event.get("timestamp") is not None:
@@ -1712,18 +1719,15 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateP
     if not raw_text.strip():
         logger.warning("Skipping malformed hook event with empty content")
         return ApplyResult()
-    # A legacy queue line may still need both passes. Always check secrets again.
-    already_masked = event.get(MASKED_FIELDS_KEY) or ()
-    content, scrub_metadata = scrub_for_storage(raw_text, numbers="content" not in already_masked)
+    content, scrub_metadata, recompute = _hook_content(event, raw_text)
     scrub_metadata = merge_scrub_metadata(scrub_metadata, event.get("metadata") or {})
-    content = sqlite_text(content)
     # Truncated digest that NAMES the chunk (id suffix + queue key). It is not a
     # content hash: the content_hash column is filled by the canonical contract.
     session_id, id_digest, chunk_id = _hook_identity(
         event,
         raw_content=raw_text,
         content=content,
-        already_masked=already_masked,
+        recompute=recompute,
     )
     source_file = event.get("source_file") or "realtime-hook"
     recursive_reason = recursive_mcp_output_reason(

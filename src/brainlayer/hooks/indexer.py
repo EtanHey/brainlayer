@@ -136,11 +136,11 @@ class RealtimeIndexer:
         # Truncated digest that NAMES the chunk (id suffix + queue key). It is not
         # a content hash: the content_hash column is filled by the canonical
         # contract in chunk_write, which is the single scheme for that column.
-        id_digest = hashlib.sha256(clean_content.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+        already_masked = masked_fields("content").get(MASKED_FIELDS_KEY)
+        id_digest = hashlib.sha256((clean_content if already_masked else content).encode()).hexdigest()[:16]
         chunk_id = f"rt-{session_id[:8]}-{id_digest}"
         project = self._extract_project(cwd)
         created_at = datetime.now(timezone.utc).isoformat()
-        already_masked = masked_fields("content").get(MASKED_FIELDS_KEY)
 
         # The canonical VectorStore schema must flow through the queue/drain path
         # so drain can serialize writes and populate chunk_vectors.

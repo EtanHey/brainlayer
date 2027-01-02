@@ -109,9 +109,9 @@ def publish_turn(payload, session_id, response_text, prompt_text):
     now = time.time()
     try:
         clean, findings = secret_scrub.scrub_for_storage(content)
-        # Hash the stored text so a masked personal number cannot be guessed back
-        # from the row id or id_digest.
-        digest = hashlib.sha256(clean.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+        marker = number_mask.masked_fields("content")
+        # Keep the original turn id when only credentials were scrubbed.
+        digest = hashlib.sha256((clean if marker else content).encode()).hexdigest()[:16]
         if secret_scrub.scrub_for_storage(session_id, numbers=False)[0] != session_id:
             raise ValueError("session identifier requires redaction")
         source_file = payload.get("transcript_path") or "realtime-hook"
@@ -135,7 +135,7 @@ def publish_turn(payload, session_id, response_text, prompt_text):
             "timestamp": now,
             "created_at": datetime.fromtimestamp(now, timezone.utc).isoformat().replace("+00:00", "Z"),
             "metadata": findings,
-            **number_mask.masked_fields("content"),
+            **marker,
         }
     except Exception as exc:
         logger.error("Stop hook refused turn (%s). Check transcript", type(exc).__name__)
