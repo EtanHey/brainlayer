@@ -185,7 +185,7 @@ map_changed_files_to_pytests() {
   changed_source_unmapped=0
   changed_files_seen=0
   changed_files_scope_error=""
-  local scan_writers=0 scan_imports=0
+  local scan_writers=0 scan_imports=0 scan_faults=0
   local changed rel test_path module_name mapped changed_list detect_rc=0
   local init_version_test init_build_sha_test
   # Command substitution, not process substitution: `done < <(changed_files)` throws away the exit
@@ -206,6 +206,7 @@ map_changed_files_to_pytests() {
     case "$changed" in
       src/brainlayer/*.py|scripts/*.py) scan_writers=1; scan_imports=1 ;;
       hooks/*.py) scan_writers=1 ;;
+      scripts/*.sh|brain-bar/*.sh|.githooks/*|brain-bar/Sources/*.swift) scan_faults=1 ;;
       tests/conftest.py)
         append_unique "$TEST_ROOT/test_app_bundle_hygiene.py"
         append_unique "$TEST_ROOT/test_git_env_containment.py"
@@ -740,10 +741,24 @@ map_changed_files_to_pytests() {
           done
         fi
         ;;
-      src/brainlayer/backup_sources.py|src/brainlayer/session_stores.py)
+      src/brainlayer/backup_sources.py|src/brainlayer/session_stores.py|src/brainlayer/store_rules.py)
         # The table and the store copies that the backup job and the coverage check share.
         mapped=1
-        for rel in test_session_sources.py test_session_stores.py test_session_coverage.py test_session_gaps.py test_backup_nights.py test_jsonl_backup.py; do
+        for rel in test_store_rules.py test_store_signins.py test_store_leaks.py test_session_sources.py test_session_stores.py test_session_coverage.py test_session_gaps.py test_backup_nights.py test_jsonl_backup.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
+        done
+        ;;
+      src/brainlayer/backup_lock.py)
+        # The locked store backup: settings, keys, the check before the upload, receipts and retries.
+        mapped=1
+        for rel in test_backup_age.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
+        done
+        ;;
+      src/brainlayer/preview.py)
+        # Read-only previews of the maintenance scripts.
+        mapped=1
+        for rel in test_script_readonly_uris.py; do
           if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
         done
         ;;
@@ -830,13 +845,21 @@ map_changed_files_to_pytests() {
         ;;
       scripts/relabel_project_names.py)
         test_path="$TEST_ROOT/test_relabel_project_names.py"
-        if [ -f "$test_path" ]; then
+        if [ -f "$test_path" ] && [ -f "$TEST_ROOT/test_relabel_forget_undo.py" ]; then
           append_unique "$test_path"
+          append_unique "$TEST_ROOT/test_relabel_forget_undo.py"
           mapped=1
         fi
         ;;
       scripts/check_stray_apps.py)
         test_path="$TEST_ROOT/test_app_bundle_hygiene.py"
+        if [ -f "$test_path" ]; then
+          append_unique "$test_path"
+          mapped=1
+        fi
+        ;;
+      scripts/question_sets.py)
+        test_path="$TEST_ROOT/test_question_sets.py"
         if [ -f "$test_path" ]; then
           append_unique "$test_path"
           mapped=1
@@ -873,11 +896,18 @@ map_changed_files_to_pytests() {
           mapped=1
         fi
         ;;
+      scripts/ci/local_suite.py|scripts/ci/local_collection.py|scripts/ci/suite_parts.py|scripts/ci/suite_part_plugin.py)
+        if [ -f "$TEST_ROOT/test_local_suite.py" ]; then
+          append_unique "$TEST_ROOT/test_local_suite.py"
+          mapped=1
+        fi
+        ;;
       scripts/ci/full_suite_receipt.py)
         test_path="$TEST_ROOT/test_full_suite_receipt.py"
         if [ -f "$test_path" ] && [ -f "$TEST_ROOT/test_full_suite_receipt_overlap.py" ]; then
           append_unique "$test_path"
           append_unique "$TEST_ROOT/test_full_suite_receipt_overlap.py"
+          [ ! -f "$TEST_ROOT/test_local_suite.py" ] || append_unique "$TEST_ROOT/test_local_suite.py"
           mapped=1
         fi
         ;;
@@ -885,6 +915,7 @@ map_changed_files_to_pytests() {
         test_path="$TEST_ROOT/test_run_tests_script.py"
         if [ -f "$test_path" ]; then
           append_unique "$test_path"
+          [ ! -f "$TEST_ROOT/test_local_suite.py" ] || append_unique "$TEST_ROOT/test_local_suite.py"
           if [ -f "$TEST_ROOT/test_full_suite_receipt.py" ]; then
             append_unique "$TEST_ROOT/test_full_suite_receipt.py"
           fi
@@ -901,7 +932,7 @@ map_changed_files_to_pytests() {
         # test_release_tag_contains.py must escalate, never narrow to nothing. Mapping it to
         # zero targets and still printing "test gate passed" is the same unchecked-claim
         # fail-open the gate exists to close, one level up.
-        .github/workflows/*.yml|.github/workflows/*.yaml|src/brainlayer/*.py|scripts/ci/full_suite_receipt.py|scripts/launchd/install.sh|scripts/hotlane_brainbar_daemon.py|scripts/kg_rebuild.py|scripts/release_tag_contains.py|scripts/relabel_project_names.py|scripts/check_stray_apps.py|scripts/harness_probe_contract.py|scripts/harness_probe.py|scripts/harness_probe_native.py|scripts/harness_probe_t3.py|scripts/harness_probe_aqua.py)
+        .github/workflows/*.yml|.github/workflows/*.yaml|src/brainlayer/*.py|scripts/ci/full_suite_receipt.py|scripts/launchd/install.sh|scripts/hotlane_brainbar_daemon.py|scripts/kg_rebuild.py|scripts/release_tag_contains.py|scripts/relabel_project_names.py|scripts/question_sets.py|scripts/check_stray_apps.py|scripts/harness_probe_contract.py|scripts/harness_probe.py|scripts/harness_probe_native.py|scripts/harness_probe_t3.py|scripts/harness_probe_aqua.py)
           changed_source_unmapped=1
           unmapped_changed_files+=("$changed")
           ;;
@@ -939,6 +970,9 @@ map_changed_files_to_pytests() {
     append_unique "$TEST_ROOT/test_chunk_write_contract.py::test_no_unstripped_sha256_is_written_to_content_hash"
     append_unique "$TEST_ROOT/test_chunk_write_contract.py::test_no_truncated_content_hash_schemes_remain_in_production_code"
     append_unique "$TEST_ROOT/test_db_shrink.py::test_no_physical_delete_mechanism_anywhere_in_production_code"
+  fi
+  if [ "$scan_writers" -eq 1 ] || [ "$scan_faults" -eq 1 ]; then
+    append_unique "$TEST_ROOT/test_past_fault_lints.py"
   fi
   if [ "$scan_imports" -eq 1 ]; then
     append_unique "$TEST_ROOT/test_retirement_import_sweep.py"
@@ -1098,13 +1132,31 @@ if [ "${#pytest_unit_cmd[@]}" -gt 0 ]; then
       receipt_lock_held=1
     fi
     receipt_pending="$(mktemp "${TMPDIR:-/tmp}/brainlayer-suite.XXXXXXXX")" || exit 1
-    trap 'rm -f "$receipt_pending"' EXIT
+    finish_receipt_gate() {
+      local rc=$?
+      local logs="$ROOT_DIR/.build.noindex/pytest/parts-${receipt_pending##*/}"
+      if [ -d "$logs" ]; then
+        ( exec 9>&-; "${receipt_python[@]}" -I -S "$ROOT_DIR/scripts/ci/local_suite.py" --finish-logs "$logs" "$rc" )
+      fi
+      rm -f "$receipt_pending"
+    }
+    trap finish_receipt_gate EXIT
+    # The deadline reaps the group as soon as its shell exits. Both this shell
+    # and the fd-closing subshell must wait for the supervisor's bounded cleanup.
+    defer_receipt_stop() {
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+      trap 'exit 129' HUP
+    }
     receipt_tool() {
+      defer_receipt_stop
       "${receipt_python[@]}" "$helper" --root "$ROOT_DIR" --mark "$UNIT_MARK_EXPR" \
         --pending "$receipt_pending" --expected "${receipt_expected:-uncacheable}" "$@"
     }
     receipt_expected="${3:-uncacheable}"
+    defer_receipt_stop
     run_step "pytest unit suite" receipt_tool -- pytest --timeout=300 --timeout-method=thread "${pytest_unit_cmd[@]:1}"
+    trap - INT TERM HUP
   else
     run_step "pytest unit suite" "${pytest_unit_cmd[@]}"
   fi

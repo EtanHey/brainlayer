@@ -9,7 +9,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-_DAILY = re.compile(r"(\d{4}-\d{2}-\d{2})\.db\.(?:gz|zst)\Z")
+from .backup_lock import SUFFIX
+
+_DAILY = re.compile(r"(\d{4}-\d{2}-\d{2})\.db\.(?:gz|zst(?:\.age)?)\Z")
 _MD5 = re.compile(r"[a-fA-F0-9]{32}\Z")
 
 
@@ -86,6 +88,15 @@ def verified_drive_receipts(receipts: Iterable[Mapping[str, Any]]) -> dict[str, 
         drive = receipt.get("drive_file")
         if isinstance(drive, dict) and isinstance(drive.get("id"), str):
             latest[drive["id"]] = receipt
+        trial = receipt.get("trial_copy")
+        plain = trial.get("drive_file") if isinstance(trial, dict) else None
+        if isinstance(plain, dict) and isinstance(plain.get("id"), str):
+            latest[plain["id"]] = {
+                **receipt,
+                "drive_file": plain,
+                "local_md5": trial.get("md5"),
+                "verified": receipt.get("verified") is True and trial.get("verified") is True,
+            }
     return {
         file_id: receipt
         for file_id, receipt in latest.items()
@@ -139,6 +150,18 @@ def matching_verified_dailies(
     return sorted(verified.values(), key=lambda item: (item["name"][:10], item["name"], item["id"]), reverse=True)
 
 
+def _keep_indices(names: list[str], count: int) -> set[int]:
+    """Newest first. With age present, keep whole days and the last verified copy of each kind."""
+    if not any(name.endswith(SUFFIX) for name in names):
+        return set(range(min(count, len(names))))
+    days = set(list(dict.fromkeys(name[:10] for name in names))[:count])
+    for locked in (True, False):
+        newest = next((name for name in names if name.endswith(SUFFIX) == locked), None)
+        if newest:
+            days.add(newest[:10])
+    return {i for i, name in enumerate(names) if name[:10] in days}
+
+
 def select_drive_dailies(
     files: Iterable[Mapping[str, Any]],
     receipts: Iterable[Mapping[str, Any]],
@@ -152,7 +175,8 @@ def select_drive_dailies(
     if keep_latest < 1:
         raise ValueError("keep_latest must be at least 1")
     ordered = matching_verified_dailies(files, receipts, machine_id=machine_id, folder_id=folder_id)
-    return [item for item in ordered[keep_latest:] if item["name"] not in protected_names]
+    keep = _keep_indices([item["name"] for item in ordered], keep_latest)
+    return [item for i, item in enumerate(ordered) if i not in keep and item["name"] not in protected_names]
 
 
 def drive_retention_report(
@@ -183,7 +207,7 @@ def drive_retention_report(
             continue
         if item.get("mimeType") == "application/vnd.google-apps.folder":
             continue
-        match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\.db(?:\.(?:gz|zst))?", name)
+        match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\.db(?:\.(?:gz|zst(?:\.age)?))?", name)
         if not match:
             one_offs.add(item["id"])
             continue
@@ -217,7 +241,8 @@ def drive_retention_report(
         }
 
     def select(policy):
-        daily = verified[: policy.daily_keep]
+        keep = _keep_indices([item["name"] for item in verified], policy.daily_keep)
+        daily = [item for i, item in enumerate(verified) if i in keep]
         daily_ids = {item["id"] for item in daily}
         representatives, months = [], []
         for offset in range(1, policy.monthly_keep + 1):
@@ -228,6 +253,9 @@ def drive_retention_report(
             if representative is not None:
                 representatives.append(representative)
         extra = [item for item in representatives if item["id"] not in daily_ids]
+        if any(item["name"].endswith(SUFFIX) for item in verified):
+            selected_days = {item["date"] for item in extra}
+            extra = [item for item in verified if item["date"] in selected_days]
         kept_ids = daily_ids | {item["id"] for item in extra}
         removed = [item for item in verified if item["id"] not in kept_ids and item["name"] not in protected_names]
         removed_ids = {item["id"] for item in removed}
@@ -276,4 +304,4 @@ def local_keep_names(names: Iterable[str], verified_names: set[str], *, keep_lat
     if keep_latest < 1:
         raise ValueError("keep_latest must be at least 1")
     verified = sorted({name for name in names if daily_date(name) is not None and name in verified_names}, reverse=True)
-    return set(verified[:keep_latest])
+    return {verified[i] for i in _keep_indices(verified, keep_latest)}

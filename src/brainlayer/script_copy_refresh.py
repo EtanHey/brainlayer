@@ -10,6 +10,9 @@ import tempfile
 
 from .consolidation_plan import read_owned
 
+# The watchdog is refreshed directly, outside the migration-only helpers below.
+FLEET_WATCHDOG_SHA256 = "0858779c9496b875a5c94849601095dc7402f0297e4fe82c2041ff516c7603c6"
+
 # Add each current SHA-256 and retain tagged versions. The first four backup-daily
 # and first jsonl-backup hashes cover unfilled __BRAINLAYER_DIR_VALUE__ templates.
 # Old installers expanded them locally, so those rendered copies still require review.
@@ -26,6 +29,7 @@ RELEASED_HELPERS = {
         "d1badfb129d731d92d3f207be990dc64e0c3ffbf4ea991552960d074098f93a3",
         "f6b7990453d6a8c0e0c5fe69f58eda69ad4a2fc2893c6f2805657c1898abdbbb",
         "92faa751253e28d5b3d96b4841da4ac3c1e3659d30fc9ae3108dfe0541f14472",
+        "3eb36537c0631d6555607c8ff8eaef97b413e6a2a8e5a3252fc3c095823c0086",
     },
     "jsonl-backup.sh": {
         "fd91a32b2d9d5de02b90224dc1ed9fb72b7105b1190400c3a1728e57185b1295",

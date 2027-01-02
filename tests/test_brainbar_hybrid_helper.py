@@ -12,6 +12,11 @@ from mcp.types import CallToolResult, TextContent
 from brainlayer.brainbar_hybrid_helper import HybridSearchHelper, TieredEmbedder
 
 
+@pytest.fixture(autouse=True)
+def _clear_rerank_switch(monkeypatch):
+    monkeypatch.delenv("BRAINLAYER_RERANK", raising=False)
+
+
 def test_warm_preloads_embedding_without_running_hybrid_search(monkeypatch, tmp_path):
     calls = []
 

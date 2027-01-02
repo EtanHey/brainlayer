@@ -27,6 +27,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from brainlayer.paths import DEFAULT_DB_PATH
+from brainlayer.preview import preview_errors
 from brainlayer.vector_store import VectorStore
 
 # All known locations where session JSONL files might live
@@ -291,7 +292,15 @@ def main():
     dry_run = "--dry-run" in sys.argv
 
     print(f"Database: {DEFAULT_DB_PATH}")
-    store = VectorStore(DEFAULT_DB_PATH)
+    with preview_errors(DEFAULT_DB_PATH, dry_run):
+        store = VectorStore(DEFAULT_DB_PATH, readonly=dry_run)
+        try:
+            return backfill(store, dry_run)
+        finally:
+            store.close()
+
+
+def backfill(store, dry_run):
 
     cursor = store.conn.cursor()
     total = list(cursor.execute("SELECT COUNT(*) FROM chunks"))[0][0]

@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 HOOK = Path(__file__).resolve().parents[1] / "hooks/brainbar-stop-index.py"
+CAPTURE = HOOK.with_name("brainbar-prompt-capture.py")
 
 
 def environment(home):
@@ -137,6 +138,280 @@ def run_hook(home, text, **fields):
     )
 
 
+def capture(home, *, session_id="test-session", **fields):
+    subprocess.run(
+        [sys.executable, str(CAPTURE)],
+        input=json.dumps({"session_id": session_id, **fields}),
+        text=True,
+        check=True,
+        env=environment(home),
+    )
+    return home / ".brainlayer/pending" / f"{session_id}.txt"
+
+
+@pytest.mark.parametrize("reply", ["בשעה תשע בבוקר.", "OK", "", None])
+def test_skipped_stop_consumes_only_its_question(tmp_path, reply):
+    other = capture(tmp_path, session_id="other", prompt="What time does the train leave?")
+    pending = capture(tmp_path, prompt="מתי נפתחת הספרייה ביום שלישי?")
+    assert pending.is_file()
+    run_hook(tmp_path, reply).check_returncode()
+    assert not list((tmp_path / ".brainlayer/queue").glob("*.jsonl"))
+    assert not pending.exists()
+    assert other.read_text() == "What time does the train leave?"
+    answer = "The picture shows a blackbird perched on a yellow post."
+    run_hook(tmp_path, answer).check_returncode()
+    (note,) = (tmp_path / ".brainlayer/queue").glob("*.jsonl")
+    event = json.loads(note.read_text())
+    assert event["has_prompt"] is False
+    assert event["content"] == "Assistant: " + answer
+
+
+def stored(home, answer, active):
+    """Run one Stop and return the content it queued, or None."""
+    queue = home / ".brainlayer/queue"
+    before = set(queue.glob("*.jsonl"))
+    run_hook(home, answer, stop_hook_active=active).check_returncode()
+    new = [json.loads(note.read_text())["content"] for note in set(queue.glob("*.jsonl")) - before]
+    return new[0] if new else None
+
+
+BICYCLE, LIBRARY = "Where is the blue bicycle?", "When does the library open?"
+LONG = "It is behind the green shed near the garden gate."
+LATER = "The library opens at nine on Tuesday mornings."
+
+
+@pytest.mark.parametrize("short", [1, 3])
+def test_question_waits_for_a_later_stop_of_the_same_turn(tmp_path, short):
+    capture(tmp_path, prompt=BICYCLE)
+    for number in range(short):
+        assert stored(tmp_path, "Done.", active=number > 0) is None
+    assert stored(tmp_path, LONG, active=True) == f"User: {BICYCLE}\n\nAssistant: {LONG}"
+    # It is used up, for this turn too.
+    assert stored(tmp_path, LATER, active=True) == "Assistant: " + LATER
+
+
+def test_question_of_a_short_answer_never_meets_a_later_turn(tmp_path):
+    # The next turn reaches Stop without any capture. Its first Stop is not a continuation.
+    capture(tmp_path, prompt=BICYCLE)
+    assert stored(tmp_path, "Done.", active=False) is None
+    assert stored(tmp_path, LATER, active=False) == "Assistant: " + LATER
+    capture(tmp_path, prompt=BICYCLE)
+    assert stored(tmp_path, "Done.", active=False) is None
+    assert stored(tmp_path, "OK", active=False) is None
+    assert stored(tmp_path, LATER, active=True) == "Assistant: " + LATER
+
+
+@pytest.mark.parametrize("next_prompt", ["saved", "textless", "failed"])
+def test_new_prompt_after_an_interrupted_continuation_replaces_the_question(tmp_path, next_prompt):
+    capture(tmp_path, prompt=BICYCLE)
+    assert stored(tmp_path, "Done.", active=False) is None
+    # Another hook lets Claude go on, the person interrupts and asks something else.
+    if next_prompt == "failed":
+        broken_capture(tmp_path, *FAILED_SAVES["close"])
+    else:
+        capture(tmp_path, prompt=LIBRARY if next_prompt == "saved" else "")
+    question = f"User: {LIBRARY}\n\n" if next_prompt == "saved" else ""
+    assert stored(tmp_path, LATER, active=True) == f"{question}Assistant: {LATER}"
+    assert not list((tmp_path / ".brainlayer/pending").iterdir())
+
+
+@pytest.mark.parametrize("fields", [{}, {"prompt": ""}, {"prompt": " \n "}, {"user_message": None}])
+def test_textless_submission_replaces_waiting_question(tmp_path, fields):
+    pending = capture(tmp_path, user_message="What are the library hours?")
+    assert pending.is_file()
+    capture(tmp_path, **fields)
+    assert not pending.exists()
+
+
+def test_invalid_session_cannot_discard_another_prompt(tmp_path):
+    pending = capture(tmp_path, prompt="When is the next train?")
+    capture(tmp_path, session_id="../pending/test-session", prompt="")
+    run_hook(tmp_path, "OK", session_id="../pending/test-session")
+    assert pending.read_text() == "When is the next train?"
+
+
+@pytest.mark.parametrize("switch", ["BRAINLAYER_HOOKS_DISABLED", "CLAUDE_NON_INTERACTIVE"])
+def test_capture_inactive_leaves_no_prompt(tmp_path, switch):
+    subprocess.run(
+        [sys.executable, str(CAPTURE)],
+        input=json.dumps({"session_id": "test-session", "prompt": "What are the library hours?"}),
+        text=True,
+        check=True,
+        env={**environment(tmp_path), switch: "1"},
+    )
+    assert not (tmp_path / ".brainlayer").exists()
+
+
+@pytest.mark.parametrize("field", ["prompt", "user_message"])
+def test_capture_clipped_unicode_preserves_question(tmp_path, field):
+    question = "איפה הספרייה? 😀\ud800 Call me later.\udfff"
+    expected = "איפה הספרייה? 😀\ufffd Call me later.\ufffd"
+    pending = capture(tmp_path, **{field: question})
+    assert pending.read_text(encoding="utf-8") == expected
+    answer = "The library is opposite the train station."
+    run_hook(tmp_path, answer).check_returncode()
+    (note,) = (tmp_path / ".brainlayer/queue").glob("*.jsonl")
+    event = json.loads(note.read_text())
+    assert event["has_prompt"] is True
+    assert event["content"] == f"User: {expected}\n\nAssistant: {answer}"
+    assert not pending.exists()
+
+
+def test_empty_legacy_prompt_does_not_claim_an_answer(tmp_path):
+    pending = tmp_path / ".brainlayer/pending/test-session.txt"
+    pending.parent.mkdir(parents=True)
+    pending.touch()
+    answer = "The library is opposite the train station."
+    run_hook(tmp_path, answer).check_returncode()
+    (note,) = (tmp_path / ".brainlayer/queue").glob("*.jsonl")
+    event = json.loads(note.read_text())
+    assert event["content"] == "Assistant: " + answer
+    assert event["has_prompt"] is False
+    assert not pending.exists()
+
+
+def test_capture_failed_write_leaves_no_partial_question(tmp_path):
+    # Limit only the synthetic child. Its first eight bytes can reach disk before the write fails.
+    script = """
+import resource, runpy, signal, sys
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (8, 8))
+runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script, str(CAPTURE)],
+        input=json.dumps({"session_id": "test-session", "prompt": "When does the library open?"}),
+        text=True,
+        capture_output=True,
+        env=environment(tmp_path),
+    )
+    assert result.returncode == 0 and "OSError" in result.stderr
+    assert not list((tmp_path / ".brainlayer/pending").iterdir())
+
+
+def broken_capture(home, setup, prompt):
+    """Run the real capture hook after `setup` broke one file operation inside that child."""
+    script = "import os, pathlib, runpy, sys\n" + setup + "\nrunpy.run_path(sys.argv[1], run_name='__main__')\n"
+    return subprocess.run(
+        [sys.executable, "-B", "-c", script, str(CAPTURE)],
+        input=json.dumps({"session_id": "test-session", "prompt": prompt}),
+        text=True,
+        capture_output=True,
+        env=environment(home),
+    )
+
+
+def only_event(home):
+    (note,) = (home / ".brainlayer/queue").glob("*.jsonl")
+    return json.loads(note.read_text())
+
+
+FULL = "import resource, signal; signal.signal(signal.SIGXFSZ, signal.SIG_IGN); "
+FULL += "resource.setrlimit(resource.RLIMIT_FSIZE, (8, 8))"
+FAILED_SAVES = {
+    # Longer than the file's buffer, so the write itself fails. A short one fails when close flushes it.
+    "write": (FULL, "When does the library open? " * 300),
+    "close": (FULL, "When does the library open?"),
+    "replace": ("def refuse(*args): raise OSError(27, 'File too large')\nos.replace = refuse", "When does it open?"),
+}
+
+
+@pytest.mark.parametrize("step", FAILED_SAVES)
+def test_failed_save_never_leaves_the_older_question_for_a_new_answer(tmp_path, step):
+    pending = capture(tmp_path, prompt="Where is the blue bicycle?")
+    result = broken_capture(tmp_path, *FAILED_SAVES[step])
+    assert "OSError" in result.stderr
+    assert not list(pending.parent.iterdir())
+    answer = "The library opens at nine on Tuesday mornings."
+    run_hook(tmp_path, answer).check_returncode()
+    event = only_event(tmp_path)
+    assert event["has_prompt"] is False
+    assert event["content"] == "Assistant: " + answer
+
+
+def assert_quiet(result):
+    assert result.returncode == 0
+    assert len(result.stderr.splitlines()) == 1 and len(result.stderr) < 120
+    assert not any(word in result.stderr for word in ("Traceback", "library", "bicycle", "open?"))
+
+
+@pytest.mark.parametrize("step", FAILED_SAVES)
+def test_failed_save_ends_quietly(tmp_path, step):
+    assert_quiet(broken_capture(tmp_path, *FAILED_SAVES[step]))
+
+
+@pytest.mark.parametrize("prompt", ["When does the library open?", ""])
+@pytest.mark.parametrize("obstacle", ["file", "locked"])
+def test_unusable_pending_folder_ends_quietly(tmp_path, prompt, obstacle):
+    if obstacle == "file":
+        (tmp_path / ".brainlayer").touch()
+        assert_quiet(broken_capture(tmp_path, "", prompt))
+        return
+    pending = capture(tmp_path, prompt="Where is the blue bicycle?")
+    pending.chmod(0o400)
+    pending.parent.chmod(0o500)
+    try:
+        assert_quiet(broken_capture(tmp_path, "", prompt))
+    finally:
+        pending.parent.chmod(0o700)
+
+
+def test_capture_starts_without_tempfile(tmp_path):
+    # Importing tempfile alone costs about 2 ms of the hook's 5 ms.
+    check = "import atexit; atexit.register(lambda: print(sorted({'tempfile', 'random', 'shutil'} & set(sys.modules))))"
+    result = broken_capture(tmp_path, check, "When does the library open?")
+    assert (result.returncode, result.stdout.strip(), result.stderr) == (0, "[]", "")
+
+
+def test_leftover_of_a_killed_capture_does_not_block(tmp_path):
+    pending = capture(tmp_path, prompt="Where is the blue bicycle?")
+    leftover = f"pathlib.Path({str(pending.parent)!r}, f'{{os.getpid()}}.tmp').write_text('older words' * 9)"
+    result = broken_capture(tmp_path, leftover, "When does the library open?")
+    assert (result.returncode, result.stderr) == (0, "")
+    assert pending.read_text() == "When does the library open?"
+    assert pending.stat().st_mode & 0o777 == 0o600
+    assert list(pending.parent.iterdir()) == [pending]
+
+
+def test_question_in_a_locked_folder_is_emptied(tmp_path):
+    # The folder refuses removal during capture and is writable again when Stop comes.
+    pending = capture(tmp_path, prompt="Where is the blue bicycle?")
+    pending.parent.chmod(0o500)
+    try:
+        broken_capture(tmp_path, "", "When does the library open?")
+    finally:
+        pending.parent.chmod(0o700)
+    answer = "The library opens at nine on Tuesday mornings."
+    run_hook(tmp_path, answer).check_returncode()
+    assert only_event(tmp_path)["content"] == "Assistant: " + answer
+
+
+def test_stop_pairs_only_a_question_it_can_take_away(tmp_path):
+    # Neither hook can remove or empty the older question. A later answer must not carry it.
+    pending = capture(tmp_path, prompt="Where is the blue bicycle?")
+    pending.chmod(0o400)
+    pending.parent.chmod(0o500)
+    answer = "The library opens at nine on Tuesday mornings."
+    try:
+        broken_capture(tmp_path, "", "When does the library open?")
+        assert pending.read_text() == "Where is the blue bicycle?"
+        result = run_hook(tmp_path, answer)
+    finally:
+        pending.parent.chmod(0o700)
+    result.check_returncode()
+    assert len(result.stderr.splitlines()) == 1 and "bicycle" not in result.stderr
+    event = only_event(tmp_path)
+    assert event["has_prompt"] is False
+    assert event["content"] == "Assistant: " + answer
+
+
+def test_capture_replaces_whole_prompt_with_legacy_limit(tmp_path):
+    pending = capture(tmp_path, prompt="Old question.")
+    capture(tmp_path, user_message="ת" * 10001, prompt="Fallback text")
+    assert pending.read_text(encoding="utf-8") == "ת" * 10000
+    assert list(pending.parent.iterdir()) == [pending]
+
+
 @pytest.mark.parametrize(
     "answers",
     [
@@ -202,7 +477,7 @@ def test_bad_prompt_keeps_answer(tmp_path, bad_encoding):
 
 
 @pytest.mark.parametrize("phase", ["success", "write", "directory", "scrub"])
-def test_consume_prompt_after_publication_attempt(tmp_path, monkeypatch, phase):
+def test_consume_prompt_before_publication_attempt(tmp_path, monkeypatch, phase):
     import importlib.util
     import io
 
@@ -231,5 +506,5 @@ def test_consume_prompt_after_publication_attempt(tmp_path, monkeypatch, phase):
     monkeypatch.setattr(hook, "enqueue_jsonl", publish)
     monkeypatch.setattr(sys, "stdin", io.StringIO(turn("A long enough answer to the first question.")))
     assert hook.main() == (None if phase == "success" else 1)
-    assert attempts == ([] if phase == "scrub" else [True])
+    assert attempts == ([] if phase == "scrub" else [False])
     assert not pending.exists()

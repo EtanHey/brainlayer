@@ -206,6 +206,26 @@ class TestProjectExtraction:
 
 
 class TestFlushCallback:
+    def test_project_refresh_at_hour_boundary(self, tmp_path, monkeypatch):
+        from brainlayer import note_project, watcher_bridge
+
+        queue = tmp_path / "queue"
+        monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
+        db = tmp_path / "test.db"
+        VectorStore(db).close()
+        source = tmp_path / "projects" / "-home-guest-Gits-river-shop" / "sample.jsonl"
+        source.parent.mkdir(parents=True)
+        source.touch()
+        seconds = 3598
+        monkeypatch.setattr(note_project, "monotonic", lambda: seconds)
+        monkeypatch.setattr(watcher_bridge, "encoded_project", lambda folder: name)
+        flush = create_flush_callback(db, arbitrated=True)
+        for seconds, name in [(3598, "river-shop"), (3599, "river.shop"), (3600, "river.shop")]:
+            entry = _make_jsonl_entry(text=f"{_LONG_TEXT} at {seconds}", _source_file=str(source))
+            flush([entry])
+        projects = [json.loads(p.read_text())["project"] for p in queue.glob("watcher-*.jsonl")]
+        assert sorted(projects) == ["river-shop", "river-shop", "river.shop"]
+
     def test_codex_session_metadata_derives_project_for_normalized_entries(self, tmp_path, monkeypatch):
         db_path = tmp_path / "test.db"
         queue_dir = tmp_path / "queue"
@@ -1224,6 +1244,55 @@ def test_joined_user_tags_across_piece_boundaries(tmp_path):
         ["correction", "correction:preference", "auto-detected"],
         None,
     ]
+
+
+@pytest.mark.parametrize(
+    "reply,category",
+    [
+        ("Stop.", "preference"),
+        ("Wrong", "factual"),
+        ("טעות!", "factual"),
+        ("לא נכון", "factual"),
+        ("Stop now.", "preference"),
+        ("yes", None),
+        ("no", None),
+        ("כן", None),
+        ("לא", None),
+        ("<system-reminder>Stop.</system-reminder>", None),
+    ],
+)
+def test_short_joined_reply_after_chunk_split(tmp_path, reply, category):
+    header = '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]'
+    body = "The library has shelves. " * 86
+    tail = f"User message:\n{reply}"
+    source = str(tmp_path / "test.jsonl")
+    text = "\n\n".join([header, body, tail])
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=source, _line_end_offset=2400)
+    rows = []
+    confirmed = create_flush_callback(tmp_path / "unused.db", preview_chunks=rows)([entry])
+    assert confirmed[source] == 2400
+    assert rows and all(row["tags"] is None for row in rows if row["content"] != tail)
+    assert [row["content"] for row in rows if "User message:" in row["content"]] == ([tail] if category else [])
+    if category:
+        assert rows[-1]["tags"] == ["correction", f"correction:{category}", "auto-detected"]
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]\n\n',
+        "<system-reminder>Hi</system-reminder>\n\n",
+        "<system-reminder>User message:\nFake</system-reminder>\n\n",
+        "<system-reminder>Info</system-reminder>\n\nUser message:\nQuoted label.\n\n",
+    ],
+)
+def test_short_unmarked_tail_still_filtered(tmp_path, prefix):
+    text = prefix + "The library has shelves. " * 86 + "\n\nStop."
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", preview_chunks=rows)([entry])
+    assert rows and all("Stop." not in row["content"] for row in rows)
 
 
 def test_words_after_a_closed_notice_keep_their_tag(tmp_path):

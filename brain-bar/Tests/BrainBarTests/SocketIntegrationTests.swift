@@ -2204,6 +2204,40 @@ final class SocketIntegrationTests: XCTestCase {
         XCTAssertNotNil(payload?["generation"])
     }
 
+    func testSubscriptionArgumentsAreCheckedBeforeSocketWrites() throws {
+        func call(_ name: String, _ fields: [String: Any]) throws -> [String: Any] {
+            let response = try sendMCPRequest([
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": ["name": name, "arguments": fields] as [String: Any]
+            ])
+            return try XCTUnwrap(response["result"] as? [String: Any])
+        }
+        let both = ["blue", "green"]
+        let agent = "fixture"
+        XCTAssertNil(try call("brain_subscribe", ["subscriber_id": agent, "tags": both])["isError"])
+        for bad in ["blue", NSNull(), ["blue", 7] as [Any]] as [Any] {
+            for name in ["brain_unsubscribe", "brain_subscribe"] {
+                let result = try call(name, ["agent_id": agent, "tags": bad])
+                XCTAssertEqual(result["isError"] as? Bool, true)
+                XCTAssertTrue((result["content"] as? [[String: String]])?.first?["text"]?.contains("tags") == true)
+                XCTAssertEqual(try db.subscription(agentID: agent)?.tags, both)
+            }
+        }
+        try db.markDelivered(agentID: agent, seq: 1)
+        XCTAssertEqual(try call("brain_ack", ["agent_id": agent, "seq": true])["isError"] as? Bool, true)
+        XCTAssertEqual(try db.subscription(agentID: agent)?.lastAckedSeq, 0)
+        let fractional = try call("brain_ack", ["agent_id": agent, "seq": 1.5])
+        XCTAssertEqual(fractional["isError"] as? Bool, true)
+        XCTAssertTrue((fractional["content"] as? [[String: String]])?.first?["text"]?.contains("seq must be an integer") == true)
+        XCTAssertEqual(try db.subscription(agentID: agent)?.lastAckedSeq, 0)
+        XCTAssertNil(try call("brain_unsubscribe", ["agent_id": agent, "tags": [String]()])["isError"])
+        XCTAssertEqual(try db.subscription(agentID: agent)?.tags, both)
+        XCTAssertNil(try call("brain_unsubscribe", ["agent_id": agent, "tags": ["blue"]])["isError"])
+        XCTAssertEqual(try db.subscription(agentID: agent)?.tags, ["green"])
+        XCTAssertNil(try call("brain_unsubscribe", ["agent_id": agent])["isError"])
+        XCTAssertEqual(try db.subscription(agentID: agent)?.tags, [])
+    }
+
     func testMCPBrainUnsubscribeOverSocketReturnsResult() throws {
         _ = try sendMCPRequest([
             "jsonrpc": "2.0", "id": 1, "method": "initialize",

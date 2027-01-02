@@ -12,7 +12,16 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from .session_coverage import _CHAT_NAME, MAX_AGE_HOURS, PENDING, STUCK_RUNS, is_measurement, judge
+from .session_coverage import (
+    _CHAT_NAME,
+    MAX_AGE_HOURS,
+    PENDING,
+    STUCK_RUNS,
+    is_measurement,
+    judge,
+    new_gap_note,
+    split_gaps,
+)
 from .session_stores import CHANGING, DAMAGED, LOGIN, NO_ROOM, TOO_LARGE, UNREADABLE
 
 ANOTHER_TOOL = "another tool"
@@ -52,7 +61,7 @@ _SOURCES = {
     "Grok": ("grok",),
     "Kiro": ("kiro", "kiro-cli"),
     "OpenCode": ("opencode",),
-    "T3 Code": ("t3", "t3 database", "t3 provider"),
+    "T3 Code": ("t3", "t3 database", "t3 attachments", "t3 provider"),
     "Zed": ("zed",),
 }
 PUBLIC_TOOLS = tuple(_SOURCES)
@@ -108,6 +117,9 @@ def _public(document: Mapping[str, Any]) -> dict[str, Any]:
         for key in ("uncovered", "overdue", "unchecked", "unread", "not_sqlite", "links_outside_home")
     }
     _count(sum(shown["uncovered"].values()) + sum(shown["overdue"].values()))
+    faults, new = split_gaps(document)
+    shown["uncovered"] = _per_tool(faults)
+    shown["first_night"] = _per_tool(new)
     nights: dict[str, int] = {}
     for source, number in dict(document["nights_unfinished"]).items():
         nights[public_tool(source)] = max(nights.get(public_tool(source), 0), _count(number))
@@ -167,7 +179,11 @@ def judge_in_public(document: Mapping[str, Any] | None, *, now: datetime | None 
             return [f"session coverage {when}"], _undecided(shown)
     except _DAMAGE:
         return list(_DAMAGED_REPORT), []
-    return judge(shown, now=now, due=True)
+    red, notes = judge(shown, now=now, due=True)
+    if shown and shown.get("first_night") and red != _DAMAGED_REPORT:
+        # BrainBar accepts only proven lists and a few fixed sentences after the first list.
+        notes.append(new_gap_note(shown["first_night"]))
+    return red, notes
 
 
 def missing_sessions(document: Mapping[str, Any] | None, now: datetime | None = None) -> dict[str, Any] | None:
@@ -187,7 +203,8 @@ def missing_sessions(document: Mapping[str, Any] | None, now: datetime | None = 
         backlog = shown["backlog"]
         waiting = backlog["files_waiting"] if backlog["runs_without_progress"] >= STUCK_RUNS else 0
         files = sum(shown["uncovered"].values()) + sum(shown["overdue"].values()) or waiting
-        counted = {source for key in ("uncovered", "overdue") for source, n in document[key].items() if n}
+        faults, _ = split_gaps(document)
+        counted = {source for row in (faults, document["overdue"]) for source, n in row.items() if n}
         uncounted = [source for source in document["stale"] if source not in counted]
     except _DAMAGE:
         return None

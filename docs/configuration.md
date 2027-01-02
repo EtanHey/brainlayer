@@ -179,8 +179,11 @@ without active-cycle CPU/wall timing, it cannot certify a pass or an overrun.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `BRAINLAYER_SANITIZE_EXTRA_NAMES` | (empty) | Comma-separated names to redact from indexed content |
-| `BRAINLAYER_SANITIZE_USE_SPACY` | `true` | Use spaCy NER for PII detection during indexing |
+| `BRAINLAYER_SANITIZE_EXTRA_NAMES` | (empty) | Comma-separated names for the `Sanitizer` helper to redact |
+| `BRAINLAYER_SANITIZE_USE_SPACY` | `true` | Let the `Sanitizer` helper find names with spaCy NER |
+
+These two settings only affect Python code that calls `Sanitizer.from_env()`. Indexing does not call
+it, so names stay in the memory index and in the backups.
 
 ## Database Location
 
@@ -208,10 +211,15 @@ BrainLayer reads from these locations by default:
 
 | Source | Location |
 |--------|----------|
-| Claude Code conversations | `~/.claude/projects/` |
-| Deduplicated system prompts | `~/.local/share/brainlayer/prompts/` |
+| Claude Code conversations (`index` and `watch`) | `~/.claude/projects/` |
+| Codex sessions (`watch`) | `~/.codex/sessions/` |
+| Cursor sessions and agent transcripts (`watch`) | `~/.cursor/sessions/` and `~/.cursor/projects/` |
+| Antigravity transcripts (`watch`) | `~/.gemini/antigravity-cli/brain/` |
 | Daemon socket | `/tmp/brainbar.sock` |
 | Historical enrichment lock | `/tmp/brainlayer-enrichment.lock` (legacy safety/cleanup only) |
+
+`brainlayer watch` follows all of these. To limit it, name the folder yourself, for example
+`brainlayer watch --source ~/.claude/projects`. Repeat `--source` for more than one.
 
 ### T3 projection selection
 
@@ -269,16 +277,15 @@ or health selection so the loaded importer and scheduled consumer agree.
 
 The optional interval accepts 60–86400 seconds; unset restores 300 seconds.
 `RunAtLoad` remains enabled. launchd runs one instance of this label, and the existing DB writer arbitration still
-applies. Freshness is the interval plus import runtime, model startup, and any
+applies. Freshness is the interval plus import runtime and any
 writer contention, so five minutes is a scheduling target rather than a hard
-searchability guarantee. Writer contention exits cleanly for the next interval
-and records alerting `writer_busy` health. A short writer preflight checks IDs
-before embedding, then releases the writer for model loading/embedding. The
-importer reacquires it and rechecks IDs before upserting precomputed vectors;
-content already persisted by another writer is skipped. Other indexing failures
-still fail. Indexed chunks with unchanged scrubbed content skip both embedding
-and upsert, so repeat runs do not increment seen counts or add dedupe audit rows.
-Each run embeds at most 200 changed chunks across both source files. Within each
+searchability guarantee. Semantic search finds new text only after the hotlane has
+embedded it. Writer contention exits cleanly for the next interval
+and records alerting `writer_busy` health. For each source file the importer
+checks for changes and writes them in one hold of the writer. Other indexing failures
+still fail. Indexed chunks with unchanged scrubbed content are not written again,
+so repeat runs do not increment seen counts or add dedupe audit rows.
+Each run writes at most 200 changed chunks across both source files. Within each
 source, changed chunks are ordered newest first before applying the cap; V2
 remains the preferred source. CLI output
 and health report `chunks_deferred` for the remainder, which later intervals
@@ -292,11 +299,13 @@ the same automatic source selection and unions linked session IDs across files.
 
 ## Config File
 
-Create or update the config file with:
+Create the config file with:
 
 ```bash
-brainlayer init
+brainlayer setup
 ```
+
+An existing file is kept. `brainlayer init` does not write it.
 
 Secure 1Password-backed form:
 
@@ -372,6 +381,15 @@ On Macs without five-minute snapshot recovery, each database backup allows three
 15 minutes, then 60 minutes, shortening either wait to the last usable minute before local midnight.
 With the defaults this is 23:18 (2,400 seconds of work, 60 for the receipt and 16 for shutdown and margin).
 If the last chance has passed or all three starts are spent, a new snapshot waits for the next scheduled backup.
+
+On all Macs, if the snapshot child still lacks space after asking macOS to free it, the calendar
+defers the snapshot without spending a try. It waits 15 minutes after the first such refusal for
+that occurrence and 60 minutes after each later one, shortening the wait to fit before midnight.
+The dispatcher records `snapshot_room_refusals` and `retry_at` in `last_attempt`. On Macs with
+five-minute recovery, the dated snapshot record keeps the wait instead. A busy gate or a low-space
+check at the gate still allows another attempt at the next wake. Only a verified receipt counts
+as a backup for health checks.
+
 Only the scheduled snapshot step accepts today's verified archive beyond six hours. The manual full backup keeps its six-hour limit.
 
 For the database backup, the step that was cut off decides what happens:
@@ -419,14 +437,24 @@ BrainLayer includes launchd plist templates for automated operation:
 |---------|----------|-------------|
 | `com.brainlayer.index` | Nightly | Incremental indexing of new conversations |
 | `com.brainlayer.watch` | KeepAlive watcher | Watch and queue new conversation writes |
-| `com.brainlayer.drain` | Queue/WatchPaths trigger | Drain queued writes as the single writer |
+| `com.brainlayer.drain` | Starts at load, stays alive | Apply queued writes to the database. BrainBar also writes directly |
 | `com.brainlayer.decay` | Weekly | Refresh decay metadata |
 | `com.brainlayer.repair-fts` | Weekly | Read-only FTS row-count check |
 | `com.brainlayer.wal-checkpoint` | Daily 09:30 | Checkpoint the WAL |
-| `com.brainlayer.backup-daily` | Daily | Backup the BrainLayer DB |
-| `com.brainlayer.jsonl-backup` | Daily | Backup Claude JSONL files |
+| `com.brainlayer.backup-daily` | Daily | Snapshot the BrainLayer DB and upload it to Google Drive |
+| `com.brainlayer.jsonl-backup` | Daily | Upload the raw sessions of all supported agent tools to Google Drive |
 | `com.brainlayer.maintenance-nightly` | Nightly | Light maintenance |
 | `com.brainlayer.maintenance-weekly` | Weekly | Full maintenance |
+
+The transcript job covers more than Claude: Codex and Cursor sessions, Cursor plans, Antigravity
+databases, images and video, and the other tools listed in
+[Backup Strategy](backup-strategy.md#agent-transcripts-which-sessions-are-backed-up). It does not use
+the indexing filters, so it also uploads sessions that are not indexed. Both backup jobs are on by
+default. A Drive upload needs Drive access, which may already exist: a saved Google Drive MCP sign-in is
+copied once. Setting `BRAINLAYER_JSONL_BACKUP_ICLOUD_DIR` adds a copy of each transcript archive in that
+folder. It is made before the Drive step, so it needs no Google sign-in and stays if Drive fails.
+`BRAINLAYER_LAUNCHD_JSONL_BACKUP_ENABLED=0` turns off both, `BRAINLAYER_LAUNCHD_BACKUP_DAILY_ENABLED=0`
+the database backup.
 
 Backup admission settings, including all `BRAINLAYER_BACKUP_HEAVY_*` knobs and the
 private `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` and `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH`, are documented in
@@ -505,7 +533,10 @@ admission, only a marked consumed raw with the matching inode is deleted. Unmark
 raws, links, foreign files and archives are retained. A failed consuming attempt needs a fresh
 snapshot; legacy failures retain their untouched raw.
 
-Verified Drive uploads are removed locally (removal requires matching recorded local/Drive MD5s; older archives also need matching name/size receipts); weekly pins expire after their date, unreadable pins protect only today's archives, and explicit removal opt-out is honored.
+An M1 keeps its newest three verified compressed snapshots and an M4 keeps one; any other Mac keeps all of them. An older archive is
+removed only when Drive is shown to hold that same file, with matching name, size and MD5. A weekly pin
+protects its snapshot until the pin is removed or replaced. A pin that cannot be read stops the cleanup.
+An explicit removal opt-out is honored. The full rule is in [Backup Strategy](backup-strategy.md).
 
 Snapshots use `YYYY-MM-DD.db.zst` by default. `BRAINLAYER_BACKUP_COMPRESSOR=gzip` selects
 `.db.gz`; any other value is refused. The zstd binary is resolved from
@@ -514,11 +545,10 @@ Snapshots use `YYYY-MM-DD.db.zst` by default. `BRAINLAYER_BACKUP_COMPRESSOR=gzip
 `PATH=/usr/bin:/bin`. If zstd is absent, gzip is selected and `compressor_fallback` is recorded.
 Standard zstd/gzip decoders accept the concatenated frames/members. Every reader (verify,
 restore, raw cleanup, resume, retention, observability, the weekly gate and BrainBar's local-copy
-listing) accepts both formats. Drive retention keeps the newest verified copy of each
-format; a verified local archive may be removed by the job. For opt-in Drive retention,
+listing) accepts both formats. Database backups on Drive are never removed for you: retention there
+only reports which copies a rule would keep, and no setting turns removal on. In that report
 "verified" means the exact Drive file ID's latest backup-log receipt says `uploaded` and
-`verified` (no `verification_error` or MD5 mismatch); a format with
-no such object has nothing trashed, and an unreadable log trashes nothing. Each zstd chunk child
+`verified` (no `verification_error` or MD5 mismatch). Each zstd chunk child
 runs in the backup's process group, so the calendar's process-group stop reaches it. A child
 failure stops consumption and cleans the attempt; the legacy streaming child is also killed and
 reaped on timeout, stop or free-space floor breach.
@@ -580,8 +610,8 @@ and never signals a dead, reused or previous-boot PID. A hold is refused when it
 be read. Escalation state sits beside the journal, so a supervisor restart does not grant a fresh TERM
 cycle. On each tick the supervisor restores a hold whose owner has died.
 
-Older pending copies of the same DB become reclaimable only after a newer copy is offsite-verified;
-capacity errors list retained archives. Weekly maintenance holds the archive lock across quiesce/VACUUM
+An older copy that never reached Drive stays on disk. A newer upload does not release it, so it can hold
+up the next backup when space is short; capacity errors list retained archives. Weekly maintenance holds the archive lock across quiesce/VACUUM
 and pins its exact snapshot for the rest of that local date. Missing or changed pending copies become
 terminal `abandoned` receipts with `local_verified: false` and one durable alert; later runs can progress.
 An empty upload drain exits successfully without appending a receipt or clearing the snapshot alert.
@@ -620,15 +650,9 @@ timeout receipt is written before the calendar stops the process group. Both pha
 
 Scheduled FTS row-count checks use a read-only connection and do not acquire the maintenance writer lock. Full FTS rebuilds require an explicit offline database copy path.
 
-Install the remaining packaged agents with:
-
-```bash
-brainlayer setup
-brainlayer setup --launchd
-```
-
-Keep existing Google key configuration until the release re-renders installed
-hotlane plists. Do not install, load, or resume the retired enrichment service.
+`brainlayer setup --launchd` creates the settings file if needed and installs all packaged jobs
+without requiring a Google API key. It keeps existing settings. See [Quick Start](quickstart.md#background-jobs)
+for how to install one job at a time.
 
 The install-managed plists in `scripts/launchd/` render without embedding
 `GOOGLE_API_KEY`. Their ProgramArguments call the installed
@@ -641,14 +665,13 @@ Configuration precedence is:
 2. Simple assignments in `~/.config/brainlayer/brainlayer.env`.
 3. Built-in defaults.
 
-The shared Python config loader does not read repo-root `.env`. Command
-substitution such as `GOOGLE_API_KEY="$(op read 'op://...')"` is intentionally
-left for the shell-based launchd env runner so plaintext secrets are never
-written to disk by BrainLayer.
+The shared Python config loader ignores the repo-root `.env`. The installer checks that the
+settings file can be read and never runs it. The launchd env runner reads simple `KEY=value` lines and
+skips command substitutions such as `GOOGLE_API_KEY="$(op read 'op://...')"`.
 
 Migration for an existing hardcoded LaunchAgent: move the existing key value into
-`~/.config/brainlayer/brainlayer.env` using `brainlayer setup` or
-`brainlayer init`, preferably as a 1Password `op read` reference, then have the
+`~/.config/brainlayer/brainlayer.env` as a 1Password `op read` reference, using
+`brainlayer setup --google-api-key-op-ref 'op://VAULT/ITEM/FIELD'` with your own reference, then have the
 deployment lead reinstall the repo-generated plist. Do not paste the key into
 shell history, logs, PRs, or chat.
 
@@ -814,9 +837,14 @@ brainlayer mask-at-rest forget-undo --undo-file undo.json --apply --owner-approv
   back a version.
 - **The undo file holds the old values in readable form.** It is on disk before the
   commit, and apply names it in its output (`undo_file`), also if the run is refused after
-  that. Nothing deletes it by itself. `forget-undo` shows what would go, and removes the file
-  and its key with `--apply --owner-approval "who, when, where"`. After that neither undo nor
-  verify can run for this masking.
+  that. Nothing deletes it by itself. `forget-undo` shows what would go, and removes the file,
+  its key and its plan with `--apply --owner-approval "who, when, where"`. After that neither
+  undo nor verify can run for this masking. The plan goes only if it lies in the same folder and
+  is the plan that was applied, by its checksum. If several files there hold it, none of them
+  goes. Every other file there stays and is only counted (`other_files`), and so does a key
+  or plan that changes while the command runs (exit 1). If the undo file itself changes, nothing
+  goes. If the command stops halfway, `removed` names what is gone; a
+  second run cannot start without the undo file, so the owner removes the rest by hand.
 - Plan, key and undo file are mode 0600 and are refused where git could pick them up.
 - **verify** only reads. It searches every text column and SQLite's own samples for the
   values in the undo file, with two separate matchers, and exits 1 unless neither finds one.
@@ -977,7 +1005,7 @@ importance, dates) and what is known of the answer. Never the text of a note or 
 | `degraded` | A part was missing for any reason, such as the vector half with a busy model; `null` when it failed |
 | `describes` | The row is about the helper's answer. Whether it reached the agent is not known |
 
-**Private questions are not kept at all.** The whole row goes and counts as `private`. The rule does not guess
+**The recorder omits the whole row for questions it classifies as private.** The rule does not guess
 whether the word after a label is a value. It has two lists:
 
 | Words | The row goes |
@@ -988,9 +1016,27 @@ whether the word after a label is a value. It has two lists:
 `why the token is not accepted`, `the cache key` and `exit code 75` stay. A private key, a login in an address
 and a number after an ID or account label cost the row as well. In a question that stays, provider keys and
 long random-looking tokens are replaced, whatever `BRAINLAYER_MASK_PERSONAL_NUMBERS` says. If the check or the
-cleaning fails, nothing is written and the search counts as failed. The rule has limits: plain words right
+cleaning fails, the search joins the group without a row. The rule has limits: plain words right
 after a word of the second list stay, and so do names of people and other private words. Treat the file as
 private.
+
+**Searches without a row.** While recording, the helper counts all missing rows together in memory.
+That includes private questions, requests to skip recording, recorder failures, queue overflow, the
+size limit and torn rows. It deliberately omits the reason. It counts how searches ended
+(`answered`, `fallback` for a degraded answer, `failed`, `timed out` or `not known`), how many notes
+came back (`none`, `1-2`, `3-5`, `more` or `not known`) and whether the clock cut the search short
+(`yes`, `no` or `not known`). The counts carry no question, filters, note IDs or time of day.
+
+At each full local hour the writer adds the group to the period ending today in
+`question-record/without-row.json` if at least five searches are waiting. Smaller groups wait,
+even across days and even if today's period exists. The period starts on the day of the first
+search in the pool. Once the file exists the writer replaces it every hour while recording,
+even when the counts stay the same. Status includes the old totals from `counts.json` as unknown
+endings and the periods from `private-ends.json`. Both old files stay unchanged. Status warns
+about unreadable counts and still includes the files it can read. Damage to the new file blocks
+updates until repaired.
+Stopping the helper, editing the env file or reaching the end of the last day loses pending counts,
+including groups of fewer than five that may have waited for days. Write failures can extend that gap.
 
 **Only while it is on.** A search is recorded only if it arrived after the env file's last change, so nothing
 that was asked before you switched it on gets in. Any other edit of that file costs the few searches that
@@ -999,10 +1045,10 @@ under the folder's lock, right before the line and the counts are written. That 
 also at midnight: a line that passed it may reach the disk a moment after the end.
 
 **Never in the way.** The answer leaves first; a thread of its own reads the settings, checks, cleans and
-writes. The search itself does no file work for the record. That thread starts with the helper's first search
-on every Mac, also with recording off; it then looks at the env file once per search and forgets the question.
+writes. The search itself does no file work for the record. That thread starts when the helper begins
+serving. While recording is off it checks the env file each hour and on each search and forgets the question.
 At most 64 searches wait, and more are dropped and counted; a helper that stops loses the ones that wait. A
-crash can leave half a line: the next write removes it and counts it as failed. The file stops at 50 MB. The
+crash can leave half a line: the next successful append removes it and counts an unknown ending. The file stops at 50 MB. The
 folder is `0700` and the file `0600`, links are refused, and neither Time Machine, the nightly backup nor the
 watcher picks them up.
 
@@ -1010,13 +1056,15 @@ watcher picks them up.
 `subscriber_id`, `unread_only` or `include_hidden_source_classes`, and those BrainBar answers itself while the
 helper starts, is busy or updates, are not in the file. When BrainBar answers itself after asking the helper
 (the helper was too slow or found nothing), the line describes the helper's answer, not the one the agent got.
+Someone comparing BrainBar's log with the rows can still see when a search has no row. A rare
+ending may also match a log entry. The pooled counts do not say which gaps were private.
 
 Benches and tests are left out when they send [`brainlayer/unrecorded`](mcp-tools.md#brain_search) or ask for
 timings. `scripts/sprint_gate.py`, `scripts/harness_probe.py`, both `scripts/smoke/` clients and the health
 check send it. The search the harness probe has an agent ask is known by its text.
 
-`brainlayer questions-record status` (or `--json`) prints on or off, the last day and how many were written,
-private, dropped, failed, left out or over the size limit. Only whole lines count as written. It never
+`brainlayer questions-record status` (or `--json`) shows the recording state, last day, file size,
+any problem, whole rows written and one total without a row, broken down by ending. It never
 prints a question. To delete the record, turn it off and remove the `question-record` folder.
 
 ### Stop hook and the write queue
@@ -1164,7 +1212,8 @@ weekly maintenance and retains its independent remote verification contract.
 
 ### Transcript backup: old files of an added source
 
-`BRAINLAYER_JSONL_BACKUP_BACKLOG_PART_BYTES` (default `1073741824`, 1 GiB before compression) bounds one
+`BRAINLAYER_JSONL_BACKUP_WEEKLY_NOW=1` on a run by hand sends T3's database although its week is not over
+([Backup Strategy](backup-strategy.md)). `BRAINLAYER_JSONL_BACKUP_BACKLOG_PART_BYTES` (default `1073741824`, 1 GiB before compression) bounds one
 archive of old files that a newly added source brings along. See
 [Backup Strategy](backup-strategy.md#old-files-of-an-added-source).
 
@@ -1280,6 +1329,17 @@ held for the whole in-process encode. A passage fallback encodes on the device t
 for passages (MPS when available), whatever device the caller asked for, so stored vectors do not
 depend on whether the helper was up.
 
+The helper can divide large full-text scans among up to four SQLite readers. Set
+`BRAINLAYER_FTS_READERS` to 1–4 to choose the maximum, including the original reader.
+The default is four, or two on Macs with fewer than eight performance cores or an
+unavailable core count. On macOS a scan is shared by default only while the Mac has one
+idle core for each reader; a value set here turns that check off. Set it to 1 to keep
+all scans on the original reader.
+The search pool shares one set of extra readers, opened on demand with 8 MiB of page
+cache each, within the pool's cache limit. They close after `BRAINLAYER_HYBRID_IDLE_UNLOAD_S`
+seconds without a split scan. If the readers cannot confirm the same snapshot, the
+original reader runs the statement under the same deadline.
+
 The helper keeps two tiers of the same fp32 bge-large weights. Idle, it holds a CPU copy whose
 safetensors pages are file-backed (~0.4 GB footprint). The first query after idle is answered
 on CPU (~110-170 ms), and the helper then loads the MPS copy between connections. The MPS copy
@@ -1337,12 +1397,29 @@ helper keeps the last setting and reports `settings_error` in its reranker statu
 
 With the model installed, the helper reads each of the first 20 notes alongside the
 question (256 tokens per pair) before cutting the list to the requested length.
+For questions of five or more words, it also reads up to ten more eligible notes
+closest in meaning. It uses the first 16,384 characters of the question to choose
+a passage and sends the first 2,048 characters with each passage to the model.
 It selects a passage by matching distinct question words, giving rare words more
-weight. For notes over 32,768 characters it examines the first and last 16,384
-characters. Near copies move behind other matches in their group. Later
-notes keep their order. The helper preserves exact opening placement, keeps quarantined
-notes behind ordinary notes and skips this step for recency questions, origin order and
-stored agent ranking profiles. Command-line searches keep their existing order.
+weight. A passage can start at a match if that improves the score. Ties keep the
+previous choice with its surrounding context. For notes over 32,768 characters
+it examines the first and last 16,384 characters.
+
+For questions of five words or more, search adds “No strong match” and `weak_match: true`
+only when every note shown scored 8.6 or lower. Search skips the warning if it found an
+exact opening on the page, the word or meaning search was incomplete, or the answer
+includes stored facts or could not read them. The warning often catches a missing subject but can miss a familiar
+subject whose answer is absent. The same notes still appear in the same order.
+
+An exact opening keeps its position within its group even when only one note
+matches the words. Near copies move back only within the same group. The helper
+places quarantined notes behind ordinary notes. It treats checkpoints the same
+way unless you explicitly request them. Later notes keep their order.
+
+The helper skips reranking for origin order, stored agent ranking profiles and
+recency questions. It recognizes the whole words and phrases `current`, `latest`, `recent`,
+`today` and `this week`. They also trigger the same seven-day search and scoring rules when
+recency ranking is enabled. Command-line searches skip the local model.
 
 The helper warms a CPU copy at startup and keeps it when it loads an MPS copy
 between requests. It drops the MPS copy when the embedder goes idle. A failed

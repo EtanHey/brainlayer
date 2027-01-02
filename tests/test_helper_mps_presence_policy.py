@@ -24,6 +24,11 @@ from brainlayer.brainbar_hybrid_helper import (
 from tests.test_embed_service import FakeModel
 
 
+@pytest.fixture(autouse=True)
+def _clear_rerank_switch(monkeypatch):
+    monkeypatch.delenv("BRAINLAYER_RERANK", raising=False)
+
+
 class Clock:
     def __init__(self):
         self.now = 1000.0

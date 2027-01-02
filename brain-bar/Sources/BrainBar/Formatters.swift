@@ -263,7 +263,8 @@ enum Formatters {
     static func formatEntityCard(entity: [String: Any], useColor: Bool = true) -> String {
         let name = entity["name"] as? String ?? "Unknown"
 
-        var lines: [String] = ["## Entity: \(name)"]
+        let suffix = entity["archived"] as? Bool == true ? " (archived)" : ""
+        var lines: [String] = ["## Entity: \(name)\(suffix)"]
         if let description = entity["description"] as? String, !description.isEmpty {
             lines.append("")
             lines.append(truncate(description, maxLen: 200))
@@ -284,7 +285,8 @@ enum Formatters {
             lines.append("### KG Facts")
             for rel in relations.prefix(8) {
                 let rtype = rel["relation_type"] as? String ?? ""
-                var line = "- \(rtype): \(relationTarget(rel))"
+                var line = TextFormatter.relationFact(name: name, type: rtype, target: relationTarget(rel),
+                                                      direction: rel["direction"] as? String)
                 if let expired = expiredDate(rel) {
                     line += " (expired \(expired))"
                 }
@@ -295,12 +297,16 @@ enum Formatters {
         if let memories = entity["memories"] as? [[String: Any]], !memories.isEmpty {
             lines.append("")
             lines.append("### Recent context")
-            for mem in memories.prefix(5) {
+            let shown = memories.prefix(5)
+            for mem in shown {
                 let mcontent = truncate(
                     (mem["content"] as? String) ?? (mem["summary"] as? String),
                     maxLen: 150
                 )
                 lines.append("- \(mcontent)")
+            }
+            if memories.count > shown.count {
+                lines.append("\(memories.count - shown.count) more in this result. Use context to rank them.")
             }
         }
 
@@ -331,7 +337,8 @@ enum Formatters {
             lines.append("### KG Facts")
             for rel in relations.prefix(8) {
                 let rtype = rel["relation_type"] as? String ?? "related_to"
-                var line = "- \(rtype): \(relationTarget(rel))"
+                var line = TextFormatter.relationFact(name: name, type: rtype, target: relationTarget(rel),
+                                                      direction: rel["direction"] as? String)
                 if let expired = expiredDate(rel) {
                     line += " (expired \(expired))"
                 }

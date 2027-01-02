@@ -805,8 +805,19 @@ async def pulse(guard, stop, interval, operations=None, operation_timeout=120, d
         await asyncio.sleep(interval)
 
 
-def _index_deferral_reason(path, offset):
-    """Only this invocation's bounded stdout tail can explain an index exit 75."""
+def _snapshot_log_offset(path):
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return None
+
+
+def _invocation_lines(path, offset):
+    """Only this invocation's bounded stdout tail can explain an exit 75."""
+    if offset is None:
+        return []
     try:
         with path.open("rb") as handle:
             end = handle.seek(0, 2)
@@ -815,16 +826,20 @@ def _index_deferral_reason(path, offset):
             data = handle.read(64 * 1024)
         if start > offset:
             data = data.partition(b"\n")[2]  # Never accept a truncated line.
-        lines = data.decode("utf-8", errors="replace").splitlines()
-        last = next((line for line in reversed(lines) if line.startswith("INDEX_DEFERRED ")), "")
-        fields = last.split()
-        token = fields[1] if len(fields) > 1 else ""
-        return {
-            "resident_writer_busy": "resident-writer-busy",
-            "maintenance_window=04:00-06:00": "maintenance-window",
-        }.get(token)
+        return data.decode("utf-8", errors="replace").splitlines()
     except OSError:
-        return None
+        return []
+
+
+def _index_deferral_reason(path, offset):
+    lines = _invocation_lines(path, offset)
+    last = next((line for line in reversed(lines) if line.startswith("INDEX_DEFERRED ")), "")
+    fields = last.split()
+    token = fields[1] if len(fields) > 1 else ""
+    return {
+        "resident_writer_busy": "resident-writer-busy",
+        "maintenance_window=04:00-06:00": "maintenance-window",
+    }.get(token)
 
 
 async def _execute_step(
@@ -1346,6 +1361,8 @@ async def run_calendar(
         elif snapshot_recovery:
             if occurrence is None or occurrence["snapshot_created_at"]:
                 return 0
+            if job_schedules.dated_room_wait(occurrence, now_fn(), shutdown_timeout):
+                return 0
             steps = tuple(step for step in steps.candidates if step.name == "backup-snapshot")
         elif dispatch:
             steps = job_schedules.selected_steps(plan, due)
@@ -1415,13 +1432,18 @@ async def run_calendar(
                 return False
             current = now_fn()
             db = rows[job_schedules.DATABASE]
-            return job_schedules.overlaps_database_slot(db, current, step.timeout + shutdown_timeout) or (
+            maximum = step.timeout + shutdown_timeout
+            if job_schedules.overlaps_snapshot_retry(db, entries, current, maximum, shutdown_timeout):
+                return True
+            return job_schedules.overlaps_database_slot(db, current, maximum) or (
                 (not dispatch or job_schedules.DATABASE not in due)
                 and job_schedules.DATABASE in job_schedules.dispatch_due({job_schedules.DATABASE: db}, entries, current)
             )
 
         snapshot_recorded = False
-        for step in steps:
+        pending = list(reversed(steps))
+        while pending:
+            candidate = step = pending.pop()
             active_step = step.name
             if stop.is_set():
                 await _blocking(record, directory, event="finished", step=step.name, status="skipped", returncode=None)
@@ -1453,6 +1475,7 @@ async def run_calendar(
                 continue
             tracked = dated_snapshot and step.name == "backup-snapshot"
             claimed_snapshot = False
+            room_at = None
             snapshot_expired = False
             captured = occurrence if tracked else finished_snapshot if step.name == "backup-snapshot" else None
             reused = captured is not None and captured["snapshot_created_at"] is not None
@@ -1502,6 +1525,8 @@ async def run_calendar(
                     code = 0
                 elif tracked and occurrence is None:
                     code, reason = 75, "snapshot-not-due"
+                elif tracked and job_schedules.dated_room_wait(occurrence, now_fn(), shutdown_timeout):
+                    code, reason = 75, "snapshot-room-wait"
                 elif snapshot_expired:
                     code, reason = 75, job_schedules.SNAPSHOT_TOO_LATE
                 elif reserved_for_database(job_id, step):
@@ -1578,7 +1603,18 @@ async def run_calendar(
                                         step_started_at=time.time(),
                                         results=dict(results),
                                     )
-                                    if reserved_for_database(job_id, step):
+                                    if (
+                                        step.name == "backup-snapshot"
+                                        and (
+                                            (job_due and not tracked)
+                                            or (tracked and "snapshot_room_refusals" in occurrence)
+                                        )
+                                        and now_fn().astimezone(dt.UTC)
+                                        >= job_schedules.last_snapshot_start(job_due or now, shutdown_timeout)
+                                    ):
+                                        snapshot_expired = not tracked
+                                        code, reason = 75, job_schedules.SNAPSHOT_TOO_LATE
+                                    elif reserved_for_database(job_id, step):
                                         code, reason = 75, "database-reservation"
                                     else:
                                         if job_due:
@@ -1593,6 +1629,9 @@ async def run_calendar(
                                                 "running",
                                                 claim_snapshot=claimed_snapshot,
                                             )
+                                        if step.name == "backup-snapshot":
+                                            snapshot_log = logs / "backup-snapshot.out.log"
+                                            snapshot_offset = await _blocking(_snapshot_log_offset, snapshot_log)
                                         code = await _execute_step(
                                             step,
                                             held_env,
@@ -1608,6 +1647,10 @@ async def run_calendar(
                                             else None,
                                         )
                                         ended = now_fn()
+                                        if step.name == "backup-snapshot" and code == 75:
+                                            lines = await _blocking(_invocation_lines, snapshot_log, snapshot_offset)
+                                            if "SNAPSHOT_ROOM_DEFERRED" in lines:
+                                                room_at = ended
                                         if step.name == "index":
                                             if code == 75:
                                                 reason = await _blocking(
@@ -1634,6 +1677,12 @@ async def run_calendar(
             # Receipt fsync, alert locking and osascript must not starve the guard heartbeat.
             stopped = stop.is_set() and not step_failed
             if tracked and occurrence is not None and not reused:
+                if room_at is not None:
+                    # finish_snapshot saves this occurrence with its refreshed proof.
+                    due_wall = dt.datetime.fromisoformat(occurrence["due"]).replace(tzinfo=room_at.tzinfo)
+                    count, retry = job_schedules.snapshot_room_retry(due_wall, room_at, occurrence)
+                    occurrence["snapshot_room_refusals"] = count
+                    occurrence["retry_at"] = retry.isoformat() if retry else None
                 confirmed = await _blocking(
                     backup_occurrence.finish_snapshot, directory, occurrence, now_fn(), code, reason
                 )
@@ -1688,8 +1737,15 @@ async def run_calendar(
                     "snapshot-incomplete",
                     snapshot_failed_at=now_fn() if results[step.name] == "failed" else None,
                     snapshot_deferred=results[step.name] == "deferred",
+                    snapshot_room_at=room_at,
                 )
                 snapshot_recorded = True
+                # If another wake cannot fit, retry under this custody. Re-enter all
+                # admission checks with the original step and a fresh time budget.
+                if results[step.name] == "failed" and entries[job_id].get("retry_at"):
+                    if job_id in job_schedules.dispatch_due({job_id: rows[job_id]}, entries, now_fn()):
+                        pending.append(candidate)
+                        snapshot_recorded = False
             if (
                 job_due
                 and step.name != "backup-snapshot"

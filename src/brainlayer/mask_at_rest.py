@@ -9,8 +9,8 @@ Separate steps:
 ``undo``     puts the old fields back where the row still stands as apply left it.
 ``verify``   read-only. Searches every text column for the values themselves.
 
-The undo file is the only thing written that holds the values. ``forget_undo`` removes it
-once the owner says so; nothing else does.
+The undo file is the only thing written that holds the values. ``forget_undo`` removes it,
+its key and the plan beside it once the owner says so; nothing else does.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ from .embeddings import embedding_input
 from .index_completeness import POINTER_COLUMN
 from .personal_numbers import _IBAN
 from .pipeline.secret_scrub import (
+    _HEX_RE,
     _LABEL_KEYWORD,
     _is_join_key_like,
     _is_readable_name,
@@ -66,6 +67,7 @@ from .scrub_at_rest import (
 from .vector_store import serialize_f32, value_free_sqlite_logging
 
 PLAN_FORMAT = "brainlayer-mask-plan-6"  # 5 could mask a personal number, or leave the end of a value
+PLAN_FORMATS = tuple(f"brainlayer-mask-plan-{n}" for n in range(1, 7))  # apply takes the last, forget_undo all
 LEGACY_UNDO_FORMAT = "brainlayer-mask-undo-2"
 UNDO_FORMAT = "brainlayer-mask-undo-3"
 UNDO_FORMATS = (LEGACY_UNDO_FORMAT, UNDO_FORMAT)
@@ -79,6 +81,8 @@ UNDO_WARNING = (
 # there (220-character previews, 1,000-character queries). Counted after the part
 # of a token that is the same for everyone.
 CUT_START_CHARS = 8
+# Short commit IDs commonly share 7–12 digits with a longer hash.
+HEX_CUT_START_CHARS = 16
 # An ID, bank account, phone or card number can hold nothing else. A start of only these
 # is never proof of a value: it stays readable.
 _IN_A_NUMBER = frozenset("0123456789 -./")
@@ -86,6 +90,9 @@ _PUBLIC_PREFIX = re.compile(
     r"ctx7sk-|sk-ant-(?:[a-z]+[0-9]{2}-)?|sk-(?:proj-|svcacct-|admin-|org-)?|[sr]k_(?:live|test)_|whsec_"
     r"|A(?:KIA|SIA)|gh[opusr]_|github_pat_|xox[baprs]-|AIza(?:Sy)?|ya29\.(?:a0)?|1//0?|GOCSPX-|glpat-|sbp_"
     r"|sb_secret_|SG\.|gsk_|tskey-[a-z]+-|vc[kpi]_|ntn_|secret_"
+    # Keep sk_ after Stripe's longer prefixes. A bare lin_api_ is already eight
+    # characters, so ignoring this list would count the public start as proof.
+    r"|sk_|fc-|hf_|npm_|lin_api_|pplx-|xai-|r8_"
     # A JWT's header names only the algorithm. Alone, without a dot, it is all public.
     r"|eyJ[A-Za-z0-9_-]*\.|eyJ(?:hbGciOi|0eXAiOi|raWQiOi)[A-Za-z0-9_-]*\Z"
 )
@@ -104,9 +111,14 @@ _LABEL_WORD = re.compile(_LABEL_KEYWORD, re.I)
 # Necessary for any chosen value: a label word, a separator, then at least 20 value
 # characters (the shortest provider token). Spares most text the full rule.
 _VALUE_AFTER_SEPARATOR = re.compile(r"""[=:]\s*(?:\\*["'])?[A-Za-z0-9_./+=:-]{20}""")
+# Consume the rest of the label even if there is no assignment. Retrying
+# at each keyword in a long hyphenated name would rescan the same suffix.
 _LABELLED_VALUE = re.compile(
-    _LABEL_KEYWORD + r"""[A-Za-z0-9_.-]*(?:\\*["'])?\s*[=:]\s*(?:\\*["'])?([A-Za-z0-9_./+=:-]{20,})""", re.I
+    _LABEL_KEYWORD + r"""[A-Za-z0-9_.-]*+(?:(?:\\*["'])?\s*[=:]\s*(?:\\*["'])?([A-Za-z0-9_./+=:-]{20,}))?""",
+    re.I,
 )
+# A run can itself contain a second assignment, e.g. inside a path.
+_POSSIBLE_HEX = re.compile(r"(?:^|[=:])[0-9a-fA-F]{32,128}+(?![0-9a-fA-F])")
 _LABEL_BEFORE = re.compile(r"""([A-Za-z0-9_.-]+)(?:\\*["'])?\s*[=:]\s*(?:\\*["'])?$""")
 _REFERENCE = re.compile(
     r"example|placeholder|dummy|sample|changeme|redacted|fake|your[_-]|^op://|^https?://|^/|^\.{1,2}/|^~"
@@ -149,11 +161,15 @@ def _public_chars(value: str) -> int:
     return found.end() if found else 0
 
 
+def _head_chars(value: str) -> int:
+    return HEX_CUT_START_CHARS if _HEX_RE.fullmatch(value) else _public_chars(value) + CUT_START_CHARS
+
+
 def _proof_chars(value: str) -> int:
     """How much of the value must stand at the end of a text to say that it is the value."""
     public = _public_chars(value)
     letter = next((at for at in range(public, len(value)) if value[at] not in _IN_A_NUMBER), len(value))
-    return max(public + CUT_START_CHARS, letter + 1)
+    return max(_head_chars(value), letter + 1)
 
 
 def _mixed(value: str) -> bool:
@@ -187,6 +203,10 @@ def _is_credential(value: str, label: str, provider: str) -> bool:
         return False  # hardly more than a public start
     if provider == "exa_labeled":
         return True
+    if provider == "assignment" and _HEX_RE.fullmatch(value):
+        # Only scrub_secrets decides whether the full label warrants hex.
+        # A bare number is too ambiguous to replace everywhere in the store.
+        return not value.isdigit() and not _is_stand_in(value, provider)
     if provider != "assignment":
         # No label and no measure of randomness: real keys fail both (hex, short, in a URL).
         return not _is_stand_in(value, provider)
@@ -203,7 +223,14 @@ def _is_credential(value: str, label: str, provider: str) -> bool:
 def _may_hold_a_labelled_value(text: str) -> bool:
     if not _VALUE_AFTER_SEPARATOR.search(text):  # by far the cheaper of the two
         return False
-    return any(_mixed(run) or run.count("-") >= 4 for run in _LABELLED_VALUE.findall(text))
+    for run in _LABELLED_VALUE.findall(text):
+        if not run:
+            continue
+        if _mixed(run) or run.count("-") >= 4 or _POSSIBLE_HEX.match(run):
+            return True
+        if ("=" in run or ":" in run) and _POSSIBLE_HEX.search(run):
+            return True
+    return False
 
 
 def select_credentials(text: str) -> list[Selection]:
@@ -265,7 +292,7 @@ class _Needle:
         self.ref, self.placeholder = ref, chosen.placeholder
         units = [_unit(c) for c in chosen.value]
         public = _public_chars(chosen.value)
-        size = public + CUT_START_CHARS
+        size = _head_chars(chosen.value)
         self.missing_proof = _proof_chars(chosen.value) - size
         head = chosen.value[:size]
         self.full = re.compile("".join(units))
@@ -2023,38 +2050,110 @@ def undo(
         }
 
 
+def _stamp(file: Path) -> tuple[int, ...]:
+    """Which file stands at this path, and in which state. Taken before the file is checked."""
+    where = file.lstat()
+    return where.st_dev, where.st_ino, where.st_size, where.st_mtime_ns
+
+
+def _is_plan_of(file: Path, undo_data: dict) -> bool:
+    """Whether this is the plan that the masking of this undo file applied, by its checksum."""
+    try:
+        where = file.lstat()
+        if not stat.S_ISREG(where.st_mode) or where.st_nlink != 1 or where.st_uid != os.getuid():
+            return False
+        with open(os.open(file, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
+            if not handle.read(64).startswith(b'{"format": "brainlayer-mask-plan-'):
+                return False  # whatever else lies here may be large
+        plan, plan_sha = _read_private(file, PLAN_FORMATS)
+    except (OSError, ValueError, ScrubAtRestError):
+        return False
+    return plan_sha == undo_data.get("plan_sha256") and plan.get("db") == undo_data["db"]
+
+
+def _beside_undo(undo_path: Path, undo_data: dict, known) -> tuple[dict[Path, tuple[int, ...]], int]:
+    """Each file beside the undo file that holds its plan, with its stamp, and how many others there are."""
+    with os.scandir(undo_path.parent) as entries:
+        names = {entry.name for entry in entries if not entry.is_dir(follow_symlinks=False)}
+    # Never open a store here: closing it would drop the locks SQLite holds on it in this process.
+    stores = {name for name in names if names & {f"{name}-wal", f"{name}-shm"}}
+    stores |= {name for name in names if name.endswith(("-wal", "-shm", "-journal"))}
+    stores.add(Path(undo_data["db"].get("path", "")).name)
+    others = names - {file.name for file in known}
+    plans = {}
+    for name in sorted(others - stores):
+        file = undo_path.with_name(name)
+        try:
+            stamp = _stamp(file)
+        except FileNotFoundError:
+            continue
+        if _is_plan_of(file, undo_data):
+            plans[file] = stamp
+    return plans, len(others) - len(plans)
+
+
 def forget_undo(undo_path: Path, *, apply: bool = False, owner_approval: str | None = None) -> dict:
-    """Remove the undo file and its key for good, once the owner has said so.
+    """Remove the undo file, its key and the plan beside it for good, once the owner has said so.
 
     Without ``apply`` it only says what would go. Nothing else in this module calls it.
     """
     outcome = {"removed": []}
     with _value_free(outcome):
         path = Path(undo_path).expanduser().absolute()
+        files, key_path = {path: _stamp(path)}, _key_path(path)
         data, _ = _read_private(path, UNDO_FORMATS)
-        files, key_path = [path], _key_path(path)
-        if os.path.lexists(key_path) and _read_private(key_path, KEY_FORMAT)[0]["key"] == data["key"]:
-            files.append(key_path)
+        if os.path.lexists(key_path):
+            key_stamp = _stamp(key_path)
+            if _read_private(key_path, KEY_FORMAT)[0]["key"] == data["key"]:
+                files[key_path] = key_stamp
+        plans, others = _beside_undo(path, data, files)
+        stays = []
+        if len(plans) == 1:
+            files.update(plans)
+        elif plans:  # the checksum says what they hold, not which of them the owner wants to keep
+            others += len(plans)
+            stays.append("Several files hold this plan, so none of them goes; the owner removes them.")
+        else:
+            stays.append("The plan was not found beside the undo file; if it still exists, it stays.")
+        if others:
+            stays.insert(
+                0,
+                f"{others} other file{'s' * (others != 1)} beside it cannot be shown to belong to this masking "
+                f"and stay{'s' * (others == 1)}.",
+            )
         report = {
             "files": [str(file) for file in files],
             "holds_values": len(data["values"]),
             "holds_rows": len(data["rows"]),
             "note": "After this, undo and verify cannot run for this masking. Older backups and disk snapshots "
             "can still hold a copy of these files.",
+            "other_files": others,
+            "others": " ".join(stays),
         }
         if not apply:
             return {"dry_run": True, **outcome, **report}
         if len((owner_approval or "").strip()) < MIN_APPROVAL_CHARS:
             raise ScrubAtRestError("removing the undo needs the owner's word", reason="owner-approval-required")
-        for file in files:  # the one with the values first
+        changed = 0
+        for file, stamp in files.items():  # the one with the values first
+            if _stamp(file) != stamp:
+                if file == path:  # its key must not go while the values stay
+                    raise ScrubAtRestError("the undo file changed; nothing was removed", reason="undo-file-changed")
+                changed += 1
+                continue
+            # A swap between that look and this line is accepted: the folder is the owner's own.
             os.unlink(file)
             outcome["removed"].append(str(file))
+        if changed:
+            report["others"] = " ".join(
+                [*stays, f"{changed} file{'s' * (changed != 1)} changed meanwhile and stayed; see removed."]
+            )
         folder = os.open(path.parent, os.O_RDONLY)
         try:
             os.fsync(folder)
         finally:
             os.close(folder)
-        return {"dry_run": False, **outcome, **report, "approval": owner_approval}
+        return {"dry_run": False, **outcome, **report, "changed": changed, "approval": owner_approval}
 
 
 _SPECIAL = re.compile(r"[^A-Za-z0-9_.~-]")  # what JSON or URL encoding may change

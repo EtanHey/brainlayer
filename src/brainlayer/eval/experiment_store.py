@@ -283,7 +283,11 @@ def materialize_snapshot(
         raise FileExistsError(f"Snapshot already exists: {target}. Pass overwrite=True to replace it.")
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary_target = target.with_suffix(target.suffix + ".tmp")
-    if source.name.endswith(".zst"):
+    if source.name.endswith(".db.zst.age"):
+        from brainlayer import backup_daily
+
+        backup_daily._decompress_archive_to(source, temporary_target)
+    elif source.name.endswith(".zst"):
         # Backups from the zstd compressor (.db.zst); legacy .db.gz stays on the gzip path.
         from brainlayer import backup_daily
 

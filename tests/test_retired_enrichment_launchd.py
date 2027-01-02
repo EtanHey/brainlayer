@@ -37,12 +37,12 @@ launchctl() {
     esac
 }
 """
-    for name in "install_env_runner verify_config_file verify_gemini_env_file install_backup_script install_jsonl_backup_script install_tier0_watchdog install_throughput_watchdog install_fleet_watchdog launchd_install_usage".split():
+    for name in "install_env_runner verify_config_file install_backup_script install_jsonl_backup_script install_tier0_watchdog install_throughput_watchdog install_fleet_watchdog launchd_install_usage".split():
         functions += f"{name}() {{ record {name}; }}\n"
     for name in ("load_plist", "unload_plist", "job_display_name", "remove_job_wrapper", "remove_plist"):
         functions += re.search(r"(?m)^" + name + r"\(\) \{[\s\S]*?^\}", source).group() + "\n"
     if google_env is not None:
-        functions += re.search(r"(?m)^verify_gemini_env_file\(\) \{[\s\S]*?^\}", source).group() + "\n"
+        functions += re.search(r"(?m)^verify_config_file\(\) \{[\s\S]*?^\}", source).group() + "\n"
     if helper:
         dispatcher = 'load_plist "$1"'
     result = subprocess.run(
@@ -180,25 +180,12 @@ def test_retired_orphans_removed_when_plist_and_label_are_absent(tmp_path, name)
 
 
 @pytest.mark.parametrize("key_present", [False, True])
-def test_all_preserves_installed_hotlane_google_key_gate(tmp_path, key_present):
-    import plistlib
-
-    hotlane = tmp_path / "com.brainlayer.hotlane-brainbar.plist"
-    installed = plistlib.dumps(
-        {"Label": "com.brainlayer.hotlane-brainbar", "EnvironmentVariables": {"BRAINLAYER_REQUIRE_GOOGLE_API_KEY": "1"}}
-    )
-    hotlane.write_bytes(installed)
+def test_all_installs_hotlane_with_or_without_google_key(tmp_path, key_present):
     env_file = tmp_path / "brainlayer.env"
     env_file.write_text("BRAINLAYER_SYSTEM_ENABLED=1\n" + ("GOOGLE_API_KEY='synthetic-key'\n" if key_present else ""))
     result, actions = _dispatch(tmp_path, "all", google_env=env_file)
-    assert hotlane.read_bytes() == installed
-    if key_present:
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert "install hotlane-brainbar" in actions
-    else:
-        assert result.returncode != 0
-        assert "did not provide GOOGLE_API_KEY" in result.stdout
-        assert not any(a.startswith("install ") for a in actions)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "install hotlane-brainbar" in actions
 
 
 def test_installed_hotlane_flag_still_exits_78_without_google_key(tmp_path):

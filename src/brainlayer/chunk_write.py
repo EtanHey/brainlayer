@@ -176,6 +176,8 @@ def canonical_content_hash(content: str) -> str:
     return hashlib.sha256(str(content).strip().encode("utf-8", "surrogatepass")).hexdigest()
 
 
+_LOOKUP_KEYS = ("dedupe_hash", "simhash", *(f"simhash_band_{i}" for i in range(4)))
+
 # Back-compat alias for existing internal callers.
 _content_hash = canonical_content_hash
 
@@ -248,7 +250,7 @@ def scrub_chunk_values(values: Mapping[str, Any]) -> dict[str, Any]:
     if clean.get("content") != values.get("content"):
         clean["char_count"] = len(str(clean.get("content") or ""))
         # Caller-supplied dedupe fields describe the pre-scrub text. Recompute.
-        for key in ("dedupe_hash", "simhash", *(f"simhash_band_{i}" for i in range(4))):
+        for key in _LOOKUP_KEYS:
             clean.pop(key, None)
     return {**clean, **masked_fields(*sorted(numbers_done | (NUMBER_MASK_COLUMNS & clean.keys())))}
 
@@ -386,6 +388,11 @@ def insert_canonical_chunk(
     """
     columns = _table_columns(conn, "chunks")
     row = prepare_canonical_insert(values, now=now, columns=columns)
+    if row.get("aggregated_into") is not None:
+        # Never an original, so never a match. Without lookup keys it stays out of
+        # their indexes, and a common text costs the same however often it is said.
+        # Only here, where the row is stored with that column: upsert_chunks leaves it out.
+        row.update(dict.fromkeys(row.keys() & {"content_hash", *_LOOKUP_KEYS}))
     names = [key for key in row if key in columns]
     placeholders = ", ".join("?" for _ in names)
     column_sql = ", ".join(names)

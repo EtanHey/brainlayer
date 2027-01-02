@@ -197,7 +197,7 @@ enum BackupLogReader {
     /// Older rows carry
     /// `backup_status: "verified"`; rows from before #1002 carry no backup_status at all. A final row
     /// whose backup was unavailable or whose post-backup gate failed aborted before VACUUM.
-    private static func isCompletedFullPass(_ row: [String: Any]) -> Bool {
+    static func isCompletedFullPass(_ row: [String: Any]) -> Bool {
         guard row["mode"] as? String == "full", row["dry_run"] as? Bool == false else { return false }
         if row["status"] as? String == "completed", row["vacuum"] as? String == "not_needed" { return true }
         guard row["vacuum_after_bytes"] is NSNumber else { return false }
@@ -213,18 +213,22 @@ enum BackupLogReader {
             guard let row = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
                   row["mode"] as? String == "full", row["dry_run"] as? Bool == false else { continue }
             if isCompletedFullPass(row) { return nil }
-            guard let at = isoDate(row["ts"]) else { continue }
-            let reason = switch row["backup_status"] as? String {
-            case "local_verified" where row["vacuum"] as? String == "deferred":
-                "not enough maintenance time left for VACUUM; VACUUM skipped"
-            case "unavailable": "backup unavailable, VACUUM skipped"
-            case "gates_failed": "post-backup safety gate failed, VACUUM skipped"
-            case let status?: "backup \(status), VACUUM skipped"
-            case nil: "VACUUM did not run"
-            }
-            return BackupIncompleteAttempt(at: at, reason: reason)
+            if let result = incomplete(row) { return result }
         }
         return nil
+    }
+
+    static func incomplete(_ row: [String: Any]) -> BackupIncompleteAttempt? {
+        guard let at = isoDate(row["ts"]) else { return nil }
+        let reason = switch row["backup_status"] as? String {
+        case "local_verified" where row["vacuum"] as? String == "deferred":
+            "not enough maintenance time left for VACUUM; VACUUM skipped"
+        case "unavailable": "backup unavailable, VACUUM skipped"
+        case "gates_failed": "post-backup safety gate failed, VACUUM skipped"
+        case let status?: "backup \(status), VACUUM skipped"
+        case nil: "VACUUM did not run"
+        }
+        return BackupIncompleteAttempt(at: at, reason: reason)
     }
 
     enum Kind: Sendable { case databaseBackup, transcriptArchive, weeklyMaintenance }
@@ -233,21 +237,25 @@ enum BackupLogReader {
         guard let data, let text = String(data: data, encoding: .utf8) else { return nil }
         for line in text.split(separator: "\n").reversed() {
             guard let row = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { continue }
-            switch kind {
-            case .databaseBackup:
-                // Test runs append to their own log path but carry provenance; only real rows count.
-                guard row["backup_log_provenance"] as? String == "real",
-                      let at = isoDate(row["attempted_at"]) else { continue }
-                return BackupRunReceipt(at: at, verified: row["verified"] as? Bool ?? false)
-            case .transcriptArchive:
-                guard let at = isoDate(row["attempted_at"]) else { continue }
-                return BackupRunReceipt(at: at, verified: row["verified"] as? Bool ?? false)
-            case .weeklyMaintenance:
-                guard isCompletedFullPass(row), let at = isoDate(row["ts"]) else { continue }
-                return BackupRunReceipt(at: at, verified: nil)
-            }
+            if let result = receipt(kind, row) { return result }
         }
         return nil
+    }
+
+    static func receipt(_ kind: Kind, _ row: [String: Any]) -> BackupRunReceipt? {
+        switch kind {
+        case .databaseBackup:
+            // Test runs append to their own log path but carry provenance; only real rows count.
+            guard row["backup_log_provenance"] as? String == "real",
+                  let at = isoDate(row["attempted_at"]) else { return nil }
+            return BackupRunReceipt(at: at, verified: row["verified"] as? Bool ?? false)
+        case .transcriptArchive:
+            guard let at = isoDate(row["attempted_at"]) else { return nil }
+            return BackupRunReceipt(at: at, verified: row["verified"] as? Bool ?? false)
+        case .weeklyMaintenance:
+            guard isCompletedFullPass(row), let at = isoDate(row["ts"]) else { return nil }
+            return BackupRunReceipt(at: at, verified: nil)
+        }
     }
 
     /// Python's `datetime.isoformat()`: microseconds are optional, the UTC offset is present.
@@ -260,9 +268,9 @@ enum BackupLogReader {
 }
 
 enum BackupLocalFiles {
-    /// The newest local DB snapshot (`YYYY-MM-DD.db`, `.db.zst`, or legacy `.db.gz`) in `names`.
+    /// The newest local DB snapshot, including locked zstd archives.
     static func latestSnapshot(in names: [String]) -> String? {
-        latest(names, matching: #"^\d{4}-\d{2}-\d{2}\.db(\.gz|\.zst)?$"#)
+        latest(names, matching: #"^\d{4}-\d{2}-\d{2}\.db(\.gz|\.zst(\.age)?)?$"#)
     }
 
     /// The newest local transcript archive (`claude-jsonl-YYYY-MM-DD.tar.gz`) in `names`.
@@ -273,7 +281,7 @@ enum BackupLocalFiles {
     /// The compressed database copies the backup keeps on this Mac (`.db.zst`, legacy `.db.gz`), by the same rule as
     /// `backup_daily._parse_snapshot_date`: a name that starts with its ISO date and ends with a compressed suffix.
     static func compressedSnapshots(in names: [String]) -> [String] {
-        names.filter { $0.range(of: #"^\d{4}-\d{2}-\d{2}.*\.db\.(zst|gz)$"#, options: .regularExpression) != nil }
+        names.filter { $0.range(of: #"^\d{4}-\d{2}-\d{2}.*\.db\.(zst(\.age)?|gz)$"#, options: .regularExpression) != nil }
     }
 
     /// The names carry ISO dates, so the lexically greatest is the newest.

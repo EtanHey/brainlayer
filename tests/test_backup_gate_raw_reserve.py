@@ -74,6 +74,42 @@ def _spy(monkeypatch, name):
     return calls
 
 
+def test_linked_clone_reserves_once_per_inode_in_both_budgets(raw_admission, monkeypatch):
+    raw, archive, payload = raw_admission
+    private = raw.parent / ".brainlayer-clone-interrupted"
+    private.mkdir()
+    alias = private / "snapshot.db"
+    os.link(raw, alias)  # The clone was published, but its private name survived a crash.
+    other = raw.with_name("2026-11-22.db")
+    other.write_bytes(payload)
+    assert raw.samefile(alias) and not raw.samefile(other)
+    size = len(payload)
+    assert backup._clone_growth_reserve_bytes(raw.parent, 0) == 2 * size
+    assert backup._clone_growth_reserve_bytes(raw.parent, size * 3) == 6 * size
+    free = 42 * 1024**3 + 2 * size
+    monkeypatch.setattr(
+        backup.disk_space,
+        "measure_disk_space",
+        lambda *_a, **_kw: SimpleNamespace(free_now_bytes=free, available_bytes=free),
+    )
+    assert gate._disk_reason("m4", first_probe=False) is None
+    free -= 1
+    reason = gate._disk_reason("m4", first_probe=False)
+    assert all(str(path.relative_to(raw.parent)) in reason for path in (raw, alias, other))
+    assert raw.samefile(alias) and archive.exists() and other.exists()
+
+
+@pytest.mark.parametrize("alias_name", ["2026-11-22.db", "untracked-copy"])
+def test_extra_name_prevents_any_reclamation_credit(raw_admission, monkeypatch, alias_name):
+    raw, archive, _ = raw_admission
+    alias = raw.with_name(alias_name)
+    os.link(raw, alias)
+    reclaim = _spy(monkeypatch, "_reclaim_verified_raws_before_admission")
+    reason = gate._disk_reason("m4", first_probe=False)
+    assert raw.name in reason and reclaim == []
+    assert raw.samefile(alias) and archive.exists()
+
+
 def test_failed_proof_runs_once_until_raw_or_archive_changes(raw_admission, monkeypatch):
     raw, archive, payload = raw_admission
     archive.write_bytes(gzip.compress(payload[:-1] + b"y"))  # Exists, same size: fails only after full passes.

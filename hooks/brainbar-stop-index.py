@@ -49,19 +49,32 @@ def main():
     session_id = payload.get("session_id", "")
     response_text = payload.get("last_assistant_message", "")
 
-    if not session_id or not response_text:
+    if not session_id:
         return
 
-    # Skip trivial responses
-    if len(response_text) < MIN_RESPONSE_LENGTH:
-        return
-
-    # JSON permits unpaired surrogates. Replace those alone before hashing or binding.
-    response_text = re.sub(r"[\ud800-\udfff]", "\ufffd", response_text)
     if not isinstance(session_id, str) or re.search(r"[/\x00\ud800-\udfff]", session_id):
         logger.error("Stop hook refused invalid session identifier")
         return 1
     pending_file = PENDING_DIR / f"{session_id}.txt"
+    # Another tool's Stop hook can make Claude go on, and Stop then runs again in the same turn.
+    same_turn = payload.get("stop_hook_active") is True
+    again_file = PENDING_DIR / f"{session_id}.again"
+    if not same_turn:
+        discard_prompt(again_file, report_error=False)
+    if not isinstance(response_text, str) or len(response_text) < MIN_RESPONSE_LENGTH:
+        # Set the question of a skipped answer aside. Only a later Stop of this turn may use it.
+        try:
+            pending_file.replace(again_file)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            discard_prompt(pending_file)
+        return
+    if same_turn and not os.path.exists(pending_file):
+        pending_file = again_file
+
+    # JSON permits unpaired surrogates. Replace those alone before hashing or binding.
+    response_text = re.sub(r"[\ud800-\udfff]", "\ufffd", response_text)
     try:
         prompt_text = pending_file.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -70,15 +83,21 @@ def main():
         logger.warning("Stop hook cannot read pending prompt (%s). Queuing answer alone", type(exc).__name__)
         prompt_text = None
 
-    # No retry follows a failed Stop. A later answer must not reuse this prompt.
+    # Pair only a question that could be taken away: one that stays may belong to an older turn,
+    # because capture could not replace it either. No retry follows a failed Stop.
+    if not discard_prompt(pending_file, report_error=prompt_text is not None):
+        prompt_text = None
+    return publish_turn(payload, session_id, response_text, prompt_text)
+
+
+def discard_prompt(pending_file: Path, *, report_error: bool = True) -> bool:
     try:
-        return publish_turn(payload, session_id, response_text, prompt_text)
-    finally:
-        try:
-            pending_file.unlink(missing_ok=True)
-        except OSError as exc:
-            if prompt_text is not None:
-                logger.error("Stop hook cannot remove pending prompt (%s). Check pending directory", type(exc).__name__)
+        pending_file.unlink(missing_ok=True)
+    except OSError as exc:
+        if report_error:
+            logger.error("Stop hook cannot remove pending prompt (%s). Check pending directory", type(exc).__name__)
+        return False
+    return True
 
 
 def publish_turn(payload, session_id, response_text, prompt_text):
@@ -112,7 +131,7 @@ def publish_turn(payload, session_id, response_text, prompt_text):
             "project": secret_scrub.scrub_for_storage(project, numbers=False)[0],
             "source_file": secret_scrub.scrub_for_storage(source_file, numbers=False)[0],
             "cwd": secret_scrub.scrub_for_storage(cwd, numbers=False)[0],
-            "has_prompt": prompt_text is not None,
+            "has_prompt": bool(prompt_text),
             "timestamp": now,
             "created_at": datetime.fromtimestamp(now, timezone.utc).isoformat().replace("+00:00", "Z"),
             "metadata": findings,

@@ -4,7 +4,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -15,8 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CHECK = ROOT / "scripts/check_stray_apps.py"
 
 
-def _hygiene_session(checkout, *, plugin_root=None):
-    plugin_root = plugin_root or checkout
+def _install_hygiene_plugin(plugin_root):
     tests = plugin_root / "tests"
     tests.mkdir(parents=True, exist_ok=True)
     (tests / "__init__.py").touch()
@@ -24,6 +22,11 @@ def _hygiene_session(checkout, *, plugin_root=None):
     scripts = plugin_root / "scripts"
     scripts.mkdir(exist_ok=True)
     shutil.copy2(CHECK, scripts / CHECK.name)
+
+
+def _hygiene_session(checkout, *, plugin_root=None):
+    plugin_root = plugin_root or checkout
+    _install_hygiene_plugin(plugin_root)
     (checkout / "pytest.ini").write_text("[pytest]\n")
     (checkout / "test_probe.py").write_text("def test_probe():\n    pass\n")
     env = {
@@ -89,14 +92,16 @@ def test_root_session_still_rejects_its_own_legacy_archive(tmp_path):
 
 
 @pytest.fixture
-def scan_root(monkeypatch):
+def scan_root(tmp_path, monkeypatch):
     # These deliberate docs.local source probes must not emit binary bytecode there.
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
-    parent = ROOT / "docs.local"
-    parent.mkdir(exist_ok=True)
-    # Deliberately indexable fixtures to prove the guard; removed even on assertion failure.
-    with tempfile.TemporaryDirectory(prefix="app-hygiene-probe-", dir=parent) as directory:
-        yield Path(directory)
+    repo = tmp_path / "probe-repo"
+    _install_hygiene_plugin(repo)
+    (repo / "pytest.ini").write_text("[pytest]\n")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(repo), str(ROOT / "src"))))
+    docs = repo / "docs.local"
+    docs.mkdir()
+    return docs
 
 
 def test_scan_allows_only_build_noindex_and_scans_nested_worktrees(tmp_path):
@@ -257,13 +262,13 @@ def test_pytest_routes_temp_bundles_under_worktree_build_root(scan_root, explici
     (probe / "pytest.ini").write_text("[pytest]\n")
     (probe / "test_probe.py").write_text(
         "def test_bundle(tmp_path):\n"
-        f"    assert tmp_path.is_relative_to({str(ROOT / '.build.noindex/pytest')!r}), str(tmp_path)\n"
+        f"    assert tmp_path.is_relative_to({str(scan_root.parent / '.build.noindex/pytest')!r}), str(tmp_path)\n"
         "    (tmp_path / 'Applications/BrainBar.app').mkdir(parents=True)\n"
     )
     command = [sys.executable, "-m", "pytest", "-p", "tests.conftest", "-q", str(probe)]
     if explicit:
         command += ["--basetemp", str(probe / explicit)]
-    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=60)
+    result = subprocess.run(command, cwd=scan_root.parent, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -283,7 +288,7 @@ def test_session_end_scan_fails_for_an_artifact_left_by_teardown(scan_root, arti
     )
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "tests.conftest", "-q", str(probe)],
-        cwd=ROOT,
+        cwd=scan_root.parent,
         capture_output=True,
         text=True,
         timeout=60,
@@ -291,6 +296,8 @@ def test_session_end_scan_fails_for_an_artifact_left_by_teardown(scan_root, arti
     assert result.returncode == 1, result.stdout + result.stderr
     assert "1 passed" in result.stdout
     assert str(scan_root / artifact) in result.stdout
+    assert scan_root / artifact in check_stray_apps.find_stray_apps(scan_root.parent, include_worktrees=False)
+    assert not check_stray_apps.find_stray_apps(ROOT, include_worktrees=False)
 
 
 def test_build_refuses_an_indexable_output_override(tmp_path, scan_root):

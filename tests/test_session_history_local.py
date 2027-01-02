@@ -6,6 +6,49 @@ import sys
 from pathlib import Path
 
 
+def test_literal_plan_session_prefix(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from brainlayer import cli
+    from brainlayer.vector_store import VectorStore
+
+    path = tmp_path / "sessions.db"
+    store = VectorStore(path)
+    store.conn.execute("INSERT INTO session_context(session_id) VALUES ('ab1')")
+    store.close()
+    monkeypatch.setattr(cli, "get_db_path", lambda: path)
+    result = CliRunner().invoke(cli.app, ["plan-linking", "--session", "a_"])
+    assert result.exit_code == 0
+    assert "No context" in result.output
+
+
+def test_literal_session_filename(tmp_path):
+    from brainlayer.pipeline.operation_grouping import run_operation_grouping
+    from brainlayer.pipeline.session_history import list_sessions_for_enrichment, reconstruct_session
+    from brainlayer.vector_store import VectorStore
+
+    store = VectorStore(tmp_path / "sessions.db")
+    try:
+        store.conn.execute("INSERT INTO session_context(session_id) VALUES ('run_1')")
+        store.conn.execute(
+            """INSERT INTO chunks(id, content, content_type, source_file, created_at, char_count, metadata)
+               VALUES ('other', 'unrelated', 'user_message', 'runX1.jsonl', '2024', 9, '{}')"""
+        )
+        actual = (
+            reconstruct_session(store, "run_1")["message_count"],
+            run_operation_grouping(store)["sessions_processed"],
+            list_sessions_for_enrichment(store),
+        )
+        assert actual == (0, 0, [])
+        store.conn.execute(
+            """INSERT INTO chunks(id, content, content_type, source_file, created_at, char_count, metadata)
+               VALUES ('match', 'matching', 'user_message', 'run_1.jsonl', '2026', 8, '{}')"""
+        )
+        assert list_sessions_for_enrichment(store, since="2025") == [("run_1", "", 1)]
+    finally:
+        store.close()
+
+
 def test_session_reconstruction_is_a_local_history_reader():
     from brainlayer.pipeline.session_history import reconstruct_session
 

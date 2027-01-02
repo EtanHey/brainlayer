@@ -18,8 +18,8 @@ from typing import Any, Dict, List, Optional
 import apsw
 import numpy as np
 
-from . import fts_parts, fts_tagged, search_profile
-from ._helpers import _escape_fts5_query, _is_sqlite_busy_error, serialize_f32
+from . import fts_parts, fts_readers, fts_tagged, search_profile
+from ._helpers import _escape_fts5_query, _is_sqlite_busy_error, escape_like, serialize_f32
 from .agent_profiles import boost_weight, source_weight, validate_agent_profile
 from .archive_lifecycle import lifecycle_active_clauses
 from .chunk_origin import CHUNK_ORIGIN_PRECOMPACT_CHECKPOINT, is_precompact_checkpoint_content
@@ -49,6 +49,14 @@ _HYBRID_CACHE_TTL = 60.0  # seconds
 _HYBRID_CACHE_MAX = 128  # max entries (LRU eviction)
 RRF_VECTOR_ALPHA = 0.25
 _MMR_CANDIDATE_LIMIT = 50
+# Keep exact-word hits for short searches and give longer questions room for meaning-only matches.
+_RERANK_MERGED = 20
+_RERANK_CLOSEST = 10
+_RERANK_MIN_WORDS = 5
+# ettin-reranker-32m-v1, five or more words, best of five shown notes (2027-01-01).
+# Flagged 30/35 absent subjects and 3/10 graded unanswered questions.
+# With the right note shown, flagged 0/61 graded and 3/64 synthetic questions.
+_RERANK_WEAK_MAX = 8.6
 _RERANK_COPY_COSINE = 0.95
 _DEFAULT_MMR_LAMBDA = 0.7
 try:
@@ -202,6 +210,29 @@ def _weighted_rrf_score(
 def _has_recency_intent(query_text: str) -> bool:
     """Return true when recency words appear as terms, not substrings."""
     return bool(_RECENCY_SINGLE_TERM_RE.search(query_text) or _RECENCY_THIS_WEEK_RE.search(query_text))
+
+
+def _page_opening_id(connection: apsw.Connection, query_text: str, rows: list[tuple]) -> str | None:
+    """Match the same initial phrase as chunks_fts (default unicode61) without another scan."""
+    tokenize = connection.fts5_tokenizer("unicode61")
+
+    def tokens(text, mode):
+        return tokenize(text.encode(), mode, None, include_offsets=False, include_colocated=False)
+
+    phrase = tokens(query_text.replace('"', ""), apsw.FTS5_TOKENIZE_QUERY)
+    if not phrase:
+        return None
+    for cid, _, content, *_ in rows:
+        # Read past the last requested token so a clipped word cannot look like an exact hit.
+        end = max(256, 2 * len(query_text))
+        while True:
+            prefix = tokens(content[:end], apsw.FTS5_TOKENIZE_DOCUMENT)
+            if len(prefix) > len(phrase) or end >= len(content):
+                if prefix[: len(phrase)] == phrase:
+                    return cid
+                break
+            end *= 2
+    return None
 
 
 def _normalize_entity_surface(value: str) -> str:
@@ -850,17 +881,16 @@ class SearchMixin:
 
     def _audit_recursion_count(self) -> int:
         """Return a conservative population bound, not an exact exclusion count."""
-        cached_count = getattr(self, "_audit_recursion_count_cache", None)
-        current_data_version = self._checkpoint_cache_data_version()
-        cached_data_version = getattr(self, "_audit_recursion_count_cache_data_version", None)
-        if cached_count is not None and (current_data_version is None or cached_data_version == current_data_version):
-            return int(cached_count)
+        cached = getattr(self, "_audit_recursion_count_cache", None)
+        state = self._reader_cache_state()
+        if cached is not None and cached[0] == state:
+            return cached[1]
 
         for attempt in range(3):
             try:
                 audit_count = self._filtered_knn_population_bound()
-                setattr(self, "_audit_recursion_count_cache", audit_count)
-                setattr(self, "_audit_recursion_count_cache_data_version", current_data_version)
+                if state is not None:
+                    self._audit_recursion_count_cache = (state, audit_count)
                 return audit_count
             except apsw.Error as exc:
                 if _is_sqlite_busy_error(exc) and attempt < 2:
@@ -870,8 +900,8 @@ class SearchMixin:
                 break
             except (TypeError, IndexError, ValueError):
                 break
-        if cached_count is not None:
-            return int(cached_count)
+        if cached is not None and state is not None and cached[0][0] is state[0]:
+            return cached[1]
         return 0
 
     def _checkpoint_exclusion_clause(self, table_alias: str | None = None) -> str | None:
@@ -883,17 +913,6 @@ class SearchMixin:
             f"(COALESCE({column}, 'unknown') != 'precompact_checkpoint' "
             f"AND {_precompact_content_exclusion_sql(content_column)})"
         )
-
-    def _checkpoint_cache_data_version(self) -> int | None:
-        for attempt in range(3):
-            try:
-                row = self._read_cursor().execute("PRAGMA data_version").fetchone()
-                return int(row[0]) if row else None
-            except (apsw.Error, TypeError, IndexError, ValueError) as exc:
-                if not isinstance(exc, apsw.Error) or not _is_sqlite_busy_error(exc) or attempt == 2:
-                    return None
-                _sleep(0.05 * (2**attempt))
-        return None
 
     def _reader_cache_state(self) -> tuple[object, int] | None:
         """Return a connection-scoped token plus that connection's data version."""
@@ -930,18 +949,17 @@ class SearchMixin:
         if include_checkpoints or not getattr(self, "_has_chunk_origin", True):
             return n_results
 
-        cached_count = getattr(self, "_checkpoint_count_cache", None)
-        current_data_version = self._checkpoint_cache_data_version()
-        cached_data_version = getattr(self, "_checkpoint_count_cache_data_version", None)
-        if cached_count is not None and (current_data_version is None or cached_data_version == current_data_version):
-            checkpoint_count = cached_count
+        cached = getattr(self, "_checkpoint_count_cache", None)
+        state = self._reader_cache_state()
+        if cached is not None and cached[0] == state:
+            checkpoint_count = cached[1]
         else:
             checkpoint_count = 0
             for attempt in range(3):
                 try:
                     checkpoint_count = self._filtered_knn_population_bound()
-                    setattr(self, "_checkpoint_count_cache", checkpoint_count)
-                    setattr(self, "_checkpoint_count_cache_data_version", current_data_version)
+                    if state is not None:
+                        self._checkpoint_count_cache = (state, checkpoint_count)
                     break
                 except (apsw.Error, TypeError, IndexError) as exc:
                     if not isinstance(exc, apsw.Error) or not _is_sqlite_busy_error(exc) or attempt == 2:
@@ -1074,6 +1092,7 @@ class SearchMixin:
         n_results: int,
         known_vectors: Optional[Dict[str, np.ndarray]] = None,
         near_copies: dict[str, set[str]] | None = None,
+        copy_only: tuple[tuple[float, str, str, Dict[str, Any], Any], ...] = (),
     ) -> List[tuple[float, str, str, Dict[str, Any], Any]]:
         """Diversify the top candidate pool with MMR while preserving overall recall."""
         if len(scored) < 2:
@@ -1087,12 +1106,13 @@ class SearchMixin:
 
         # The exact distance stage has just read most of these. Each read walks a 4 MB block.
         raw_embeddings_by_id = dict(known_vectors or {})
-        missing = [candidate[1] for candidate in top_candidates if candidate[1] not in raw_embeddings_by_id]
+        vector_pool = [*top_candidates, *copy_only] if copy_only else top_candidates
+        missing = [candidate[1] for candidate in vector_pool if candidate[1] not in raw_embeddings_by_id]
         raw_embeddings_by_id.update(self._load_chunk_embeddings(missing))
         candidate_vectors: list[tuple[tuple[float, str, str, Dict[str, Any], Any], np.ndarray]] = []
         shape_counts: dict[tuple[int, ...], int] = {}
         shape_first_index: dict[tuple[int, ...], int] = {}
-        for candidate_index, candidate in enumerate(top_candidates):
+        for candidate_index, candidate in enumerate(vector_pool):
             embedding = raw_embeddings_by_id.get(candidate[1])
             if embedding is None:
                 continue
@@ -1101,7 +1121,8 @@ class SearchMixin:
                 continue
             shape = vector.shape
             candidate_vectors.append((candidate, vector))
-            shape_counts[shape] = shape_counts.get(shape, 0) + 1
+            # Tail vectors must never change the shape chosen by MMR.
+            shape_counts[shape] = shape_counts.get(shape, 0) + int(candidate_index < candidate_limit)
             shape_first_index.setdefault(shape, candidate_index)
 
         if not shape_counts:
@@ -1112,16 +1133,14 @@ class SearchMixin:
             candidate[1]: vector for candidate, vector in candidate_vectors if vector.shape == expected_shape
         }
 
-        mmr_candidates = [candidate for candidate in top_candidates if candidate[1] in embeddings_by_id]
+        mmr_candidates = [candidate for candidate in vector_pool if candidate[1] in embeddings_by_id]
         if len(mmr_candidates) < 2:
             return scored
 
-        relevance = np.array([candidate[0] for candidate in mmr_candidates], dtype=np.float32)
-        rel_max = float(relevance.max())
-        if rel_max > 0.0:
-            normalized_relevance = relevance / rel_max
-        else:
-            normalized_relevance = np.ones_like(relevance)
+        pool_size = sum(row[1] in embeddings_by_id for row in top_candidates)
+        relevance = np.array([row[0] for row in mmr_candidates[:pool_size]], dtype=np.float32)
+        rel_max = float(relevance.max()) if relevance.size else 0.0
+        normalized_relevance = relevance / rel_max if rel_max > 0.0 else np.ones_like(relevance)
 
         matrix = np.stack([embeddings_by_id[candidate[1]] for candidate in mmr_candidates]).astype(
             np.float64, copy=False
@@ -1132,7 +1151,8 @@ class SearchMixin:
             mmr_candidates = [candidate for candidate, usable in zip(mmr_candidates, usable_rows) if usable]
             matrix = matrix[usable_rows]
             norms = norms[usable_rows]
-            normalized_relevance = normalized_relevance[usable_rows]
+            normalized_relevance = normalized_relevance[usable_rows[: len(relevance)]]
+
         if len(mmr_candidates) < 2:
             return scored
 
@@ -1150,6 +1170,12 @@ class SearchMixin:
                 near_copies.setdefault(mmr_candidates[i][1], set()).add(mmr_candidates[j][1])
         if _MMR_LAMBDA >= 1.0:
             return scored
+
+        if copy_only:
+            mmr_candidates = mmr_candidates[: len(normalized_relevance)]
+            if len(mmr_candidates) < 2:
+                return scored
+            cosine = cosine[: len(mmr_candidates), : len(mmr_candidates)]
 
         selected: list[int] = [int(np.argmax(normalized_relevance))]
         remaining = set(range(len(mmr_candidates))) - set(selected)
@@ -1344,8 +1370,8 @@ class SearchMixin:
                 where_clauses.append("c.source_file LIKE ? ESCAPE '\\'")
                 filter_params.append(source_file_filter_like)
             if correction_category:
-                where_clauses.append("c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ?)")
-                filter_params.append(f"correction:{correction_category}%")
+                where_clauses.append("c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ? ESCAPE '\\')")
+                filter_params.append(f"correction:{escape_like(correction_category)}%")
             content_class_clause, content_class_params = _content_class_where(
                 _content_class_expr(self, "c"),
                 query_text=query_text,
@@ -1431,8 +1457,8 @@ class SearchMixin:
 
         elif query_text is not None:
             # Text search using LIKE
-            where_clauses = ["content LIKE ?"]
-            params = [f"%{query_text}%"]
+            where_clauses = ["content LIKE ? ESCAPE '\\'"]
+            params = [f"%{escape_like(query_text)}%"]
 
             if entity_id:
                 where_clauses.append("id IN (SELECT chunk_id FROM kg_entity_chunks WHERE entity_id = ?)")
@@ -1472,8 +1498,8 @@ class SearchMixin:
                 where_clauses.append("source_file LIKE ? ESCAPE '\\'")
                 params.append(source_file_filter_like)
             if correction_category:
-                where_clauses.append("id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ?)")
-                params.append(f"correction:{correction_category}%")
+                where_clauses.append("id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ? ESCAPE '\\')")
+                params.append(f"correction:{escape_like(correction_category)}%")
             content_class_clause, content_class_params = _content_class_where(
                 _content_class_expr(self),
                 query_text=query_text,
@@ -1731,6 +1757,7 @@ class SearchMixin:
         include_hidden_source_classes: bool = False,
         consumer_scope: ConsumerScope | None = None,
         flat_scan: bool = False,
+        page_size: int | None = None,
     ) -> Dict[str, List]:
         """Run KNN search against binary-quantized vectors."""
         cursor = self._read_cursor()
@@ -1783,8 +1810,8 @@ class SearchMixin:
             where_clauses.append("c.source_file LIKE ? ESCAPE '\\'")
             filter_params.append(source_file_filter_like)
         if correction_category:
-            where_clauses.append("c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ?)")
-            filter_params.append(f"correction:{correction_category}%")
+            where_clauses.append("c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ? ESCAPE '\\')")
+            filter_params.append(f"correction:{escape_like(correction_category)}%")
         content_class_clause, content_class_params = _content_class_where(
             _content_class_expr(self, "c"),
             query_text=query_text,
@@ -1855,7 +1882,12 @@ class SearchMixin:
                 ORDER BY v.distance
                 """
 
-        def lookup(nearest=None, everything=False):
+        used_match = False
+
+        def lookup(nearest=None, everything=False, *, remaining=None):
+            nonlocal used_match
+            used_match = nearest is None
+
             def fetch(k):
                 if nearest is None:
                     return list(cursor.execute(native, [query_bytes, k, *filter_params]))
@@ -1873,11 +1905,15 @@ class SearchMixin:
                     WHERE 1 {where_sql}
                     LIMIT ?
                 """
-                return list(cursor.execute(flat, [nearest(k), *filter_params, n_results]))
+                if remaining is not None and tag_filter:
+                    # Reject an untagged candidate by its mapped id before reading the note.
+                    flat = flat.replace(_TAG_CHECKED_SQL, _TAG_CHECKED_SQL.replace("c.id", "v.chunk_id"))
+                limit = remaining if remaining is not None else n_results
+                return list(cursor.execute(flat, [nearest(k), *filter_params, limit]))
 
             rows = fetch(effective_k)
-            if everything:
-                return rows, False  # Every note with the tag or date was offered, so no filter lost one.
+            if everything or remaining is not None:
+                return rows, False  # Selected rows and the final suffix each get a single SQL pass.
             source_class_filter_active = bool(getattr(self, "_has_source_class", False))
             if len(rows) < n_results and (not brainbar_helper_fast_profile or source_class_filter_active):
                 retry_k = self._effective_knn_k(
@@ -1896,7 +1932,13 @@ class SearchMixin:
             from . import flat_binary
 
             results, retried, scanned = flat_binary.search(
-                cursor, query_bytes, lookup, tag=tag_filter, created=(date_from, date_to), n_results=n_results
+                cursor,
+                query_bytes,
+                lookup,
+                tag=tag_filter,
+                created=(date_from, date_to),
+                n_results=n_results,
+                page_size=page_size,
             )
             # MATCH looks at the nearest notes of every tag and day, so it can miss some that the scan finds.
             degraded = not scanned and bool(tag_filter or date_from or date_to)
@@ -1961,7 +2003,13 @@ class SearchMixin:
             "metadatas": [metadatas],
             "distances": [distances],
         }
-        return {**found, "degraded": True} if degraded else found
+        if degraded:
+            found["degraded"] = True
+            if used_match:
+                found["native_fallback"] = True
+            elif not (tag_filter and (date_from or date_to)):
+                found["single_filter_prefix"] = True
+        return found
 
     def _rerank_binary_results_with_float(
         self, query_embedding: List[float], semantic_results: Dict[str, List]
@@ -2150,6 +2198,8 @@ class SearchMixin:
         candidate_fetch_count = max(n_results * 3, _MMR_CANDIDATE_LIMIT)
         count_failure_before = _last_knn_count_failure.get()
         semantic_degraded = False
+        native_fallback = False
+        single_filter_prefix = False
         if query_embedding is None:
             semantic = {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
             search_profile.emit(
@@ -2189,6 +2239,7 @@ class SearchMixin:
                 include_hidden_source_classes=include_hidden_source_classes,
                 consumer_scope=consumer_scope,
                 flat_scan=flat_scan,
+                page_size=n_results,
             )
             search_profile.emit(
                 profile_scope,
@@ -2200,6 +2251,10 @@ class SearchMixin:
                 brainbar_helper_fast_profile=brainbar_helper_fast_profile,
             )
             semantic_degraded = semantic.get("degraded", False)
+            native_fallback = semantic.get("native_fallback", False)
+            # A short global prefix for a single filter used to contribute its closest
+            # notes. Keep that ranking even though the answer must no longer be cached.
+            single_filter_prefix = semantic.get("single_filter_prefix", False)
             rerank_started = search_profile.now()
             semantic = self._rerank_binary_results_with_float(query_embedding, semantic)
             search_profile.emit(
@@ -2247,7 +2302,7 @@ class SearchMixin:
             )
 
         # A failed count can shrink the candidate pool just like an incomplete semantic scan.
-        semantic_degraded |= _last_knn_count_failure.get() is not count_failure_before
+        count_failed = _last_knn_count_failure.get() is not count_failure_before
 
         # Build semantic rank map: chunk_content -> rank
         semantic_ranks = {}
@@ -2312,8 +2367,8 @@ class SearchMixin:
                 fts_extra.append("AND c.source_file LIKE ? ESCAPE '\\'")
                 fts_filter_params.append(source_file_filter_like)
             if correction_category:
-                fts_extra.append("AND c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ?)")
-                fts_filter_params.append(f"correction:{correction_category}%")
+                fts_extra.append("AND c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ? ESCAPE '\\')")
+                fts_filter_params.append(f"correction:{escape_like(correction_category)}%")
             content_class_clause, content_class_params = _content_class_where(
                 _content_class_expr(self, "c"),
                 query_text=query_text,
@@ -2341,8 +2396,8 @@ class SearchMixin:
                 fts_extra.append(f"AND {temporal_clause}")
             if filter_meta_noise:
                 for pattern in META_NOISE_PATTERNS_CASEFOLDED:
-                    fts_extra.append("AND LOWER(c.content) NOT LIKE ?")
-                    fts_filter_params.append(f"%{pattern}%")
+                    fts_extra.append("AND LOWER(c.content) NOT LIKE ? ESCAPE '\\'")
+                    fts_filter_params.append(f"%{escape_like(pattern)}%")
             if not include_archived:
                 for clause in lifecycle_active_clauses("c"):
                     fts_extra.append(f"AND {clause}")
@@ -2448,6 +2503,7 @@ class SearchMixin:
             @contextmanager
             def _one_snapshot():
                 """Keep the primary ranking and its optional opening on the same WAL snapshot."""
+                nonlocal split
                 multi_statement = autocommit is not None and (primary_deadline is not None or tagged or in_dates)
                 if not (multi_statement or opening_enabled):
                     yield
@@ -2462,13 +2518,23 @@ class SearchMixin:
                 elif not autocommit():
                     yield  # The caller owns this transaction.
                 else:
+                    group = getattr(self, "_fts_readers", None)
+                    primary = _reader_connection()
+                    if group is not None and primary_deadline is not None and hasattr(primary, "txn_state"):
+                        split = fts_readers.Split(
+                            group, self.conn, primary, lambda: time.monotonic() >= primary_deadline
+                        )
                     try:
                         cursor.execute("BEGIN")
                         yield
                     finally:
                         # A pooled reader left in a transaction would hold back WAL checkpoints.
-                        if not autocommit():
-                            cursor.execute("ROLLBACK")
+                        try:
+                            if split is not None:
+                                split.close()
+                        finally:
+                            if not autocommit():
+                                cursor.execute("ROLLBACK")
 
             def _notes_sql(rowids: list[int]) -> tuple[str, list]:
                 """The rows of the text index with these numbers that pass every filter."""
@@ -2539,11 +2605,13 @@ class SearchMixin:
 
                 def _scores(rowids: list[int]) -> list[tuple[float, int]]:
                     # The + keeps the word index in charge: one walk of its matches, scoring only these rows.
+                    # The range lets that walk start at the first of them and stop after the last.
                     sql = """
                         SELECT rank, rowid FROM chunks_fts
                         WHERE chunks_fts MATCH ? AND +rowid IN (SELECT value FROM json_each(?))
+                        AND rowid BETWEEN ? AND ?
                     """
-                    return _in_time(sql, [match, json.dumps(rowids)])
+                    return _in_time(sql, [match, json.dumps(rowids), min(rowids), max(rowids)])
 
                 def _notes(rowids: list[int]) -> dict[int, tuple]:
                     sql, params = _notes_sql(rowids)
@@ -2569,15 +2637,34 @@ class SearchMixin:
                         raise fts_parts.ClockStopped
                     return rows
 
+                # Reuse the word counts the ranking already needs. The crossover on the
+                # 2.2M-row fixture is around one full part. Never probe just to decide.
+                common = set()
+
+                def _large(match: str) -> bool:
+                    return split is not None and any(term in match for term in common)
+
                 def _first(match: str, cap: int) -> tuple[int, int]:
                     sql = """
                         SELECT count(*), max(rowid) FROM (
                             SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rowid LIMIT ?
                         )
                     """
-                    return _in_time(sql, [match, cap])[0]
+                    size, last = _in_time(sql, [match, cap])[0]
+                    if size > _BRAINBAR_HELPER_FTS_PART_ROWS:
+                        common.add(match)
+                    return size, last
 
                 def _count(match: str, above: int, to: int | None) -> int:
+                    if _large(match):
+                        parts = split.scan(
+                            "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid BETWEEN ? AND ?",
+                            match,
+                            above + 1,
+                            to,
+                        )
+                        if parts is not None:
+                            return sum(row[0] for row in parts)
                     # Without a LIMIT this takes half the time per row.
                     to_clause, to_params = ("AND rowid <= ?", [to]) if to is not None else ("", [])
                     sql = f"SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid > ? {to_clause}"
@@ -2590,6 +2677,18 @@ class SearchMixin:
 
                 def _rank(match: str, low: int | None, n: int) -> list[tuple[float, int]]:
                     # The + keeps FTS5 from sorting every match itself, which takes as long as scoring them.
+                    if _large(match):
+                        parts = split.scan(
+                            """SELECT rank, rowid FROM chunks_fts WHERE chunks_fts MATCH ?
+                               AND rowid BETWEEN ? AND ? ORDER BY +rank, rowid LIMIT ?""",
+                            match,
+                            low,
+                            None,
+                            n,
+                        )
+                        if parts is not None:
+                            # Any global winner is among the first n in its own range.
+                            return sorted(parts)[:n]
                     low_clause, low_params = ("AND rowid >= ?", [low]) if low is not None else ("", [])
                     sql = f"""
                         SELECT rank, rowid FROM chunks_fts
@@ -2613,11 +2712,23 @@ class SearchMixin:
 
                 def _rescore(match: str, rowids: list[int]) -> dict[int, float]:
                     # The + keeps the word index in charge: one walk of its matches, scoring only these rows.
+                    encoded = json.dumps(rowids)
+                    if rowids and _large(match):
+                        parts = split.scan(
+                            """SELECT rowid, rank FROM chunks_fts WHERE chunks_fts MATCH ?
+                               AND rowid BETWEEN ? AND ? AND +rowid IN (SELECT value FROM json_each(?))""",
+                            match,
+                            min(rowids),
+                            max(rowids),
+                            encoded,
+                        )
+                        if parts is not None:
+                            return dict(parts)
                     sql = """
                         SELECT rowid, rank FROM chunks_fts
                         WHERE chunks_fts MATCH ? AND +rowid IN (SELECT value FROM json_each(?))
                     """
-                    return dict(_in_time(sql, [match, json.dumps(rowids)]))
+                    return dict(_in_time(sql, [match, encoded]))
 
                 def _stream(match: str, n: int) -> list[tuple]:
                     rows = None
@@ -2691,6 +2802,7 @@ class SearchMixin:
                 return ranked[0] if ranked[1] else None
 
             primary_deadline = _fts_deadline(fts_timeout_ms)
+            split = None
             autocommit = getattr(_reader_connection(), "getautocommit", None)
             tagged = fts_tagged.tag_match(tag_filter) if tag_filter else None
             in_dates, date_params = created_between("d.created_at", date_from, date_to, indexed=True)
@@ -2708,6 +2820,10 @@ class SearchMixin:
                 opening_id = opening[0][0]
                 other_hits = [row for row in fts_results if row[0] != opening[0][0]]
                 fts_results = opening + other_hits[: candidate_fetch_count - 1]
+            elif scorer is not None and opening_enabled and 0 < len(fts_results) <= n_results:
+                # Even a single lexical hit can lose its slot to meaning-only matches.
+                # Reserve its position for scoring without changing the original fusion ranks.
+                opening_id = _page_opening_id(self._get_read_conn(), query_text, fts_results)
             if include_operational:
                 operational_deadline = (
                     _fts_deadline(_BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS) if brainbar_helper_fast_profile else None
@@ -2814,8 +2930,8 @@ class SearchMixin:
                 recent_extra.append("AND source_file LIKE ? ESCAPE '\\'")
                 recent_params.append(source_file_filter_like)
             if correction_category:
-                recent_extra.append("AND id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ?)")
-                recent_params.append(f"correction:{correction_category}%")
+                recent_extra.append("AND id IN (SELECT chunk_id FROM chunk_tags WHERE tag LIKE ? ESCAPE '\\')")
+                recent_params.append(f"correction:{escape_like(correction_category)}%")
             content_class_clause, content_class_params = _content_class_where(
                 _content_class_expr(self),
                 query_text=query_text,
@@ -2842,8 +2958,8 @@ class SearchMixin:
                 recent_extra.append(f"AND {temporal_clause}")
             if filter_meta_noise:
                 for pattern in META_NOISE_PATTERNS_CASEFOLDED:
-                    recent_extra.append("AND LOWER(content) NOT LIKE ?")
-                    recent_params.append(f"%{pattern}%")
+                    recent_extra.append("AND LOWER(content) NOT LIKE ? ESCAPE '\\'")
+                    recent_params.append(f"%{escape_like(pattern)}%")
             if not include_archived:
                 for clause in lifecycle_active_clauses():
                     recent_extra.append(f"AND {clause}")
@@ -3094,61 +3210,98 @@ class SearchMixin:
 
         # Penalize literal pre-compact or quarantined signals after all positive boosts.
         # This keeps them discoverable but deprioritizes them in normal ranking.
+        noisy = set()
         for i, (score, cid, doc, meta, dist) in enumerate(scored):
             if _contains_precompact_or_quarantined_meta(meta, doc, include_checkpoints=include_checkpoints):
+                noisy.add(cid)
                 scored[i] = (score * _NOISE_RERANK_DEMOTION, cid, doc, meta, dist)
 
         # Sort by boosted RRF score descending
         scored.sort(key=lambda x: x[0], reverse=True)
         # A stored profile explicitly chooses different weights. Keep its ordering.
         reranking = scorer is not None and agent_profile is None and not profile_read_failed and len(scored) > 1
+        closest = {}
+        copy_only = ()
+        if (
+            reranking
+            and not count_failed
+            and (single_filter_prefix or not (semantic_degraded or semantic.get("degraded")))
+            and semantic_by_id
+            and len(scored) > _RERANK_MERGED
+            and len(query_text.split()) >= _RERANK_MIN_WORDS
+        ):
+            # A demoted note never jumps over the ordinary tail.
+            eligible = {row[1]: row for row in scored if row[1] not in noisy}
+            # semantic_by_id retains first occurrence order. At most 20 can overlap the merged head.
+            for cid in semantic_by_id:
+                if cid in eligible:
+                    closest[cid] = eligible[cid]
+                    if len(closest) == _RERANK_MERGED + _RERANK_CLOSEST:
+                        break
+            # MMR only permutes its first 50. At most ten rows outside it can enter the head.
+            pool = {row[1] for row in scored[:_MMR_CANDIDATE_LIMIT]}
+            copy_only = tuple(row for cid, row in closest.items() if cid not in pool)[:_RERANK_CLOSEST]
+
         near_copies = {}
         scored = self._mmr_rerank_scored_results(
             scored,
-            n_results=max(20, n_results) if reranking else n_results,
+            n_results=max(_RERANK_MERGED, n_results) if reranking else n_results,
             known_vectors=semantic.get("vectors"),
-            **({"near_copies": near_copies} if reranking else {}),
+            **({"near_copies": near_copies, "copy_only": copy_only} if reranking else {}),
         )
         search_profile.emit(profile_scope, "rank", profile_query_id, search_profile.dur_ms(rank_started))
         rerank_failed = False
+        scores_by_id = {}
         if reranking:
             started = search_profile.now()
             try:
-                head = scored[:20]
+                head = scored[:_RERANK_MERGED]
+                added = set()
+                if closest:
+                    merged = {row[1] for row in head}
+                    for cid, row in closest.items():
+                        if cid not in merged:
+                            head.append(row)
+                            added.add(cid)
+                            if len(added) == _RERANK_CLOSEST:
+                                break
                 scores = scorer(query_text, [row[2] for row in head])
                 if len(scores) != len(head) or not all(map(math.isfinite, scores)):
                     raise ValueError("Invalid reranker scores")
 
                 def priority(index):
-                    _, _, doc, meta, _ = head[index]
-                    noise = _contains_precompact_or_quarantined_meta(meta, doc, include_checkpoints=include_checkpoints)
-                    return noise, -scores[index]
+                    return head[index][1] in noisy, -scores[index]
 
                 # Preserve the exact opening's position within its group.
                 order = sorted(range(len(head)), key=priority)
+                placed = {False: set(), True: set()}
                 for index, row in enumerate(head):
                     if row[1] == opening_id:
                         noise = priority(index)[0]
+                        placed[noise].add(opening_id)
                         start = sum(priority(j)[0] < noise for j in order)
                         offset = sum(priority(j)[0] == noise for j in range(index))
                         order.remove(index)
                         order.insert(start + offset, index)
                         break
-                placed = set()
                 deferred = set()
                 for j in order:
                     cid = head[j][1]
-                    if cid != opening_id and placed.intersection(near_copies.get(cid, ())):
+                    group = placed[cid in noisy]
+                    if cid != opening_id and not group.isdisjoint(near_copies.get(cid, ())):
                         deferred.add(j)
                     else:
-                        placed.add(cid)
+                        group.add(cid)
                 # Stable partition within each noise class, leaving the opening slot fixed.
                 movable = iter(
                     sorted(
                         (j for j in order if head[j][1] != opening_id), key=lambda j: (priority(j)[0], j in deferred)
                     )
                 )
-                scored[:20] = [head[j] if head[j][1] == opening_id else head[next(movable)] for j in order]
+                ranked = [head[j] if head[j][1] == opening_id else head[next(movable)] for j in order]
+                scored = ranked + [row for row in scored[_RERANK_MERGED:] if row[1] not in added]
+                if len(query_text.split()) >= _RERANK_MIN_WORDS:
+                    scores_by_id = {row[1]: score for row, score in zip(head, scores)}
             except Exception:
                 # The helper records the cause once. Never cache a failed attempt.
                 rerank_failed = True
@@ -3169,6 +3322,17 @@ class SearchMixin:
             "distances": [distances],
         }
 
+        # The notice speaks for the whole page, including any tail beyond the reranked head.
+        if (
+            scores_by_id
+            and not primary_incomplete
+            and not count_failed
+            and not semantic_degraded
+            and opening_id not in ids
+            and max((scores_by_id.get(cid, math.inf) for cid in ids), default=math.inf) <= _RERANK_WEAK_MAX
+        ):
+            result["weak_match"] = True
+
         self._queue_retrieval_strengthening(ids)
 
         # ── Cache store ──────────────────────────────────────────────────────
@@ -3180,6 +3344,7 @@ class SearchMixin:
         if (
             not fts_incomplete
             and not rerank_failed
+            and not count_failed
             and not semantic_degraded
             and not profile_read_failed
             and not kg_boost_failed
@@ -3198,8 +3363,28 @@ class SearchMixin:
         # Only a cut primary ranking limits the answer, or with a tag or a date a cut among the
         # operational notes that were asked for. Optional probes can prevent caching too, but must
         # never trigger the user-facing notice.
+        if primary_incomplete or count_failed:
+            # For a combined search: this page, even an empty one, may lack notes.
+            result["_primary_incomplete"] = True
         if primary_incomplete:
             search_profile.observation("primaryFtsIncomplete", 1)
+        # The semantic leg asks for extra candidates. The words alone can still fill the page.
+        if semantic_degraded and len(ids) < n_results:
+            # MATCH can cover a small tag completely. Probe only one row past the
+            # returned page, after ranking, without changing cache or rerank policy.
+            complete_tag = False
+            if native_fallback and tag_filter:
+                try:
+                    complete_tag = (
+                        self._read_cursor()
+                        .execute("SELECT 1 FROM chunk_tags WHERE tag = ? LIMIT 1 OFFSET ?", (tag_filter, len(ids)))
+                        .fetchone()
+                        is None
+                    )
+                except apsw.Error:
+                    logging.getLogger(__name__).debug("Could not verify tag coverage", exc_info=True)
+            if not complete_tag:
+                result["degraded"] = True
         return result
 
     def _context_chunk_is_filtered(

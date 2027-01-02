@@ -7,6 +7,7 @@ import plistlib
 import re
 import subprocess
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -97,21 +98,26 @@ def _coverage(records: list[dict[str, Any]], now: datetime) -> tuple[dict[str, A
     return None, None
 
 
+@lru_cache(maxsize=1)
+def _inspect_retention(source: str, daily: str, inspect: Callable[..., list[str]]) -> str:
+    return "FAIL" if inspect(source, backup_daily_source=daily) else "PASS"
+
+
 def _retention_status() -> str:
     source = Path(jsonl_backup.__file__).resolve()
     sibling = source.with_name("backup_daily.py")
     try:
-        errors = inspect_jsonl_retention_invariant(
+        return _inspect_retention(
             source.read_text(encoding="utf-8"),
-            backup_daily_source=sibling.read_text(encoding="utf-8"),
+            sibling.read_text(encoding="utf-8"),
+            inspect_jsonl_retention_invariant,
         )
     except OSError:
         return "unknown"
-    return "FAIL" if errors else "PASS"
 
 
 RETAINED_STALL_CAPACITY_CODE = "retained_stalled_backup_capacity"
-_SAFE_SNAPSHOT_NAME = re.compile(r"\d{4}-\d{2}-\d{2}\.db\.(?:zst|gz)")
+_SAFE_SNAPSHOT_NAME = re.compile(r"\d{4}-\d{2}-\d{2}\.db\.(?:zst(?:\.age)?|gz)")
 
 
 def _retained_stall_diagnostic(record: Mapping[str, Any]) -> str:

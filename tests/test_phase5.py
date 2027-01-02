@@ -20,6 +20,25 @@ from brainlayer.vector_store import VectorStore
 # ── Fixtures ────────────────────────────────────────────────────
 
 
+def test_literal_phase_filter(tmp_path, monkeypatch, capsys):
+    import runpy
+    import sys
+
+    from brainlayer import paths
+
+    path = tmp_path / "phase.db"
+    store = VectorStore(path)
+    store.conn.execute(
+        """INSERT INTO phase_commits(commit_hash, commit_message, phase_name)
+           VALUES ('one','first','p_4'), ('two','second','pX4')"""
+    )
+    store.close()
+    monkeypatch.setattr(paths, "DEFAULT_DB_PATH", path)
+    monkeypatch.setattr(sys, "argv", ["phase-boundaries.py", "--phase", "p_4"])
+    runpy.run_path(str(Path(__file__).parents[1] / "scripts/phase-boundaries.py"), run_name="__main__")
+    assert "Phase Commits: 1" in capsys.readouterr().out
+
+
 @pytest.fixture
 def store(tmp_path):
     """Create a fresh VectorStore for testing."""

@@ -2,6 +2,9 @@
 
 import fcntl
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -185,6 +188,212 @@ def receipt(db):
     return db.with_name(db.name + ".codex-import.json")
 
 
+def test_ordinary_folder_ids_and_unchanged_reads(transcript, monkeypatch):
+    import builtins
+
+    from brainlayer.ingest.codex import ingest_codex_dir
+    from brainlayer.runtime_store import ReadonlyStore
+
+    path, db, batches = transcript
+    neighbor = path.with_name("neighbor.jsonl")
+    append_message(neighbor, SECOND, LATER)
+    reads = []
+    original_open = builtins.open
+
+    def counted(file, *args, **kwargs):
+        if file in (path, neighbor, str(path), str(neighbor)):
+            reads.append(file)
+        return original_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counted)
+    assert ingest_codex_dir(path.parent, db) == (2, 2)
+    assert path in reads and neighbor in reads
+    reads.clear()
+    assert ingest_codex_dir(path.parent, db) == (0, 0)
+    assert reads == [] and batches == [[FIRST], [SECOND]]
+    with ReadonlyStore(db) as reader:
+        assert list(reader.conn.execute("SELECT id, content, seen_count FROM chunks ORDER BY id")) == [
+            (f"{path}:0", FIRST, 1),
+            (f"{neighbor}:0", SECOND, 1),
+        ]
+
+
+def test_folder_cli_continues_after_failed_date_filter(transcript, monkeypatch):
+    from typer.testing import CliRunner
+
+    from brainlayer import cli, paths
+
+    path, db, batches = transcript
+    monkeypatch.setattr(paths, "DEFAULT_DB_PATH", db)
+    path.with_name("broken.jsonl").symlink_to(path.with_suffix(".missing"))
+    result = CliRunner().invoke(cli.app, ["ingest-codex", str(path.parent), "--since-days", "1"])
+    assert batches == [[FIRST]]
+    assert result.exit_code == 1
+    assert "1 failed" in result.output.strip().splitlines()[-1]
+
+
+@pytest.mark.parametrize(
+    ("first", "repeat", "mechanism"),
+    [
+        (FIRST, FIRST.replace("grow ", "grow  "), "sha256"),
+        (FIRST, FIRST.upper(), "sha256"),
+        (f"{FIRST} {START}", f"{FIRST} {START[:-1]}", "simhash"),
+    ],
+    ids=["whitespace", "case", "near"],
+)
+def test_append_past_merged_original(transcript, caplog, first, repeat, mechanism):
+    from brainlayer.ingest.codex import ingest_codex_dir
+    from brainlayer.runtime_store import ReadonlyStore
+
+    path, db, batches = transcript
+    path.write_text(path.read_text().replace(FIRST, first))
+    append_message(path, repeat, START)
+    assert ingest_codex_dir(path.parent, db) == (1, 2)
+    with ReadonlyStore(db) as reader:
+        assert list(reader.conn.execute("SELECT old_chunk_id, canonical_chunk_id FROM chunk_id_alias")) == [
+            (f"{path}:1", f"{path}:0")
+        ]
+        assert reader.conn.execute("SELECT mechanism FROM dedupe_audit").fetchone() == (mechanism,)
+    original = snapshot(db)
+    append_message(path, SECOND, LATER)
+    assert ingest_codex_dir(path.parent, db) == (1, 1)
+    assert ingest_codex_dir(path.parent, db) == (0, 0)
+    with ReadonlyStore(db) as reader:
+        assert reader.conn.execute("SELECT id, content FROM chunks WHERE position=2").fetchone() == (
+            f"{path}:2",
+            SECOND,
+        )
+    assert snapshot(db)[:1] == original
+
+    # Another duplicate candidate is not evidence that this original was stored.
+    before = snapshot(db)
+    path.write_text(path.read_text().replace(repeat, repeat + "!", 1))
+    append_message(path, "What color is the plumage of a male blackbird?", LATER)
+    assert ingest_codex_dir(path.parent, db) == (0, 0)
+    assert path.name in caplog.text and "stored Codex position" in caplog.text
+    assert snapshot(db) == before
+    assert batches == [[first, repeat], [SECOND]]
+
+
+@pytest.mark.parametrize("replace", [True, False], ids=["replacement", "in-place"])
+def test_restored_tail_at_same_size_and_time(transcript, replace):
+    from brainlayer.ingest.codex import ingest_codex_dir
+
+    path, db, batches = transcript
+    append_message(path, SECOND, LATER)
+    good = path.read_bytes()
+    path.write_bytes(good[:-2] + b"!\n")
+    assert ingest_codex_dir(path.parent, db) == (1, 1)
+    before = path.stat()
+    restored = path.with_suffix(".new") if replace else path
+    restored.write_bytes(good)
+    os.utime(restored, ns=(before.st_atime_ns, before.st_mtime_ns))
+    if replace:
+        restored.replace(path)
+    after = path.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    assert (after.st_ino != before.st_ino) == replace
+    assert after.st_ctime_ns != before.st_ctime_ns
+    assert ingest_codex_dir(path.parent, db) == (1, 1)
+    assert ingest_codex_dir(path.parent, db) == (0, 0)
+    assert batches == [[FIRST], [SECOND]]
+
+
+def test_source_changes_during_import_with_mtime_restored(transcript, monkeypatch, caplog):
+    from brainlayer import index_new
+    from brainlayer.ingest.codex import ingest_codex_dir
+
+    path, db, batches = transcript
+    embed = index_new.embed_chunks
+    before = path.stat()
+
+    def replace_then_embed(*args, **kwargs):
+        path.write_text(path.read_text().replace("rosemary", "tomatoes"))
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert path.stat().st_ctime_ns != before.st_ctime_ns
+        return embed(*args, **kwargs)
+
+    monkeypatch.setattr(index_new, "embed_chunks", replace_then_embed)
+    assert ingest_codex_dir(path.parent, db) == (1, 1)
+    assert not receipt(db).exists()
+    assert ingest_codex_dir(path.parent, db) == (0, 0)
+    assert path.name in caplog.text and "stored Codex position" in caplog.text
+    assert batches == [[FIRST]]
+
+
+def test_upgrade_finished_receipt_once(transcript, monkeypatch):
+    from brainlayer.ingest import codex
+
+    path, db, batches = transcript
+    run = codex.ingest_codex_dir
+    assert run(path.parent, db) == (1, 1)
+    original = snapshot(db)
+    saved = json.loads(receipt(db).read_text())
+    # 1.6.48 saved size, mtime, position, context and destination inode.
+    receipt(db).write_text(json.dumps({key: value[:5] for key, value in saved.items()}))
+    reads = []
+    parse = codex.parse_codex_session
+    monkeypatch.setattr(codex, "parse_codex_session", lambda p: reads.append(p) or parse(p))
+    assert run(path.parent, db) == (1, 0)
+    assert run(path.parent, db) == (0, 0)
+    assert reads == [path] and batches == [[FIRST]]
+    assert snapshot(db) == original
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_folder_cli_counts_failures_and_continues(transcript, monkeypatch, caplog, cached):
+    from typer.testing import CliRunner
+
+    from brainlayer import cli, paths
+    from brainlayer.ingest.codex import ingest_codex_dir
+
+    path, db, batches = transcript
+    monkeypatch.setattr(paths, "DEFAULT_DB_PATH", db)
+    assert ingest_codex_dir(path.parent, db) == (1, 1)
+    path.write_text(path.read_text().replace(FIRST, SECOND))
+    if cached:
+        assert ingest_codex_dir(path.parent, db) == (0, 0)
+        assert "blocked" in next(iter(json.loads(receipt(db).read_text()).values()))
+        caplog.clear()
+    path.with_name("broken.jsonl").write_text("[]\n")
+    append_message(path.with_name("neighbor.jsonl"), SECOND, LATER)
+    result = CliRunner().invoke(cli.app, ["ingest-codex", str(path.parent)])
+    assert batches == [[FIRST], [SECOND]]
+    assert "broken.jsonl" in caplog.text and path.name in caplog.text
+    assert result.exit_code == 1, result.output
+    assert "2 failed" in result.output.strip().splitlines()[-1]
+    assert "✓" not in result.output and "Done" not in result.output
+
+
+def test_folder_module_reports_failed_dry_run(transcript):
+    path, db, _ = transcript
+    path.with_name("broken.jsonl").write_text("[]\n")
+    result = subprocess.run(
+        [sys.executable, "-m", "brainlayer.ingest.codex", str(path.parent), "--db", str(db), "--dry-run"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert "broken.jsonl" in result.stderr and path.name in result.stdout
+    assert result.returncode == 1
+    assert "1 failed" in result.stdout.strip().splitlines()[-1]
+
+
+def test_zero_session_has_context(transcript):
+    from brainlayer.ingest.codex import ingest_codex_dir
+    from brainlayer.runtime_store import ReadonlyStore
+
+    path, db, batches = transcript
+    path.write_text(path.read_text().replace('"invented"', "0"))
+    assert ingest_codex_dir(path.parent, db) == (1, 1)
+    assert ingest_codex_dir(path.parent, db) == (0, 0)
+    with ReadonlyStore(db) as reader:
+        assert reader.get_session_context("0") is not None
+        assert reader.conn.execute("SELECT conversation_id FROM chunks").fetchone() == ("0",)
+    assert next(iter(json.loads(receipt(db).read_text()).values()))[3] is not None
+    assert batches == [[FIRST]]
+
+
 def test_header_receipt(transcript, monkeypatch, caplog):
     from brainlayer.ingest import codex
     from brainlayer.runtime_store import ReadonlyStore
@@ -363,6 +572,29 @@ def test_changed_prefix(transcript, caplog, truncate):
     assert snapshot(db) == original
     assert batches == [[FIRST, SECOND]]
     assert "blocked" in next(iter(json.loads(receipt(db).read_text()).values()))
+
+
+@pytest.mark.parametrize("whole", [True, False], ids=["whole-original", "inner-item"])
+def test_list_item_inside_merged_original_is_not_stored(transcript, caplog, whole):
+    from brainlayer.ingest.codex import ingest_codex_dir
+    from brainlayer.vector_store import VectorStore
+
+    path, db, _ = transcript
+    item = "Restore every record of the invented seed catalogue."
+    listed = f"{FIRST}\n\n1. Keep the invented garden plan private.\n\n2. {item}"
+    encoded = json.dumps(FIRST)[1:-1]
+    path.write_text(path.read_text().replace(encoded, json.dumps(listed)[1:-1]))
+    assert ingest_codex_dir(path.parent, db) == (1, 1)
+    with VectorStore(db) as store:  # as releases before November wrote a merged note
+        merged = f"[Merged duplicate originals]\n\n1. {listed}\n\n2. {listed.upper()}"
+        store.conn.execute("UPDATE chunks SET content=?, seen_count=2", (merged,))
+    original = snapshot(db)
+    if not whole:
+        path.write_text(path.read_text().replace(json.dumps(listed)[1:-1], item))
+    append_message(path, SECOND, LATER)
+    assert ingest_codex_dir(path.parent, db) == ((1, 1) if whole else (0, 0))
+    assert ("stored Codex position" in caplog.text) is not whole
+    assert snapshot(db)[:1] == original
 
 
 def test_rejected_position_and_stale_receipt(transcript):

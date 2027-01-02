@@ -34,13 +34,17 @@ def test_retention_uses_drive_identity(tmp_path, monkeypatch, survivor, same_nam
     pair = [new, old] if survivor == "B" else [old, new]
     service = Mock()
     files = service.files.return_value
-    files.list.return_value.execute.side_effect = [{"files": newer + [old]}, {"files": newer + pair}]
+    last = [{"id": "X", "name": "claude-jsonl-2025-12-31.tar.gz", "md5Checksum": "d" * 32}] if interrupt else []
+    files.list.return_value.execute.side_effect = [{"files": newer + [old] + last}, {"files": newer + pair + last}]
+    pending_listings = []
 
     def trash():
         pending = json.loads(state_path.read_text())
         assert pending["local_retention_revoke_pending"] is True
         assert pending["drive_archives"] == {}
         if interrupt:
+            pending_listings.append(pending["drive_listing"])
+        if files.update.call_args.kwargs["fileId"] == "X":
             raise RuntimeError("lost trash response")
 
     files.update.return_value.execute.side_effect = trash
@@ -72,6 +76,13 @@ def test_retention_uses_drive_identity(tmp_path, monkeypatch, survivor, same_nam
         state = json.loads(state_path.read_text())
         assert state["local_retention_revoke_pending"] is True
         assert state["drive_archives"] == {}
+        assert [call.kwargs["fileId"] for call in files.update.call_args_list] == ["A", "X"]
+        # Old rows without a receipt can still prove coverage by id and checksum alone.
+        listing = state["drive_listing"]
+        assert not backup_sources.archive_holds(prior, {}, listing)
+        assert backup_sources.archive_holds(state["files"][str(source)], {}, listing)
+        assert listing == {item["id"]: item["md5Checksum"] for item in newer + [new]}
+        assert pending_listings == [listing, listing]
         return
 
     result = run()

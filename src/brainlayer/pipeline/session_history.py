@@ -4,6 +4,7 @@ import json
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
+from .._helpers import escape_like
 from ..vector_store import VectorStore
 from .enrichment_tiers import T1_T2_SOURCES
 
@@ -25,9 +26,9 @@ def reconstruct_session(store: VectorStore, session_id: str) -> Dict[str, Any]:
             """SELECT id, content, content_type, source_file, created_at,
                   char_count, source, conversation_id
            FROM chunks
-           WHERE (source_file LIKE ? OR conversation_id = ?)
+           WHERE (source_file LIKE ? ESCAPE '\\' OR conversation_id = ?)
            ORDER BY created_at, rowid""",
-            (f"%{session_id}%", session_id),
+            (f"%{escape_like(session_id)}%", session_id),
         )
     )
 
@@ -257,8 +258,8 @@ def list_sessions_for_enrichment(
             if since:
                 first_time = list(
                     cursor.execute(
-                        "SELECT MIN(created_at) FROM chunks WHERE source_file LIKE ?",
-                        (f"%{sid}%",),
+                        "SELECT MIN(created_at) FROM chunks WHERE source_file LIKE ? ESCAPE '\\'",
+                        (f"%{escape_like(sid)}%",),
                     )
                 )[0][0]
                 if first_time and first_time < since:
@@ -267,8 +268,8 @@ def list_sessions_for_enrichment(
             # Count chunks for this session
             count = list(
                 cursor.execute(
-                    "SELECT COUNT(*) FROM chunks WHERE source_file LIKE ?",
-                    (f"%{sid}%",),
+                    "SELECT COUNT(*) FROM chunks WHERE source_file LIKE ? ESCAPE '\\'",
+                    (f"%{escape_like(sid)}%",),
                 )
             )[0][0]
             if count > 0:

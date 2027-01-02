@@ -75,6 +75,20 @@ def delivered(cursor, key: str) -> str | None:
     return row[0] if row else None
 
 
+def matches_reservation(cursor, key: str, promised: str | None, kept: str) -> bool:
+    """Legacy queue IDs omit the reserved ID and can repeat across files."""
+    if not promised:
+        return True
+    if _has_receipts(cursor):
+        link = cursor.execute("SELECT receipt_id FROM brainbar_deferred_receipts WHERE queue_id=?", (key,)).fetchone()
+        if link:
+            kept = link[0]  # A merge delivered the receipt, not the canonical row's ID.
+    if promised == kept:
+        return True
+    logging.getLogger(__name__).warning("Pending note retained because this delivery belongs to another reservation")
+    return False
+
+
 def link_receipt(cursor, key: str, promised: str, kept: str) -> None:
     # Same lazy table as BrainDatabase.linkDeferredReceipt. Preserve the first
     # delivery's metadata when a second queue entry resolves to the same note.

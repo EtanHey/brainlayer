@@ -5,7 +5,7 @@ import json
 import os
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -84,6 +84,162 @@ def red(document: dict) -> list[str]:
 
 def notes(document: dict) -> list[str]:
     return session_coverage.judge(document, now=datetime.now(UTC))[1]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b'{"app":{"platform":"ios","hostedLocally":true}}',
+        b'{"turns":[{"speaker":"human","text":"What is two plus two?"},{"speaker":"assistant","text":"Four."}]}',
+        json.dumps({"query": "a long sentence " * 20}).encode(),
+        b'{"query":"What%20is%20two%20plus%20two%3F","reply":"It%20is%20four."}',
+        rb'{"query":"hello\u0020world"}',
+    ],
+)
+def test_first_night_boundary_and_rotation(home, tmp_path, monkeypatch, content):
+    memory = tmp_path / "memory.json"
+    start = time.time()
+
+    def night(seconds):
+        when = start + seconds
+        doc = measured(home, memory_path=memory, now=when)
+        return session_coverage.judge(doc, now=datetime.fromtimestamp(when, UTC))
+
+    assert night(-DAY) == ([], [])
+    monkeypatch.setattr(session_coverage, "MAX_PEEKS_PER_TOOL", 0)
+    original = put(home, ".newtool/sessions/a.json", content)
+    note = "new and in no backup, red tomorrow if it stays: .newtool 1"
+    assert night(0) == ([], [note])
+    boundary = DAY - session_coverage.NIGHT_TOLERANCE_SECONDS
+    assert night(boundary - 1) == ([], [note])
+    original.unlink()
+    put(home, ".newtool/sessions/b.pb")
+    assert night(boundary) == (["not in the backup: .newtool 1"], [])
+    for i in range(9):
+        put(home, f".newtool/sessions/{i}.json", b'{"id":1}')
+    assert night(2 * DAY) == (["not in the backup: .newtool 10"], [])
+
+
+@pytest.mark.parametrize("change", ["lost", "broken", "legacy", "rollback", "missing time"])
+def test_first_night_cannot_restart(home, tmp_path, change):
+    memory = tmp_path / "memory.json"
+    start = time.time()
+    measured(home, memory_path=memory, now=start - DAY)
+    file = put(home, ".newtool/history/a.jsonl")
+    first = measured(home, memory_path=memory, now=start)
+    assert first["uncovered"] == {".newtool": 1}
+    assert not red(first) and notes(first)
+    measured(home, memory_path=memory, now=start + 3600)
+    if change == "lost":
+        memory.unlink()
+    elif change == "broken":
+        memory.write_text("{")
+    elif change == "legacy":
+        memory.write_text(json.dumps({"gaps": json.loads(memory.read_text())["gaps"]}))
+        file.unlink()
+        put(home, ".newtool/sessions/b.json")
+    elif change == "missing time":
+        data = json.loads(memory.read_text())
+        data["gap_since"] = {}
+        memory.write_text(json.dumps(data))
+    for elapsed in (1800 if change == "rollback" else 5400, 7200):
+        assert red(measured(home, memory_path=memory, now=start + elapsed)) == ["not in the backup: .newtool 1"]
+
+
+def test_first_night_partial_search_keeps_the_clock(home, tmp_path):
+    memory = tmp_path / "memory.json"
+    now = time.time()
+    measured(home, memory_path=memory, now=now - DAY)
+    put(home, ".newtool/sessions/a.json")
+    assert not red(measured(home, memory_path=memory, now=now))
+    late = measured(home, memory_path=memory, now=now + DAY, max_seconds=-1)
+    assert red(late) == ["not in the backup: .newtool 1"]
+
+
+def test_first_night_rotation_while_waiting_for_a_turn(home, tmp_path, monkeypatch):
+    memory = tmp_path / "memory.json"
+    now = time.time()
+    measured(home, memory_path=memory, now=now - DAY)
+    old = put(home, ".newtool/history/a.jsonl")
+    assert not red(measured(home, memory_path=memory, now=now))
+    old.unlink()
+    put(home, ".newtool/history/b.jsonl")
+    with monkeypatch.context() as limited:
+        limited.setattr(session_coverage, "MAX_PEEKS_PER_TOOL", 0)
+        assert measured(home, memory_path=memory, now=now + DAY)["unread"] == {".newtool": 1}
+    assert red(measured(home, memory_path=memory, now=now + 2 * DAY)) == ["not in the backup: .newtool 1"]
+
+
+def after_listing(monkeypatch, home, *paths, failure=None):
+    original = session_coverage.iter_source_files
+    calls = []
+    clock = SimpleNamespace(monotonic=lambda: 0, time=time.time)
+    monkeypatch.setattr(session_coverage, "time", clock)
+
+    def listing(roots, skipped):
+        calls.append(skipped)
+        yield from original(roots, skipped)
+        if len(calls) == 1:
+            for path in paths:
+                path() if callable(path) else put(home, path, age=0)
+        elif failure == "denied":
+            skipped.unreadable_roots.add("claude")
+        elif failure == "expired":
+            clock.monotonic = lambda: session_coverage.MAX_SCAN_SECONDS + 1
+        elif failure == "error":
+            raise OSError("listing failed")
+
+    monkeypatch.setattr(session_coverage, "iter_source_files", listing)
+    return calls
+
+
+def test_created_during_search_keeps_only_real_gaps(home, monkeypatch):
+    memory = home / "memory.json"
+    old = put(home, ".old/sessions/a.jsonl")
+    assert measured(home, memory_path=memory)["uncovered"] == {".old": 1}
+    os.utime(old, (1, 1))  # Only the previous night's record can keep this gap.
+    before = put(home, ".claude/projects/p/before.jsonl")
+    initial_tools = measured(home, state_of(before))["tools"]
+    calls = after_listing(monkeypatch, home, ".claude/transcripts/new.jsonl", ".new/sessions/new.jsonl")
+    report = measured(home, state_of(before), memory_path=memory)
+    assert report["uncovered"] == {".new": 1, ".old": 1}
+    assert report["tools"] == initial_tools
+    assert len(calls) == 2
+
+
+def test_link_to_logins_created_during_search_is_no_gap(home, monkeypatch):
+    """The second listing also knows what the backup leaves out on purpose."""
+    target = put(home, ".ssh/notes.jsonl", age=0)
+    link = home / ".codex/archived_sessions/link.jsonl"
+
+    def create():
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target)
+
+    calls = after_listing(monkeypatch, home, create)
+    assert measured(home)["uncovered"] == {}
+    assert len(calls) == 2
+
+
+def test_created_during_search_needs_no_read_turn(home, monkeypatch):
+    monkeypatch.setattr(session_coverage, "MAX_PEEKS_PER_TOOL", 0)
+    after_listing(monkeypatch, home, ".claude/projects/p/new.jsonl")
+    report = measured(home)
+    assert report["unread"] == report["unchecked"] == report["uncovered"] == {}
+
+
+@pytest.mark.parametrize("failure", ["denied", "expired", "error"])
+def test_created_during_search_stays_red_on_incomplete_listing(home, monkeypatch, failure):
+    calls = after_listing(monkeypatch, home, ".claude/transcripts/new.jsonl", failure=failure)
+    assert measured(home)["uncovered"] == {".claude": 1}
+    assert len(calls) == 2
+
+
+def test_no_candidates_need_no_second_listing(home, monkeypatch):
+    put(home, ".claude/projects/p/existing.jsonl")
+    calls = after_listing(monkeypatch, home)
+    assert measured(home)["uncovered"] == {}
+    assert len(calls) == 1
 
 
 def test_a_tool_nobody_listed_turns_the_row_red_by_name_until_the_table_has_it(home):
@@ -198,14 +354,20 @@ def test_a_codex_thread_store_waits_for_a_decision_also_when_it_cannot_be_read(h
     assert path.as_posix() not in memory.read_text()
 
 
-def test_attachments_are_reported_with_the_pending_t3_decision(home, tmp_path):
-    put(home, ".t3/userdata/attachments/thread/a.jsonl")
-    memory = tmp_path / "memory.json"
-    assert red(measured(home, pending=[], memory_path=memory)) == ["not in the backup: .t3 1"]
-
-    document = measured(home, memory_path=memory)
-    assert red(document) == []
-    assert list(document["decision_pending"]) == ["t3 attachments"]
+@pytest.mark.parametrize(
+    "relative, name",
+    [
+        (".t3/userdata/attachments/thread/a.jsonl", "t3 attachments"),
+        (".t3/userdata/statev2.sqlite", "t3 database"),
+        (f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursor app database"),
+    ],
+)
+def test_chat_sources_are_reported_as_covered_sources(home, relative, name):
+    put(home, relative)
+    document = measured(home)
+    assert name not in document["decision_pending"]
+    assert document["tools"][name]["on_disk"] == 1
+    assert document["tools"][name]["in_backup"] == 0
 
 
 @pytest.mark.parametrize(
@@ -338,10 +500,7 @@ def test_a_finished_session_in_no_archive_turns_the_row_red(home):
         (".t3/dev/app.sqlite", "t3 development database"),
         (f"{APP_SUPPORT}/Cursor/User/globalStorage/conversation-search.db", "cursor conversation search"),
         (f"{APP_SUPPORT}/Cursor/molten/sessions/a.json", "cursor cloud chats"),
-        pytest.param(".t3/userdata/statev2.sqlite", "t3 database", id="t3-same-as-in-1.6.36"),
-        pytest.param(
-            f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursor app database", id="cursor-same-as-in-1.6.36"
-        ),
+        (".t3/userdata/state.sqlite", "t3 database of the first version"),
         pytest.param(".codex/thread_history_1.sqlite", "codex thread history", id="codex-new-after-1.6.36"),
     ],
 )
@@ -433,8 +592,7 @@ def test_the_health_sweep_reads_the_file_and_names_the_tool(home, tmp_path):
     from tests.test_stability_health_check import _make_db, _ok_canary
 
     put(home, ".newagent/sessions/a.jsonl")
-    store(home, ".t3/userdata/statev2.sqlite", "messages", "sessions")
-    store(home, f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursorDiskKV")
+    store(home, ".t3/userdata/state.sqlite", "messages", "sessions")
     path = tmp_path / "session-coverage.json"
     session_coverage.write(path, measured(home))
 
@@ -460,7 +618,7 @@ def test_the_health_sweep_reads_the_file_and_names_the_tool(home, tmp_path):
     assert context["transcripts"].endswith("not in the backup: another tool 1")
     assert ".newagent" not in context["transcripts"], "the folder's name stays on this Mac"
     (note,) = [note for note in shown if note.code == "session_coverage"]
-    assert "t3 database" in note.message and "cursor app database" in note.message
+    assert "decision pending: t3 database of the first version (" in note.message
 
 
 def test_a_gap_makes_a_fresh_transcript_backup_red_and_a_closed_gap_green_again():
@@ -730,7 +888,10 @@ def test_a_folder_with_more_files_than_one_night_looks_into_gets_a_verdict_withi
     # Its own tool writes to the newest files all day; that must not keep the older ones out of reach.
     for number in range(20):
         put(home, f".newagent/log/{number}.jsonl", b'{"event": "y"}\n')
-    assert red(measured(home, memory_path=memory)) == ["not in the backup: .newagent 1"]
+    found = measured(home, memory_path=memory)
+    assert not red(found)
+    assert "new and in no backup, red tomorrow if it stays: .newagent 1" in notes(found)
+    assert red(measured(home, memory_path=memory, now=time.time() + DAY)) == ["not in the backup: .newagent 1"]
 
 
 @pytest.mark.parametrize("partial", ["out of time", "too many files", "folder cannot be listed", "file cannot be read"])
@@ -769,12 +930,84 @@ def test_a_session_folder_that_cannot_be_listed_is_red_and_a_search_cut_off_for_
         hidden.chmod(0o700)
     (hidden / "a.jsonl").unlink()
 
-    memory = tmp_path / "memory.json"
-    for _ in range(2):
-        assert red(measured(home, memory_path=memory, max_seconds=-1)) == []
-    assert "not searched to the end for three nights: .newagent" in red(
-        measured(home, memory_path=memory, max_seconds=-1)
-    )
+    memory, start = tmp_path / "memory.json", time.time()
+
+    def check(elapsed, nights):
+        now = start + elapsed
+        document = measured(home, memory_path=memory, max_seconds=-1, now=now)
+        assert document["nights_unfinished"][".newagent"] == nights
+        return session_coverage.judge(document, now=datetime.fromtimestamp(now, UTC))[0]
+
+    for elapsed in (0, 60, 120):
+        assert check(elapsed, 1) == []
+    assert check(DAY, 2) == []
+    assert check(session_coverage.THREE_NIGHTS_SECONDS - 1, 2) == []
+    assert "not searched to the end for three nights: .newagent" in check(session_coverage.THREE_NIGHTS_SECONDS, 3)
+
+
+def test_old_unfinished_run_counts_have_no_age_and_a_complete_search_resets_the_clock(home, tmp_path):
+    (home / ".newagent").mkdir()
+    memory, start = tmp_path / "memory.json", time.time()
+    memory.write_text(json.dumps({"unfinished": {".newagent": 99}}))
+    first = measured(home, memory_path=memory, max_seconds=-1, now=start)
+    assert red(first) == []
+    assert first["nights_unfinished"][".newagent"] == 1
+    assert ".newagent" not in measured(home, memory_path=memory, now=start + DAY)["nights_unfinished"]
+    again = measured(home, memory_path=memory, max_seconds=-1, now=start + 3 * DAY)
+    assert again["nights_unfinished"][".newagent"] == 1
+
+
+def test_deep_session_beside_an_exempt_copy_is_found_and_the_search_finishes(home):
+    put(home, ".t3/fixture-scratch-old/" + "sub/" * 32 + "sessions/a.jsonl")
+    document = measured(home)
+    assert document["uncovered"] == {".t3": 1}
+    assert document["incomplete"] == []
+
+
+@pytest.mark.parametrize("too_long", ["folder", "file"])
+def test_overlong_session_path_leaves_search_unfinished_for_three_nights(home, tmp_path, too_long):
+    tool = home / ".foo"
+    tool.mkdir()
+    limit = os.pathconf(tool, "PC_PATH_MAX")
+    # Relative operations also let us remove the tree when its absolute path is too long to open.
+    with ExitStack() as cleanup:
+        parent = os.open(tool, os.O_RDONLY)
+        cleanup.callback(os.close, parent)
+        length = len(os.fsencode(tool))
+        depth = max(18, limit // 58 + 1) if too_long == "folder" else (limit - length - 1) // 58
+        for _ in range(depth):
+            name = "d" * 57
+            os.mkdir(name, dir_fd=parent)
+            cleanup.callback(os.rmdir, name, dir_fd=parent)
+            parent = os.open(name, os.O_RDONLY, dir_fd=parent)
+            cleanup.callback(os.close, parent)
+            length += 58
+        leaf = "s" * 60 + ".jsonl"
+        assert (length >= limit) == (too_long == "folder")
+        assert length + 1 + len(leaf) >= limit
+        with os.fdopen(os.open(leaf, os.O_CREAT | os.O_WRONLY, dir_fd=parent), "wb") as handle:
+            cleanup.callback(os.unlink, leaf, dir_fd=parent)
+            handle.write(LINE)
+
+        start = time.time()
+        for night in range(1, 4):
+            now = start + (night - 1) * DAY
+            document = measured(home, memory_path=tmp_path / "memory.json", now=now)
+            assert document["incomplete"] == [".foo"]
+            assert document["nights_unfinished"] == {".foo": night}
+            faults = session_coverage.judge(document, now=datetime.fromtimestamp(now, UTC))[0]
+            assert faults == (["not searched to the end for three nights: .foo"] if night == 3 else [])
+
+
+def test_clock_rollback_restarts_an_unfinished_search_from_now(home, tmp_path):
+    (home / ".foo").mkdir()
+    memory, start = tmp_path / "memory.json", time.time()
+    for now in (start + 365 * DAY, start):
+        document = measured(home, memory_path=memory, now=now, max_seconds=-1)
+        assert document["nights_unfinished"][".foo"] == 1
+    now = start + session_coverage.THREE_NIGHTS_SECONDS
+    document = measured(home, memory_path=memory, now=now, max_seconds=-1)
+    assert document["nights_unfinished"][".foo"] == 3
 
 
 def test_a_file_counts_only_with_a_matching_receipt_and_an_archive_drive_still_has(home):
@@ -888,7 +1121,7 @@ def test_a_denied_folder_inside_a_source_row_is_red_without_a_session_name(home)
 )
 def test_only_the_named_copy_is_exempt_even_below_the_depth_limit(home, folder, similar):
     put(home, f"{folder}/sessions/copy.jsonl")
-    put(home, folder + "/sub" * (session_coverage.MAX_DEPTH + 1) + "/sessions/deep.jsonl")
+    put(home, folder + "/s" * (session_coverage.MAX_DEPTH + 1) + "/sessions/deep.jsonl")
     assert red(measured(home)) == []
     put(home, f"{Path(folder).parent}/sessions/beside.jsonl")
     put(home, f"{similar}/sessions/other.jsonl")
@@ -945,10 +1178,25 @@ def test_only_timeouts_can_skip_a_report_after_a_failed_run(home, tmp_path):
     assert due and "no report" in latest["error"]
 
 
+def test_metro_exception_clears_a_remembered_gap(home, tmp_path):
+    memory = tmp_path / "memory.json"
+    helper = put(home, ".agent-device/metro-sessions/t3-0123456789abcdef01234567.json", b'{"app":{"platform":"ios"}}')
+    assert measured(home, exceptions=[], memory_path=memory)["uncovered"] == {".agent-device": 1}
+    os.utime(helper, (1, 1))  # Only the previous night's record can keep this gap.
+    assert red(measured(home, memory_path=memory)) == []
+    assert helper.as_posix() not in memory.read_text()
+
+
+def test_agent_device_conversation_outside_metro_still_counts(home):
+    put(home, ".agent-device/logs/x/chat.jsonl", LINE * 2)
+    assert measured(home)["uncovered"] == {".agent-device": 1}
+
+
 @pytest.mark.parametrize(
     "folder",
     [
         ".t3/userdata/device/agent-device/sessions",
+        ".agent-device/metro-sessions",
         f"{APP_SUPPORT}/Cursor/dune-reliability",
     ],
 )

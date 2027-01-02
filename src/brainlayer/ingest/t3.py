@@ -108,6 +108,15 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
 
 
+def _scratch_project_ids(conn: sqlite3.Connection) -> set[str]:
+    from ..note_project import is_t3_scratch
+
+    if "workspace_root" not in _table_columns(conn, "projection_projects"):
+        return set()
+    rows = conn.execute("SELECT project_id, workspace_root FROM projection_projects")
+    return {key for key, root in rows if isinstance(root, str) and is_t3_scratch(root)}
+
+
 def _read_v2_catalog(conn: sqlite3.Connection, state_db: str, thread_ids: set[str] | None):
     """Read every provider thread of the selected threads (all threads when ``thread_ids`` is None).
 
@@ -561,6 +570,7 @@ class T3Reader:
 
         runtimes = {row[0]: row[1:] for row in runtime_rows}
         threads = []
+        scratch = _scratch_project_ids(conn)
         for thread_id, project_id, project_name, title, created_at in thread_rows:
             runtime = runtimes.get(thread_id)
             runtime_provider = runtime[0] if runtime else None
@@ -571,7 +581,7 @@ class T3Reader:
                     project_id=project_id,
                     title=title,
                     created_at=created_at,
-                    project_name=project_name,
+                    project_name="t3-scratch" if project_id in scratch else project_name,
                     messages=tuple(messages_by_thread.get(thread_id, ())),
                     provider_name=runtime_provider,
                     provider_session_id=runtime_session_id,
@@ -642,6 +652,7 @@ class T3Reader:
             messages.setdefault(thread_id, []).append(T3Message(message_id, thread_id, role, text, created_at))
 
         threads = []
+        scratch = _scratch_project_ids(conn)
         for thread_id, project_id, project_name, title, created_at, default_provider, active_provider in thread_rows:
             provider = providers.get(active_provider)
             threads.append(
@@ -650,7 +661,7 @@ class T3Reader:
                     project_id=project_id,
                     title=title,
                     created_at=created_at,
-                    project_name=project_name,
+                    project_name="t3-scratch" if project_id in scratch else project_name,
                     messages=tuple(messages.get(thread_id, ())),
                     provider_name=provider[0] if provider else default_provider,
                     provider_session_id=provider[1] if provider else None,

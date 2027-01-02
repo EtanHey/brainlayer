@@ -1232,7 +1232,7 @@ def run_hybrid_search(prompt, db_path, keywords, limit):
 
 def run_fts_search(db_path, keywords, limit):
     """Current FTS-only fallback path."""
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1)
+    conn = sqlite3.connect(f"{Path(db_path).absolute().as_uri()}?mode=ro", uri=True, timeout=1)
     try:
         conn.execute("PRAGMA busy_timeout=1000")
         conn.execute("PRAGMA query_only=true")
@@ -1243,7 +1243,7 @@ def run_fts_search(db_path, keywords, limit):
             FROM chunks_fts f
             JOIN chunks c ON c.id = f.chunk_id
             WHERE chunks_fts MATCH ?
-              AND {visible_source_class_sql(conn)}
+              AND {_active_visible_chunk_sql(conn)}
               AND COALESCE(c.project, '') != 'eval-sandbox'
               AND COALESCE(c.tags, '') NOT LIKE '%"eval-test"%'
             ORDER BY rank
@@ -1609,7 +1609,7 @@ def main():
         pass
 
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1)
+        conn = sqlite3.connect(f"{Path(db_path).absolute().as_uri()}?mode=ro", uri=True, timeout=1)
         # AIDEV-NOTE: Do NOT set journal_mode=WAL on readonly — it requires a write lock.
         # WAL is already set by the Python writer. Just set query_only for safety.
         conn.execute("PRAGMA busy_timeout=1000")

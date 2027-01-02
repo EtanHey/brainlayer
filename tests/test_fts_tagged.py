@@ -103,6 +103,117 @@ def test_a_tag_nobody_uses_reads_no_note(store):
     assert visits < NOTES / 4
 
 
+def test_a_common_word_in_a_short_date_range_is_not_walked_outside_it(store):
+    """Counts work, not time: the same ten notes cost about the same however many older notes hold the word."""
+
+    def steps(query):
+        count = 0
+
+        def tick():
+            nonlocal count
+            count += 1
+            return False
+
+        reader = store._get_read_conn()
+        reader.set_progress_handler(tick, 1, id="test-steps")
+        try:
+            ids, stages = _search(store, query, None, n_results=20, date_from="2026-12-20", date_to="2026-12-21")
+        finally:
+            reader.set_progress_handler(None, id="test-steps")
+        assert "ftsInterrupted" not in stages
+        return ids, count
+
+    inside = range(300, 310)
+    rows = [
+        {
+            "id": f"note-{i:04d}",
+            "content": "timeout inside" if i in inside else "timeout before",
+            "created_at": "2026-12-20T10:00:00Z" if i in inside else "2026-01-05T10:00:00Z",
+            "tags": "[]",
+        }
+        for i in range(NOTES)
+    ]
+    _add(store, rows)
+    steps("warm")
+
+    ids, common = steps("timeout")
+    same, rare = steps("inside")
+
+    assert sorted(ids) == sorted(same) == [f"note-{i:04d}" for i in inside]
+    assert common - rare < NOTES
+
+
+def test_listed_notes_get_the_scores_of_the_whole_index(store, monkeypatch):
+    """Rank and row of every listed note, exactly, against one plain ranking of all matches; and the same order."""
+    rng = random.Random(11)
+    words = [f"w{i}" for i in range(12)]
+    days = [f"2026-12-{day:02d}" for day in range(1, 21)]
+    rows = [
+        {
+            "id": f"note-{i:04d}",
+            "content": " ".join(rng.choices(words, [1 / (n + 1) for n in range(12)], k=rng.choice([1, 1, 4, 40]))),
+            "tags": json.dumps(rng.sample(["rare", "desk"], rng.randint(0, 2))),
+            "created_at": f"{days[i * 20 // NOTES]}T10:00:00Z",
+        }
+        for i in range(NOTES)
+    ]
+    _add(store, [{"id": "alone", "content": "w0", "tags": "[]", "created_at": "2026-11-30T10:00:00Z"}, *rows])
+    # Edited notes move to the end of the text index, so a day's rows are no longer in one piece.
+    for row in rng.sample(rows, 60):
+        edited = (row["content"] + " w0", row["id"])
+        store.conn.cursor().execute("UPDATE chunks SET content = ? WHERE id = ?", edited)
+    for row in rng.sample(rows, 60):
+        store.conn.cursor().execute("DELETE FROM chunks WHERE id = ?", (row["id"],))
+
+    reader = store._get_read_conn()
+    asked, scored = [], []
+
+    def remember(_cursor, sql, bindings):
+        if "+rowid IN" in sql:
+            asked.append(bindings[0])
+        return True
+
+    def read_cursor():
+        cursor = reader.cursor()
+        cursor.setexectrace(remember)
+        return cursor
+
+    original = fts_tagged.rank_tagged
+
+    def rank_tagged(*args, scores, **kwargs):
+        def kept(rowids):
+            result = scores(rowids)
+            scored.append((asked[-1], rowids, list(result)))  # The caller empties its list.
+            return result
+
+        return original(*args, scores=kept, **kwargs)
+
+    monkeypatch.setattr(store, "_read_cursor", read_cursor)
+    sizes, unordered, tied = set(), 0, 0
+    for trial in range(80):
+        first = rng.randrange(20)
+        dates = {"date_from": days[first], "date_to": days[min(19, first + rng.choice([0, 0, 2, 9]))]}
+        if trial == 0:  # The day of one note.
+            dates = {"date_from": "2026-11-30", "date_to": "2026-11-30"}
+        tag = rng.choice([None, None, "rare", "absent"])
+        query = " ".join(rng.sample(words, rng.choice([1, 1, 2, 4])))
+        with monkeypatch.context() as patch:
+            patch.setattr(fts_tagged, "rank_tagged", rank_tagged)
+            ids, stages = _search(store, query, tag, n_results=20, **dates)
+        assert "ftsInterrupted" not in stages
+        with monkeypatch.context() as patch:
+            patch.setattr(search_repo, "_DATED_FTS_MAX_ROWS", -1)
+            assert ids == _whole_ranking(store, query, tag, n_results=20, **dates), (query, tag, dates)
+    for match, rowids, result in scored:
+        every = reader.cursor().execute("SELECT rank, rowid FROM chunks_fts WHERE chunks_fts MATCH ?", (match,))
+        listed = set(rowids)
+        assert sorted(result) == sorted(pair for pair in every if pair[1] in listed), (match, rowids)
+        sizes.add(min(len(rowids), 2))
+        unordered += rowids != sorted(rowids)
+        tied += len({rank for rank, _ in result}) < len(result)
+    assert len(scored) > 60 and sizes == {1, 2} and unordered and tied
+
+
 def _spellings(char):
     """Every way JSON may write this character."""
     pairs = char.encode("utf-16-be")

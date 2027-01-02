@@ -46,7 +46,9 @@ from .maintenance_abort import EXIT_FAILED, MaintenanceAbort
 from .maintenance_control import MAINTENANCE_RUN_ID_ENV
 from .paths import get_db_path, mkdir_runtime_directory
 from .pause import DEFAULT_PAUSE_SENTINEL_PATH, pause_applies_to_label, pause_sentinel_state
-from .pipeline.code_intelligence import _pid_is_alive, _pid_start_time
+from .process_start import kernel_start_time
+from .process_start import pid_is_alive as _pid_is_alive
+from .process_start import pid_start_time as _pid_start_time
 from .queue_io import (
     RECENT_WRITE_GRACE_SECONDS,
     QueueUnreadable,
@@ -557,15 +559,28 @@ def _watchdog_hold_lock(path: Path, *, wait=False):
         os.close(fd)
 
 
+def _hold_owner_identity() -> dict[str, Any]:
+    """Who holds the watchdog. 1.6.49 reads the first two; the kernel's start knows no zone or language."""
+    pid = os.getpid()
+    start = _pid_start_time(pid)
+    if not start:
+        raise MaintenanceAbort("watchdog owner unknown", detail=f"hold-state:{_launchd_label('fleet-watchdog')}")
+    identity = {"pid": pid, "pid_start_time": start}
+    if kernel_start := kernel_start_time(pid):
+        identity["pid_kernel_start"] = kernel_start
+    return identity
+
+
 def _watchdog_hold_owner_alive(path: Path) -> bool | None:
     try:
         record = json.loads(path.read_text())
-        pid, start = record["pid"], record["pid_start_time"]
+        kernel_start = record.get("pid_kernel_start")
+        pid, start = record["pid"], kernel_start or record["pid_start_time"]
         if path.is_symlink() or type(pid) is not int or pid <= 0 or not isinstance(start, str) or not start:
             raise ValueError
         if not _pid_is_alive(pid):
             return False
-        current = _pid_start_time(pid)
+        current = kernel_start_time(pid) if kernel_start else _pid_start_time(pid)
         if not current:
             raise ValueError
         return current == start
@@ -782,14 +797,10 @@ def _quiesce_services(services: Sequence[str], booted_out: dict[str, Any], now_f
             raise MaintenanceAbort(
                 "watchdog disabled state unknown", detail=f"state:{_launchd_label('fleet-watchdog')}"
             )
-        start = _pid_start_time(os.getpid())
-        if not start:
-            raise MaintenanceAbort("watchdog owner unknown", detail=f"hold-state:{_launchd_label('fleet-watchdog')}")
         _write_hold(
             path,
             dict(
-                pid=os.getpid(),
-                pid_start_time=start,
+                **_hold_owner_identity(),
                 started_at=dt.datetime.now(dt.UTC).isoformat(),
                 operator_disabled=disabled,
                 jobs=[],

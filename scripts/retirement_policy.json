@@ -112,6 +112,24 @@
         "target": "socket.socket().connect"
       }
     },
+    "0347db8f3e05c300cbf62580fe297ca34bd16e506d0216630f3e0a26c343d4f0": {
+      "non_cloud_purpose": "BrainBar launches the local Python search helper and reads search replies over a Unix socket. A failed reply triggers local database search.",
+      "site": {
+        "body_sha256": "84c30f210a3d48e0396fe56dae6602a06795c2c01be8a4dea776173e2f25602d",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/HybridSearchHelperClient.swift"
+      }
+    },
+    "03d49cb2e193688f417a543813295bdab0210e065d1635cf8182d6ed7688c3fd": {
+      "non_cloud_purpose": "Load the standard-library FFI for the transcript backup's local file clone on macOS (libc clonefile). No library path, network or model sender.",
+      "site": {
+        "call_sha256": "669c8db7bfb9b4e64a7aa5f9239cbd229a5c460f228936e83d225f5ab2176b82",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/session_stores.py",
+        "target": "import ctypes"
+      }
+    },
     "041e3b7ae74566732035e7acf8ffc81febd89724aabf4d2417b62110aecbdbcd": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/maintenance.py <module>._git_toplevel",
       "site": {
@@ -160,14 +178,6 @@
         "owner": "<module>.MaintenanceHold._states",
         "path": "src/brainlayer/maintenance_control.py",
         "target": "self.client.request"
-      }
-    },
-    "07714fec7e9b8883643234ae3b1a41743463b648a792ff68b9e3dda77aebf085": {
-      "non_cloud_purpose": "Send first-turn test requests to BrainBar through the local UID-checking stdio adapter.",
-      "site": {
-        "body_sha256": "22bf51ff6b78ac02aa2053a24792452599c747ea0b809ee2ccb91cb4678d0139",
-        "kind": "non_python_source",
-        "path": "scripts/smoke/firstturn-brainlayer-smoke.sh"
       }
     },
     "0870cee1242ff69b43e2ebfdf8df3ab79cad1a414500e217dcdedc00172f6028": {
@@ -450,14 +460,6 @@
         "target": "ctypes.CDLL"
       }
     },
-    "11047932b3cd1cddfa8d4790dc6e7c91907d6016170fe4220e365b10b6be6b73": {
-      "non_cloud_purpose": "BrainBar launches the local Python search helper and reads search replies over a Unix socket. A failed reply triggers local database search.",
-      "site": {
-        "body_sha256": "8957a0447a17449d2876d688a12f7fa96cd512ba1d933052b3c3f14e57acae10",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/HybridSearchHelperClient.swift"
-      }
-    },
     "112d687b968f7faa4aba6ceb54241306239ff28827e425fb8cfb8c914f90ef26": {
       "non_cloud_purpose": "Retry the local ps query once when it times out.",
       "site": {
@@ -496,6 +498,16 @@
         "owner": "<module>.run",
         "path": "scripts/search_latency_bench.py",
         "target": "subprocess.TimeoutExpired"
+      }
+    },
+    "11a3824d187226e8cac3f6515af5f0a06d3c3819d8bee69c8041483c65229bba": {
+      "non_cloud_purpose": "Start and stop local test processes for the push gate.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "scripts/ci/local_suite.py",
+        "target": "import subprocess"
       }
     },
     "12ab97afccad3102bd0767c66e327c217703543c9c08924b540b85ed9bc6179f": {
@@ -706,6 +718,16 @@
         "target": "self._queue.put"
       }
     },
+    "17e421fa1866fb79025d8a0f163f27db63a99df73dba82e4d9a5617d3bb2898d": {
+      "non_cloud_purpose": "Load macOS libproc to read a local process's start time from the kernel.",
+      "site": {
+        "call_sha256": "f0039d7e1aecd275445d53ccb4f04939a5dc089d35d5757dc3eb6953a0057f65",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>.kernel_start_time",
+        "path": "src/brainlayer/process_start.py",
+        "target": "ctypes.CDLL"
+      }
+    },
     "184717a76320ccc9d6d5d40d57fa0452cf280ebfe99356d0a09fcb12ad05dab1": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/maintenance.py <module>.run_command subprocess.CompletedProcess.",
       "site": {
@@ -734,16 +756,6 @@
         "owner": "<module>._status_count_unembedded",
         "path": "src/brainlayer/cli/__init__.py",
         "target": "sqlite3.connect"
-      }
-    },
-    "1a171a66bdadb9823369e3bc1d2d4d6117a805435cba18b2d39ed548db97e82a": {
-      "non_cloud_purpose": "Runs /bin/cp -c to clone a local store file into the staging folder; no network.",
-      "site": {
-        "call_sha256": "56f0e5131b3fb2433ef18ad33da8063456c50f9c6d826ba5b6bc3f223a8401fa",
-        "kind": "child_process",
-        "owner": "<module>._copy_file",
-        "path": "src/brainlayer/session_stores.py",
-        "target": "subprocess.run"
       }
     },
     "1a1be2d88c61f4d6dc49ff176827bfb96e3824b8044766e6cedd1fe5f0e126ba": {
@@ -794,6 +806,16 @@
         "owner": "<module>._detected_default_read_pool_size",
         "path": "src/brainlayer/mcp/_shared.py",
         "target": "subprocess.run"
+      }
+    },
+    "1b247cbba67a2a803221b825517229939a7dca710969e4b9c52625e556d1fb74": {
+      "non_cloud_purpose": "Local age and zstd subprocesses stream compressed database backups and verify restored bytes. No model endpoint.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/backup_lock.py",
+        "target": "import subprocess"
       }
     },
     "1b57650e6a3f5cc373432f49165bdefad749f09f015e5ac68d115bed53d7f635": {
@@ -1336,6 +1358,16 @@
         "target": "subprocess.TimeoutExpired"
       }
     },
+    "299698eb33ff2c2cb3cf17624263f8fcd8e4162d6344552c546186ab0768b56e": {
+      "non_cloud_purpose": "Read local Mach HOST_CPU_LOAD_INFO counters to limit parallel FTS readers on a busy Mac. No network or model.",
+      "site": {
+        "call_sha256": "d2c1bdab63bd2fb4eeac61f38341f799c24b10a34e8b42981b38e38f872ff410",
+        "kind": "callable_reference",
+        "owner": "<module>._cpu_ticks",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "ctypes.c_uint"
+      }
+    },
     "29a4557405fe2d0b206f1b8c0f51a2fb440705353263a5dad4847ecf8f9288e3": {
       "non_cloud_purpose": "Retained module dependency binding: src/brainlayer/mcp/search_handler.py <module>",
       "site": {
@@ -1572,6 +1604,14 @@
         "path": "brain-bar/Sources/BrainBar/BrainBusClient.swift"
       }
     },
+    "308d9e333d866395d8bd3eadcdfb49332a54fa5927fb36919bc5dca0a2473781": {
+      "non_cloud_purpose": "Send first-turn test requests to BrainBar through the local UID-checking stdio adapter.",
+      "site": {
+        "body_sha256": "7632997da68f1feec899951a419a4ba5ec959b627b4fe3dbbfde1d17ba919a0d",
+        "kind": "non_python_source",
+        "path": "scripts/smoke/firstturn-brainlayer-smoke.sh"
+      }
+    },
     "30ac96d42bb27eb338d14a8cd3dd08306576ac820ff4e5928159708f1c961e3a": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/jsonl_backup.py <module>.copy_archive_to_icloud subprocess.TimeoutExpired.",
       "site": {
@@ -1742,6 +1782,16 @@
         "target": "subprocess.run"
       }
     },
+    "3417a632ade037095d0e0e2ea6ab5927c0b7aed6e03680d5d1a3111f9de84a04": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/brainlayer-prompt-search.py <module>.main",
+      "site": {
+        "call_sha256": "503a04340729648136b17e3ed5baf1c575fecd40259883c0a084525838ce7ac1",
+        "kind": "generic_send",
+        "owner": "<module>.main",
+        "path": "hooks/brainlayer-prompt-search.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "3422b3fef4419bbb6b9b2791a0052e0f5962039faa61ab3b8e855f3c8d65d556": {
       "non_cloud_purpose": "Local Git merge-base resolves the immutable dependency baseline; no shell, network, or model send.",
       "site": {
@@ -1799,16 +1849,6 @@
         "kind": "import_binding",
         "owner": "<module>",
         "path": "src/brainlayer/zstd_stream.py",
-        "target": "import subprocess"
-      }
-    },
-    "350ee84af108a114561ce291a093b0015db355d41ba21d0dfaf575f793d2ecd0": {
-      "non_cloud_purpose": "Imported only for the local /bin/cp clone of a store file; no network.",
-      "site": {
-        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
-        "kind": "import_binding",
-        "owner": "<module>",
-        "path": "src/brainlayer/session_stores.py",
         "target": "import subprocess"
       }
     },
@@ -2072,6 +2112,16 @@
         "target": "requests.Session().close"
       }
     },
+    "3c931e467ada6177a0cb92a61d57eb598a4cb6ec2b8ad3414a36901ed235d46e": {
+      "non_cloud_purpose": "Local age-keygen or age validation of backup key configuration before a snapshot. No model endpoint.",
+      "site": {
+        "call_sha256": "b4b03695ca592e26a540020a9d91543dc3a1df9bd716c40d9d6942187dd79d1f",
+        "kind": "child_process",
+        "owner": "<module>.load",
+        "path": "src/brainlayer/backup_lock.py",
+        "target": "subprocess.run"
+      }
+    },
     "3cdf2e247726a9d74edc7c7cb715986282b5a132838060e77f1db120ae6c7685": {
       "non_cloud_purpose": "Local cask recovery and identity verification only: bounded launchctl, ps/lsof vnode inspection, or supervised installed activation CLI; no cloud/enrichment sender. src/brainlayer/brainbar_auto_activation.py import subprocess",
       "site": {
@@ -2102,14 +2152,6 @@
         "target": "sqlite3.connect"
       }
     },
-    "3d1a1eaa8e35522a605402a8526f9cf2120d8d1d19c286ccd3a5808510844117": {
-      "non_cloud_purpose": "Local Unix-domain MCP server counts unanswered requests and reports aggregate wait times. No cloud endpoint or model sender.",
-      "site": {
-        "body_sha256": "d357021c2acd594b0982115e2200bc84a9c0f0d64a6750f7c81c734a72f97368",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/BrainBarServer.swift"
-      }
-    },
     "3d4cb5c1c43edc9d75ecc75d0dceedd7483a23de930feb6ac3d931c53e2b63b1": {
       "non_cloud_purpose": "Retained module dependency binding: scripts/observability_eval.py <module>",
       "site": {
@@ -2118,6 +2160,16 @@
         "owner": "<module>",
         "path": "scripts/observability_eval.py",
         "target": "import subprocess"
+      }
+    },
+    "3d9c8abeb3acfff7f0e8d13fac126b45b435dc4397cbc3e7da7c2ccebe970b70": {
+      "non_cloud_purpose": "Local buffer for the kernel's process record; no transport.",
+      "site": {
+        "call_sha256": "aef6bf10a9f68d6a6b540186fa5be44d785ebc76c1384de6389197a9d0b9cf88",
+        "kind": "transport_call",
+        "owner": "<module>.kernel_start_time",
+        "path": "src/brainlayer/process_start.py",
+        "target": "ctypes.create_string_buffer"
       }
     },
     "3db4b980af152e35cc74df1f0f9d8046ffa4676fd204831bc5a8bd0f5e03b630": {
@@ -2280,6 +2332,16 @@
         "target": "self.sock.sendall"
       }
     },
+    "4353ed17d6bf4ef6140a0780967c5ab70912ed4c81ad17a031f5d5d12d995751": {
+      "non_cloud_purpose": "Read local Mach HOST_CPU_LOAD_INFO counters to limit parallel FTS readers on a busy Mac. No network or model.",
+      "site": {
+        "call_sha256": "63f3d591faf9b5f97538f62585e650eb7fe92590679fb74300b785100e68893d",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>._host_stats",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "ctypes.CDLL"
+      }
+    },
     "4366c90a917e97800bed0f6f4f6baf82d96ec9570f22a9289c9e5bca2f378fe2": {
       "non_cloud_purpose": "Local macOS fsetxattr on an already open file, to keep the question record out of Time Machine; no network, model or sender.",
       "site": {
@@ -2348,14 +2410,6 @@
         "owner": "<module>.rollback_repair",
         "path": "src/brainlayer/index_completeness.py",
         "target": "sqlite3.connect"
-      }
-    },
-    "460fcc204ff381c56455684da4f330e33ba5c7da0601de9b64ccfb668232db78": {
-      "non_cloud_purpose": "The daemon links the same local Python search client. It checks the error flag on Unix socket replies before local fallback.",
-      "site": {
-        "body_sha256": "8957a0447a17449d2876d688a12f7fa96cd512ba1d933052b3c3f14e57acae10",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBarDaemon/HybridSearchHelperClient.swift"
       }
     },
     "467be13b80bc6a7268fcf15825d12eed132b21f11f3425713fff6041f32942da": {
@@ -2548,6 +2602,16 @@
         "target": "subprocess.run"
       }
     },
+    "4aee771395684bd0b636743913f032eb52a071b02a8ccedf06e70282fac2c8e2": {
+      "non_cloud_purpose": "Local URL encoding for in-memory comparisons during private store cleanup. No requests, network access or model sender.",
+      "site": {
+        "call_sha256": "8a4dee9217d10fdea97989d26e899ef0efccb6f93a531e91f6d9f46830dc419b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/store_rules.py",
+        "target": "from urllib.parse import quote, quote_plus"
+      }
+    },
     "4b9b97737314e11702ffe1c4cc3153977f02db0788ce25a808a4e40c8810f446": {
       "non_cloud_purpose": "Bind stdlib importlib.machinery.PathFinder for read-only installed module spec resolution without package execution; no dynamic model loader, network transport or model sender.",
       "site": {
@@ -2556,6 +2620,16 @@
         "owner": "<module>",
         "path": "scripts/ci/crash_sweep_gate.py",
         "target": "from importlib.machinery import PathFinder"
+      }
+    },
+    "4ba765d94098b4d2aad478a15aa74461b36fd7198e546652064685ce3b2455a9": {
+      "non_cloud_purpose": "Local age and zstd subprocesses stream compressed database backups and verify restored bytes. No model endpoint.",
+      "site": {
+        "call_sha256": "7b62b41a51f8d6b8ae29a9ff02cbad57bc2c098367f020703a2289e21a008e9d",
+        "kind": "child_process",
+        "owner": "<module>._pipe",
+        "path": "src/brainlayer/backup_lock.py",
+        "target": "subprocess.Popen"
       }
     },
     "4bbc6645db14d4ddf526abe06b406e309f1974cd51e8a91bf88cc05cef0c49e2": {
@@ -2716,16 +2790,6 @@
         "owner": "<module>._default_command_runner",
         "path": "src/brainlayer/health_check.py",
         "target": "subprocess.TimeoutExpired"
-      }
-    },
-    "51207c935d285ddb8928eecb14feeabbb22062e3200f227bb8379723b9f0f487": {
-      "non_cloud_purpose": "In-memory dictionary lookup of a session's exported note name while writing a local Obsidian plan note; no network or cloud/model sender.",
-      "site": {
-        "call_sha256": "449b4f0892683613032407f00c50838a7d31d4b060a8ca4b943953366e53f50c",
-        "kind": "generic_send",
-        "owner": "<module>.generate_plan_note",
-        "path": "src/brainlayer/pipeline/obsidian_export.py",
-        "target": "session_notes or {}.get"
       }
     },
     "5156aa55851345d0016c5c52eb324f24852cc1e788d6ce3496fb60404f7813d7": {
@@ -3058,16 +3122,6 @@
         "target": "socket.socket()"
       }
     },
-    "5bbb0cda3cd45afe2ee0c349bd0a3b36d68eb1a26bfeb45c43d8ea124916c439": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/brainlayer-prompt-search.py <module>.run_fts_search",
-      "site": {
-        "call_sha256": "8b40476a34e79505bbc35e6f1fc6e29aaa3cf8e2659a44028b6d0f090cab35c0",
-        "kind": "generic_send",
-        "owner": "<module>.run_fts_search",
-        "path": "hooks/brainlayer-prompt-search.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "5c09fef07bad640244445a52702b8d9c01a47c2276f2917d356ec769cf5f0ded": {
       "non_cloud_purpose": "import of subprocess for the relay's ssh reader. Health relay reads the M1's local BrainLayer health JSON files over the existing 'ssh m1' alias (BatchMode, strict host keys, bounded output); no model, network API or cloud call.",
       "site": {
@@ -3138,16 +3192,6 @@
         "target": "subprocess.run"
       }
     },
-    "5e39eba7ef504b91db45d7c0f0b4a8d4908f01d95537d469024ed6cc61f6fac8": {
-      "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
-      "site": {
-        "call_sha256": "d7c8f92185c7d7a3310c38077dbc7809651d8bb5b60722dad01ef0ccdf26de8f",
-        "kind": "generic_send",
-        "owner": "<module>._count_chunks",
-        "path": "src/brainlayer/backup_daily.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "5efbc0753a92f2f18e4025347c2c15928aa84bf1954f547141ff6d1787dc3de6": {
       "non_cloud_purpose": "Existing local hostname metadata or AF_UNIX BrainBar/MCP helper transport; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper.serve_forever socket.socket().settimeout.",
       "site": {
@@ -3216,6 +3260,14 @@
         "owner": "<module>._ollama_generate",
         "path": "src/brainlayer/pipeline/longitudinal_analyzer.py",
         "target": "client.post"
+      }
+    },
+    "60b89b1677de19617957f0a1dd1e3c17dd21d4c30370c5ad952cced0510b47a1": {
+      "non_cloud_purpose": "Local Unix-domain MCP server counts unanswered requests and reports aggregate wait times. No cloud endpoint or model sender.",
+      "site": {
+        "body_sha256": "7139571cd3c9ff78c7d94ef5204ac6e387f342e88ded2fd32392802bbdf587ca",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/BrainBarServer.swift"
       }
     },
     "60c5ff4a2f8d2d8b5b830bca9e1ac3d3a957568f57162f2de06291d67a442733": {
@@ -3868,6 +3920,16 @@
         "target": "requests.Timeout"
       }
     },
+    "6ffef2141260a87eadc3e4bd53811da549f1c0397097f8f4cc089e055a2d24b5": {
+      "non_cloud_purpose": "Read local Mach HOST_CPU_LOAD_INFO counters to limit parallel FTS readers on a busy Mac. No network or model.",
+      "site": {
+        "call_sha256": "669c8db7bfb9b4e64a7aa5f9239cbd229a5c460f228936e83d225f5ab2176b82",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "import ctypes"
+      }
+    },
     "7000b1aac5396c337df05ca3ffdf0a27e49df836f2693add674f75bbf49a09bf": {
       "non_cloud_purpose": "Operator-only live Codex App MCP probe over the existing daemon AF_UNIX WebSocket control socket. Uses local thread/start, turn/start, thread/read and own-turn interrupt; does not create a listener or connect an Internet model endpoint. The installed agent retains its own provider configuration and may invoke its model provider; no BrainLayer production model backend is restored. Site: <module>.AppSocket.__init__ self.send.",
       "site": {
@@ -3908,6 +3970,14 @@
         "target": "import subprocess"
       }
     },
+    "70f6dd53fdb4a3656c8f4370ae91d61c1ee517a7e73641b490a6eabd9701cbdd": {
+      "non_cloud_purpose": "Local Unix-domain MCP server counts unanswered requests and reports aggregate wait times. No cloud endpoint or model sender.",
+      "site": {
+        "body_sha256": "7139571cd3c9ff78c7d94ef5204ac6e387f342e88ded2fd32392802bbdf587ca",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
+      }
+    },
     "7141d57f75021dc180ce0891800e1ad8eb12ac3285c6d96717a0346110633c47": {
       "non_cloud_purpose": "Local read-only (mode=ro, query_only) SQLite open of the BrainLayer database to plan T3 thread side-table rows (session conversation ids and high-water marks) before the short local write; no network or model sender. Site: src/brainlayer/ingest/t3.py <module>._write_side_tables sqlite3.connect.",
       "site": {
@@ -3916,6 +3986,16 @@
         "owner": "<module>._write_side_tables",
         "path": "src/brainlayer/ingest/t3.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "7248fffa6c0ef22e22eb48f8ca2e76a5e3aa2344d24bf248fa78f240143d0cfd": {
+      "non_cloud_purpose": "Read local Mach HOST_CPU_LOAD_INFO counters to limit parallel FTS readers on a busy Mac. No network or model.",
+      "site": {
+        "call_sha256": "4e507de8bba7654c12e7034a8a53a8bd5c5e347346b13003967b3553c01edda0",
+        "kind": "transport_call",
+        "owner": "<module>._cpu_ticks",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "ctypes.c_uint * 4"
       }
     },
     "726262acac34f424fcb85e0ba8e0479aee90e9b3ed2f7a24ce5158c8d623bd4b": {
@@ -3946,6 +4026,14 @@
         "owner": "<module>._default_command_runner",
         "path": "src/brainlayer/health_check.py",
         "target": "subprocess.CompletedProcess"
+      }
+    },
+    "72e917dc7cc1c8a34bc4523960b8bc1f341a4435a6f10616b499dbb38f7f7c5a": {
+      "non_cloud_purpose": "Local read-only status question to BrainLayer's own supervisor over an owner-only Unix socket; no network.",
+      "site": {
+        "body_sha256": "bc5737e75a49729c10b0137b4a16a4a52789ef556d05eba8c95a53b2b3709b3e",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/SupervisorStatusSocket.swift"
       }
     },
     "733f9ebb9e9a64e0b82e47432ccb4bb12718f467b800411d9bf38c5b336b3ff9": {
@@ -4288,6 +4376,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "7e8ebf2b779b50fea9745bbe2fc6a63c136794ad831e94fa044c62ba14e7755b": {
+      "non_cloud_purpose": "Report a failed local process look-up while a stopped test run is cleaned up.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.process_snapshot",
+        "path": "scripts/ci/local_suite.py",
+        "target": "subprocess.SubprocessError"
+      }
+    },
     "7f473b9df716b6697971d1b0573a23c86bcd4cde3438f886459a3fc4d9f0819f": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/ingest/t3.py <module>.T3Reader._connect",
       "site": {
@@ -4506,14 +4604,6 @@
         "owner": "<module>._important_usage_capacity_bytes",
         "path": "src/brainlayer/disk_space.py",
         "target": "subprocess.run"
-      }
-    },
-    "8654d9d2a981a8b329264a449c387c03d5ec4b0d9cc51b5efd83a760690c8751": {
-      "non_cloud_purpose": "Verify the owner of the local supervisor socket before requesting an update drain.",
-      "site": {
-        "body_sha256": "bf591a73fcffa51773e6c78d869a151c10a571906e7409d5f92241fadfd9e930",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
       }
     },
     "8670771ec5de78de96ff3727d306c32b3e13605688ea34ec4fda03639ba0c865": {
@@ -4896,6 +4986,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "9120fdb0c5dc04be93616c42f93ad0172cee65d843f8042461378ce5511607cd": {
+      "non_cloud_purpose": "Local age-keygen or age validation of backup key configuration before a snapshot. No model endpoint.",
+      "site": {
+        "call_sha256": "c86c9c6364b056b6f142bfa695206b46c2b5caf73305e9204f37707b00de3c32",
+        "kind": "child_process",
+        "owner": "<module>.load",
+        "path": "src/brainlayer/backup_lock.py",
+        "target": "subprocess.run"
+      }
+    },
     "914d9965f99d76c3b11d36041f8b2a2db2585ed21ba1f53a9342c6922c562a4a": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/setup.py <module>.install_launchd subprocess.TimeoutExpired.",
       "site": {
@@ -4914,6 +5014,16 @@
         "owner": "<module>._read_sources",
         "path": "scripts/health_relay/health_relay.py",
         "target": "import ctypes"
+      }
+    },
+    "920a866c5836e95856a1ec76a45e30bf49635baeb3e0ceb251315558f85f3bbc": {
+      "non_cloud_purpose": "Local read-only (mode=ro, query_only) SQLite open of the BrainLayer database for the notes on the session start card, bounded by the hook's deadline; no network or model sender. Site: hooks/brainlayer-session-start.py <module>.main sqlite3.connect.",
+      "site": {
+        "call_sha256": "be4998b4527346607e95ff2d83a5b1d633a354e4951d8a4bccd73739e7965323",
+        "kind": "generic_send",
+        "owner": "<module>.main",
+        "path": "hooks/brainlayer-session-start.py",
+        "target": "sqlite3.connect"
       }
     },
     "921b44e83b13b4a6fe239cd6ff8972dd921013e699fdd71e43e54d9abaa1ce9a": {
@@ -4964,6 +5074,14 @@
         "owner": "<module>.gated_spawn",
         "path": "src/brainlayer/supervisor_guard.py",
         "target": "subprocess.Popen"
+      }
+    },
+    "92fb4c16310f339c7585f3bb5d4fe4f877110c37918328d14dcaf410e8622d0a": {
+      "non_cloud_purpose": "Local read-only status question to BrainLayer's own supervisor over an owner-only Unix socket; no network.",
+      "site": {
+        "body_sha256": "bc5737e75a49729c10b0137b4a16a4a52789ef556d05eba8c95a53b2b3709b3e",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/SupervisorStatusSocket.swift"
       }
     },
     "932765cca120e7c15654ccd4602c9220aa12d228c16a73d400d8d09266b34ec1": {
@@ -5044,6 +5162,14 @@
         "owner": "<module>",
         "path": "src/brainlayer/drive_archive.py",
         "target": "import subprocess"
+      }
+    },
+    "96ed46d45d7a74446635611a39beb88c54e8936acb3517e18106dc4fffba82c3": {
+      "non_cloud_purpose": "The daemon links the same local Python search client. It checks the error flag on Unix socket replies before local fallback.",
+      "site": {
+        "body_sha256": "84c30f210a3d48e0396fe56dae6602a06795c2c01be8a4dea776173e2f25602d",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/HybridSearchHelperClient.swift"
       }
     },
     "96fc029fb9849f69bdac59d6787159030ac33dbf5fa5abd3051ff85b272c48c3": {
@@ -5246,6 +5372,16 @@
         "target": "import socket"
       }
     },
+    "9c248c838f768bfdb2fdbfe50328bcd59116f08569e9ca9d9c51fdce799b8b03": {
+      "non_cloud_purpose": "Read local process ids, parents, groups and start times with /bin/ps while a stopped test run is cleaned up.",
+      "site": {
+        "call_sha256": "1a49253e223bdabf46784c3eb9227d5ab52776596e96f0f6ba2740fb92724b5f",
+        "kind": "child_process",
+        "owner": "<module>.process_snapshot",
+        "path": "scripts/ci/local_suite.py",
+        "target": "subprocess.check_output"
+      }
+    },
     "9c307fa89e68026c119bc8f2f716968653e6e22550f11af0a71b3fbe5b774cbe": {
       "non_cloud_purpose": "Owner-only AF_UNIX supervisor JSON status/pause/resume/restart control with UID/path validation; no TCP/MCP/cloud/model send.",
       "site": {
@@ -5394,6 +5530,14 @@
         "owner": "<module>._upload_requests_md5",
         "path": "src/brainlayer/backup_retention_invariant.py",
         "target": "urllib.parse.urlsplit"
+      }
+    },
+    "a024f39222a6a62fd8c2133fbb05683139d3a44cd32a0ba183d8c9f825452342": {
+      "non_cloud_purpose": "Verify the owner of the local supervisor socket before requesting an update drain.",
+      "site": {
+        "body_sha256": "4ffa440da4d8dec6c61cc3c1bc5ff91137b9c7d2ce526e25eea087bac5ceef69",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
       }
     },
     "a02ded347dbbdc50a0bbaed42dab767dc2a8e2074acee991df693ac64fc73242": {
@@ -5684,6 +5828,16 @@
         "target": "client.connect"
       }
     },
+    "a8dda8c0df98d36303263c25d067949904ee65bf3f5c20600e9db1e7a74bdf94": {
+      "non_cloud_purpose": "Keep the local test suite in one part when the memory size cannot be read.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.capable_mac",
+        "path": "scripts/ci/local_suite.py",
+        "target": "subprocess.SubprocessError"
+      }
+    },
     "a91912acc200781dc7fdc0eb419c4b963a25c5a393148adeaaf96f9d2e2d9824": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/jsonl_backup.py <module>._trash_icloud_item subprocess.CalledProcessError.",
       "site": {
@@ -5782,16 +5936,6 @@
         "owner": "<module>.drive_offload_holds",
         "path": "src/brainlayer/drive_archive.py",
         "target": "subprocess.run"
-      }
-    },
-    "ac557067f4e8715e509353b96809933858a0b22c8d3a19b76048a4c12e46af40": {
-      "non_cloud_purpose": "Local read-only (mode=ro, query_only) SQLite open of the BrainLayer database for the notes on the session start card, bounded by the hook's deadline; no network or model sender. Site: hooks/brainlayer-session-start.py <module>.main sqlite3.connect.",
-      "site": {
-        "call_sha256": "011dbe52478ffd4d0e1d45caa8582db36efd187fcec512ea54044164abe1e8e4",
-        "kind": "generic_send",
-        "owner": "<module>.main",
-        "path": "hooks/brainlayer-session-start.py",
-        "target": "sqlite3.connect"
       }
     },
     "ad6522adc4bc39857a4d36d679d90aa650e061e10c9246d5289d36ffce90ccd9": {
@@ -6044,6 +6188,16 @@
         "target": "ctypes.c_int"
       }
     },
+    "b1497049800130e171c62738f33a5abd5396c8072a670933d52a2e99a777b87b": {
+      "non_cloud_purpose": "Start the local test suite's watchdog and its parts on this Mac.",
+      "site": {
+        "call_sha256": "f2d75dafeef688141a7cd6cbd849b714f981301de262ae77e7aa9480b88ffc33",
+        "kind": "child_process",
+        "owner": "<module>.run_jobs",
+        "path": "scripts/ci/local_suite.py",
+        "target": "subprocess.Popen"
+      }
+    },
     "b15ef19c256fb21cc55d124d50e9501f785e99df0abe31780b9723135b3e67a1": {
       "non_cloud_purpose": "Local macOS Foundation volume-capacity query via pinned osascript, including subprocess exception/type metadata; no network or cloud/model sender.",
       "site": {
@@ -6282,6 +6436,16 @@
         "owner": "<module>._icloud_item_state",
         "path": "src/brainlayer/jsonl_backup.py",
         "target": "subprocess.CalledProcessError"
+      }
+    },
+    "b6b58356110018f34d81db032b4efe83b81552e912e3b1809d9d4c1e674f9ba5": {
+      "non_cloud_purpose": "Import ctypes for the local process start-time read by maintenance and writer locks.",
+      "site": {
+        "call_sha256": "669c8db7bfb9b4e64a7aa5f9239cbd229a5c460f228936e83d225f5ab2176b82",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/process_start.py",
+        "target": "import ctypes"
       }
     },
     "b6bcbea418b7fed44b98ccd247ec0a8ffb2364ddc0a48a955bf77c99f9f956cd": {
@@ -6524,16 +6688,6 @@
         "target": "ctypes.CDLL"
       }
     },
-    "bcd5b1258d871efc6bb5be61f65ccaa77b5a624bf8da242cfb262803c88b6814": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/brainlayer-prompt-search.py <module>.main",
-      "site": {
-        "call_sha256": "8b40476a34e79505bbc35e6f1fc6e29aaa3cf8e2659a44028b6d0f090cab35c0",
-        "kind": "generic_send",
-        "owner": "<module>.main",
-        "path": "hooks/brainlayer-prompt-search.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "bd03d1c620d4323bb9784dcf5b20149f63ea8ff0569b7ef710feb3ce33700e87": {
       "non_cloud_purpose": "Read only local kernel boot identity: Darwin libc sysctlbyname kern.boottime (timeval buffer), or Linux boot_id file. No subprocess/network/model sender.",
       "site": {
@@ -6762,6 +6916,16 @@
         "owner": "<module>",
         "path": "scripts/ci/crash_sweep_gate.py",
         "target": "import subprocess"
+      }
+    },
+    "c358598d65e21da14554c11d501effbc1f35c2c32bfe65237826a58ac365312e": {
+      "non_cloud_purpose": "Run the local test suite in one part on this Mac.",
+      "site": {
+        "call_sha256": "35fa87017f5aaac9abde8b62c26420969677349d58d7713e921d99817b100d43",
+        "kind": "child_process",
+        "owner": "<module>.run",
+        "path": "scripts/ci/local_suite.py",
+        "target": "subprocess.run"
       }
     },
     "c38b0e75ee5d77871cf379320bc3d4d631e2ffc8adc011c2eacf60b2d1691a17": {
@@ -7014,6 +7178,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "cb3813c9445fa0b01a7e92b92633c5691650c827df73fa6f9dddab41f7f1f76b": {
+      "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
+      "site": {
+        "call_sha256": "df8214da70550067f0b44cf86fa706bc5383d84abe283afd9ec58e64c1960cc3",
+        "kind": "generic_send",
+        "owner": "<module>._count_chunks",
+        "path": "src/brainlayer/backup_daily.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "cbaa405aa0e16df0fd564a2bebaa2740eddf8b90e5c0be3f54ba4c9b60c59303": {
       "non_cloud_purpose": "Private retirement guard/probe: capture original callables or blocked controls, local package metadata, and synthetic SQLite only; no candidate send admitted. Site: scripts/retirement_guard.py <module>.arm.FixtureProcess subprocess.Popen.",
       "site": {
@@ -7032,6 +7206,26 @@
         "owner": "<module>.main",
         "path": "scripts/sprint_gate.py",
         "target": "socket.gethostname"
+      }
+    },
+    "cc0b7198cb3281473779b1b3b3c10238da0b502f49c425283ba7a8bb3d6bcd30": {
+      "non_cloud_purpose": "Read local Mach HOST_CPU_LOAD_INFO counters to limit parallel FTS readers on a busy Mac. No network or model.",
+      "site": {
+        "call_sha256": "cdbcf403131a1aeebe22fdab99de61ec86e927cdb74acd398bc35d8babf5eeab",
+        "kind": "transport_call",
+        "owner": "<module>._cpu_ticks",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "ctypes.byref"
+      }
+    },
+    "cc736f629f3d2d3885f8e48e6867431daf5c4684cda51b5e375fa1812d13bbc7": {
+      "non_cloud_purpose": "Local URL encoding for in-memory comparisons during private store cleanup. No requests, network access or model sender.",
+      "site": {
+        "call_sha256": "f9447b030c5d9638d8c8a2cee49055934985bd69e297f34dec35064e9cfe1a2f",
+        "kind": "transport_call",
+        "owner": "<module>._forms",
+        "path": "src/brainlayer/store_rules.py",
+        "target": "urllib.parse.quote"
       }
     },
     "cd2edf1841c3b27ea0e46d7199891c2c30a584450d8d6213369b95bee884455c": {
@@ -7082,16 +7276,6 @@
         "owner": "<module>._post.attempt",
         "path": "scripts/health_relay/health_relay.py",
         "target": "urllib.error.HTTPError"
-      }
-    },
-    "ce128182c578e41cd630d63cac6ded17755ff6af4a5f473871fe39b9ebf73080": {
-      "non_cloud_purpose": "Drive backup resumable session creation and network timeout classification under a bounded recovery budget; no model API. Content type now names zstd for .zst archives.",
-      "site": {
-        "call_sha256": "3ff761fc4a093f9523c70368be48d83e75c421d9ef2c496051fad7a911e597b6",
-        "kind": "generic_send",
-        "owner": "<module>.upload_file_to_drive_raw",
-        "path": "src/brainlayer/backup_daily.py",
-        "target": "requests.post"
       }
     },
     "cf2412ae297c17775143acee0b8828f2284f8680b545dd61da273e5d4bf3a62b": {
@@ -7292,6 +7476,16 @@
         "owner": "<module>._read_sources",
         "path": "scripts/health_relay/health_relay.py",
         "target": "ctypes.byref"
+      }
+    },
+    "d6cdba97813933dd2d67fc8b7cb65de8cfe5d4cd295d72a78e5fc24c31ebd11d": {
+      "non_cloud_purpose": "Drive resumable upload session for database and transcript backups with a binary MIME type for locked files. No model endpoint.",
+      "site": {
+        "call_sha256": "d7331098cda110b46a94e7c69f31caa8bd5886e043238638981704687363ea0a",
+        "kind": "generic_send",
+        "owner": "<module>.upload_file_to_drive_raw",
+        "path": "src/brainlayer/backup_daily.py",
+        "target": "requests.post"
       }
     },
     "d6ec4c00a9d215c79c42f4e061cbf680e7a2ee7b0505b4cc72d2aec689e35886": {
@@ -7602,6 +7796,16 @@
         "target": "import socket"
       }
     },
+    "e247f1fd8e4fa4fc555a0a8ce0a7a4d436b847de5366b775f1ad8c079595f98a": {
+      "non_cloud_purpose": "Read-only local SQLite lookup of note text for blind packets. No network or model sender.",
+      "site": {
+        "call_sha256": "e231a91f0c3a0633443148b4a915d6045736dec5df22c972b44114b7d217c2fc",
+        "kind": "generic_send",
+        "owner": "<module>.texts",
+        "path": "scripts/question_sets.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "e25bb7c1fe38cd16a9dcee140fa1239ba55557c17bb43e8430de83c009e90fb0": {
       "non_cloud_purpose": "Import for the local memory scoreboard: subprocess runs local read-only macOS memory probes and socket only reads the hostname. No network or model sender.",
       "site": {
@@ -7660,6 +7864,16 @@
         "owner": "<module>.group_running",
         "path": "scripts/release_worktree.py",
         "target": "subprocess.run"
+      }
+    },
+    "e3f9e387fe35d4d9c73896b07ba5548aa68bf9405216247353ef142d2913c2e8": {
+      "non_cloud_purpose": "Resolve clonefile(2) in the current process's libc to clone a local app store into the backup's private work folder. Only two local file paths and a zero flag are passed; no network or model sender.",
+      "site": {
+        "call_sha256": "63f3d591faf9b5f97538f62585e650eb7fe92590679fb74300b785100e68893d",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>._clone",
+        "path": "src/brainlayer/session_stores.py",
+        "target": "ctypes.CDLL"
       }
     },
     "e408258b6be34298ce703eefdebf67358b2ed103e20cc2fc75a726d235053440": {
@@ -7812,6 +8026,16 @@
         "target": "self.client.request"
       }
     },
+    "e8fbd4eb583419176daf12596dd7789c5e64eca1ee4c9ce8d79b14b250d9414d": {
+      "non_cloud_purpose": "Read the local SQLite created_at index in read-only mode for daily project counts.",
+      "site": {
+        "call_sha256": "cf9bcfc79d56ea5f87f7246c40a9d0e953d1952309d3070b415ae787b64fe419",
+        "kind": "generic_send",
+        "owner": "<module>.project_note",
+        "path": "src/brainlayer/health_check.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "e927a0456e517fa5c92181e8f0b145e8251042c20ab0088e79c88b035bde3b5b": {
       "non_cloud_purpose": "Local Git rev-parse --verify commit peeling after the fresh source fetch; equality with the supplied SHA rejects annotated tags, blobs and trees before ancestry/build admission. Explicit bounded argv; no network or model sender.",
       "site": {
@@ -7852,12 +8076,14 @@
         "target": "sqlite3.connect"
       }
     },
-    "ea246caa345bf57f9006740263210eb742d4d9bf83e1fb372d386ed9b95fea48": {
-      "non_cloud_purpose": "Local Unix-domain MCP server counts unanswered requests and reports aggregate wait times. No cloud endpoint or model sender.",
+    "ea25ea924bb26ac8c534a50494ada9b590de9d1de8d837f63a76764828e1802e": {
+      "non_cloud_purpose": "Read this Mac's memory size with sysctl before the local test suite is split.",
       "site": {
-        "body_sha256": "d357021c2acd594b0982115e2200bc84a9c0f0d64a6750f7c81c734a72f97368",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
+        "call_sha256": "cb1f4a8a6f8970e5cabc016b915240140b9e58dd9d5ac58732d50f6cb18a51ba",
+        "kind": "child_process",
+        "owner": "<module>.capable_mac",
+        "path": "scripts/ci/local_suite.py",
+        "target": "subprocess.check_output"
       }
     },
     "ea3cbe84ff24dcca1786ba995ba3edb62eb4002c5c159c1f489ea1f4e5c412a1": {
@@ -8068,6 +8294,16 @@
         "target": "subprocess.check_output"
       }
     },
+    "efc622549b52348508eedaf4c55975d50eab756df3d0f881115a4185fc76c854": {
+      "non_cloud_purpose": "Import the exception type for the local sysctl performance core count used to size the SQLite reader pool.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "import subprocess"
+      }
+    },
     "eff1534f83d2b845bd7c63aa0f517a01d89dd81e456f12d11e557772be9fdb4f": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/post-commit.py <module>.main",
       "site": {
@@ -8176,6 +8412,16 @@
         "owner": "<module>",
         "path": "src/brainlayer/kg_promotion.py",
         "target": "from urllib.parse import quote"
+      }
+    },
+    "f1b19528b1cd7ea35a393b4db7aa4e72937893ba9a97739927c79e94867965d5": {
+      "non_cloud_purpose": "Local URL encoding for in-memory comparisons during private store cleanup. No requests, network access or model sender.",
+      "site": {
+        "call_sha256": "8b60e266647cc6273d91dfc0e9d4d7415563ca1dd925f8e82d6e6315ae2b1e79",
+        "kind": "transport_call",
+        "owner": "<module>._forms",
+        "path": "src/brainlayer/store_rules.py",
+        "target": "urllib.parse.quote"
       }
     },
     "f1bb5d6e260b6c981688b44602f6c20ecec379ce5ac1fce17651a13f3c5ef79e": {
@@ -8448,6 +8694,16 @@
         "target": "import subprocess"
       }
     },
+    "f960ccc690ec47a10b4d3e8d8e01d028f5601a74e64017a2215649832bd4aa8c": {
+      "non_cloud_purpose": "Local Counter lookup for balancing question kinds between sets. No network or model sender.",
+      "site": {
+        "call_sha256": "e1b8fcc36277c6b46169d1930956fb818d96af5c85e8ff2f6218d51d3ac10197",
+        "kind": "callable_reference",
+        "owner": "<module>.partition",
+        "path": "scripts/question_sets.py",
+        "target": "delta.get"
+      }
+    },
     "fa3f5b16bf754ffb6681c1b70e3c8ac635902a35a1b96c60748e62969e1ad363": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/dedupe_merge.py <module>._detect_git_sha subprocess.CalledProcessError.",
       "site": {
@@ -8476,6 +8732,16 @@
         "owner": "<module>._run_status_doctor_cli",
         "path": "src/brainlayer/cli/__init__.py",
         "target": "subprocess.TimeoutExpired"
+      }
+    },
+    "fae773f5e23a51ae5592463cbe0643471af5bd23cc475c346dea0e04afeeb92a": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/brainlayer-prompt-search.py <module>.run_fts_search",
+      "site": {
+        "call_sha256": "503a04340729648136b17e3ed5baf1c575fecd40259883c0a084525838ce7ac1",
+        "kind": "generic_send",
+        "owner": "<module>.run_fts_search",
+        "path": "hooks/brainlayer-prompt-search.py",
+        "target": "sqlite3.connect"
       }
     },
     "faf17c35b63145a2a5a138e3a51c26013f613444544153f3445f86e488ad4624": {
@@ -8558,6 +8824,16 @@
         "target": "subprocess.SubprocessError"
       }
     },
+    "fdc690bf79ad7d4eed61ba7c23f06df0568e0975f4cfeb4b22075c4c047faadb": {
+      "non_cloud_purpose": "Start the local test suite's watchdog and its parts on this Mac.",
+      "site": {
+        "call_sha256": "a2c6f2de89ad4f730988cfd8c92d1c38a8881187132c18fbf884ed60efa359a0",
+        "kind": "child_process",
+        "owner": "<module>.run_jobs",
+        "path": "scripts/ci/local_suite.py",
+        "target": "subprocess.Popen"
+      }
+    },
     "fe052773b013154e0b265f48da94b8e33bab53d829cd32606b221a09616a42fb": {
       "non_cloud_purpose": "Retained module dependency binding: src/brainlayer/archive_collapse.py <module>",
       "site": {
@@ -8598,6 +8874,16 @@
         "target": "socket.socket"
       }
     },
+    "ff01e40c2ac1f0b65623e5e63072d5417b204430deec1466b19f844d1e2537da": {
+      "non_cloud_purpose": "Local URL encoding for in-memory comparisons during private store cleanup. No requests, network access or model sender.",
+      "site": {
+        "call_sha256": "a03b612966f9957ea0e2dabc5666d9e1ebbcaa67de9d87f4e7872af7d88bc66e",
+        "kind": "transport_call",
+        "owner": "<module>._forms",
+        "path": "src/brainlayer/store_rules.py",
+        "target": "urllib.parse.quote_plus"
+      }
+    },
     "ff3854eb46455c3b00338247cee676d542a6dc04ac7f20f06cfa6a76f8028499": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/session-cleanup.py <module>.wal_checkpoint",
       "site": {
@@ -8608,6 +8894,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "ff7a3b21d8c159205ac1819e8e7ab7e89483382e1669d4cf0b8dfcd5946b73b0": {
+      "non_cloud_purpose": "Read local Mach HOST_CPU_LOAD_INFO counters to limit parallel FTS readers on a busy Mac. No network or model.",
+      "site": {
+        "call_sha256": "7171c5da580c04ce4e45126503608b0218f4003bccf5166cc4ada0d6e0386c5c",
+        "kind": "transport_call",
+        "owner": "<module>._cpu_ticks",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "ctypes.c_uint"
+      }
+    },
     "ffb44f5855fab4ba4929656c3c224cd2dc56fd18292bc76ff7f32b31362605d5": {
       "non_cloud_purpose": "Read a connected Unix socket's local peer UID using getpeereid or SO_PEERCRED, with no network or model endpoint.",
       "site": {
@@ -8616,6 +8912,16 @@
         "owner": "<module>.peer_uid",
         "path": "src/brainlayer/socket_hygiene.py",
         "target": "ctypes.byref"
+      }
+    },
+    "ffb51cc37a4e9e7c5a82825a7b765924565244e2ae9adec174e2f64f9eeafaca": {
+      "non_cloud_purpose": "Use two SQLite readers if the local sysctl performance core count fails. No network or model call.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>._default_width",
+        "path": "src/brainlayer/fts_readers.py",
+        "target": "subprocess.SubprocessError"
       }
     }
   }

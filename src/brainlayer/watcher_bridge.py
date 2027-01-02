@@ -41,6 +41,7 @@ from .chunk_write import insert_canonical_chunk, sqlite_text
 from .claude_paths import extract_claude_conversation_id as _extract_claude_conversation_id
 from .content_class import classify_content_class
 from .dedupe import (
+    TurnSession,
     find_duplicate,
     merge_duplicate_chunk,
     merge_existing_chunk_seen,
@@ -48,7 +49,7 @@ from .dedupe import (
     resolve_watcher_id,
 )
 from .ingest_guard import recursive_mcp_output_reason
-from .note_project import encoded_project, repository_project, session_folder
+from .note_project import encoded_project, folder_epoch, repository_project, session_folder
 from .number_mask import mask_for_storage, masked_fields
 from .paths import get_db_path
 from .pipeline.chunk import Chunk, chunk_content, line_spans
@@ -296,11 +297,12 @@ def should_skip_chunk_content(
     *,
     chunk_id: str | None = None,
     source_file: str | None = None,
+    joined_correction: bool = False,
 ) -> str | None:
     """Post-chunk filter. Returns skip reason or None to keep."""
     # Strip system-reminders from the final content
     cleaned = _strip_system_reminders(content)
-    if len(cleaned.strip()) < MIN_RAW_CONTENT_LENGTH:
+    if not joined_correction and len(cleaned.strip()) < MIN_RAW_CONTENT_LENGTH:
         return "system_reminder_residue"
 
     if recursive_mcp_output_reason(cleaned, chunk_id=chunk_id, source_file=source_file, reject_precompact=True):
@@ -465,7 +467,17 @@ def _content_class_for_visibility(base_content_class: str, visibility: str) -> s
 
 
 def _archive_reconciliation_stored(
-    db_path, chunk_id, content, created_at, project, content_type, *, hidden=None, held_conn=None, alias_project=None
+    db_path,
+    chunk_id,
+    content,
+    created_at,
+    project,
+    content_type,
+    *,
+    hidden=None,
+    held_conn=None,
+    alias_project=None,
+    turn_session=None,
 ):
     """A reread of acknowledged archive bytes is not another sighting.
 
@@ -498,6 +510,7 @@ def _archive_reconciliation_stored(
                     content_type=content_type,
                     hidden=hidden,
                     alias_project=alias_project,
+                    turn_session=turn_session,
                     exclude_sources=("t3",),
                 )[0]
                 is not None
@@ -524,6 +537,7 @@ def create_flush_callback(
     store = None if arbitrated else VectorStore(db_path or get_db_path())
     liveness_schema_ready = False
     source_projects: dict[str, tuple[str, str]] = {}
+    project_epoch = folder_epoch()
     resolved_source_identities: dict[str, tuple[int, int, int]] = {}
     unresolved_source_versions: dict[str, tuple[int, int] | None] = {}
     agy_gate = AgyAttributionGate(Path(db_path or get_db_path()).expanduser().parent / STATE_FILE_NAME)
@@ -573,7 +587,12 @@ def create_flush_callback(
         """Process raw JSONL entries through pipeline and insert into DB."""
         import time as _time
 
-        nonlocal pending_publication
+        nonlocal pending_publication, project_epoch
+        if project_epoch != (current_epoch := folder_epoch()):
+            # A previously unknown encoded folder may now have a unique local match.
+            source_projects.clear()
+            resolved_source_identities.clear()
+            project_epoch = current_epoch
         flush_start = _time.monotonic()
         metrics = IngestMetrics("watcher", "realtime", entries)
         if pending_publication is not None:
@@ -778,10 +797,16 @@ def create_flush_callback(
             entry_confirmed = True
 
             owner = None
+            joined_reply = False
             if classified is not None and classified.content_type == ContentType.USER_MESSAGE:
                 projected = owner_projection(classified.content)
                 if projected != classified.content:
                     owner = projected
+                    # A real sender switch disappears in the projection. A quoted
+                    # marker in user prose or a reminder must not relax the limit.
+                    marker = "User message:"
+                    if marker in classified.content:
+                        joined_reply = _strip_system_reminders(classified.content).count(marker) > owner.count(marker)
             for chunk in chunks:
                 clean_content = _strip_system_reminders(chunk.content)
                 secret_scrub_result = metrics.run("scrub", scrub_secrets, clean_content)
@@ -798,8 +823,27 @@ def create_flush_callback(
                 if chunk.metadata.get("queued"):
                     chunk_id += "-queued"
 
+                # A joined reply can occupy a whole short piece ("User message:\nStop.").
+                # Only a correction in the owner's part can exempt it from the length check.
+                tags = None
+                if chunk.content_type == ContentType.USER_MESSAGE:
+                    correction_text = clean_content
+                    if owner is not None:
+                        # Slice before cleaning. Redactions and sentence joins change length.
+                        left, right = chunk.source_span or (0, len(owner))
+                        visible = _strip_system_reminders(owner[left:right])
+                        correction_text = sqlite_text(mask_for_storage(scrub_secrets(visible).text)) if visible else ""
+                    correction_tags = build_correction_tags(correction_text, owner_only=owner is not None)
+                    if correction_tags:
+                        tags = json.dumps(correction_tags)
+
                 # Layer 4: Post-chunk content filter
-                skip_reason = should_skip_chunk_content(clean_content, chunk_id=chunk_id, source_file=source_file)
+                skip_reason = should_skip_chunk_content(
+                    clean_content,
+                    chunk_id=chunk_id,
+                    source_file=source_file,
+                    joined_correction=joined_reply and tags is not None,
+                )
                 if skip_reason:
                     skipped += 1
                     continue
@@ -829,17 +873,6 @@ def create_flush_callback(
                     metadata["secret_scrub_quarantine_count"] = len(secret_scrub_result.quarantine)
                 if claude_conversation_id:
                     metadata["claude_conversation_id"] = claude_conversation_id
-                tags = None
-                if chunk.content_type.value == "user_message":
-                    correction_text = clean_content
-                    if owner is not None:
-                        # Slice before cleaning. Redactions and sentence joins change length.
-                        left, right = chunk.source_span or (0, len(owner))
-                        visible = _strip_system_reminders(owner[left:right])
-                        correction_text = sqlite_text(mask_for_storage(scrub_secrets(visible).text)) if visible else ""
-                    correction_tags = build_correction_tags(correction_text, owner_only=owner is not None)
-                    if correction_tags:
-                        tags = json.dumps(correction_tags)
                 chunk_origin = detect_chunk_origin(clean_content)
                 base_content_class = classify_content_class(
                     clean_content,
@@ -876,6 +909,7 @@ def create_flush_callback(
                             chunk.content_type.value,
                             hidden=is_hidden_source_class(source_class),
                             alias_project=id_project,
+                            turn_session=TurnSession(conversation_id, metadata.get("codex_native_session_id")),
                             held_conn=store.conn if store is not None else None,
                         )
                     except ArchiveCheckpointHeldError as error:

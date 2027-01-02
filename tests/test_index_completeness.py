@@ -817,6 +817,79 @@ def test_repair_refuses_the_live_db(tmp_path: Path, monkeypatch):
         repair_index_completeness(live, git_sha=GIT_SHA, apply=True)
 
 
+@pytest.mark.parametrize("later", ["edit", "pointer", "missing", "summary"])
+def test_rollback_refuses_changed_repair_rows(store: VectorStore, later):
+    _add(store, "editable", content="old rosemary wording")
+    _add(store, "other", content="blue whale migration")
+    store.conn.execute("UPDATE chunk_fts_rowids SET fts_rowid=999 WHERE chunk_id='editable'")
+    store.close()
+    result = repair_index_completeness(store.db_path, git_sha=GIT_SHA, apply=True)
+    slot = _fts_snapshot(store)["chunks_fts"][-1][0]
+    assert result.chunks_touched == 1
+    if later == "edit":
+        with VectorStore(store.db_path) as writer:
+            assert writer.update_chunk("editable", content="corrected marigold wording")
+    else:
+        with closing(_sqlite(store)) as conn, conn:
+            if later == "pointer":
+                conn.execute("UPDATE chunk_fts_rowids SET trigram_rowid=777 WHERE chunk_id='editable'")
+            elif later == "missing":
+                conn.execute("DELETE FROM chunks_fts WHERE rowid=?", (slot,))
+            else:
+                conn.execute("UPDATE chunks_fts SET summary='marigold' WHERE rowid=?", (slot,))
+    edited = _fts_snapshot(store)
+    search = "SELECT rowid, chunk_id FROM chunks_fts WHERE chunks_fts MATCH 'marigold'"
+    history = f"SELECT * FROM {PREIMAGE_TABLE} ORDER BY seq"
+    with closing(_sqlite(store)) as conn:
+        evidence = conn.execute(history).fetchall()
+        expected = [(slot, "editable")] if later in {"edit", "summary"} else []
+        assert conn.execute(search).fetchall() == expected
+        with pytest.raises(RuntimeError, match="changed|missing"):
+            rollback_repair(store.db_path, run_id=result.run_id)
+        assert conn.execute(search).fetchall() == expected
+        assert conn.execute(history).fetchall() == evidence
+        assert _fts_snapshot(store) == edited
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_rollback_reads_legacy_insert_and_pointer(store: VectorStore, edit):
+    _add(store, "original")
+    _add(store, "other")
+    store.conn.execute("UPDATE chunk_fts_rowids SET fts_rowid=999 WHERE chunk_id='original'")
+    store.close()
+    original = _fts_snapshot(store)
+    result = repair_index_completeness(store.db_path, git_sha=GIT_SHA, apply=True)
+    with closing(_sqlite(store)) as conn, conn:
+        assert conn.execute(f"UPDATE {PREIMAGE_TABLE} SET payload=NULL WHERE action='insert'").rowcount == 2
+        row = conn.execute(f"SELECT payload FROM {PREIMAGE_TABLE} WHERE action='pointer'").fetchone()
+        before = {"before": json.loads(row[0])["before"]}
+        conn.execute(f"UPDATE {PREIMAGE_TABLE} SET payload=? WHERE action='pointer'", (json.dumps(before),))
+    if edit:
+        with VectorStore(store.db_path) as writer:
+            assert writer.update_chunk("original", content="a later edit")
+        edited = _fts_snapshot(store)
+        assert edited["chunks_fts"][-1] == (3, "original", "a later edit")
+        with pytest.raises(RuntimeError, match="changed"):
+            rollback_repair(store.db_path, run_id=result.run_id)
+        assert _fts_snapshot(store) == edited
+        return
+    result = rollback_repair(store.db_path, run_id=result.run_id)
+    assert (result["removed_rows"], result["restored_rows"], result["restored_pointers"]) == (2, 2, 1)
+    assert _fts_snapshot(store) == original
+
+
+def test_rollback_preserves_later_orphan_pointer(store: VectorStore):
+    store.conn.execute("INSERT INTO chunk_fts_rowids(chunk_id, fts_rowid) VALUES ('gone', 12)")
+    store.close()
+    result = repair_index_completeness(store.db_path, git_sha=GIT_SHA, apply=True)
+    assert result.orphans_deleted == 1
+    with closing(_sqlite(store)) as conn, conn:
+        conn.execute("INSERT INTO chunk_fts_rowids(chunk_id, fts_rowid) VALUES ('gone', 25)")
+    with pytest.raises(RuntimeError, match="changed"):
+        rollback_repair(store.db_path, run_id=result.run_id)
+    assert _fts_snapshot(store)["pointers"] == [("gone", 25, None, None)]
+
+
 def test_rollback_refuses_reused_orphan_rowid(store: VectorStore):
     _add(store, "kept")
     cursor = store.conn.cursor()

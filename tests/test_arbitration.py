@@ -1016,6 +1016,9 @@ def test_drain_daemon_serializes_three_concurrent_producers(tmp_path, monkeypatc
                 worker.join(timeout=5)
             assert not worker.is_alive(), f"test producer pid={worker.pid} survived cleanup"
 
+    # All producers have exited, so there is no competing writer to yield to.
+    monkeypatch.setenv("BRAINLAYER_DRAIN_POST_COMMIT_YIELD_MS", "0")
+
     # Poll-until-drained with a generous deadline. The completion signal is the
     # DB end-state (3000 rows + FTS + empty queue), NOT a fixed time window: under
     # machine saturation (many concurrent agents + enrichment competing for the
@@ -1962,10 +1965,11 @@ def test_drain_lock_does_not_depend_on_deletable_lock_file(tmp_path, monkeypatch
 def test_flush_migrates_legacy_pending_stores_idempotently(tmp_path, monkeypatch):
     from brainlayer.cli import flush
     from brainlayer.paths import get_db_path
+    from brainlayer.vector_store import VectorStore
 
     db_path = tmp_path / "brainlayer.db"
     queue_dir = tmp_path / "queue"
-    _create_minimal_db(db_path)
+    VectorStore(db_path).close()
     pending_path = db_path.parent / "pending-stores.jsonl"
     pending_path.write_text('{"content":"legacy pending memory","memory_type":"note","project":"arbitration-test"}\n')
 
@@ -1988,10 +1992,11 @@ def test_flush_migrates_legacy_pending_stores_under_shared_lock(tmp_path, monkey
     from contextlib import contextmanager
 
     from brainlayer.cli import flush
+    from brainlayer.vector_store import VectorStore
 
     db_path = tmp_path / "brainlayer.db"
     queue_dir = tmp_path / "queue"
-    _create_minimal_db(db_path)
+    VectorStore(db_path).close()
     pending_path = db_path.parent / "pending-stores.jsonl"
     pending_path.write_text('{"content":"locked pending memory","memory_type":"note","project":"arbitration-test"}\n')
     locked_paths = []
@@ -2013,10 +2018,11 @@ def test_flush_migrates_legacy_pending_stores_under_shared_lock(tmp_path, monkey
 
 def test_flush_preserves_malformed_legacy_pending_store_lines(tmp_path, monkeypatch, capsys):
     from brainlayer.cli import flush
+    from brainlayer.vector_store import VectorStore
 
     db_path = tmp_path / "brainlayer.db"
     queue_dir = tmp_path / "queue"
-    _create_minimal_db(db_path)
+    VectorStore(db_path).close()
     pending_path = db_path.parent / "pending-stores.jsonl"
     valid = '{"content":"valid pending memory","memory_type":"note","project":"arbitration-test"}'
     malformed = '{"content":'
@@ -2041,7 +2047,7 @@ def test_flush_pending_only_migrates_legacy_pending_stores_without_draining_queu
     _create_minimal_db(db_path)
     pending_path = db_path.parent / "pending-stores.jsonl"
     content = "pending\u2028only\u2029memory"
-    item = {"content": content, "memory_type": "note", "project": "arbitration-test"}
+    item = {"content": content, "memory_type": "note", "project": "arbitration-test", "conversation_id": "session"}
     pending_path.write_text(json.dumps(item, ensure_ascii=False) + "\n")
 
     def fail_drain_once(**kwargs):
@@ -2055,4 +2061,6 @@ def test_flush_pending_only_migrates_legacy_pending_stores_without_draining_queu
 
     assert not pending_path.exists()
     (queued,) = queue_dir.glob("pending-*.jsonl")
-    assert json.loads(queued.read_text())["content"] == content
+    event = json.loads(queued.read_text())
+    assert event["content"] == content
+    assert event["conversation_id"] == "session"

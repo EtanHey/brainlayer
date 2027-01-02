@@ -24,8 +24,47 @@ final class StoreSecretScrubTests: XCTestCase {
         dbPath = tempDir.appendingPathComponent("brainbar.db").path
     }
 
+    private var routedStore: (router: MCPRouter, db: BrainDatabase)?
+
+    private func makeRoutedStore() -> (MCPRouter, BrainDatabase) {
+        let db = BrainDatabase(path: dbPath)
+        let router = MCPRouter(profile: "full")
+        routedStore = (router, db)
+        return (router, db)
+    }
+
     override func tearDownWithError() throws {
-        try? FileManager.default.removeItem(at: tempDir)
+        guard let tempDir else { return }
+        if let (router, db) = routedStore {
+            XCTAssertEqual(finishRoutedStoreFixture(router, database: db, directory: tempDir), .finished,
+                           "Router still using \(tempDir.path), leaving the database open")
+        } else {
+            removeStoreFixtureDirectory(tempDir)
+        }
+    }
+
+    func testCleanupLeavesDatabaseAndFolderIntactWhileDrainIsHeld() throws {
+        let (router, db) = makeRoutedStore()
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        router.enqueueStoreDrainForTesting {
+            entered.signal()
+            guard release.wait(timeout: .now() + 10) == .success else { return XCTFail("Gate timed out") }
+            _ = db.pendingStoreQueueSnapshotIfReadable()
+            finished.signal()
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(finishRoutedStoreFixture(router, database: db, directory: tempDir,
+                                               deadline: .now() + .milliseconds(100)), .timedOut)
+        XCTAssertTrue(db.isOpen)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempDir.path))
+        release.signal()
+        XCTAssertEqual(finished.wait(timeout: .now() + 5), .success)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent(".pending-stores.jsonl.lock").path))
+        XCTAssertEqual(finishRoutedStoreFixture(router, database: db, directory: tempDir), .finished)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.path))
+        tempDir = nil
     }
 
     private func secretText() -> String {
@@ -256,9 +295,7 @@ final class StoreSecretScrubTests: XCTestCase {
 
     // #962 review N3: the store receipt echoed the raw tags back into the transcript.
     func testStoreReceiptEchoesScrubbedTags() throws {
-        let db = BrainDatabase(path: dbPath)
-        defer { db.close() }
-        let router = MCPRouter(profile: "full")
+        let (router, db) = makeRoutedStore()
         router.setDatabase(db)
         let response = router.handle(
             [
@@ -277,10 +314,8 @@ final class StoreSecretScrubTests: XCTestCase {
     }
 
     private func updateAnswer(tags: [String]) throws -> (text: String, chunkID: String) {
-        let db = BrainDatabase(path: dbPath)
-        defer { db.close() }
+        let (router, db) = makeRoutedStore()
         let stored = try db.store(content: "an ordinary note", tags: ["a"], importance: 5, source: "mcp")
-        let router = MCPRouter(profile: "full")
         router.setDatabase(db)
         let response = router.handle(
             [
@@ -323,9 +358,7 @@ final class StoreSecretScrubTests: XCTestCase {
     }
 
     func testRouterStoreKeepsReceiptContractAndDedupsOnScrubbedText() throws {
-        let db = BrainDatabase(path: dbPath)
-        defer { db.close() }
-        let router = MCPRouter(profile: "full")
+        let (router, db) = makeRoutedStore()
         router.setDatabase(db)
         let session = router.makePaletteSession()
 

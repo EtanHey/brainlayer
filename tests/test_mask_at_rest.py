@@ -191,6 +191,14 @@ SHAPES = {
     "vercel": ("vc" + "p_", ALNUM, 24),
     "notion": ("nt" + "n_", ALNUM, 46),
     "telegram_bot": ("918273645" + ":AA", ALNUM, 33),
+    "elevenlabs": ("sk" + "_", HEX, 48),
+    "firecrawl": ("fc" + "-", HEX, 32),
+    "huggingface": ("hf" + "_", ALNUM, 34),
+    "npm": ("npm" + "_", ALNUM, 36),
+    "linear": ("lin_" + "api_", ALNUM, 40),
+    "perplexity": ("pplx" + "-", ALNUM, 48),
+    "xai": ("xai" + "-", ALNUM, 80),
+    "replicate": ("r8" + "_", ALNUM, 37),
 }
 
 
@@ -203,6 +211,75 @@ def web_token(seed: int = 40, form=json.dumps, **claims) -> str:
 
 def values_chosen(text):
     return [item.value for item in mask.select_credentials(text)]
+
+
+@pytest.mark.parametrize("size", [32, 40, 64, 128])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "VENDOR_API_KEY={v}",
+        "Client Secret: {v}.",
+        "API key: {v}",
+        "cache_key=/notes/api_key={v}",
+        '{{"apiKey": "{v}"}}',
+        r"{{\"clientSecret\": \"{v}\"}}",
+    ],
+)
+def test_labelled_hex_is_chosen(text, size):
+    value = shaped(277, "", HEX, size)
+    for spelling in (value, value.upper()):
+        assert values_chosen(text.format(v=spelling)) == [spelling]
+
+
+def test_hex_requires_a_clear_label_and_a_realistic_value():
+    value = shaped(278, "", HEX, 40)
+    for label in ("access_token", "api_key_sha256", "secret_hash", "session_id", "cache_key", "commit", "sha256"):
+        assert values_chosen(f"{label} = {value}") == []
+    uuid = "-".join((value[:8], value[8:12], value[12:16], value[16:20], value[20:32]))
+    for example in (uuid, "b" * 32, HEX * 2, "abcdef" + value, value[:31], value * 4, "09" * 20):
+        assert values_chosen(f"api_key={example}") == []
+    assert values_chosen(f"cache_key={value} password={VALUE}") == [VALUE]
+
+
+def test_labelled_hex_copies_round_trip(db):
+    value = shaped(279, "", HEX, 40)
+    add(db, "label", f"VENDOR_API_KEY={value}")
+    add(db, "copy", f"copied {value} here", source_file=f"notes/{value}/draft.md")
+    add(db, "long", f"sha256: ae{value}df83")
+    for size in (8, 12, 15, 16):
+        add_query(db, "commit " + value[:size])
+    before = dump(db)
+    at, summary, _ = run(db)
+    assert summary["values"] == 1 and summary["cut_places"] == 1
+    assert content(db, "label") == f"VENDOR_API_KEY={GONE}"
+    assert content(db, "copy") == f"copied {GONE} here"
+    assert one(db, "SELECT source_file FROM chunks WHERE id='copy'") == f"notes/{GONE}/draft.md"
+    assert content(db, "long") == f"sha256: ae{GONE}"
+    assert queries(db) == ["commit " + value[:size] for size in (8, 12, 15)] + ["commit " + GONE]
+    assert summary["number_places_left"] == 0
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    add_query(db, "cut " + value[:16])
+    assert not mask.verify(db.db_path, at.undo)["clean"]
+    db.conn.execute("DELETE FROM injection_events WHERE query=?", ("cut " + value[:16],))
+    assert undo(db, at, summary["rows"])["complete"] and dump(db) == before
+
+
+def test_labelled_hex_in_an_id_blocks_apply(db):
+    value = shaped(280, "", HEX, 64)
+    add(db, "label", f"Client Secret: {value}")
+    add(db, value, "ordinary")
+    at, summary = prepare(db)
+    assert summary["blocked_places_by_column"].get("chunks.id") == 1
+    with pytest.raises(ScrubAtRestError) as refused:
+        apply(db, at, summary["rows"])
+    assert refused.value.reason == "blocked-places"
+    assert content(db, "label") == f"Client Secret: {value}"
+
+
+def test_hex_cut_needs_a_letter_even_after_sixteen_digits():
+    value = digits(281, 16) + shaped(282, "b", HEX, 23)
+    assert spoken("number " + value[:16], value) == "number " + value[:16]
+    assert spoken("cut " + value[:17], value) == "cut " + GONE
 
 
 @pytest.mark.parametrize("text", ["the note says {v} and no more", "cache_id = {v}", "https://x.test/?q={v}&n=1"])
@@ -1427,6 +1504,7 @@ def test_an_old_sample_of_a_table_that_no_longer_holds_the_value_is_cleared(db):
 
 
 PUBLIC_STARTS = [
+    ("lin_api_", 40),
     ("sk-ant-api03-", 40),
     ("sk-proj-", 40),
     ("github_pat_", 22),
@@ -2643,13 +2721,14 @@ def test_the_undo_file_goes_only_when_the_owner_says_so(db):
     key = mask._key_path(at.undo)
     assert result["undo_file"] == str(at.undo) and at.undo.exists() and key.exists()
     dry = mask.forget_undo(at.undo)
-    assert dry["dry_run"] and dry["files"] == [str(at.undo), str(key)] and dry["holds_values"] == 1
+    everything = [str(at.undo), str(key), str(at.plan)]
+    assert dry["dry_run"] and dry["files"] == everything and dry["holds_values"] == 1
     for approval in (None, "", "yes"):
         assert refusal(mask.forget_undo, at.undo, apply=True, owner_approval=approval) == "owner-approval-required"
-    assert at.undo.exists() and key.exists()
+    assert at.undo.exists() and key.exists() and at.plan.exists()
     done = mask.forget_undo(at.undo, apply=True, owner_approval=APPROVAL)
-    assert done["removed"] == [str(at.undo), str(key)] and not at.undo.exists() and not key.exists()
-    assert at.plan.exists() and content(db, "c") == "api_key=[REDACTED:assignment]"
+    assert done["removed"] == everything and not any(map(os.path.lexists, everything))
+    assert content(db, "c") == "api_key=[REDACTED:assignment]"
     assert VALUE[:8] not in json.dumps([dry, done])
 
 
@@ -2663,7 +2742,120 @@ def test_only_an_undo_file_and_its_own_key_are_removed(db, tmp_path):
     assert refusal(mask.forget_undo, link, **options) and at.undo.exists()
     key = mask._key_path(at.undo)
     key.write_text(json.dumps({**json.loads(key.read_text()), "key": "of another run"}))
-    assert mask.forget_undo(at.undo, **options)["removed"] == [str(at.undo)] and key.exists()
+    assert mask.forget_undo(at.undo, **options)["removed"] == [str(at.undo), str(at.plan)] and key.exists()
+
+
+def test_forget_undo_leaves_every_file_it_cannot_prove_is_this_maskings(db, tmp_path):
+    add(db, "c", f"api_key={VALUE}")
+    folder = tmp_path / "masking"
+    folder.mkdir()
+    at = SimpleNamespace(plan=folder / "run.plan.json", undo=folder / "run.undo.json")
+    rows = mask.prepare(db.db_path, at.plan, at.undo)["rows"]
+    mask.apply_plan(db.db_path, at.plan, at.undo, apply=True, expect_rows=rows)
+    text = at.plan.read_text()
+
+    def beside(name, content, mode=0o600):
+        (folder / name).write_text(content)
+        (folder / name).chmod(mode)
+
+    beside("edited.json", text + " ")
+    beside("not-a-plan.json", "{}")
+    beside("readable.json", text, 0o644)
+    beside("other-store.db", text)
+    beside("other-store.db-wal", "")
+    (folder / "link.json").symlink_to(at.plan)
+    os.mkfifo(folder / "pipe", 0o600)
+    (folder / "folder").mkdir()
+    dry = mask.forget_undo(at.undo)
+    assert dry["files"] == [str(at.undo), str(mask._key_path(at.undo)), str(at.plan)]
+    assert dry["other_files"] == 7 and dry["others"].startswith("7 other files beside it")
+    assert not any(name in json.dumps(dry) for name in ("edited", "readable", "link.json", "pipe"))
+    os.link(at.plan, folder / "second-name.json")  # one content, two names: neither goes
+    dry = mask.forget_undo(at.undo)
+    assert str(at.plan) not in dry["files"] and dry["other_files"] == 9
+    done = mask.forget_undo(at.undo, apply=True, owner_approval=APPROVAL)
+    assert len(done["removed"]) == 2 and at.plan.read_text() == text and len(list(folder.iterdir())) == 10
+
+
+def test_forget_undo_never_chooses_between_two_copies_of_the_plan(db):
+    add(db, "c", f"api_key={VALUE}")
+    at, _, _ = run(db)
+    others = mask.forget_undo(at.undo)["other_files"]
+    copy = at.plan.with_name("private-backup.json")
+    copy.write_text(at.plan.read_text())
+    copy.chmod(0o600)
+    kept = [str(at.undo), str(mask._key_path(at.undo))]
+    dry = mask.forget_undo(at.undo)
+    assert dry["files"] == kept and dry["other_files"] == others + 2
+    assert "Several files hold this plan" in dry["others"] and "not found" not in dry["others"]
+    done = mask.forget_undo(at.undo, apply=True, owner_approval=APPROVAL)
+    assert done["removed"] == kept and at.plan.exists() and copy.exists()
+    assert not any(file.name in json.dumps([dry, done]) for file in (at.plan, copy))
+
+
+@pytest.mark.parametrize("as_link", [False, True])
+@pytest.mark.parametrize("swapped", ["undo", "key", "plan"])
+def test_forget_undo_keeps_a_file_that_was_swapped_after_the_check(db, tmp_path, monkeypatch, swapped, as_link):
+    add(db, "c", f"api_key={VALUE}")
+    at, _, _ = run(db)
+    everything = {"undo": at.undo, "key": mask._key_path(at.undo), "plan": at.plan}
+    target = everything[swapped]
+    aside = tmp_path / "aside"
+    aside.mkdir()
+
+    def swap():
+        if (aside / "checked").exists():
+            return
+        target.rename(aside / "checked")
+        if as_link:
+            target.symlink_to(aside / "checked")
+        else:
+            target.write_text("unrelated")
+
+    unlink, look = os.unlink, mask._beside_undo
+
+    def swap_after_first(path, *args, **kwargs):
+        unlink(path, *args, **kwargs)
+        swap()
+
+    def swap_after_check(*args):
+        found = look(*args)
+        swap()
+        return found
+
+    if swapped == "undo":
+        monkeypatch.setattr(mask, "_beside_undo", swap_after_check)
+    else:
+        monkeypatch.setattr(mask.os, "unlink", swap_after_first)
+    if swapped == "undo":
+        assert refusal(mask.forget_undo, at.undo, apply=True, owner_approval=APPROVAL) == "undo-file-changed"
+        assert all(map(os.path.lexists, everything.values())) and (aside / "checked").exists()
+        return
+    result = CliRunner().invoke(
+        app, ["mask-at-rest", "forget-undo", "--undo-file", str(at.undo), "--apply", "--owner-approval", APPROVAL]
+    )
+    done = json.loads(result.stdout.splitlines()[-1])
+    assert result.exit_code == 1 and done["changed"] == 1
+    assert target.is_symlink() if as_link else target.read_text() == "unrelated"
+    assert (aside / "checked").exists()
+    assert done["removed"] == [str(file) for name, file in everything.items() if name != swapped]
+    assert "1 file changed meanwhile and stayed" in done["others"]
+
+
+def test_forget_undo_without_the_plan_beside_it_says_so(db, tmp_path):
+    add(db, "c", f"api_key={VALUE}")
+    at, _, _ = run(db)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    at.plan.rename(elsewhere / "plan.json")
+    dry = mask.forget_undo(at.undo)
+    assert dry["files"] == [str(at.undo), str(mask._key_path(at.undo))]
+    assert "plan was not found" in dry["others"]
+    data = json.loads(at.undo.read_text())
+    del data["plan_sha256"]  # no proof, no removal
+    at.undo.write_text(json.dumps(data))
+    (elsewhere / "plan.json").rename(at.plan)
+    assert str(at.plan) not in mask.forget_undo(at.undo)["files"]
 
 
 def test_the_command_line_says_what_was_left_and_where_the_undo_is(db):

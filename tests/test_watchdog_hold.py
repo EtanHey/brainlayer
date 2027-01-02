@@ -49,6 +49,7 @@ def test_crashed_watchdog_hold_recovers_before_next_quiesce(fleet, monkeypatch, 
     maintenance._quiesce_services(("watch",), {})
     payload = json.loads(marker.read_text())
     payload.update(pid=12345, pid_start_time="old")
+    payload.pop("pid_kernel_start", None)  # a hold of 1.6.49, which has no such field
     marker.write_text(json.dumps(payload))
     monkeypatch.setattr(maintenance, "_pid_is_alive", lambda pid: owner == "reused" or pid == os.getpid())
     receipt = {}
@@ -382,14 +383,14 @@ def test_removed_job_reported_once_then_next_night_runs(fleet, jobs, monkeypatch
 
 @pytest.mark.parametrize("kind", ["active", "stale", "damaged"])
 def test_resume_refusal_explains_next_step(tmp_path, kind):
-    from brainlayer.pipeline.code_intelligence import _pid_start_time
+    from brainlayer.process_start import pid_start_time
     from tests.test_fleet_watchdog import InstallerHarness
 
     harness = InstallerHarness(tmp_path)
     assert harness.run("fleet-watchdog").process.returncode == 0
     marker = harness.home / ".local/share/brainlayer/fleet-watchdog-hold.json"
     marker.parent.mkdir(parents=True, exist_ok=True)
-    start = _pid_start_time(os.getpid()) if kind == "active" else "reused"
+    start = pid_start_time(os.getpid()) if kind == "active" else "reused"
     marker.write_text("{" if kind == "damaged" else json.dumps({"pid": os.getpid(), "pid_start_time": start}))
     result = harness.run("fleet-watchdog-resume")
     assert result.process.returncode and not result.commands

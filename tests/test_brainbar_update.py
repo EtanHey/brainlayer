@@ -137,6 +137,15 @@ if [ "$1" = info ]; then
   elif [ "$FAIL_STEP" = mismatch ]; then echo '{"casks":[{"version":"1.9.9"}]}'
   else echo '{"casks":[{"version":"2.0.0"}]}' ; fi
 elif [ "$1" = update ]; then
+  if [ "$FAIL_STEP" = update-locked ]; then
+    echo 'Error: Another `brew update` process is already running.' >&2
+    echo 'Please wait for it to finish or terminate it to continue.' >&2
+    exit 1
+  fi
+  if [ "$FAIL_STEP" = update-error ]; then
+    echo 'Error: Cannot create a lock for `brew update` in locks.' >&2
+    exit 1
+  fi
   if [ "$FAIL_STEP" = late-busy ]; then touch "$TEST_PREFIX/busy"; fi
   exit 0
 elif [ "$1" = --prefix ]; then
@@ -171,7 +180,7 @@ fi
     )
     command(
         commands / "pgrep",
-        'if [ "$FAIL_STEP" = busy ] || [ -f "$TEST_PREFIX/busy" ]; then echo "123 backup_daily"; fi; exit 0\n',
+        'if [ "$FAIL_STEP" = busy ] || [ -f "$TEST_PREFIX/busy" ]; then echo "123 backup_daily"; for ((i = 0; i < ${MORE_LINES:-0}; i++)); do printf "124 backup_daily %079d\\n" 0; done; fi; exit 0\n',
     )
     command(
         commands / "plist",
@@ -729,8 +738,32 @@ def test_prunes_and_unregisters_previous_staged_backup(install):
     assert not previous.exists()
 
 
-def test_busy_never_mutates(install):
-    result, log, root, _ = install("busy")
+def test_brew_update_lock_waits_then_retries(install, tmp_path):
+    result, log, root, app = install("update-locked")
+    assert result.returncode == 0, result.stderr
+    assert (root / "update-state").read_text().splitlines()[:2] == ["test-operation", "waiting"]
+    assert not (root / "update.lock").exists()
+    assert log.splitlines() == ["brew update"]
+    assert (app / "identity").read_text() == "old"
+    for label in ("brainbar", "brainbar-daemon"):
+        assert (tmp_path / f"loaded-com.brainlayer.{label}").exists()
+    result, _, _, _ = install()
+    assert result.returncode == 0, result.stderr
+    assert (root / "update-state").read_text().splitlines()[:2] == ["test-operation", "success"]
+    assert (app / "identity").read_text().strip() == "new"
+
+
+def test_brew_update_lock_creation_error_fails(install):
+    result, log, root, _ = install("update-error")
+    assert result.returncode == 1 and "Cannot create a lock" in result.stderr
+    assert (root / "update-state").read_text().splitlines()[1] == "failed"
+    assert log.splitlines() == ["brew update"]
+
+
+# The fake prints the lines itself: Linux starts no program with 240 KB in one environment value.
+@pytest.mark.parametrize("more", ["0", "2500"])
+def test_busy_never_mutates(install, more):
+    result, log, root, _ = install("busy", MORE_LINES=more)
     assert result.returncode == 0
     assert "upgrade" not in log
     assert "waiting" in (root / "update-state").read_text()

@@ -29,7 +29,11 @@ def test_shim_is_idempotent():
     sk_utils.check_array([[1.0]], ensure_all_finite=True)  # still works
 
 
-def test_compute_layout_runs_under_pinned_sklearn():
+def test_compute_layout_runs_under_pinned_sklearn(monkeypatch):
+    # brainlayer.eval.benchmark turns numba's compiler off for the whole process when it is imported.
+    # umap loaded after that, beside a numba loaded before it, mixes plain and compiled functions and fails.
+    monkeypatch.delenv("NUMBA_DISABLE_JIT", raising=False)
+    pytest.importorskip("numba").core.config.reload_config()
     pytest.importorskip("umap")
     rng = np.random.default_rng(0)
     sessions = [{"embedding": list(rng.random(16))} for _ in range(120)]

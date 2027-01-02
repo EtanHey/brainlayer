@@ -13,6 +13,11 @@ _SOURCE_MIN_CHARS = {
 _DEFAULT_MIN_CHARS = 50
 
 
+def escape_like(value: str) -> str:
+    """Quote literal text for SQLite LIKE with a backslash escape character."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def source_aware_min_chars(source: Optional[str]) -> int:
     """Return minimum character count for enrichment based on message source.
 

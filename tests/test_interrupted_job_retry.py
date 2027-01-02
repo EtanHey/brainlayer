@@ -165,6 +165,7 @@ def lane(installed, monkeypatch):
         'echo "$job" >> "$HOME/started"\n'
         'if [ -n "$hang" ]; then exec sleep 60; fi\n'
         'if [ -f "$HOME/busy-$job" ]; then exit 75; fi\n'
+        'if [ -f "$HOME/room-$job" ]; then echo SNAPSHOT_ROOM_DEFERRED; exit 75; fi\n'
         'if [ -f "$HOME/refuse-$job" ]; then exit 1; fi\n'
     )
     child.chmod(0o755)
@@ -441,6 +442,69 @@ def test_a_new_drive_folder_starts_no_extra_snapshot_recovery(lane, monkeypatch)
     assert lane.started() == ["snapshot"]
 
 
+def test_room_refusal_minute_wakes(lane):
+    name = job_schedules.DATABASE
+    lane.enable(name)
+    room = lane.home / "room-snapshot"
+    room.touch()
+    for minute in range(10):
+        lane.tick(lane.now + dt.timedelta(minutes=minute))
+    assert len(lane.started()) == 1
+    for minute, starts in [(14, 1), (15, 2), (74, 2), (75, 3), (134, 3)]:
+        lane.tick(lane.now + dt.timedelta(minutes=minute))
+        assert lane.started() == ["snapshot"] * starts
+        assert lane.ledger()[name]["snapshot_room_refusals"] == starts
+        assert "snapshot_attempts" not in lane.ledger()[name]
+    room.unlink()
+    finished_receipt(lane, minutes=140, uploaded=True, verified=True)
+    lane.tick(lane.now + dt.timedelta(minutes=135))
+    assert lane.started() == ["snapshot"] * 4 + ["upload"]
+    entry = lane.ledger()[name]
+    assert entry["state"] == "ok" and entry["snapshot_attempts"] == 1
+
+
+def test_room_wait_survives_failure_and_ignores_old_marker(lane):
+    name = job_schedules.DATABASE
+    lane.enable(name)
+    room = lane.home / "room-snapshot"
+    room.touch()
+    lane.tick()
+    rows, entries, jobs = job_schedules.dispatch_inputs(lane.home, lane.directory, lane.now)
+    assert name not in jobs
+    due = job_schedules.due_jobs(rows, entries, lane.now)
+    shown = job_schedules.scheduled_row(name, rows[name], lane.now, entries, due)
+    assert shown["execution_state"] == "delayed"
+    room.unlink()
+    (lane.home / "busy-snapshot").touch()
+    lane.tick(lane.now + dt.timedelta(minutes=15))
+    assert "retry_at" not in lane.ledger()[name]
+    (lane.home / "busy-snapshot").unlink()
+    (lane.home / "refuse-snapshot").touch()
+    lane.tick(lane.now + dt.timedelta(minutes=16))
+    room.touch()
+    lane.tick(lane.now + dt.timedelta(minutes=31))
+    entry = lane.ledger()[name]
+    assert entry["snapshot_room_refusals"] == 2 and entry["snapshot_attempts"] == 1
+    assert entry["retry_at"] == (lane.now + dt.timedelta(minutes=91)).isoformat()
+
+
+def test_room_wait_stops_at_last_start(lane, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS", "5400")
+    name = job_schedules.DATABASE
+    lane.enable(name)
+    (lane.home / "room-snapshot").touch()
+    for minute in (10, 17, 18, 19, 59):
+        lane.tick(lane.now.replace(hour=23, minute=minute))
+    assert lane.started() == ["snapshot"] * 2
+    assert lane.ledger()[name]["state"] == "failed"
+
+
+@pytest.mark.parametrize("count", [None, -1, 0, "1", True, 1.0])
+def test_damaged_room_count_waits_an_hour(count):
+    _, retry = job_schedules.snapshot_room_retry(NOON, NOON, {"snapshot_room_refusals": count})
+    assert retry == NOON + dt.timedelta(hours=1)
+
+
 def test_failed_snapshot_minute_wakes_over_a_day(lane):
     name = job_schedules.DATABASE
     lane.enable(name)
@@ -493,6 +557,25 @@ def test_invalid_or_exhausted_snapshot_count_blocks_retry(count):
     assert not is_due(job_schedules.DATABASE, entry)
 
 
+@pytest.mark.parametrize("recovery_first", [False, True])
+def test_dated_room_wait_survives_recovery_wakes(lane, recovery_first):
+    lane.enable(job_schedules.DATABASE)
+    room = lane.home / "room-snapshot"
+    room.touch()
+    lane.tick(snapshot_schedule=not recovery_first, snapshot_recovery=recovery_first)
+    lane.tick(lane.now + dt.timedelta(minutes=1), snapshot_schedule=True)
+    for minute, starts in [(5, 1), (10, 1), (15, 2), (20, 2), (70, 2), (75, 3)]:
+        lane.tick(lane.now + dt.timedelta(minutes=minute), snapshot_recovery=True)
+        assert lane.started() == ["snapshot"] * starts
+    lane.tick(lane.now.replace(hour=23, minute=20), snapshot_recovery=True)
+    assert lane.started() == ["snapshot"] * 3
+    lane.tick(lane.now + dt.timedelta(days=1), snapshot_recovery=True)
+    assert lane.started() == ["snapshot"] * 4
+    from brainlayer import backup_occurrence, job_alerts
+
+    assert lane.now.date().isoformat() in job_alerts.active_alerts()[backup_occurrence.ALERT]
+
+
 def test_dated_snapshot_failure_stays_with_dedicated_recovery(lane):
     lane.enable(job_schedules.DATABASE)
     (lane.home / "refuse-snapshot").touch()
@@ -501,6 +584,65 @@ def test_dated_snapshot_failure_stays_with_dedicated_recovery(lane):
     assert lane.started() == ["snapshot"]
     entry = lane.ledger()[job_schedules.DATABASE]
     assert entry["snapshot_pending"] and "snapshot_attempts" not in entry and "retry_at" not in entry
+
+
+@pytest.mark.parametrize("prior", [0, 1, 2])
+def test_snapshot_room_lost_after_admission(lane, monkeypatch, prior, capsys):
+    from brainlayer import backup_heavy_gate as gate
+    from brainlayer import disk_space, job_alerts
+
+    name = job_schedules.DATABASE
+    lane.enable(name)
+    (lane.home / "refuse-snapshot").touch()
+    for minute in (0, 15)[:prior]:
+        lane.tick(lane.now + dt.timedelta(minutes=minute))
+    now = lane.now + dt.timedelta(minutes=(0, 15, 75)[prior])
+    source = lane.home / "fixture.db"
+    source.write_bytes(b"fixture")
+    monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", "snapshot")
+    monkeypatch.setenv(backup_daily.BACKUP_SUPERVISED_CHILD_ENV, "1")
+    monkeypatch.setattr(backup_daily, "_database_logical_size_bytes", lambda _: 1024)
+    monkeypatch.setattr(backup_daily.backup_clone, "supported", lambda *_: False)
+    monkeypatch.setattr(backup_daily, "_brainbar_writer_started_at", lambda _: None)
+    monkeypatch.setattr(backup_daily, "_probe_raw_reclamation", lambda _: (False, "fixture"))
+    free = 100 * 1024**3
+    monkeypatch.setattr(
+        disk_space, "measure_disk_space", lambda *a, **kw: disk_space.DiskSpace(free, free, 0, "statfs", "")
+    )
+    assert gate._disk_reason("m1") is None
+    free = 1
+    code = backup_daily._run_backup_process(100)
+    assert code == 75
+    assert "SNAPSHOT_ROOM_DEFERRED" in capsys.readouterr().out.splitlines()
+    alert = job_alerts.active_alerts()["backup-snapshot"]
+    assert "raw_after=1" in alert and "required=" in alert
+    child = lane.lib / "brainlayer-env-run.sh"
+    original = child.read_text()
+    child.write_text(original.replace("exit 1", f"echo SNAPSHOT_ROOM_DEFERRED; exit {code}"))
+    lane.tick(now)
+    assert lane.started() == ["snapshot"] * (prior + 1)
+    entry = lane.ledger()[name]
+    assert entry["state"] == "deferred" and entry.get("snapshot_attempts", 0) == prior
+    child.write_text(original)
+    lane.tick(now + dt.timedelta(minutes=1))
+    assert lane.started() == ["snapshot"] * (prior + 1)
+    lane.tick(now + dt.timedelta(minutes=15))
+    assert lane.ledger()[name]["snapshot_attempts"] == prior + 1
+
+
+def test_crash_before_recording_room_refusal_keeps_last_claim(lane):
+    name = job_schedules.DATABASE
+    lane.enable(name)
+    (lane.home / "refuse-snapshot").touch()
+    lane.tick()
+    lane.tick(lane.now + dt.timedelta(minutes=15))
+    lane.now += dt.timedelta(minutes=75)
+    (lane.home / "busy-snapshot").touch()
+    assert cut(lane, die_before="deferred") == -signal.SIGKILL
+    assert lane.ledger()[name]["state"] == "running"
+    assert lane.ledger()[name]["snapshot_attempts"] == 3
+    lane.tick(lane.now + dt.timedelta(minutes=1))
+    assert lane.started() == ["snapshot"] * 3
 
 
 def test_busy_child_returns_only_its_own_attempt(lane):
@@ -588,12 +730,13 @@ def test_retry_tracks_configured_snapshot_work(monkeypatch):
     monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_EXPECTED_SNAPSHOT_SECONDS", "3000")
     due = NOON.replace(hour=14)
     failed = due.replace(hour=23, minute=1)
-    assert job_schedules._snapshot_retry_at(due, failed, 1) == failed.replace(minute=8)
+    assert job_schedules._snapshot_retry_at(due, failed, 1) == failed.replace(minute=7, second=29)
 
 
 @pytest.mark.parametrize("day", [dt.date(2026, 10, 25), dt.date(2027, 3, 26)])
 @pytest.mark.parametrize(
-    "hour,minute,retry", [(22, 50, (23, 5)), (23, 5, (23, 18)), (23, 18, None), (23, 19, None), (23, 45, None)]
+    "hour,minute,retry",
+    [(22, 50, (23, 5, 0)), (23, 5, (23, 17, 29)), (23, 18, (23, 18, 0)), (23, 19, None), (23, 45, None)],
 )
 def test_retry_on_clock_change_day_uses_local_midnight(tmp_path, day, hour, minute, retry):
     from zoneinfo import ZoneInfo
@@ -605,7 +748,7 @@ def test_retry_on_clock_change_day_uses_local_midnight(tmp_path, day, hour, minu
     assert failed.utcoffset() != due.utcoffset()
     job_schedules.mark(tmp_path, entries, name, due, "deferred", snapshot_failed_at=failed)
     if retry:
-        assert entries[name]["retry_at"] == failed.replace(hour=retry[0], minute=retry[1]).isoformat()
+        assert entries[name]["retry_at"] == failed.replace(hour=retry[0], minute=retry[1], second=retry[2]).isoformat()
     else:
         assert entries[name]["state"] == "failed" and "retry_at" not in entries[name]
         assert "next scheduled backup" in entries[name]["reason"]
@@ -665,3 +808,114 @@ def test_dispatch_passes_local_due_to_nonprimary_snapshot(lane, monkeypatch):
     due = lane.now.replace(minute=0, tzinfo=None)
     assert backup_priority.schedule(lane.home)[0] == due.time()
     assert lane.started() == [f"snapshot:{due.isoformat()}:0", "upload::"]
+
+
+def test_snapshot_retry_between_dispatch_wakes(lane, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS", "5400")
+    lane.enable(job_schedules.DATABASE)
+    refusal = lane.home / "refuse-snapshot"
+    refusal.touch()
+    evening = lane.now.replace(hour=23, minute=5, second=50)
+    lane.tick(evening)
+    refusal.unlink()
+    finished_receipt(lane, minutes=9 * 60 + 17, uploaded=True, verified=True)
+    lane.tick(evening.replace(minute=17))
+    lane.tick(evening.replace(minute=18))
+    assert lane.started() == ["snapshot", "snapshot", "upload"]
+    assert lane.ledger()[job_schedules.DATABASE]["state"] == "ok"
+
+
+def test_snapshot_retry_without_another_wake(lane, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS", "5400")
+    lane.enable(job_schedules.DATABASE)
+    child = lane.lib / "brainlayer-env-run.sh"
+    child.write_text(child.read_text() + 'if [ "$(wc -l < "$HOME/started")" -eq 1 ]; then exit 1; fi\n')
+    finished_receipt(lane, minutes=9 * 60 + 18, uploaded=True, verified=True)
+    assert lane.tick(lane.now.replace(hour=23, minute=18, second=10)) == 0
+    assert lane.started() == ["snapshot", "snapshot", "upload"]
+    entry = lane.ledger()[job_schedules.DATABASE]
+    assert entry["state"] == "ok" and entry["snapshot_attempts"] == 2
+
+
+def test_immediate_retries_still_spend_their_claims(lane):
+    lane.enable(job_schedules.DATABASE)
+    (lane.home / "refuse-snapshot").touch()
+    now = lane.now.replace(hour=23, minute=18, second=10)
+    lane.tick(now)
+    assert lane.started() == ["snapshot"] * 3
+    assert lane.ledger()[job_schedules.DATABASE]["state"] == "failed"
+    lane.tick(now - dt.timedelta(minutes=1))
+    assert lane.started() == ["snapshot"] * 3
+
+
+def test_older_ledger_does_not_miss_the_last_wake():
+    name = job_schedules.DATABASE
+    due = NOON.replace(hour=14)
+    rows = {name: schedule_row(name, "14:00")}
+    entry = dict(due_at=due.isoformat(), state="deferred", reason="snapshot-incomplete")
+    assert job_schedules.dispatch_due(rows, {name: entry}, due) == {name: due}
+    entry.update(snapshot_attempts=1, retry_at=due.replace(hour=23, minute=18).isoformat())
+    now = due.replace(hour=23, minute=17, second=50)
+    assert job_schedules.dispatch_due(rows, {name: entry}, now) == {name: due}
+
+
+def test_status_delay_cannot_start_snapshot_at_cutoff(lane, monkeypatch):
+    lane.enable(job_schedules.DATABASE)
+    now = lane.now.replace(hour=23, minute=18, second=10)
+    client = fixture_client(lane.home)
+
+    def delayed_status():
+        nonlocal now
+        now = now.replace(second=44)
+        return {}
+
+    client.request = delayed_status
+    monkeypatch.setattr(calendar.maintenance_control, "control_client", lambda: client)
+    asyncio.run(calendar.run_calendar(lane.plan, lane.directory, lane.home / "logs", per_job=True, now_fn=lambda: now))
+    assert lane.started() == []
+    assert lane.ledger()[job_schedules.DATABASE]["reason"] == job_schedules.SNAPSHOT_TOO_LATE
+
+
+def test_session_waits_for_last_snapshot_retry(lane, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS", "5400")
+    lane.enable(job_schedules.DATABASE)
+    lane.enable("jsonl-backup")
+    refusal = lane.home / "refuse-snapshot"
+    refusal.touch()
+    evening = lane.now.replace(hour=23, minute=5)
+    lane.tick(evening)
+    assert lane.started() == ["snapshot"]
+    assert lane.ledger()["jsonl-backup"]["reason"] == "database-reservation"
+    lane.tick(evening.replace(minute=6))
+    assert lane.started() == ["snapshot"]
+    refusal.unlink()
+    finished_receipt(lane, minutes=9 * 60 + 18, uploaded=True, verified=True)
+    lane.tick(evening.replace(minute=18))
+    assert lane.started() == ["snapshot", "snapshot", "jsonl-backup", "upload"]
+    assert lane.ledger()["jsonl-backup"]["state"] == "ok"
+
+
+@pytest.mark.parametrize("end", ["expired", "exhausted", "busy", "disabled"])
+def test_session_reservation_ends_even_without_a_snapshot(lane, monkeypatch, end):
+    lane.enable(job_schedules.DATABASE)
+    lane.enable("jsonl-backup")
+    lane.enable("wal-checkpoint")  # Twenty minutes still fit before the last wake.
+    (lane.home / "refuse-snapshot").touch()
+    evening = lane.now.replace(hour=23, minute=5)
+    lane.tick(evening.replace(hour=22, minute=55))
+    assert lane.started() == ["snapshot", "wal-checkpoint"]
+    if end == "busy":
+        (lane.home / "busy-snapshot").touch()
+    elif end == "disabled":
+        client = fixture_client(lane.home)
+        client._disabled = lambda *_a, **_k: {"com.brainlayer.backup-daily"}
+        monkeypatch.setattr(calendar.maintenance_control, "control_client", lambda: client)
+    if end != "expired":
+        lane.tick(evening.replace(minute=18))
+        if end == "exhausted":
+            assert lane.started() == ["snapshot", "wal-checkpoint", "snapshot", "snapshot", "jsonl-backup"]
+        else:
+            assert "jsonl-backup" not in lane.started()
+    lane.tick(evening.replace(minute=18, second=44))
+    assert lane.started().count("jsonl-backup") == 1
+    assert lane.ledger()["jsonl-backup"]["state"] == "ok"

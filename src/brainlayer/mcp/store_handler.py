@@ -302,6 +302,22 @@ async def _brain_update(
     return _error_result(f"brain_update failed after {_RETRY_MAX_ATTEMPTS} retries: {last_err}")
 
 
+def _old_note_refusal(chunk: dict, old_id: str) -> str:
+    if (successor := chunk.get("superseded_by")) is not None:
+        return f"Old note {old_id} was already superseded by {successor}"
+    if chunk.get("archived_at") is not None or chunk.get("status") == "archived":
+        return f"Old note {old_id} is archived"
+    if (keeper := chunk.get("aggregated_into")) is not None:
+        return f"Old note {old_id} was folded into {keeper}"
+    if chunk.get("status") == "superseded":
+        return f"Old note {old_id} was superseded"
+    if chunk.get("invalid_at") is not None:
+        return f"Old note {old_id} is invalid"
+    if chunk.get("status") not in (None, "active"):
+        return f"Old note {old_id} is inactive"
+    return f"Supersede failed for: {old_id}"
+
+
 async def _brain_supersede(
     old_chunk_id: str,
     new_chunk_id: str,
@@ -317,9 +333,16 @@ async def _brain_supersede(
         try:
             store = _get_vector_store()
 
-            old_chunk = store.get_chunk(old_chunk_id)
+            old_chunk = store.get_chunk(old_chunk_id, include_archived=True, include_invalid=True)
             if not old_chunk:
                 return _error_result(f"Old chunk not found: {old_chunk_id}")
+            # Let the writer verify the exact replay on its own transaction snapshot.
+            if (
+                old_chunk.get("aggregated_into") is not None
+                or old_chunk.get("invalid_at") is not None
+                or (old_chunk.get("archived_at") is not None and old_chunk.get("superseded_by") != new_chunk_id)
+            ):
+                return _error_result(_old_note_refusal(old_chunk, old_chunk_id))
             new_chunk = store.get_chunk(new_chunk_id)
             if not new_chunk:
                 return _error_result(f"New chunk not found: {new_chunk_id}")
@@ -360,7 +383,8 @@ async def _brain_supersede(
 
             ok = store.supersede_chunk(old_chunk_id, new_chunk_id)
             if not ok:
-                return _error_result(f"Supersede failed for: {old_chunk_id}")
+                current = store.get_chunk(old_chunk_id, include_archived=True, include_invalid=True)
+                return _error_result(_old_note_refusal(current or {}, old_chunk_id))
 
             return [
                 TextContent(
@@ -502,16 +526,36 @@ def _queue_store(item: dict):
     item["chunk_id"] = item.get("chunk_id") or _new_manual_chunk_id()
     item["queued_at"] = datetime.now(timezone.utc).isoformat()
     path = _get_pending_store_path()
-    with _pending_store_file_lock(path):
-        # Frame a torn tail separately, as the Swift appender does.
-        with open(path, "a+b") as f:
-            if f.tell():
-                f.seek(-1, os.SEEK_END)
-                if f.read(1) != b"\n":
-                    f.write(b"\n")
-            f.write(json.dumps(item).encode() + b"\n")
-            f.flush()
-            _fsync(f.fileno())
+    line = json.dumps(item).encode() + b"\n"
+    may_replay = False
+    try:
+        with _pending_store_file_lock(path):
+            try:
+                with open(path, "a+b") as f:
+                    # Frame a torn tail separately, as the Swift appender does.
+                    if f.tell():
+                        f.seek(-1, os.SEEK_END)
+                        if f.read(1) != b"\n":
+                            f.write(b"\n")
+                    # Replay accepts a complete JSON object even without its final LF.
+                    record_end = f.tell() + len(line) - 1
+                    may_replay = True
+                    f.write(line)
+                    f.flush()
+                    _fsync(f.fileno())
+            except OSError:
+                # Close can finish a failed flush. Only a proven short record
+                # makes retry safe. A failed stat leaves may_replay true.
+                if may_replay:
+                    may_replay = path.stat().st_size >= record_end
+                raise
+    except OSError as exc:
+        # Even releasing the lock can fail after publication.
+        if may_replay:
+            # The caller is told not to retry, so the note depends on this replay.
+            _schedule_pending_store_replay()
+            raise PublishedQueueSyncError(path, exc) from exc
+        raise
 
     return path
 
@@ -715,22 +759,35 @@ _pending_replay_lock = threading.Lock()
 _pending_replay_active = False
 
 
-def _pending_store_has_data(path) -> bool:
-    """Inspect the legacy replay queue under its writer lock.
+def _has_replayable_content(item) -> bool:
+    return isinstance(item, dict) and isinstance(item.get("content"), str) and "\0" not in item["content"]
 
-    Another process may flush and unlink the file between probes; absence means
-    there is currently nothing to replay, not that the recovery thread failed.
-    """
+
+def _pending_store_has_data(path) -> bool:
+    """Recovery-only lines stay on disk but must not keep the retry worker alive."""
     with _pending_store_file_lock(path):
         try:
-            return path.stat().st_size > 0
+            with path.open("rb") as pending:
+                for line in pending:
+                    try:
+                        item = json.loads(line.decode("utf-8-sig"))
+                    except (ValueError, RecursionError):
+                        continue
+                    if _has_replayable_content(item):
+                        return True
         except FileNotFoundError:
+            # A concurrent flush may have removed the file between probes.
             return False
+        except OSError as exc:
+            # An unreadable queue may still contain an acknowledged note.
+            logger.warning("Could not read pending stores, keeping replay armed: %s", exc)
+            return True
+    return False
 
 
 def rearm_stranded_pending_stores() -> bool:
-    """Re-arm the legacy replay if a prior process died with pending-stores.jsonl
-    non-empty after acknowledging the write. Returns True when a replay was armed.
+    """Re-arm legacy replay if a prior process left a readable note behind.
+    Returns True when a replay was armed.
 
     Runtime replay for agent writes is owned by BrainBar; this helper remains for
     the Python library write path and regression tests only.
@@ -758,7 +815,7 @@ def _schedule_pending_store_replay() -> None:
             from ..paths import get_db_path
             from ..runtime_store import open_writer_store
 
-            # Retry until the file empties: a fixed window would re-strand the
+            # Retry while readable notes remain: a fixed window would re-strand the
             # queue behind a persistent schema mismatch or long enrichment hold.
             delay = 2.0
             while True:
@@ -791,19 +848,38 @@ def _schedule_pending_store_replay() -> None:
 _HELD = object()
 
 
-def _replay_pending_item(store, embed_fn, item, key):
-    from ..held_queue import hold_pending_store
-    from ..ingest_guard import deliberate_refusal
-    from ..store import store_memory
+def _store_unavailable(exc: BaseException) -> bool:
+    """The store refused, not this note. By type only: an error about one note can carry any words."""
+    from ..runtime_store import SchemaFingerprintMismatch
+    from ..vector_store import WriterInUseError
 
+    return isinstance(
+        exc,
+        (
+            apsw.BusyError,
+            apsw.LockedError,
+            apsw.IOError,
+            apsw.FullError,
+            apsw.CantOpenError,
+            apsw.ReadOnlyError,
+            apsw.ProtocolError,
+            apsw.CorruptError,
+            apsw.NotADBError,
+            apsw.SchemaChangeError,
+            apsw.InterruptError,
+            apsw.PermissionsError,
+            apsw.ExtensionLoadingError,
+            OSError,
+            SchemaFingerprintMismatch,
+            WriterInUseError,
+        ),
+    )
+
+
+def _pending_store_fields(item, key):
+    """The same note and reservation go to both store_memory and enqueue_store."""
     item_metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-    if refusal := deliberate_refusal(item["content"], item):
-        held = hold_pending_store(item, key)
-        logger.warning("%s held: %s", held.name, refusal)
-        return _HELD
-    store_memory(
-        store=store,
-        embed_fn=embed_fn,
+    return dict(
         content=item["content"],
         memory_type=item.get("memory_type", "note"),
         project=item.get("project"),
@@ -820,18 +896,57 @@ def _replay_pending_item(store, embed_fn, item, key):
         function_name=item.get("function_name"),
         line_number=item.get("line_number"),
         chunk_id=pending_store.reservation_id(item, key),
-        pending_queue_id=key,
-        pending_supersedes=item.get("supersedes"),
-        pending_distinct=not item.get("conversation_id") and not item.get("chunk_id"),
         created_at=_reservation_created_at(item),
         chunk_origin=item.get("chunk_origin") or item_metadata.get("chunk_origin"),
         secret_scrub_redactions=item.get("secret_scrub_redactions") or item_metadata.get("secret_scrub_redactions"),
         conversation_id=item.get("conversation_id"),
     )
+
+
+class _EmbedderFailed(Exception):
+    """The embedder failed on a waiting note; the store did not refuse it."""
+
+
+def _replay_pending_item(store, embed_fn, item, key):
+    from ..held_queue import hold_pending_store
+    from ..ingest_guard import deliberate_refusal
+    from ..store import store_memory
+
+    if refusal := deliberate_refusal(item["content"], item):
+        held = hold_pending_store(item, key)
+        logger.warning("%s held: %s", held.name, refusal)
+        return _HELD
+
+    def embed(text):
+        try:
+            return embed_fn(text)
+        except Exception as exc:
+            raise _EmbedderFailed(str(exc)) from exc
+
+    def save(embed_fn):
+        return store_memory(
+            store=store,
+            embed_fn=embed_fn,
+            **_pending_store_fields(item, key),
+            pending_queue_id=key,
+            pending_supersedes=item.get("supersedes"),
+            pending_distinct=not item.get("conversation_id") and not item.get("chunk_id"),
+        )
+
+    try:
+        result = save(embed_fn and embed)
+    except _EmbedderFailed as exc:
+        # Kept back, the note could be overtaken by its replacement. The pending-embed job adds the vector.
+        logger.warning("Storing a waiting note without a vector: %s", exc)
+        result = save(None)
+    if result.get("outcome") == "duplicate" and item.get("chunk_id"):
+        return pending_store.matches_reservation(store.conn.cursor(), key, item["chunk_id"], result["id"])
     return True
 
 
-def _consume_pending_stores(path, consume, *, failures: list[Exception] | None = None) -> tuple[int, int, int]:
+def _consume_pending_stores(
+    path, consume, *, failures: list[Exception] | None = None, pending_only: bool = False
+) -> tuple[int, int, int]:
     """Both Python readers use BrainBar's LF framing, ordinals and delivery IDs."""
     with _pending_store_file_lock(path):
         try:
@@ -854,33 +969,53 @@ def _consume_pending_stores(path, consume, *, failures: list[Exception] | None =
         remaining = []
         flushed = index = skipped = held = 0
         keep_snapshot = False
-        for line in lines:
+        blocked = None
+
+        def decode(line):
+            nonlocal keep_snapshot
+            try:
+                return json.loads(line.decode("utf-8-sig"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return None
+            except (ValueError, RecursionError):
+                # A decoder limit (e.g. huge integers) does not prove Swift
+                # cannot read the line and assign it a positional identity.
+                keep_snapshot = True
+
+        items = map(decode, lines)
+        if pending_only:
+            # Separate queue files can drain in either order. Look ahead under
+            # the same lock so even the first note in a chain stays in place.
+            from collections import Counter
+
+            items = list(items)
+            targets = {i["supersedes"] for i in items if isinstance(i, dict) and isinstance(i.get("supersedes"), str)}
+            sessions = Counter(
+                i["conversation_id"] for i in items if isinstance(i, dict) and isinstance(i.get("conversation_id"), str)
+            )
+
+        for line, item in zip(lines, items):
             if line in (b"\n", b"\r\n", b"\r"):
                 remaining.append(line)
                 continue
             position = index
             index += 1
-            try:
-                item = json.loads(line.decode("utf-8-sig"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                remaining.append(line)
-                skipped += 1
-                continue
-            except (ValueError, RecursionError):
-                # A decoder limit (e.g. huge integers) does not prove Swift
-                # cannot read the line and assign it a positional identity.
-                keep_snapshot = True
-                skipped += 1
-                continue
 
             key = None
             try:
-                if not isinstance(item, dict) or not isinstance(item.get("content"), str) or "\0" in item["content"]:
+                if not _has_replayable_content(item):
                     remaining.append(line)
                     skipped += 1
                     continue
                 key = pending_store.queue_id(item, position)
-                result = consume(item, key)
+                ordered = pending_only and (
+                    item.get("supersedes") is not None
+                    or pending_store.reservation_id(item, key) in targets
+                    or sessions[item.get("conversation_id")] > 1
+                )
+                if blocked is not None:
+                    raise blocked
+                result = not ordered and consume(item, key)
                 if result is _HELD:
                     held += 1
                     continue
@@ -890,7 +1025,12 @@ def _consume_pending_stores(path, consume, *, failures: list[Exception] | None =
             except Exception as exc:
                 if failures is not None and key is not None:
                     failures.append(exc)
-                logger.warning("Failed to flush pending store item: %s", exc)
+                if exc is not blocked:
+                    logger.warning("Failed to flush pending store item: %s", exc)
+                if _store_unavailable(exc):
+                    # Every later note waits too: a replacement must never be stored before
+                    # the note it replaces.
+                    blocked = exc
 
             skipped += 1
             if flushed or held:
@@ -984,6 +1124,8 @@ def _validate_store_request(content: str, memory_type: str) -> str:
 
     if not content or not content.strip():
         raise StoreRejected("content must be non-empty")
+    if "\0" in content:
+        raise StoreRejected("Note text contains a NUL character that the replay queue cannot read.")
     content = content.strip()
     if memory_type not in VALID_MEMORY_TYPES:
         raise StoreRejected(f"type must be one of: {', '.join(VALID_MEMORY_TYPES)}")

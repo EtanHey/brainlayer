@@ -28,6 +28,9 @@ COUNTS = (
 )
 IDENTITY_REASON = "no stable client identity on the socket (fd reuse; proxy pid)"
 WINDOW_SECONDS = 900
+# Peer closes include cancellations. Reserve the slow-service diagnosis for a
+# measured half-minute wait. This is a wording threshold, not a client deadline.
+SLOW_PEER_WAIT_MS = 30_000
 FUTURE_SKEW_SECONDS = 2  # Bound wall-clock skew/whole-second producer timestamps; never waive staleness.
 MAXIMUM_BASELINE_AGE_SECONDS = 300  # Five grace periods, including KeepAlive relaunch.
 DISCARD_REASONS = (
@@ -335,10 +338,12 @@ def report_transport_alert(section: dict[str, Any], *, env: Mapping[str, str]) -
         reason = f"BrainBar MCP transport: {counts['requests_dropped']} dropped requests, {hard_errors} I/O errors, {counts['connections_closed']} closed connections in {WINDOW_SECONDS}s"
         if (wait := getattr(section, "wait_ms", None)) is not None:
             duration = f"{wait // 1000} s" if wait >= 1000 else f"{wait} ms"
-            reason = (
-                f"BrainBar answered too slowly. Callers gave up on {counts['requests_dropped']} requests "
-                f"in 15 minutes (longest wait {duration})"
+            description = (
+                "BrainBar answered too slowly. Callers gave up on"
+                if wait >= SLOW_PEER_WAIT_MS
+                else "Callers disconnected before BrainBar replied to"
             )
+            reason = f"{description} {counts['requests_dropped']} requests in 15 minutes (longest wait {duration})"
     elif section["observed_seconds"] < WINDOW_SECONDS or counts["requests_dropped"] > 0 or hard_errors > 0:
         return
     if incident:

@@ -33,6 +33,7 @@ from brainlayer.pipeline.entity_resolution import (
     merge_entities_preserving_links,
 )
 from brainlayer.pipeline.kg_extraction import CANONICAL_RELATION_TYPES, compute_entity_importance
+from brainlayer.preview import preview_errors
 from brainlayer.vector_store import VectorStore
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -337,11 +338,19 @@ def main():
 
     db_path = get_db_path()
     logger.info("Using DB: %s", db_path)
-    store = VectorStore(db_path)
+    preview = args.stats or not args.apply
+    with preview_errors(db_path, preview):
+        store = VectorStore(db_path, readonly=preview)
+        try:
+            cleanup(store, args)
+        finally:
+            store.close()
+
+
+def cleanup(store, args):
 
     if args.stats:
         print_stats(store)
-        store.close()
         return
 
     dry_run = not args.apply
@@ -380,7 +389,6 @@ def main():
         logger.info("WAL checkpoint (post) done")
 
     print_stats(store)
-    store.close()
 
     if dry_run:
         logger.info("\nTo apply changes: python3 scripts/kg_cleanup.py --apply")

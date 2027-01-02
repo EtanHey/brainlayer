@@ -6,8 +6,11 @@ that file every 30 seconds while mounted, independently of supervisor job sampli
 A missing heartbeat for more than five minutes remains a real degraded state.
 This reader fix requires a BrainBar app release.
 
-For T3-origin Codex files missing projection linkage, every retry still raises
-`t3_runtime_linkage_pending` and ingestion retains the deferred input. Only alarm
+A T3-origin Codex file that T3's own database does not link yet is held for a limited time:
+`BRAINLAYER_T3_LINKAGE_HOLD_S`, 24 hours by default, counted from the start of the session. The start is
+read from the session's id; if the id holds no time, the file's last change counts, so the hold can last longer.
+In that time every retry raises `t3_runtime_linkage_pending` and ingestion retains the
+deferred input. After it, the watcher indexes the session with the class `t3-unlinked`. Only alarm
 emission backs off: once per file/state transition, with hourly reminders. Appending
 transcript data does not reset backoff; a changed session or projection selection does.
 

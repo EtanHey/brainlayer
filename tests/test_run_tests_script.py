@@ -1016,6 +1016,31 @@ def test_changed_only_vector_paths_run_the_t3_deferred_embedding_suites(
     assert not ({str(test_root), f"{test_root}/"} & set(args))
 
 
+def test_changed_only_tag_with_only_the_installer_runs_the_past_fault_checks(tmp_path: Path) -> None:
+    test_root = tmp_path / "tests"
+    test_root.mkdir()
+    (test_root / "test_launchd_hygiene.py").write_text("test placeholder\n")
+    pytest_log, bun_log = _make_stub_bin(tmp_path, pytest_exit=0, bun_exit=0)
+    env = _script_env()
+    env.update(
+        PATH=f"{tmp_path / 'bin'}:{env['PATH']}",
+        BRAINLAYER_TEST_ROOT=str(test_root),
+        BRAINLAYER_USE_UV="0",
+        BRAINLAYER_PREPUSH="1",
+        BRAINLAYER_PREPUSH_SCOPE="changed-only",
+        BRAINLAYER_PREPUSH_TAG="v9.0.0",
+        BRAINLAYER_CHANGED_FILES="scripts/launchd/install.sh",
+        PYTEST_LOG=str(pytest_log),
+        BUN_LOG=str(bun_log),
+    )
+    result = subprocess.run(["bash", str(SCRIPT_PATH)], capture_output=True, text=True, env=env)
+    assert result.returncode == 0
+    unit_calls = [line for line in pytest_log.read_text().splitlines() if " -m " in line]
+    assert len(unit_calls) == 1
+    targets = [arg for arg in unit_calls[0].split(" -v", 1)[0].split() if not arg.startswith("--")]
+    assert targets == [f"{test_root}/test_launchd_hygiene.py", f"{test_root}/test_past_fault_lints.py"]
+
+
 def test_changed_only_tag_with_mapped_sources_runs_exact_targeted_set(tmp_path: Path) -> None:
     test_root = tmp_path / "tests"
     test_root.mkdir()
@@ -1047,6 +1072,7 @@ def test_changed_only_tag_with_mapped_sources_runs_exact_targeted_set(tmp_path: 
         f"{test_root}/test_chunk_write_contract.py::test_no_unstripped_sha256_is_written_to_content_hash",
         f"{test_root}/test_chunk_write_contract.py::test_no_truncated_content_hash_schemes_remain_in_production_code",
         f"{test_root}/test_db_shrink.py::test_no_physical_delete_mechanism_anywhere_in_production_code",
+        f"{test_root}/test_past_fault_lints.py",
         f"{test_root}/test_retirement_import_sweep.py",
     ]
     assert "FULL pytest unit suite" not in result.stdout
@@ -1428,6 +1454,8 @@ def test_changed_only_scope_maps_package_init_to_version_consistency_tests(
         ("src/brainlayer/cli_question_record.py", "test_question_record.py"),
         ("src/brainlayer/question_record.py", "test_question_record.py"),
         ("scripts/launchd/install.sh", "test_launchd_hygiene.py"),
+        ("scripts/brainbar-update.sh", "test_past_fault_lints.py"),
+        ("brain-bar/Sources/BrainBar/BrainDatabase.swift", "test_past_fault_lints.py"),
     ],
 )
 def test_changed_only_module_map(tmp_path, source, suite):
@@ -3043,6 +3071,8 @@ def test_changed_only_includes_nested_imports_and_patches(tmp_path):
             ("phonetic", ("hebrew_alias", "prompt_hook_work")),
             ("mcp/_shared", ("vector_store_readonly", "mcp_format", "search_routing", "normalize_project", "phase5")),
             ("pipeline/correction_detection", ("correction_detection_gate", "watcher_bridge")),
+            ("preview", ("script_readonly_uris",)),
+            ("backup_lock", ("backup_age",)),
         ]
         for missing in (None, *owners)
     ],

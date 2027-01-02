@@ -80,7 +80,7 @@ class RecallResult:
 
     def format(self) -> str:
         """Format as markdown for MCP response."""
-        if not self.file_history and not self.related_chunks:
+        if not self.file_history and not self.related_chunks and not self.session_summaries:
             return f"No recall data found for '{self.target}'."
 
         parts = [f"## Recall: {self.target}\n"]
@@ -252,6 +252,26 @@ def think(
     return result
 
 
+def file_session_contexts(
+    store: VectorStore, session_ids: list[str], *, tolerate_errors: bool
+) -> tuple[list[dict[str, Any]], bool]:
+    """Read the first five distinct sessions in history order and flag incomplete reads."""
+    summaries = []
+    incomplete = False
+    for sid in list(dict.fromkeys(session_ids))[:5]:
+        try:
+            ctx = store.get_session_context(sid)
+        except Exception:
+            if not tolerate_errors:
+                raise
+            logger.warning("Could not read file session context", exc_info=True)
+            incomplete = True
+            continue
+        if ctx:
+            summaries.append(ctx)
+    return summaries, incomplete
+
+
 def recall(
     store: VectorStore,
     embed_fn: Any | None = None,
@@ -264,6 +284,8 @@ def recall(
     consumer_scope: Any | None = None,
     warm_rrf: bool = False,
     flat_scan: bool = False,
+    file_notes_only: bool = False,
+    session_ids: list[str] | None = None,
 ) -> RecallResult:
     """Proactive smart retrieval based on file or topic.
 
@@ -281,18 +303,20 @@ def recall(
     target = file_path or topic or ""
     result = RecallResult(target=target)
 
-    if file_path:
+    if file_path and not file_notes_only:
         # Get file interaction timeline
         timeline = store.get_file_timeline(file_path, project=project, limit=max_results * 2)
         result.file_history = timeline
 
         # Get sessions that touched this file
         session_ids = list({t.get("session_id") for t in timeline if t.get("session_id")})
-        for sid in session_ids[:5]:
-            ctx = store.get_session_context(sid)
-            if ctx:
-                result.session_summaries.append(ctx)
 
+    # Combined answers already have a scoped timeline. A failed context lookup
+    # must not prevent the independent search for related notes.
+    if file_path and session_ids:
+        result.session_summaries, _ = file_session_contexts(store, session_ids, tolerate_errors=file_notes_only)
+
+    if file_path:
         # Search for related knowledge about this file
         if embed_fn:
             # Use filename as search query

@@ -113,6 +113,8 @@ def apply_migration_invalidation(
         return 0
 
     old_pattern, new_pattern = migration
+    literal = old_pattern.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pattern = f"%{literal}%"
     invalidation_id = f"migration-{commit_hash}"
     cursor = store.conn.cursor()
     rowcount = (
@@ -123,12 +125,12 @@ def apply_migration_invalidation(
             invalidated_by = ?
         WHERE invalidated_by IS NULL
           AND (
-                lower(content) LIKE lower(?)
-             OR lower(commit_message) LIKE lower(?)
-             OR lower(COALESCE(tags, '')) LIKE lower(?)
+                lower(content) LIKE lower(?) ESCAPE '\\'
+             OR lower(commit_message) LIKE lower(?) ESCAPE '\\'
+             OR lower(COALESCE(tags, '')) LIKE lower(?) ESCAPE '\\'
           )
         """,
-            (invalidation_id, f"%{old_pattern}%", f"%{old_pattern}%", f"%{old_pattern}%"),
+            (invalidation_id, pattern, pattern, pattern),
         )
         .getconnection()
         .changes()

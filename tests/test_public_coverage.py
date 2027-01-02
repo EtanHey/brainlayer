@@ -70,6 +70,26 @@ def transcripts(files: dict) -> dict:
 # 1: names
 
 
+def test_first_night_group_private_folders_only_after_deciding_which_are_red(clean):
+    doc = {**clean, "uncovered": {".alice": 2}, "new_uncovered": {".alice": 2}}
+    files = badge(doc)
+    assert transcripts(files)["state"] == GREEN
+    assert missing_sessions(doc, now=NOW) is None
+    note = "new and in no backup, red tomorrow if it stays: another tool 2"
+    assert note in json.dumps(files["verdict"])
+    pending = session_coverage.PENDING[0]
+    doc["decision_pending"] = {pending.name: pending.reason}
+    (notice,) = [n for n in badge(doc)["verdict"]["verdict"]["notes"] if n["code"] == "session_coverage"]
+    assert notice["message"] == f"not covered, decision pending: {pending.name} ({pending.reason}); {note}"
+    doc["uncovered"][".bob"] = 3
+    files = badge(doc)
+    assert transcripts(files)["gap"] == {"late": False, "files": 3, "tools": ["another tool"]}
+    assert note in json.dumps(files["verdict"])
+    assert "alice" not in json.dumps(files) and "bob" not in json.dumps(files)
+    del doc["new_uncovered"]
+    assert transcripts(badge(doc))["gap"]["files"] == 5
+
+
 def test_an_account_named_folder_is_found_but_its_name_stays_here(clean):
     home = Path(os.environ["HOME"])
     path = home / ".alice@example.test/sessions/sample.jsonl"
@@ -222,11 +242,12 @@ def test_a_date_ahead_is_accepted_for_five_minutes(clean, ahead, proven):
 
 @pytest.mark.parametrize("hours", [2, 120])
 def test_a_store_nobody_decided_about_keeps_its_note_at_any_age(clean, hours):
-    pending = {item.name: item.reason for item in session_coverage.PENDING if item.name == "t3 database"}
+    name = "t3 database of the first version"
+    pending = {item.name: item.reason for item in session_coverage.PENDING if item.name == name}
     at = (NOW - timedelta(hours=hours)).isoformat()
     files = badge({**clean, "uncovered": {"codex": 4}, "measured_at": at, "decision_pending": pending})
     (note,) = [n for n in files["verdict"]["verdict"]["notes"] if n["code"] == "session_coverage"]
-    assert note["message"] == f"not covered, decision pending: t3 database ({pending['t3 database']})"
+    assert note["message"] == f"not covered, decision pending: {name} ({pending[name]})"
     assert "session_coverage" in [alert["code"] for alert in files["verdict"]["alerts"]["active"]]
 
 

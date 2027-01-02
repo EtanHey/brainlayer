@@ -56,6 +56,8 @@ UNRECORDED = "_unrecorded"
 FOLDER = "question-record"
 FILE = "questions.ndjson"  # Not .jsonl: every transcript watcher and backup looks for that ending.
 COUNTS = "counts.json"
+PRIVATE_ENDS = "private-ends.json"  # Read-only, like counts.json.
+WITHOUT_ROW = "without-row.json"
 MAX_BYTES = 50_000_000
 MAX_WAITING = 64
 MAX_QUESTION_CHARS = 8_000  # BrainBar refuses a query over 4,096.
@@ -291,6 +293,8 @@ def _row(asked: dict[str, Any]) -> dict[str, Any]:
     together = "; ".join(one for one in texts.values() if not _ISO_DAY.fullmatch(one))
     if any(map(is_private, [*texts.values(), together])):
         raise _Private
+    if "outcome_error" in asked:
+        raise ValueError("invalid search outcome")
     ids = [one for one in asked["ids"] if _is_note_id(one)]
     return {
         "asked_at": datetime.fromtimestamp(asked["arrived"]).astimezone().isoformat(timespec="seconds"),
@@ -368,11 +372,15 @@ def _outcome(response: dict[str, Any], lookups: list[Lookup]) -> dict[str, Any]:
     metadata = response.get("metadata") or {}
     found = metadata.get("structuredContent") or {}
     states = {one.state for one in lookups}
+    invalid = not states.issubset(State)
+    if invalid:
+        states.add(State.FAILED)
     cut = (metadata.get("ms") or {}).get("ftsInterrupted") == 1 or any(one.cut for one in lookups)
     if State.TIMED_OUT in states or State.FAILED in states or response.get("ok") is not True or response.get("isError"):
         late = State.TIMED_OUT in states
         return {
             "answer": str(State.TIMED_OUT if late else State.FAILED),
+            "unknown_ending": invalid and not late,  # Preserve the row's existing failure classification.
             "cut": cut or None,
             "degraded": None,
             "returned": None,
@@ -425,15 +433,14 @@ def _keep_out_of_time_machine(fd: int) -> None:
 
 
 @contextlib.contextmanager
-def _folder(path: Path, *, create: bool) -> Iterator[int]:
+def _folder(path: Path, *, create: bool, writing: bool = False) -> Iterator[int]:
     if create:
         with contextlib.suppress(FileExistsError):
             os.mkdir(path, 0o700)
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         _check_private(fd, stat.S_ISDIR, 0o700)
-        if create:
-            _keep_out_of_time_machine(fd)
+        if create or writing:
             fcntl.flock(fd, fcntl.LOCK_EX)  # Two helpers can overlap while BrainBar restarts.
         yield fd
     finally:
@@ -470,9 +477,74 @@ def _read_counts(folder: int) -> Counter[str]:
     try:
         with _file(folder, COUNTS, os.O_RDONLY) as (fd, _):
             stored = json.loads(os.pread(fd, 4096, 0))
+        if not isinstance(stored, dict):
+            raise ValueError
         return Counter({name: stored[name] for name in COUNTED if type(stored.get(name)) is int})
-    except (FileNotFoundError, ValueError, AttributeError):
+    except FileNotFoundError:
         return Counter()
+
+
+_STEPS = ("none", "1-2", "3-5", "more", "not known")
+_CUTS = ("yes", "no", "not known")
+_UNKNOWN = "not known|not known|not known"
+_END_KEYS = {f"{state}|{step}|{cut}" for state in State for step in _STEPS for cut in _CUTS} | {_UNKNOWN}
+
+
+def _ending(item: dict[str, Any]) -> str:
+    try:
+        return _ending_key(item)
+    except Exception:
+        return _UNKNOWN
+
+
+def _ending_key(item: dict[str, Any]) -> str:
+    if item.get("unknown_ending"):
+        return _UNKNOWN
+    state = State(item.get("answer"))
+    if state == State.ANSWERED and item.get("degraded") is True:
+        state = State.FALLBACK
+    n = item.get("returned")
+    step = "not known"
+    if type(n) is int and n >= 0:
+        step = "none" if not n else "1-2" if n <= 2 else "3-5" if n <= 5 else "more"
+    cut = item.get("cut")
+    return f"{state}|{step}|{'yes' if cut is True else 'no' if cut is False else 'not known'}"
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate field")
+    return value
+
+
+def _read_periods(folder: int, name: str = WITHOUT_ROW) -> list[dict[str, Any]]:
+    """Only ever carry forward complete periods of closed counters. Leave damaged files alone."""
+    try:
+        with _file(folder, name, os.O_RDONLY) as (fd, info):
+            if info.st_size > MAX_BYTES:
+                raise ValueError
+            periods = json.loads(os.pread(fd, info.st_size, 0), object_pairs_hook=_unique_fields)
+    except FileNotFoundError:
+        return []
+    if not isinstance(periods, list):
+        raise ValueError
+    days = set()
+    for period in periods:
+        if not isinstance(period, dict) or period.keys() != {"from", "to", "counts"}:
+            raise ValueError
+        for day in (period["from"], period["to"]):
+            if not isinstance(day, str) or date.fromisoformat(day).isoformat() != day:
+                raise ValueError
+        if period["from"] > period["to"] or period["to"] in days:
+            raise ValueError
+        days.add(period["to"])
+        counts = period["counts"]
+        if not isinstance(counts, dict) or not counts.keys() <= _END_KEYS:
+            raise ValueError
+        if any(type(n) is not int or n <= 0 for n in counts.values()) or sum(counts.values()) < 5:
+            raise ValueError
+    return periods
 
 
 class _Ended(BaseException):
@@ -485,16 +557,15 @@ class QuestionRecord:
     def __init__(self, db_path: Path):
         self._db_path = Path(db_path)
         self._settings = _Settings()
-        # When the search arrived, and: the question, the kind of error that taking it raised, None for a
-        # search that is left out, or how many searches found the queue full.
-        self._waiting: queue.Queue[tuple[float, dict[str, Any] | str | int | None]] = queue.Queue(MAX_WAITING)
+        self._waiting: queue.Queue[tuple[float, dict[str, Any]]] = queue.Queue(MAX_WAITING)
         self._lock = threading.Lock()  # Held for memory only: the search thread takes it too.
-        self._missed: tuple[float, int] | None = None  # Found the queue full: the first one's arrival, how many.
+        self._missed: tuple[float, Counter[str]] | None = None
         self._thread: threading.Thread | None = None
         # Only the writer thread uses the rest.
         self._arrived = 0.0  # The search at hand.
         self._changed = 0.0  # The env file's last change, as last seen.
-        self._uncounted: Counter[str] = Counter()  # Since that change, and not in the counts file yet.
+        self._pending: Counter[str] = Counter()
+        self._first_day: date | None = None
         self._reported: set[str] = set()
         self._known = (0, 0, 0)  # The file's inode, size and rows after our last write.
 
@@ -507,22 +578,28 @@ class QuestionRecord:
         not know whether recording is on either; the writer checks that first and forgets the question.
         """
         arrived = time.time() if arrived is None else arrived
+        item: dict[str, Any] = {"arrived": arrived}
         try:
             if not isinstance(request, dict) or request.get("method") != "brain_search":
                 return
-            item: dict[str, Any] | str | None = None
             try:
                 arguments = request.get("arguments") or {}
                 if self._is_real_question(arguments):
-                    item = {**self._asked(arguments), **_outcome(response, lookups or []), "arrived": arrived}
+                    item.update(self._asked(arguments))
             except Exception as error:
-                item = type(error).__name__  # Never the message: it can carry the question.
-            self._start()
+                item["error"] = type(error).__name__
+            try:
+                item.update(_outcome(response, lookups or []))
+            except Exception:
+                item["outcome_error"] = True
+            self.start()
             self._waiting.put_nowait((arrived, item))
         except Exception:  # The queue is full, or the system has no thread for us.
+            key = _ending(item)
             with self._lock:
-                first, missed = self._missed or (arrived, 0)
-                self._missed = (min(first, arrived), missed + 1)
+                first, missed = self._missed or (arrived, Counter())
+                missed[key] += 1
+                self._missed = (min(first, arrived), missed)
 
     @staticmethod
     def _is_real_question(arguments: dict[str, Any]) -> bool:
@@ -543,10 +620,10 @@ class QuestionRecord:
             in_range = type(value) in (int, float) and 0 <= value <= 10  # An importance. Anything else is text.
             filters[name] = value if in_range else str(value)
         if len(query) + sum(len(str(value)) for value in filters.values()) > MAX_QUESTION_CHARS:
-            raise ValueError("too long")
+            return {}  # An expected omission, including when the question itself is private.
         return {"query": query, "filters": filters}
 
-    def _start(self) -> None:
+    def start(self) -> None:
         if self._thread is None:
             thread = threading.Thread(target=self._run, name="question-record", daemon=True)
             thread.start()
@@ -555,8 +632,21 @@ class QuestionRecord:
     # From here on everything runs on the writer thread.
 
     def _run(self) -> None:
+        next_hour = None
         while True:
-            waiting = self._waiting.get()
+            now = time.time()
+            if next_hour is None or now >= next_hour or next_hour - now > 3600:
+                local = time.localtime(now)
+                due = next_hour is not None and now >= next_hour
+                next_hour = int(now) + 3600 - local.tm_min * 60 - local.tm_sec
+                if due:
+                    # Rewrite even when fewer than five searches are waiting.
+                    self._hourly()
+                    continue
+            try:
+                waiting = self._waiting.get(timeout=next_hour - now)
+            except queue.Empty:
+                continue
             with self._lock:
                 missed, self._missed = self._missed, None
             for arrived, item in filter(None, (missed, waiting)):
@@ -578,96 +668,122 @@ class QuestionRecord:
             on, until, changed = self._settings.read()
             state = _state(on, until)
         except OSError as error:
-            self._failed(error, lost=False)
+            self._failed(error)
             state, changed = "off", math.inf
         if state != "recording" or changed != self._changed:
-            self._uncounted.clear()  # Counted before the change.
+            self._pending.clear()
+            self._first_day = None
             self._changed = changed
         if state != "recording" or self._arrived < changed:
             raise _Ended
 
-    def _take(self, arrived: float, item: dict[str, Any] | str | int | None) -> None:
+    def _count(self, key: str, n: int = 1) -> None:
+        day = date.fromtimestamp(self._arrived)
+        self._first_day = min(self._first_day or day, day)
+        self._pending[key] += n
+
+    def _take(self, arrived: float, item: dict[str, Any] | Counter[str]) -> None:
         self._arrived = arrived
         self._go_on()
-        row = None
-        if item is None:
-            self._uncounted["left_out"] += 1
-        elif isinstance(item, int):
-            self._uncounted["dropped"] += item
-        elif isinstance(item, str):
-            self._uncounted["failed"] += 1
-            self._report(item)
-        else:
-            try:
-                row = _row(item)
-            except _Private:
-                self._uncounted["private"] += 1
-            except Exception as error:
-                self._failed(error)
-        self._go_on()
-        try:
-            with _folder(folder_of(self._db_path), create=True) as folder:
-                self._write(folder, row)
-        except Exception as error:
-            self._failed(error, lost=row is not None)
-
-    def _write(self, folder: int, row: dict[str, Any] | None) -> None:
-        self._go_on()  # The folder's lock can take long.
-        if row is not None:
-            try:
-                self._append(folder, row)
-            except Exception as error:
-                self._failed(error)
-        try:
-            self._save_counts(folder)
-        except Exception as error:  # The counts wait in memory for the next question.
-            self._failed(error, lost=False)
-
-    def _append(self, folder: int, row: dict[str, Any]) -> None:
-        with _file(folder, FILE, os.O_RDWR | os.O_APPEND | os.O_CREAT) as (fd, info):
-            size, rows = info.st_size, self._known[2]
-            if self._known[:2] != (info.st_ino, size):
-                rows, end = _whole_rows(fd)
-                if end != size:  # A crash in the middle of a row. That question is lost, the next one is not.
-                    self._go_on()  # Reading a long file takes a while.
-                    os.ftruncate(fd, end)
-                    size = end
-                    self._uncounted["failed"] += 1
-            # Escaped to ASCII: some readers also end a line at U+2028 or U+0085.
-            line = json.dumps({"n": rows + 1, **row}, separators=(",", ":")).encode() + b"\n"
-            if size + len(line) > MAX_BYTES:
-                self._uncounted["over_limit"] += 1
-                return
-            self._go_on()
-            try:
-                _write_all(fd, line)
-            except OSError:
-                os.ftruncate(fd, size)  # A full disk can leave half a line.
-                raise
-            self._known = (info.st_ino, size + len(line), rows + 1)
-
-    def _save_counts(self, folder: int) -> None:
-        temporary = f".{COUNTS}.new"
-        with contextlib.suppress(FileNotFoundError):  # Of a helper that was stopped right here.
-            os.unlink(temporary, dir_fd=folder)
-        if not self._uncounted:
+        if isinstance(item, Counter):
+            for key, n in item.items():
+                self._count(key, n)
             return
-        counts = _read_counts(folder) + self._uncounted
+        if "query" not in item:
+            self._count(_ending(item))
+            if "error" in item:
+                self._report(item["error"])
+            return
+        try:
+            row = _row(item)
+            self._go_on()
+            if self._append(row):
+                return
+        except _Private:
+            pass
+        except Exception as error:
+            self._failed(error)
+        self._count(_ending(item))
+
+    def _append(self, row: dict[str, Any]) -> bool:
+        # Escaped to ASCII: some readers also end a line at U+2028 or U+0085.
+        body = json.dumps(row, separators=(",", ":")).encode()[1:] + b"\n"
+        if len(body) + len(b'{"n":1,') > MAX_BYTES:
+            return False
+        with _folder(folder_of(self._db_path), create=True) as folder:
+            self._go_on()  # The folder's lock can take long.
+            with _file(folder, FILE, os.O_RDWR | os.O_APPEND | os.O_CREAT) as (fd, info):
+                size, rows = info.st_size, self._known[2]
+                if self._known[:2] != (info.st_ino, size):
+                    rows, size = _whole_rows(fd)
+                line = b'{"n":%d,' % (rows + 1) + body
+                if size + len(line) > MAX_BYTES:
+                    return False
+                self._go_on()
+                _keep_out_of_time_machine(folder)
+                if size != info.st_size:
+                    self._go_on()
+                    os.ftruncate(fd, size)
+                    self._count(_UNKNOWN)
+                self._go_on()
+                try:
+                    _write_all(fd, line)
+                except OSError:
+                    os.ftruncate(fd, size)  # A full disk can leave half a line.
+                    raise
+                self._known = (info.st_ino, size + len(line), rows + 1)
+                return True
+
+    def _hourly(self) -> None:
+        """Writer only. A failed hour leaves the counters for the next one."""
+        self._arrived = time.time()
+        try:
+            self._go_on()
+            path = folder_of(self._db_path)
+            first_day = self._first_day if self._pending.total() >= 5 else None
+            with _folder(path, create=first_day is not None, writing=True) as folder:
+                self._go_on()
+                periods = _read_periods(folder)
+                today = date.today().isoformat()
+                if first_day is not None:
+                    start = min(first_day.isoformat(), today)
+                    current = next((p for p in periods if p["to"] == today), None)
+                    if current is None:
+                        current = {"from": start, "to": today, "counts": {}}
+                        periods.append(current)
+                    else:
+                        current["from"] = min(current["from"], start)
+                    current["counts"] = Counter(current["counts"]) + self._pending
+                if periods:
+                    self._replace(folder, WITHOUT_ROW, periods)
+                if first_day is not None:
+                    self._pending.clear()
+                    self._first_day = None
+        except (_Ended, FileNotFoundError):
+            return
+        except Exception as error:
+            self._failed(error)
+
+    def _replace(self, folder: int, name: str, value: Any) -> None:
+        data = json.dumps(value, sort_keys=True).encode()
+        if len(data) > MAX_BYTES:
+            raise ValueError
         self._go_on()
+        _keep_out_of_time_machine(folder)
+        temporary = f".{name}.new"
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=folder)
         try:
             with _file(folder, temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL) as (fd, _):
-                _write_all(fd, json.dumps(counts).encode())
+                _write_all(fd, data)
             self._go_on()
-            os.replace(temporary, COUNTS, src_dir_fd=folder, dst_dir_fd=folder)
+            os.replace(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(temporary, dir_fd=folder)
             raise
-        self._uncounted.clear()
 
-    def _failed(self, error: Exception, lost: bool = True) -> None:
-        if lost:
-            self._uncounted["failed"] += 1
+    def _failed(self, error: Exception) -> None:
         # Never the message: it can carry the question.
         reason = type(error).__name__
         if isinstance(error, OSError) and error.errno:
@@ -691,12 +807,25 @@ def status(db_path: Path) -> dict[str, Any]:
     except OSError as error:
         until, state = None, f"off: the env file cannot be read ({type(error).__name__})"
     path = folder_of(db_path)
-    counts: Counter[str] = Counter()
+    endings = {state.value: 0 for state in State} | {"not known": 0}
+    empty = 0
     written = size = 0
     problem = None
     try:
         with _folder(path, create=False) as folder:
-            counts = _read_counts(folder)
+            for name in (COUNTS, PRIVATE_ENDS, WITHOUT_ROW):
+                try:
+                    if name == COUNTS:
+                        endings["not known"] += _read_counts(folder).total()
+                        continue
+                    for period in _read_periods(folder, name):
+                        for key, n in period["counts"].items():
+                            ending, step, _ = key.split("|")
+                            endings[ending] += n
+                            if step == "none":
+                                empty += n
+                except (ValueError, RecursionError, Unsafe, OSError):
+                    problem = "Counts cannot be read"
             with contextlib.suppress(FileNotFoundError), _file(folder, FILE, os.O_RDONLY) as (fd, info):
                 written, size = _whole_rows(fd)[0], info.st_size
     except FileNotFoundError:
@@ -712,5 +841,7 @@ def status(db_path: Path) -> dict[str, Any]:
         "bytes": size,
         "problem": problem,
         "written": written,
-        **{name: counts[name] for name in COUNTED},
+        "without_row": {"total": sum(endings.values()), "endings": endings, "empty": empty},
+        "notice": "The recorder deliberately omits the reason. Counts normally lag by up to an hour. "
+        "Every update waits if fewer than five are pending.",
     }

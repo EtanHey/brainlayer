@@ -4,8 +4,7 @@ The watchdog is the reason `launchctl bootout` cannot be trusted during an upgra
 StartInterval 300 it re-bootstraps a booted-out label within five minutes. Only an
 operator `launchctl disable` holds -- and, because `brainlayer.maintenance` pauses with a
 bare bootout and no disable, so does an unexpired pause sentinel. Both signals are drilled
-in both directions with a fake `launchctl` first on PATH; the sentinel is parsed by the real
-`plutil`, not a stub.
+in both directions with a fake `launchctl` first on PATH. System Ruby parses the sentinel.
 """
 
 from __future__ import annotations
@@ -14,7 +13,7 @@ import fcntl
 import json
 import os
 import plistlib
-import shutil
+import runpy
 import stat
 import subprocess
 import sys
@@ -34,30 +33,11 @@ INSTALL_SCRIPT = REPO_ROOT / "scripts" / "launchd" / "install.sh"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 
 
-def _has_bsd_date() -> bool:
-    """True when `date -j -f` parses a stamp -- BSD date, not GNU."""
-    try:
-        probe = subprocess.run(
-            ["date", "-j", "-f", "%Y-%m-%dT%H:%M:%S", "2026-01-01T00:00:00", "+%s"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return probe.returncode == 0
-
-
-# The script reads the pause sentinel with `plutil` and BSD `date -j`, both macOS-only, so the
-# sentinel drills cannot run on the ubuntu `test` matrix. The condition is the TOOLS, not
-# sys.platform, so the skip branch is itself testable by manipulating PATH. Coverage does not
-# vanish: the launchd (macos-15) CI job runs this file, and
-# test_ci_runs_the_sentinel_drills_on_a_macos_runner -- which never skips -- enforces that.
-SENTINEL_TOOLS_MISSING = shutil.which("plutil") is None or not _has_bsd_date()
+# Use the watchdog's own interpreter. The macOS job below requires these drills.
+SENTINEL_TOOLS_MISSING = not os.access("/usr/bin/ruby", os.X_OK)
 needs_sentinel_tools = pytest.mark.skipif(
     SENTINEL_TOOLS_MISSING,
-    reason="pause-sentinel drills need macOS `plutil` and BSD `date -j`; covered by the launchd (macos-15) CI job",
+    reason="pause-sentinel drills need system Ruby, covered by the launchd (macos-15) CI job",
 )
 
 FAKE_LAUNCHCTL = """#!/bin/sh
@@ -70,6 +50,9 @@ if [ "$1" = "print-disabled" ]; then
     exit 0
 fi
 if [ "$1" = "print" ]; then
+    if [ -n "$LATE_PAUSE" ]; then
+        printf '%s' "$LATE_PAUSE" > "$HOME/.local/share/brainlayer/pause.sentinel"
+    fi
     label="${2##*/}"
     case ":$FAKE_LOADED_LABELS:" in
         *":$label:"*) exit 0 ;;
@@ -81,6 +64,28 @@ if [ "$1" = "bootstrap" ]; then
 fi
 exit 0
 """
+
+
+@needs_sentinel_tools
+@pytest.mark.parametrize("label", ["com.brainlayer.watch", "com.brainlayer.brainbar"])
+def test_late_pause(tmp_path, monkeypatch, label):
+    monkeypatch.setenv("LATE_PAUSE", json.dumps({"labels": [label]}))
+    result = _run_drill(
+        tmp_path, agent_labels=(label,), sentinel={"labels": [label], "expires_at": "2001-01-01T00:00:00Z"}
+    )
+    assert not result.enabled() and not result.bootstrapped()
+    assert "skipped" in result.log
+
+
+@needs_sentinel_tools
+def test_busy_pause_lock(tmp_path):
+    path = tmp_path / "home/.local/share/brainlayer/pause.sentinel.lock"
+    path.parent.mkdir(parents=True)
+    with path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result = _run_drill(tmp_path, agent_labels=("com.brainlayer.watch",))
+    assert not result.enabled() and not result.bootstrapped()
+    assert "skipped" in result.log
 
 
 @dataclass(frozen=True)
@@ -447,6 +452,41 @@ def test_every_label_in_a_multi_label_sentinel_is_left_down(tmp_path: Path) -> N
 
 
 @needs_sentinel_tools
+@pytest.mark.parametrize("open_ended", [False, True])
+def test_watchdog_honours_each_jobs_own_deadline(tmp_path: Path, open_ended: bool) -> None:
+    from brainlayer.pause import write_holds
+
+    now = datetime.now(UTC)
+    watch, health, drain = "com.brainlayer.watch", "com.brainlayer.health-check", "com.brainlayer.drain"
+    home = tmp_path / "home"
+    path = home / ".local/share/brainlayer/pause.sentinel"
+    path.parent.mkdir(parents=True)
+    # Use the actual writer, including dotted keys and a legacy indefinite hold.
+    ends = {watch: None if open_ended else now + timedelta(hours=4), health: now - timedelta(minutes=4)}
+    write_holds(path, {}, ends)
+    before = path.read_bytes()
+    result = _run_drill(tmp_path, home=home, agent_labels=(watch, health, drain))
+    assert result.process.returncode == 0, result.process.stderr
+    assert result.bootstrapped() == result.enabled() == {health, drain}
+    assert f"skipped {watch} (pause sentinel is active)" in result.log
+    assert path.read_bytes() == before
+
+
+@needs_sentinel_tools
+@pytest.mark.parametrize("bad", ["missing", "invalid", "inconsistent"])
+def test_watchdog_never_shortens_a_hold_from_a_broken_deadline_map(tmp_path: Path, bad: str) -> None:
+    watch, health = "com.brainlayer.watch", "com.brainlayer.health-check"
+    payload = _sentinel(watch, health)
+    deadlines = {health: "2000-01-01T00:00:00Z"}
+    if bad != "missing":
+        deadlines[watch] = "bad" if bad == "invalid" else "2001-01-01T00:00:00Z"
+    payload["label_expires_at"] = deadlines
+    result = _run_drill(tmp_path, agent_labels=(watch, health), sentinel=payload)
+    assert not result.enabled() and not result.bootstrapped()
+    assert "pause sentinel" in result.log
+
+
+@needs_sentinel_tools
 def test_expired_pause_sentinel_no_longer_holds_a_label_down(tmp_path: Path) -> None:
     result = _run_drill(
         tmp_path,
@@ -586,19 +626,21 @@ def test_a_label_that_moves_from_paused_to_disabled_is_logged_again(tmp_path: Pa
 @needs_sentinel_tools
 def test_sentinel_contract_matches_the_python_reader(tmp_path: Path) -> None:
     """The script and src/brainlayer/pause.py must agree on path, key names and expiry."""
-    from brainlayer.pause import DEFAULT_PAUSE_SENTINEL_PATH, pause_applies_to_label, pause_sentinel_state
+    from brainlayer import pause
 
-    assert DEFAULT_PAUSE_SENTINEL_PATH == Path("~/.local/share/brainlayer/pause.sentinel").expanduser()
+    # The default is bound at import, and every test has a different HOME.
+    default_path = runpy.run_path(pause.__file__)["DEFAULT_PAUSE_SENTINEL_PATH"]
+    assert default_path == Path("~/.local/share/brainlayer/pause.sentinel").expanduser()
     script = SCRIPT_PATH.read_text(encoding="utf-8")
     assert '"$HOME/.local/share/brainlayer/pause.sentinel"' in script
 
     payload = _sentinel("com.brainlayer.enrichment")
     path = tmp_path / "pause.sentinel"
     path.write_text(json.dumps(payload), encoding="utf-8")
-    parsed, active, stale = pause_sentinel_state(path, datetime.now(UTC))
+    parsed, active, stale = pause.pause_sentinel_state(path, datetime.now(UTC))
     assert active and not stale
-    assert pause_applies_to_label(parsed, "com.brainlayer.enrichment")
-    assert not pause_applies_to_label(parsed, "com.brainlayer.index")
+    assert pause.pause_applies_to_label(parsed, "com.brainlayer.enrichment")
+    assert not pause.pause_applies_to_label(parsed, "com.brainlayer.index")
 
     # Same payload, same verdict from the shell script.
     result = _run_drill(
@@ -619,13 +661,11 @@ def test_sentinel_tools_are_present_on_darwin() -> None:
     if sys.platform != "darwin":
         pytest.skip("Darwin-only assertion; the CI-coverage lock below is the check that never skips")
 
-    assert shutil.which("plutil") is not None, "macOS without plutil: the sentinel drills would silently skip"
-    assert _has_bsd_date(), "macOS without BSD `date -j`: the sentinel drills would silently skip"
-    assert not SENTINEL_TOOLS_MISSING
+    assert not SENTINEL_TOOLS_MISSING, "macOS without system Ruby would skip the sentinel drills"
 
 
 def test_ci_runs_the_sentinel_drills_on_a_macos_runner() -> None:
-    """The ubuntu matrix skips the sentinel drills, so some macOS job must run this file.
+    """The Ubuntu matrix may lack system Ruby, so some macOS job must run this file.
 
     This test runs on every runner and never skips: delete the macOS job and it goes red.
     """

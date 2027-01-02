@@ -102,7 +102,8 @@ def _read_pool_size() -> int:
     return value if value > 0 else _detected_default_read_pool_size()
 
 
-def _assert_read_pool_ram_clamp(pool_size: int) -> None:
+def _assert_read_pool_ram_clamp(pool_size: int) -> int:
+    """Return the page cache budget left for optional text readers."""
     from ..vector_store import _read_cache_size_kb
 
     read_cache_kb = abs(_read_cache_size_kb())
@@ -113,6 +114,7 @@ def _assert_read_pool_ram_clamp(pool_size: int) -> None:
             f"pool_size={pool_size} * read_cache_kb={read_cache_kb} = {total_kb}KB "
             f"> {_READ_POOL_RAM_CLAMP_KB}KB. Lower BRAINLAYER_READ_POOL_SIZE or BRAINLAYER_READ_CACHE_KB."
         )
+    return _READ_POOL_RAM_CLAMP_KB - total_kb
 
 
 def _open_search_reader(db_path):
@@ -138,15 +140,19 @@ def _initialize_search_vector_store_pool() -> None:
     """Pre-open the fixed readonly VectorStore pool."""
     global _search_vector_store, _search_vector_store_pool, _search_vector_store_pool_handles
 
+    from ..fts_readers import Readers
     from ..paths import get_db_path
 
     db_path = get_db_path()
     pool_size = _read_pool_size()
-    _assert_read_pool_ram_clamp(pool_size)
+    # The helper rotates through this pool. Keep only one set of extra readers
+    # across all slots, even when several callers check out stores at once.
+    readers = Readers(_assert_read_pool_ram_clamp(pool_size))
     handles = []
     try:
         for _ in range(pool_size):
             handles.append(_open_search_reader(db_path))
+            handles[-1]._fts_readers = readers
     except Exception:
         for store in handles:
             store.close()
@@ -213,6 +219,7 @@ def _search_store_checkout():
             except Exception as exc:
                 raise RuntimeError(f"Cannot reopen replaced search database: {exc}") from exc
             old = store
+            replacement._fts_readers = old._fts_readers
             with _search_store_lock:
                 index = _search_vector_store_pool_handles.index(old)
                 _search_vector_store_pool_handles[index] = replacement

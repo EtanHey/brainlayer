@@ -1,4 +1,6 @@
 {
+  "project_note": "Daily project counts are advisory only. No issue, heal, badge or ingest transition changes.",
+  "backup_space_note": "1.6.51 round 2. Health can reuse the last disk reading while a backup runs or a volume probe fails. IngestCoverage.Tick still reads the same watcher heartbeat, completed poll and unfinished work clocks.",
   "release_1647_join_note": "2026-12-29 release 1.6.47 join: watcher.py re-read at the moved lines. A compressed archive the queue refuses before its first read now counts its size as lag instead of 0 until the shared queue reports room once in a poll. The model reads lag as an input, so this can only raise the watcher's severity earlier; admission, offsets and confirmation are unchanged.",
   "peer_uid_note": "The BrainBar canary treats a refused peer as a transport error. No watcher progress, ingest census or coverage transitions change.",
   "store_look_note": "2026-12-27. Missing, inaccessible and non-regular stores at check start make a failed search red immediately. The repair loop can add a hold if the store disappears during the check. Backup and ingest facts and transitions are unchanged. Session coverage moved to 1882-1887 and watcher_stalled to 2237.",
@@ -28,7 +30,7 @@
     },
     {
       "path": "src/brainlayer/health_facts.py",
-      "sha256": "8779b74ba45f1bc66488c4d5016e7d36c0c6e2e453d6b4071227d378fd6e640d"
+      "sha256": "6e102fb9738df985491282d2d48ef095672715072751ca2fb0392d7ff9df8a5d"
     },
     {
       "path": "src/brainlayer/watcher.py",
@@ -40,7 +42,7 @@
     },
     {
       "path": "src/brainlayer/health_check.py",
-      "sha256": "5a2fd8957674e4724c8e9a826e7b04ae25f0f9d6d1b495dfc5995f8cfc41f6c2"
+      "sha256": "913251d5bb176781b6f7064ea58f1ed7998c6f1f3975b673d6a3ff00ba1384b5"
     }
   ],
   "transcript_run_note": "2026-12-26 QA3. health_check.py:1821-1826 pairs transcript coverage with the latest completed run. The watcher_stalled emission at 2168 and census, ingest facts, clocks and verdict transitions are unchanged.",
@@ -57,7 +59,7 @@
     "Tick.vNext / goodNext / unk1": "health_verdict.py:736 evaluate, :785-813 unknown, evidence hold, measured catch-up and recovery hysteresis",
     "Tick.res0 (resumed_at)": "health_verdict.py:736 evaluate, :745-770 derives resume from the clock pair or sleep_gap_s",
     "NonGreen (dot ignores unknown)": "health_verdict.py:875-876; badge_state.py:131 badge_on = verdict.dot == RED",
-    "watcher_stalled is context only": "health_check.py:2301 emits it; health_facts.py:51 CHECK_FOR_CODE maps it to ingest context, never state",
+    "watcher_stalled is context only": "health_check.py:2385 emits it; health_facts.py:51 CHECK_FOR_CODE maps it to ingest context, never state",
     "Faults roots": "watcher.py:399 default_watch_roots (claude, codex, cursor, cursor-agent-transcripts, gemini = Antigravity (agy) ~/.gemini/antigravity-cli/brain)",
     "Tick rewrite / rewrite_lossy (Dropping, StallClockIsTruthful)": "watcher.py:1553 JSONLTailer._verify_anchor and :1574 _verify_resumed_offset compare the 256 bytes before the offset and a blake2b digest of the first 4 KiB: a rewrite changing either re-reads from 0 (every record re-ingested; replay checks each); a same-length edit between them is not seen and its records are dropped; no stall code fires",
     "Tick.seen / codesSeen / alertNow": "health_facts.py:256 watcher_health_observation reads updated_at, completed diagnostics and the unfinished clock; :189 watcher_stall_codes validates completed diagnostics. Before first completion, activity can carry a heartbeat with stall codes UNOBSERVED.",

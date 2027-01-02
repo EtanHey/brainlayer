@@ -1544,6 +1544,7 @@ class KGMixin:
             entity_id=entity_id,
             **kwargs,
         )
+        chunk_results.pop("_primary_incomplete", None)  # For a combined search only.
 
         search_term = entity_name or query_text
         kg_facts = self.kg_search(

@@ -341,7 +341,9 @@ def main():
 
     try:
         conn = sqlite3.connect(
-            f"file:{db_path}?mode=ro", uri=True, timeout=max(0, DEADLINE_MS - elapsed_ms(start)) / 1000
+            f"{Path(db_path).absolute().as_uri()}?mode=ro",
+            uri=True,
+            timeout=max(0, DEADLINE_MS - elapsed_ms(start)) / 1000,
         )
         # AIDEV-NOTE: WAL already set by Python writer. Don't set on readonly — needs write lock.
         conn.set_progress_handler(lambda: elapsed_ms(start) >= DEADLINE_MS, 1000)

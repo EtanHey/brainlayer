@@ -11,7 +11,7 @@ import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 
 @contextmanager
@@ -65,7 +65,7 @@ def _invalid_number(_value):
     raise ValueError("non-finite JSON number")
 
 
-def _quarantine(path, line):
+def _quarantine(path, line, stats, *, rejected=False):
     target = path.with_name(path.name + ".quarantine")
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(target, flags, 0o600), "ab") as output:
@@ -76,6 +76,23 @@ def _quarantine(path, line):
         output.write(line)
         output.flush()
         os.fsync(output.fileno())
+    # A previous sync failure can leave the name visible but not durable on retry.
+    directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    if stats is not None:
+        stats["quarantined"] = stats.get("quarantined", 0) + 1
+        if rejected:
+            stats["rejected_path"] = str(target)
+
+
+def quarantine_notice(stats) -> str:
+    message = f"quarantined {stats['quarantined']} queue records"
+    if "rejected_path" in stats:
+        message += f" including rejected observations in {stats['rejected_path']}"
+    return message
 
 
 def _skip_blank_prefix(handle):
@@ -97,7 +114,7 @@ def _skip_blank_prefix(handle):
 
 def flush_queue(
     queue_path: Path,
-    sender: Callable[[list[dict[str, Any]]], None],
+    sender: Callable[[list[dict[str, Any]]], Literal["rejected"] | None],
     batch_size: int = 50,
     *,
     remaining=None,
@@ -141,25 +158,30 @@ def flush_queue(
                     if batch:
                         handle.seek(-len(line), os.SEEK_CUR)
                     else:
-                        _quarantine(queue_path, line)
+                        _quarantine(queue_path, line, stats)
                         blanks.extend(b" " * (len(line) - 1) + b"\n")
-                        if stats is not None:
-                            stats["quarantined"] = stats.get("quarantined", 0) + 1
                     break
+                if not batch:
+                    first_line = line
                 batch.append(event)
                 blanks.extend(b" " * (len(line) - 1) + b"\n")
             if batch:
                 if remaining is not None and remaining() <= 0:
                     break
                 try:
-                    sender(batch)
+                    outcome = sender(batch)
                 except Exception:
                     break
-                sent_count += len(batch)
+                if outcome == "rejected":
+                    if len(batch) != 1:
+                        break  # Never quarantine a neighbor on an ambiguous batch failure.
+                    _quarantine(queue_path, first_line, stats, rejected=True)
+                else:
+                    sent_count += len(batch)
             offset = handle.tell()
             if offset == start:
                 break
-            # One unbuffered checkpoint per accepted batch, without moving the unread tail.
+            # Checkpoint only after acceptance or durable quarantine, without moving the tail.
             if os.pwrite(handle.fileno(), blanks, start) != offset - start:
                 raise OSError("short queue checkpoint")
         # Legacy callers can already be waiting on this inode. Never swap it or move the tail.
@@ -196,7 +218,7 @@ def main() -> int:
         stats = {}
         flushed = flush_queue(queue_path, module._send_queue_batch_to_brainbar, batch_size=1, stats=stats)
         if stats:
-            print(f"quarantined {stats['quarantined']} queue records", file=sys.stderr)
+            print(quarantine_notice(stats), file=sys.stderr)
         print(flushed)
         return 0
 

@@ -112,6 +112,45 @@ def _uses_reclaimable_capacity() -> bool:
     return sys.platform == "darwin"
 
 
+def _snapshot_peaks(db: Path, staging: Path, *, full: bool, strict_probe: bool = False) -> tuple[int, int, int]:
+    """Return admission peak, possible hole-punch peak and the store size used for both.
+
+    Only current, same-volume clone support selects the clone budget. A receipt
+    from a previous run cannot waive admission for the uncompressed copy.
+    """
+    from . import backup_daily as backup
+
+    db_size = backup._database_logical_size_bytes(db)
+    compressed = backup._estimated_gzip_bytes(staging, db_size) if staging.exists() else db_size
+    if backup.backup_clone.supported(db, staging, strict_probe):
+        peak = backup._peak_backup_required_bytes(
+            db_size, compressed, full=full, clone_mode=True, **backup.backup_clone.budget(db)
+        )
+        return peak, peak, db_size
+    peak = backup._peak_backup_required_bytes(db_size, compressed, full=full)
+    reclaim = backup._peak_backup_required_bytes(db_size, compressed, full=full, reclaim_raw=True)
+    return peak, max(peak, reclaim), db_size
+
+
+def _measure_disk(
+    staging: Path, peak: int, floor_gib: float, db_size: int = 0
+) -> tuple[list[tuple[Path, int]], int, int, int, int]:
+    """Read local capacity and reserves, without taking custody or attempting cleanup."""
+    from . import backup_daily as backup
+
+    volume_path = staging
+    while not volume_path.exists():
+        volume_path = volume_path.parent
+    use_reclaimable = _uses_reclaimable_capacity()
+    # Upload needs only existing clone reservations, with no new snapshot attempts.
+    reserves, _, growth = backup._snapshot_growth(staging, db_size, None if db_size else [])
+    required, allocation = backup._backup_space_requirements(peak, growth, math.ceil(floor_gib * 1024**3))
+    space = backup.disk_space.measure_disk_space(volume_path, include_available=use_reclaimable)
+    free = space.free_now_bytes
+    available = space.available_bytes if use_reclaimable else free
+    return reserves, required, allocation if use_reclaimable else 0, free, available
+
+
 def _disk_reason(
     host: str, failed_proofs: set[tuple] | None = None, *, deadline: float | None = None, first_probe: bool = True
 ) -> str | None:
@@ -128,46 +167,31 @@ def _disk_reason(
         backup._sweep_clones_before_admission(staging, first_probe=first_probe, deadline=deadline)
         phase = os.environ.get("BRAINLAYER_BACKUP_PHASE", "all")
         full = backup._should_run_full_verify(None)
+        db_size = 0
         if phase == "upload":
             peak = _upload_peak_bytes(staging, full=full)
         else:
-            db_size = backup._database_logical_size_bytes(backup.get_db_path())
-            compressed = backup._estimated_gzip_bytes(staging, db_size) if staging.exists() else db_size
-            clone_mode = backup.backup_clone.supported(backup.get_db_path(), staging)
             # Snapshot-only has no Drive download/restore phase.
-            peak = backup._peak_backup_required_bytes(
-                db_size,
-                compressed,
-                full=full and phase != "snapshot",
-                clone_mode=clone_mode,
-                **(backup.backup_clone.budget(backup.get_db_path()) if clone_mode else {}),
-            )
-        volume_path = staging
-        while not volume_path.exists():
-            volume_path = volume_path.parent
-        use_reclaimable = _uses_reclaimable_capacity()
+            peak, _, db_size = _snapshot_peaks(backup.get_db_path(), staging, full=full and phase != "snapshot")
 
-        def measure() -> tuple[list[tuple[Path, int]], int, int, int, int]:
-            reserves = backup._clone_growth_reserves(staging, 0)
-            allocation = peak + sum(size for _, size in reserves)
-            required = allocation + math.ceil(floor_gib * 1024**3)
-            space = backup.disk_space.measure_disk_space(volume_path, include_available=use_reclaimable)
-            free = space.free_now_bytes
-            available = space.available_bytes if use_reclaimable else free
-            raw_required = allocation if use_reclaimable else 0
-            return reserves, required, raw_required, free, available
-
-        reserves, required, raw_required, free, available = measure()
+        reserves, required, raw_required, free, available = _measure_disk(staging, peak, floor_gib, db_size)
         if available < required or free < raw_required:
             # Upper bound of what reclaiming the dated raws can return: each raw's COW reserve plus
             # its allocated blocks (a byte copy frees them; a clone shares them and frees less).
-            reclaimable = sum(size + path.lstat().st_blocks * 512 for path, size in reserves if path.parent == staging)
+            reclaimable = 0
+            for path, size in reserves:
+                if path.parent != staging:
+                    continue
+                info = path.lstat()
+                # Even a name outside this inventory prevents freeing the inode.
+                if info.st_nlink == 1 and stat.S_ISREG(info.st_mode):
+                    reclaimable += size + info.st_blocks * 512
             if (
                 available + reclaimable >= required
                 and free + reclaimable >= raw_required
                 and backup._reclaim_verified_raws_before_admission(staging, failed_proofs)
             ):
-                reserves, required, raw_required, free, available = measure()
+                reserves, required, raw_required, free, available = _measure_disk(staging, peak, floor_gib, db_size)
         if phase == "upload" and (available < required or free < raw_required):
             reclaimable = backup._archive_rotation_reclaimable(staging)
             if (
@@ -180,7 +204,7 @@ def _disk_reason(
                     failed_proofs=failed_proofs,
                 )
             ):
-                reserves, required, raw_required, free, available = measure()
+                reserves, required, raw_required, free, available = _measure_disk(staging, peak, floor_gib)
     except (BackupGateDeferred, backup.BackupTimeoutError):
         raise
     except (OSError, RuntimeError, ValueError) as exc:

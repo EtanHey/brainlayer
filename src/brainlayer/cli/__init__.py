@@ -795,7 +795,9 @@ def _bootstrap_label(label: str, plist_path: Path) -> None:
     install_and_verify_launchagent(label, plist_path, command_runner=_run_launchctl)
 
 
-def _bootstrap_labels_or_exit(label_plist_pairs: list[tuple[str, Path]], *, action: str) -> None:
+def _bootstrap_labels_or_exit(
+    label_plist_pairs: list[tuple[str, Path]], *, action: str, on_verified: Callable[[str], None] | None = None
+) -> None:
     from ..launchd_primitive import LaunchdVerificationError
 
     _reject_retired_labels([label for label, _path in label_plist_pairs])
@@ -807,6 +809,9 @@ def _bootstrap_labels_or_exit(label_plist_pairs: list[tuple[str, Path]], *, acti
             _bootstrap_label(label, plist_path)
         except LaunchdVerificationError as exc:
             failures.append(exc)
+        else:
+            if on_verified is not None:
+                on_verified(label)
     if not failures:
         return
 
@@ -960,6 +965,13 @@ def resume_command(
             typer.echo("No matching pause for every requested label. Check the pause sentinel.", err=True)
             raise typer.Exit(1)
         _require_launchd(selected_labels, "resume")
+
+        def release(label: str) -> None:
+            # Still under _edit_pause's lock. A later failure must not keep
+            # this verified job in the next resume's list.
+            del ends[label]
+            write_holds(resolved, payload, ends)
+
         _bootstrap_labels_or_exit(
             [
                 (
@@ -975,10 +987,8 @@ def resume_command(
                 for label in selected_labels
             ],
             action="resume",
+            on_verified=release,
         )
-        for label in selected_labels:
-            del ends[label]
-        write_holds(resolved, payload, ends)
     typer.echo(f"resumed labels={','.join(selected_labels)}")
 
 
@@ -1671,6 +1681,7 @@ def health_check_command(
         envvar="BRAINLAYER_BADGE_STATE_PATH",
         help="BrainBar badge state path; defaults beside the resolved database.",
     ),
+    private_projects: bool = typer.Option(False, "--private", help="Show unusual project names locally (text only)."),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
 ) -> None:
     """Run the lightweight BrainLayer stability health-check."""
@@ -1690,6 +1701,7 @@ def health_check_command(
             HealthCheckConfig(
                 db_path=resolved_db_path,
                 state_path=state_path.expanduser(),
+                private_projects=private_projects and not json_output,
                 badge_state_path=(
                     badge_state_path.expanduser()
                     if badge_state_path is not None
@@ -1731,6 +1743,9 @@ def health_check_command(
             rprint(f"[yellow]action[/] {action}")
         for note in [*result.session_coverage_notes, *filter(None, [result.fast_search_note])]:
             rprint(f"[yellow]note[/] {note}")
+        if result.project_name_note:
+            names = json.dumps(result.private_project_names) if result.private_project_names else ""
+            typer.echo(f"{result.project_name_note} {names}".rstrip())
         for line in coverage_lines(result.session_coverage):
             typer.echo(line)
     raise typer.Exit(0 if result.ok else 1)
@@ -3706,7 +3721,7 @@ def mask_forget_undo(
         None, "--owner-approval", help="Who said the undo is no longer needed, when and where. Refused without it."
     ),
 ) -> None:
-    """Remove the undo file, which holds the old values, and its key. There is no undo and no verify after it."""
+    """Remove the undo file, which holds the old values, its key and the plan beside it. No undo or verify after it."""
     from ..mask_at_rest import forget_undo
 
     try:
@@ -3714,6 +3729,8 @@ def mask_forget_undo(
     except Exception as exc:
         _refuse_at_rest(exc, "masking")
     typer.echo(json.dumps(result, sort_keys=True))
+    if result.get("changed"):
+        raise typer.Exit(1)
 
 
 @mask_app.command("verify")
@@ -4084,6 +4101,7 @@ def plan_linking(
     repo_root: str = typer.Option(None, "--repo", help="Repo root path (auto-detected)"),
 ) -> None:
     """Link sessions to active plans (Phase 8c)."""
+    from .._helpers import escape_like
     from ..vector_store import VectorStore
 
     db_path = get_db_path()
@@ -4097,8 +4115,8 @@ def plan_linking(
                 cursor = store.conn.cursor()
                 rows = list(
                     cursor.execute(
-                        "SELECT session_id FROM session_context WHERE session_id LIKE ?",
-                        (f"{session_query}%",),
+                        "SELECT session_id FROM session_context WHERE session_id LIKE ? ESCAPE '\\'",
+                        (f"{escape_like(session_query)}%",),
                     )
                 )
                 if len(rows) == 1:
@@ -5313,6 +5331,7 @@ def ingest_codex(
                 console=console,
             ) as progress:
                 task = progress.add_task("Scanning sessions...", total=None)
+                failed_files = []
                 files, chunks = ingest_codex_dir(
                     sessions_dir=sessions_root,
                     db_path=db_path,
@@ -5320,10 +5339,19 @@ def ingest_codex(
                     since_days=since_days,
                     dry_run=dry_run,
                     verbose=verbose,
+                    failed_files=failed_files,
                 )
-                progress.update(task, description=f"Done — {files} files, {chunks:,} chunks")
+                status = "Incomplete" if failed_files else "Done"
+                progress.update(task, description=f"{status} — {files} files, {chunks:,} chunks")
             tag = " [dim](dry run)[/]" if dry_run else ""
+            if failed_files:
+                rprint(
+                    f"[bold red]Incomplete[/] — {files} files processed, {len(failed_files)} failed, {chunks:,} chunks{tag}"
+                )
+                raise typer.Exit(1)
             rprint(f"[bold green]✓[/] Processed [bold]{files}[/] session files, [bold]{chunks:,}[/] chunks{tag}")
+    except typer.Exit:
+        raise
     except FileNotFoundError as e:
         rprint(f"[bold red]Error:[/] {e}")
         raise typer.Exit(1)
@@ -5557,7 +5585,7 @@ def flush(
         bool,
         typer.Option(
             "--pending-only",
-            help="Migrate legacy pending-stores.jsonl entries to the unified queue without draining the queue.",
+            help="Move independent waiting notes to the unified queue without draining it.",
         ),
     ] = False,
 ) -> None:
@@ -5567,9 +5595,9 @@ def flush(
     import apsw
 
     from ..drain import drain_once
-    from ..mcp.store_handler import _consume_pending_stores, _replay_pending_item
+    from ..mcp.store_handler import _consume_pending_stores, _pending_store_fields, _replay_pending_item
     from ..paths import get_db_path
-    from ..pending_store import delivered, reservation_id
+    from ..pending_store import delivered, matches_reservation
     from ..queue_io import enqueue_store, get_queue_dir
     from ..runtime_store import open_writer_store
 
@@ -5579,12 +5607,10 @@ def flush(
         with ExitStack() as stack:
             reader = writer = None
 
-            def migrate(item, key):
+            def consume(item, key):
                 nonlocal reader, writer
-                if item.get("supersedes") is not None:
-                    # Replay replacements directly so delivery and retirement share a transaction.
-                    if pending_only:
-                        return False
+                if not pending_only:
+                    # A replacement can refer to an earlier reservation in this very file.
                     if writer is None:
                         writer = open_writer_store(db_path)
                         stack.callback(writer.close)
@@ -5593,42 +5619,29 @@ def flush(
                     if reader is None:
                         reader = apsw.Connection(str(db_path), flags=apsw.SQLITE_OPEN_READONLY)
                         stack.callback(reader.close)
-                    if delivered(reader.cursor(), key):
-                        return True
-                content = item["content"]
-                if not content:
+                    if kept := delivered(reader.cursor(), key):
+                        return matches_reservation(reader.cursor(), key, item.get("chunk_id"), kept)
+                if not item["content"] or (not item.get("conversation_id") and not item.get("chunk_id")):
                     return False
                 metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
                 enqueue_store(
-                    content=content,
+                    **_pending_store_fields(item, key),
                     source_file=item.get("source_file") or metadata.get("source_file"),
-                    memory_type=item.get("memory_type", "note"),
-                    project=item.get("project"),
-                    tags=item.get("tags"),
-                    importance=item.get("importance"),
-                    created_at=item.get("created_at") or item.get("queued_at"),
                     source="pending",
-                    secret_scrub_redactions=item.get("secret_scrub_redactions"),
-                    confidence_score=item.get("confidence_score"),
-                    outcome=item.get("outcome"),
-                    reversibility=item.get("reversibility"),
-                    files_changed=item.get("files_changed"),
-                    entity_id=item.get("entity_id"),
-                    status=item.get("status"),
-                    severity=item.get("severity"),
-                    file_path=item.get("file_path"),
-                    function_name=item.get("function_name"),
-                    line_number=item.get("line_number"),
-                    supersedes=item.get("supersedes"),
-                    chunk_id=reservation_id(item, key),
                     brainbar_queue_id=key,
                 )
                 return True
 
             failures: list[Exception] = []
-            migrated, skipped, held = _consume_pending_stores(queue_path, migrate, failures=failures)
+            processed, skipped, held = _consume_pending_stores(
+                queue_path, consume, failures=failures, pending_only=pending_only
+            )
 
         drained = 0
+        if pending_only and skipped:
+            rprint(
+                "Run [bold]brainlayer flush[/] without --pending-only to keep related notes in order and old copies separate."
+            )
         if not pending_only:
             queue_dir = get_queue_dir()
 
@@ -5648,7 +5661,7 @@ def flush(
         raise typer.Exit(1)
 
     rprint(
-        f"[green]Processed {migrated} pending store(s); drained {drained} unified queue item(s); "
+        f"[green]Processed {processed} pending store(s); drained {drained} unified queue item(s); "
         f"held {held} item(s), skipped {skipped} retained item(s).[/]"
     )
 

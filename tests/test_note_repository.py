@@ -52,6 +52,8 @@ def flush(home, source):
         ("Gits/new.site/.worktrees/r42/src", "new.site", True),
         ("Gits/site.com/docs/page", "manual", True),
         ("Gits/site.com/docs", "manual", False),
+        (".t3/scratch/2027-01-01-secret-title", "t3-scratch", False),
+        (".t3/scratch/2027-01-01-secret-title", "t3-scratch", True),
         (".t3/worktrees/Gits/t3-01234567-abcdef0123456789/site.com", "website", False),
     ],
 )
@@ -78,6 +80,7 @@ def test_claude_folder(home, relative, expected, has_cwd):
         (f".t3/worktrees/Gits/{SLUG}/site.com/docs/src", "manual"),
         ("Gits/site.com/.worktrees/lane/docs", "manual"),
         ("elsewhere/src", "src"),
+        (".t3/scratch/2027-01-01-secret-title", "t3-scratch"),
     ],
 )
 def test_codex_session(home, relative, expected):
@@ -108,6 +111,37 @@ def test_stop_and_indexer(home):
     assert RealtimeIndexer._extract_project(cwd) == "website"
 
 
+def test_scratch_after_cd(home):
+    from brainlayer.note_project import encoded_project, repository_project
+
+    cwd = "/home/guest/.t3/scratch/2027-01-01-secret-title"
+    source = home / "projects" / encode_folder(cwd) / "session.jsonl"
+    assert hook_project(home, home / "Gits/other", source) == "t3-scratch"
+    assert RealtimeIndexer._extract_project(cwd) == "t3-scratch"
+    assert encoded_project(encode_folder(cwd)[1:]) == "t3-scratch"
+    assert repository_project("~/.t3/scratchpad/chat") is None
+    assert repository_project("~/Gits/example/.t3/scratch/chat") == "example"
+
+
+def test_exact_folder_only(home, monkeypatch):
+    from brainlayer import note_project
+
+    root = home / "Gits"
+    root.mkdir()
+    folder = GUEST + "-Gits-river-shop"
+    monkeypatch.setattr(note_project, "monotonic", lambda: 0, raising=False)
+    assert note_project.encoded_project(folder) is None
+    (root / "river.shop").mkdir()
+    (root / "river_shop").touch()
+    monkeypatch.setattr(note_project, "monotonic", lambda: 3600)
+    assert note_project.encoded_project(folder) == "river.shop"
+    assert note_project.encoded_project(folder + "-src") is None
+    assert note_project.encoded_project(folder + "--worktrees-lane") is None
+    (root / "river-shop").mkdir()
+    monkeypatch.setattr(note_project, "monotonic", lambda: 7200)
+    assert note_project.encoded_project(folder) is None
+
+
 def test_invalid_session(home):
     result = run_hook(home, TEXT, session_id="bad\ud800")
     assert result.returncode == 1
@@ -115,8 +149,8 @@ def test_invalid_session(home):
     assert not (home / ".brainlayer/queue").exists()
 
 
-@pytest.mark.parametrize("queued", [False, True])
-def test_replay_old_row_and_alias(home, monkeypatch, queued):
+@pytest.mark.parametrize("written, queued", [(False, False), (False, True), (True, True)])
+def test_replay_old_row_and_alias(home, monkeypatch, written, queued):
     from brainlayer.drain import drain_once
 
     monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
@@ -133,7 +167,7 @@ def test_replay_old_row_and_alias(home, monkeypatch, queued):
         )
         entries.append({"type": "user", "message": {"role": "user", "content": TEXT}, "_source_file": str(source)})
 
-    def read_files():
+    def read_files(queued):
         callback = bridge.create_flush_callback(db, arbitrated=queued)
         for entry in entries:
             callback([entry.copy()])
@@ -142,7 +176,7 @@ def test_replay_old_row_and_alias(home, monkeypatch, queued):
         store = VectorStore(db)
         try:
             return (
-                list(store.conn.execute("SELECT id,project FROM chunks")),
+                list(store.conn.execute("SELECT id,project,aggregated_into FROM chunks ORDER BY rowid")),
                 list(store.conn.execute("SELECT old_chunk_id,canonical_chunk_id FROM chunk_id_alias")),
             )
         finally:
@@ -151,11 +185,12 @@ def test_replay_old_row_and_alias(home, monkeypatch, queued):
     # Reproduce the previous basename assignment through the real writer.
     with monkeypatch.context() as legacy:
         legacy.setattr(bridge, "repository_project", lambda _: None)
-        rows, aliases = read_files()
-    assert len(rows) == len(aliases) == 1
-    assert rows[0][1] == "t3-abcdef12"
-    assert aliases[0][1] == rows[0][0]
-    assert read_files() == (rows, aliases)
+        rows, aliases = read_files(written)
+    # The queue keeps the second session's turn as its own shared row. Older stores hold an alias.
+    assert {row[1] for row in rows} == {"t3-abcdef12"}
+    assert (len(rows), len(aliases)) == ((2, 0) if written else (1, 1))
+    assert (rows[1][2] if written else aliases[0][1]) == rows[0][0]
+    assert read_files(queued) == (rows, aliases)
 
 
 @pytest.mark.parametrize("mode", ["cli", "codex", "calendar", "new", "override"])
@@ -269,13 +304,17 @@ def test_unrecognized_and_ambiguous_encoded_names(home):
     assert encoded_project(GUEST + "-Gits-site-com") is None
 
 
-def test_batch_index_keeps_launch_project(home, monkeypatch):
+@pytest.mark.parametrize(
+    "relative,expected",
+    [(".t3/worktrees/bright.site/t3-abcdef12", "bright.site"), (".t3/scratch/2027-01-01-title", "t3-scratch")],
+)
+def test_batch_index_keeps_launch_project(home, monkeypatch, relative, expected):
     from typer.testing import CliRunner
 
     from brainlayer import index_new
     from brainlayer.cli import app
 
-    cwd = str(home / ".t3/worktrees/bright.site/t3-abcdef12")
+    cwd = str(home / relative)
     source = home / "projects"
     folder = source / re.sub(r"[^a-zA-Z0-9]", "-", cwd)
     folder.mkdir(parents=True)
@@ -297,7 +336,7 @@ def test_batch_index_keeps_launch_project(home, monkeypatch):
     monkeypatch.setattr(index_new, "index_chunks_to_sqlite", capture)
     result = CliRunner().invoke(app, ["index", str(source), "--force"])
     assert result.exit_code == 0, result.output
-    assert projects == ["bright.site"]
+    assert projects == [expected]
 
 
 def hook_project(home, cwd, source):

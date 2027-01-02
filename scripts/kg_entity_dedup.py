@@ -525,11 +525,30 @@ def _placeholders(values: list[str]) -> str:
     return ", ".join("?" for _ in values)
 
 
-def purge_entities(conn: Any, rows_or_ids: list[dict[str, Any]] | list[str]) -> Counter[str]:
+def purge_entities(
+    conn: Any, rows_or_ids: list[dict[str, Any]] | list[str], *, kept_fact_owners: set[str] | None = None
+) -> Counter[str]:
     ids = _entity_ids(rows_or_ids)
     stats: Counter[str] = Counter()
     if not ids:
         return stats
+
+    # Check inside the write batch, after merges have transferred their facts.
+    # Even superseded facts need their owner and its graph links.
+    if table_exists(conn, "entity_facts"):
+        owners = {
+            row[0]
+            for row in execute(
+                conn, f"SELECT DISTINCT entity_id FROM entity_facts WHERE entity_id IN ({_placeholders(ids)})", ids
+            )
+        }
+        if owners:
+            stats["kept_fact_owners"] = len(owners)
+            if kept_fact_owners is not None:
+                kept_fact_owners.update(owners)
+            ids = [entity_id for entity_id in ids if entity_id not in owners]
+            if not ids:
+                return stats
 
     placeholders = _placeholders(ids)
     relation_params = [*ids, *ids]
@@ -774,7 +793,11 @@ def build_dry_run_diff(
         merge_stats = apply_approved_mapping(clone, mapping)
         name_merge_stats = apply_reviewed_name_mapping(clone, name_mapping)
         command_stats = reclassify_slash_commands(clone) if reclassify_commands else Counter()
-        purge_stats = Counter() if skip_path_purge else purge_entities(clone, find_path_pseudo_entities(clone))
+        purge_stats = Counter()
+        if not skip_path_purge:
+            kept: set[str] = set()
+            purge_stats = purge_entities(clone, find_path_pseudo_entities(clone), kept_fact_owners=kept)
+            purge_candidates = [row for row in purge_candidates if row["id"] not in kept]
         after = table_counts(clone)
     return {
         "before": before,

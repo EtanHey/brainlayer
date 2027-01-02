@@ -88,33 +88,32 @@ def test_deadline_hook_receives_enough_to_diagnose_without_the_raw_query(tmp_pat
     rendered = str(seen[0])
     assert "the wedging query" not in rendered, f"raw query must not reach the hook: {rendered}"
     assert "brain_search" in rendered, "must still identify the method"
-    assert "query_sha256" in rendered, "must still carry a correlatable fingerprint"
+    assert seen[0]["request_descriptor"] == {"method": "brain_search"}
     assert seen[0].get("elapsed_seconds") is not None
 
 
-def test_deadline_log_does_not_leak_the_raw_query(caplog):
-    """Review finding (codex P2, PR #735): the helper inherits BrainBar's stderr, which
-    launchd redirects to brainbar.err.log. Logging the full request would write a
-    plaintext copy of potentially personal or secret-bearing memory to a second file.
+def test_deadline_log_is_identical_for_private_and_ordinary_questions(monkeypatch, caplog):
+    """Length and hash identify repeat questions. Omitting them only for private ones would mark those searches."""
+    from brainlayer import brainbar_hybrid_helper as helper
 
-    The hook still needs enough to DIAGNOSE the wedge, so a bounded descriptor is kept.
-    """
-    import logging
+    monkeypatch.setattr(helper.os, "_exit", lambda code: None)
+    for query in ("where is the password policy", "orchard"):
+        request = {"method": "brain_search", "arguments": {"query": query, "project": "orchard", "tag": "pear"}}
+        helper._recycle_on_wedge(
+            {
+                "elapsed_seconds": 9,
+                "deadline_seconds": 8,
+                "request_descriptor": helper._describe_request_for_log(request),
+            }
+        )
+    expected = "hybrid helper request exceeded deadline (9.0s elapsed, limit 8.0s); recycling. request={'method': 'brain_search'}"
+    assert caplog.messages == [expected, expected]
 
+
+def test_deadline_descriptor_only_names_served_methods():
     from brainlayer.brainbar_hybrid_helper import _describe_request_for_log
 
-    secret = "my private therapy notes about SECRET_TOKEN_abc123"
-    described = _describe_request_for_log(
-        {"method": "brain_search", "arguments": {"query": secret, "project": "brainlayer", "num_results": 5}}
-    )
-    rendered = str(described)
-
-    assert secret not in rendered, f"raw query leaked into the log payload: {rendered}"
-    assert "SECRET_TOKEN_abc123" not in rendered
-    # still diagnosable
-    assert "brain_search" in rendered
-    assert "query_chars" in rendered, "must keep enough shape to diagnose the wedge"
-    assert "query_sha256" in rendered, "a stable fingerprint lets repeat wedges be correlated"
-    # non-sensitive structural fields are useful and safe
-    assert "brainlayer" in rendered or "project" in rendered
-    del caplog, logging
+    for method in ("brain_search", "embed_passages", "embed_query", "status"):
+        assert _describe_request_for_log({"method": method}) == {"method": method}
+    for request in (None, {}, {"method": ["orchard"]}, {"method": "orchard"}, {"method": "keep_warm"}):
+        assert _describe_request_for_log(request) == {"method": "unknown"}

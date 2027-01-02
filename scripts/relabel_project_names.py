@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -12,11 +13,10 @@ import shlex
 import sqlite3
 import stat
 import sys
-import tempfile
 from collections import Counter, defaultdict
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
-from time import monotonic, sleep
+from time import monotonic, sleep, time_ns
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -26,11 +26,13 @@ from brainlayer.watcher import default_watch_roots
 from brainlayer.watcher_bridge import workspace_folder
 
 HEAD_BYTES = 65536
-TURN_SECONDS = 0.09
-TURN_ROWS = 1000
+# Reserve time for syncing the journal and committing before yielding to other writers.
+TURN_SECONDS = 0.002
+TURN_ROWS = 256
 BARE = re.compile(r"t3-[0-9a-f]{8}(?:-[0-9a-f]{16})?")
 ENCODED = re.compile(r"^(?:-(?:Users|home)-.+?-|(?:Users|home)-.+?-(?:Gits-|-t3-worktrees-))")
 Change = tuple[str, str, str]
+Record = Change | tuple[str, str, str, str]
 
 
 def read_head(home, path):
@@ -90,6 +92,21 @@ def classify(old, home_prefix):
     return "other"
 
 
+def path_answer(old, home):
+    if old.startswith(("/", "~/")):
+        return repository_project(old), "no safe decoding"
+    name = encoded_project(old)
+    # A T3 marker proves where the repository name ends, but '-' in the
+    # encoded name can stand for any punctuation. The Gits form uses the
+    # same configured names without the unlisted T3 spelling fallback.
+    marker = re.search(r"--t3-worktrees-(.+)-t3-[0-9a-f]{8}(?:-[0-9a-f]{16})?$", old)
+    if marker and "-" in marker[1] and not marker[1].startswith("Gits-"):
+        known = encoded_project(encode_folder(str(home / "Gits")) + "-" + marker[1])
+        if not known or known != name:
+            return None, "ambiguous spelling"
+    return name, "no safe decoding"
+
+
 def plan(db, since, limit):
     """Page without pinning the WAL while opening files. Resolve conflicts before limiting writes."""
     home = Path.home()
@@ -122,9 +139,8 @@ def plan(db, since, limit):
                 continue
             if kind == "path" and not new:
                 if old not in fallbacks:
-                    fallbacks[old] = repository_project(old) if old.startswith(("/", "~/")) else encoded_project(old)
-                new = fallbacks[old]
-                reason = "no safe decoding"
+                    fallbacks[old] = path_answer(old, home)
+                new, reason = fallbacks[old]
             if not new or BARE.fullmatch(new) or "/" in new or not new.isprintable():
                 counts[f"{kind}: left ({reason})"] += 1
                 continue
@@ -152,46 +168,154 @@ def plan(db, since, limit):
     return changes
 
 
-def previous_records(path):
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
-        raise ValueError("Use a private, regular 0600 rollback file.")
-    with path.open("rb") as previous:
-        for line in previous:
-            row = json.loads(line)
-            if not isinstance(row, list) or len(row) != 3 or not all(isinstance(v, str) for v in row):
-                raise ValueError("Invalid rollback record.")
-            yield line, row
-
-
-def artifact(path, changes=None):
-    """Publish complete JSONL generations atomically so interrupted appends cannot tear a line."""
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(directory, fcntl.LOCK_EX)
-        if changes is None:
-            undo = [(key, new, old) for _, (key, old, new) in previous_records(path)]
-            undo.reverse()
-            return undo
-        out = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+def journal_records(stream):
+    """Yield validated rows and raw lines. Only an interrupted final write has no row."""
+    for line in stream:
         try:
-            with out:
-                os.fchmod(out.fileno(), 0o600)
-                if path.exists() or path.is_symlink():
-                    for line, _ in previous_records(path):
-                        out.write(line if line.endswith(b"\n") else line + b"\n")
-                for row in changes:
-                    out.write((json.dumps(row) + "\n").encode())
-                out.flush()
-                os.fsync(out.fileno())
-            os.replace(out.name, path)
-        except BaseException:
+            row = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            if line.endswith(b"\n") or not line.startswith(b"["):
+                raise ValueError("Invalid rollback record.") from None
+            yield None, line
+            return
+        if not isinstance(row, list) or len(row) not in (3, 4) or not all(isinstance(v, str) for v in row):
+            raise ValueError("Invalid rollback record.")
+        if len(row) == 4:
+            if re.fullmatch("[0-9a-f]{64}", row[3]):
+                raise ValueError("This file uses an older whole-row check. Use the version that wrote it.")
+            if not re.fullmatch("v2:[0-9a-f]{64}", row[3]):
+                raise ValueError("Invalid rollback record.")
+        yield row, line
+
+
+def forget_undo(path, confirmed):
+    try:
+        with contextlib.ExitStack() as stack:
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, directory)
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(path.name, flags, dir_fd=directory)
+            stack.callback(os.close, fd)
+            stream = stack.enter_context(os.fdopen(fd, "rb", closefd=False))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("The rollback file is in use.", file=sys.stderr)
+                return 1
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600
+            ):
+                raise ValueError
+            count = 0
+            incomplete = False
+            for row, _ in journal_records(stream):
+                if row is None:
+                    incomplete = True
+                else:
+                    count += 1
+            if not count:
+                raise ValueError
+            eligible = info.st_mtime_ns + 7 * 86400 * 10**9
+            ready = time_ns() >= eligible
+            if not confirmed or not ready:
+                changed = datetime.fromtimestamp(info.st_mtime_ns // 10**9, timezone.utc).date()
+                print(f"{count} records, {info.st_size} bytes, last changed {changed} UTC.")
+                if incomplete:
+                    print("The final record is incomplete.")
+                if not ready:
+                    day = datetime.fromtimestamp(eligible // 10**9, timezone.utc).date()
+                    print(f"Keep until {day} UTC (seven full days).")
+                    return 1
+                return 0
+            current = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            if (
+                not os.path.samestat(info, current)
+                or current.st_uid != info.st_uid
+                or current.st_mode != info.st_mode
+                or current.st_nlink != 1
+                or current.st_mtime_ns != info.st_mtime_ns
+            ):
+                raise ValueError
+            os.unlink(path.name, dir_fd=directory)
+            try:
+                os.fsync(directory)
+            except OSError:
+                print(f"Removed {count} records but could not sync the folder.", file=sys.stderr)
+                return 1
+            print(f"Removed the rollback file with {count} records.")
+            return 0
+    except (OSError, ValueError, RecursionError, OverflowError):
+        print("Cannot verify a private, unchanged rollback file with complete records.", file=sys.stderr)
+        return 1
+
+
+@contextlib.contextmanager
+def open_journal(path, *, apply):
+    """Validate once, before any SQLite write, and serialize users of this file."""
+    flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+    if apply:
+        flags |= os.O_CREAT
+    with os.fdopen(os.open(path, flags, 0o600), "r+b") as stream:
+        fd = stream.fileno()
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError("Use a private, regular 0600 rollback file.")
+        undo = []
+        for row, line in journal_records(stream):
+            if row is None:
+                # No commit can precede a complete, synced line. Leave
+                # every earlier line intact, even after a partial write.
+                os.ftruncate(fd, info.st_size - len(line))
+                os.fsync(fd)
+                print("Dropped an incomplete final rollback record.", file=sys.stderr)
+                break
+            if not apply:
+                key, old, new, *proof = row
+                undo.append((key, new, old, *proof))
+            elif not line.endswith(b"\n"):
+                # A complete legacy record need not have a final newline.
+                if os.write(fd, b"\n") != 1:
+                    raise OSError("Short write to rollback file")
+                os.fsync(fd)
+        if apply:
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        else:
+            if any(len(row) == 3 for row in undo):
+                print(
+                    "Legacy rollback records match id and project only. They cannot detect reused ids.", file=sys.stderr
+                )
+            undo.reverse()
+        yield (path, fd), undo
+
+
+def append_batch(db, journal, records):
+    """Put only this batch on disk before making its SQLite changes visible."""
+    path, fd = journal
+    data = "".join(json.dumps(row) + "\n" for row in records).encode()
+    info = os.fstat(fd)
+    try:
+        if os.write(fd, data) != len(data):
+            raise OSError("Short write to rollback file")
+        os.fsync(fd)
+        if not os.path.samestat(info, path.lstat()):
+            raise ValueError("Rollback file was replaced before commit.")
+        db.commit()
+    except BaseException:
+        if db.in_transaction:
+            # Preserve the original error if cleanup also failed.
             with contextlib.suppress(OSError):
-                os.unlink(out.name)
-            raise
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+                os.ftruncate(fd, info.st_size)
+                os.fsync(fd)
+        raise
 
 
 def check_history(db, allow):
@@ -208,9 +332,24 @@ class BusyLimitExceeded(Exception):
     pass
 
 
-def write(db, changes: list[Change], allow=False, busy_limit_seconds=120):
+def identity_query(db):
+    # Older stores may lack conversation_id. Adding a nullable column
+    # later must leave their existing proofs valid.
+    columns = {row[1] for row in db.execute("PRAGMA table_info(chunks)")}
+    conversation = "conversation_id" if "conversation_id" in columns else "NULL"
+    return f"SELECT id, content, source_file, {conversation}, created_at, project FROM chunks WHERE id=?"
+
+
+def row_version(row):
+    """Hash the typed identity fields and label without copying note text into the journal."""
+    return "v2:" + hashlib.sha256(repr(row).encode()).hexdigest()
+
+
+def write(db, changes: list[Record], allow=False, busy_limit_seconds=120, *, journal=None):
     db.execute("PRAGMA wal_autocheckpoint=0")
-    offset = updated = turns = 0
+    identity = identity_query(db)
+    offset = updated = turns = changed_since_run = 0
+    update = "UPDATE chunks SET project=? WHERE id=? AND project=?"
     longest = 0
     last_commit = monotonic()
     timeout_ms = None
@@ -225,13 +364,32 @@ def write(db, changes: list[Change], allow=False, busy_limit_seconds=120):
             db.execute("BEGIN IMMEDIATE")
             start = monotonic()
             check_history(db, allow)
-            changed = 0
+            changed = conflicts = 0
+            records = []
             for index in range(offset, min(offset + TURN_ROWS, len(changes))):
-                key, old, new = changes[index]
-                changed += db.execute("UPDATE chunks SET project=? WHERE id=? AND project=?", (new, key, old)).rowcount
+                key, old, new, *proof = changes[index]
+                if journal is None:
+                    row = db.execute(identity, (key,)).fetchone()
+                    if row is not None and row[-1] == new:
+                        # Already restored, including a repeated record after a crash.
+                        pass
+                    elif row is None or row[-1] != old or (proof and row_version(row) != proof[0]):
+                        conflicts += 1
+                    else:
+                        changed += db.execute(update, (new, key, old)).rowcount
+                elif db.execute(update, (new, key, old)).rowcount:
+                    # Read after UPDATE to include any trigger effects.
+                    row = db.execute(identity, (key,)).fetchone()
+                    if row is None or row[-1] != new:
+                        raise ValueError("Updated row changed before recording its rollback.")
+                    records.append((key, old, new, row_version(row)))
+                    changed += 1
                 if monotonic() - start >= TURN_SECONDS:
                     break
-            db.commit()
+            if records:
+                append_batch(db, journal, records)
+            else:
+                db.commit()
         except sqlite3.OperationalError as exc:
             db.rollback()
             if exc.sqlite_errorcode & 255 != sqlite3.SQLITE_BUSY:
@@ -242,7 +400,8 @@ def write(db, changes: list[Change], allow=False, busy_limit_seconds=120):
             if monotonic() - last_commit >= busy_limit_seconds:
                 raise BusyLimitExceeded(
                     f"Store busy for {busy_limit_seconds:g}s without progress. "
-                    f"Rows updated {updated}, skipped {offset - updated}."
+                    f"Rows updated {updated}, skipped {offset - updated - changed_since_run}, "
+                    f"{changed_since_run} changed since the run."
                 ) from exc
             continue
         except BaseException:
@@ -252,20 +411,31 @@ def write(db, changes: list[Change], allow=False, busy_limit_seconds=120):
         longest = max(longest, last_commit - start)
         offset = index + 1
         updated += changed
+        changed_since_run += conflicts
         turns += 1
         if turns % 8 == 0:
             db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
         if offset < len(changes):
             sleep(0.01)
-    print(f"updated {updated}, skipped {offset - updated}, turns {turns}, longest {longest * 1000:.2f} ms")
+    skipped = offset - updated - changed_since_run
+    print(f"updated {updated}, skipped {skipped}, turns {turns}, longest {longest * 1000:.2f} ms")
+    if changed_since_run:
+        print(f"Warning: {changed_since_run} changed since the run and could not be restored.", file=sys.stderr)
+        return 4
+    return 0
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path, default=resolve_db_path())
+    argv = sys.argv[1:] if argv is None else argv
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev="--forget-undo" not in argv)
+    parser.add_argument("--db", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--rollback", action="store_true")
+    mode.add_argument(
+        "--forget-undo", action="store_true", help="Preview removal of a rollback file after seven full days."
+    )
+    parser.add_argument("--yes", action="store_true", help="Confirm removal with --forget-undo.")
     parser.add_argument("--rollback-artifact", type=Path)
     parser.add_argument("--allow-history", action="store_true")
     parser.add_argument(
@@ -278,7 +448,28 @@ def main(argv=None):
     parser.add_argument(
         "--since", type=date.fromisoformat, metavar="YYYY-MM-DD", help="Include chunks created on or after this date."
     )
+    if "--forget-undo" in argv:
+        # Argument errors can echo private paths and values.
+        def refuse(_message):
+            parser.exit(2, "Use --forget-undo with --rollback-artifact FILE and optionally --yes.\n")
+
+        parser.error = refuse
     args = parser.parse_args(argv)
+    if args.forget_undo:
+        if (
+            "--forget-undo" not in argv
+            or not args.rollback_artifact
+            or args.db is not None
+            or args.limit_rows is not None
+            or args.allow_history
+            or args.since
+        ):
+            parser.error("Invalid removal arguments.")
+        return forget_undo(args.rollback_artifact, args.yes)
+    if args.yes:
+        parser.error("--yes requires --forget-undo.")
+    if args.db is None:
+        args.db = resolve_db_path()
     writing = args.apply or args.rollback
     if not math.isfinite(args.busy_limit_seconds) or args.busy_limit_seconds <= 0:
         parser.error("Use a finite positive --busy-limit-seconds.")
@@ -300,17 +491,20 @@ def main(argv=None):
         uri = args.db.absolute().as_uri() + ("?mode=rw" if writing else "?mode=ro")
         with contextlib.closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=0.1)) as db:
             check_history(db, args.allow_history)
-            if args.rollback:
-                changes = artifact(args.rollback_artifact)
-            else:
+            if not args.rollback:
                 changes = plan(db, args.since.isoformat() if args.since else None, args.limit_rows)
-                if args.apply:
-                    artifact(args.rollback_artifact, changes)
             if writing:
-                write(db, changes, args.allow_history, args.busy_limit_seconds)
+                with open_journal(args.rollback_artifact, apply=args.apply) as (journal, undo):
+                    return write(
+                        db,
+                        undo if args.rollback else changes,
+                        args.allow_history,
+                        args.busy_limit_seconds,
+                        journal=journal if args.apply else None,
+                    )
         return 0
     except BusyLimitExceeded as exc:
-        retry = shlex.join([sys.executable, str(Path(__file__).resolve()), *(sys.argv[1:] if argv is None else argv)])
+        retry = shlex.join([sys.executable, str(Path(__file__).resolve()), *argv])
         print(f"{exc}\nRetry: {retry}", file=sys.stderr)
         return 3
     except KeyboardInterrupt:

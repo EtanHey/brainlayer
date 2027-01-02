@@ -35,6 +35,31 @@ def _structured(*chunk_ids: str, search_mode: str = "hybrid", **extra):
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recent", ["weak", "strong", "empty", "degraded"])
+async def test_weak_match_needs_every_nonempty_scope(monkeypatch, recent):
+    from brainlayer.mcp import search_handler
+
+    monkeypatch.setattr(search_handler, "_get_vector_store", lambda: object())
+    monkeypatch.setattr(search_handler, "_exact_chunk_lookup_result", lambda *args, **kwargs: None)
+    monkeypatch.setattr(search_handler, "_expanded_fts_query", lambda *args, **kwargs: None)
+    second = {
+        "weak": _structured("b", weak_match=True),
+        "strong": _structured("b"),
+        "empty": _structured(),
+        "degraded": _structured(degraded=True),
+    }[recent]
+    search = AsyncMock(side_effect=[_structured("a", weak_match=True), second])
+    monkeypatch.setattr(search_handler, "_search", search)
+    content, fields = await _brain_search(
+        query="which orchard grows purple pears", consumer="orchestrator", fan_out=True, num_results=1
+    )
+    assert search.await_count == 2
+    weak = recent in ("weak", "empty")
+    assert fields.get("weak_match") is True if weak else "weak_match" not in fields
+    assert content[0].text.count("No strong match:") == int(weak)
+
+
 def test_plan_fan_out_scopes_is_bounded_and_deterministic():
     scopes = plan_fan_out_scopes(
         query="architecture decision",

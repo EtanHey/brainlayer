@@ -40,6 +40,193 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.55] - 2027-01-02
+
+### Added
+
+- T3 chats go into the session backup weekly; new T3 attachments and Cursor chats go nightly. Only named fields are copied, and the app's own sign-in values are taken out. A store whose sign-in settings cannot be read is held back with a warning.
+- Health checks report the number and size of T3 chat copies beyond the newest four, and how many unfamiliar fields a chat store has. Older copies stay until the owner approves their removal.
+- Daily database backups can be locked with age encryption and are opened once on this Mac before the upload. Off by default. A trial mode also sends a readable copy on Sundays.
+- BrainBar, backup health and restore checks recognize locked backups.
+- Health checks count unusual project names daily. `brainlayer health-check --private` shows them on this Mac.
+- Question sets record an answer that changed, with the day from which the new one holds, and can score a saved run again by that day's answers.
+
+### Changed
+
+- Blind question sheets show dates and keep each question together. A set can be locked only when its answers are settled; an open question can be dropped with a reason.
+- Search scores show current answers, hits by grade only and outdated answers side by side. Older keys keep their scores.
+- Scoring with judgments needs a threshold of at least 2, and a third grading round refuses changes to saved first votes.
+- T3 scratch chats appear together under `t3-scratch`, and new notes get the spelling of the one local repository their folder name fits.
+
+### Fixed
+
+- A damaged copy on Drive is replaced once. A second mismatch raises an alert and keeps the local backup.
+- Text, tag, person, session, correction and git searches take percent signs and underscores literally, so unrelated notes no longer crowd out the wanted ones.
+- The prompt hook's fallback skips archived, replaced and merged notes.
+- Hooks and backup counts open a database whose path contains `#`, `?` or `%`.
+- Previews of five maintenance scripts leave a missing or older database as it is and say why they cannot run.
+
+## [1.6.54] - 2027-01-02
+
+### Added
+
+- For a question of five words or more, search adds "No strong match" and `weak_match: true` when the reranker scores every note shown as a poor answer. It is a hint and can be wrong. Searches that were cut short, an exact opening and cards with stored facts get no such line. The notes and their order stay the same.
+
+### Fixed
+
+- BrainBar starts a new search helper by itself when the old one is lost, instead of leaving that to the next search. Until the new one is ready, searches still use the simpler search. After five short runs in a row it stops and starts one only when a search asks.
+
+## [1.6.53] - 2027-01-01
+
+### Added
+
+- Create blind packets from pooled search results and adjudicate grading disagreements.
+- Lock balanced sets of 30 and record openings and new grades.
+- Compare search results with paired ranges, missing answers and ungraded hits included.
+- Import an older graded key as a single block while excluding dropped questions.
+- Filtered file questions now show the branch, plan and start time for sessions in the file history.
+- A stalled search helper now logs only the request kind, elapsed time and deadline for every request.
+- The optional question recorder counts every search without a saved question in one group, whatever the reason, and writes it to `without-row.json` on the hour, only in groups of at least five. Status shows the total and how those searches ended, and no longer how many were private. `questions-record status --json` has `without_row` and `notice` in place of `private`, `dropped`, `failed`, `left_out` and `over_limit`. Old counts stay in the total.
+- The recorder keeps its hourly writing after the clock is set back.
+
+### Changed
+
+- Repeated backup checks reuse the retention result while both scripts and the checker stay unchanged.
+- The menu reads recent backup results with less processor time and can show a valid run despite damage elsewhere in the log.
+- `brain_tags` labels index counts after 1.5 seconds for plain lists or 3 seconds for filtered lists and marks incomplete results at 4 seconds.
+- `brain_recall` skips unused counts while showing the same summary.
+- Multiword local searches look up names and aliases together to reduce time spent scanning the store.
+- Reading a moved transcript again no longer adds a second copy of a shared turn to its session.
+- Keep a repeated message with its own session even when another session has a closer near match.
+- Keep the CPU idle check active when BRAINLAYER_FTS_READERS is empty.
+- The watchdog respects pauses renewed just before a restart.
+- Failed quarantine directory syncs leave the original record queued.
+- Narrow local test selections can leave individual parts empty without failing the run.
+- BrainBar waits when another Homebrew update is running and can retry without stopping services.
+- A replayed turn keeps its own id when a similar turn of the same session lies near it.
+- A scheduled store backup that finds too little disk space keeps its try and waits 15 minutes, then an hour each time, before it looks again.
+- The disk forecast and backup gate allow for growth of leftover clones and recent unfinished copies.
+- A tool whose sessions are in no backup is a note the first night and turns the light red from 18 hours later while any of its files stays out, even if the files change daily.
+- Short date and tag searches can find more distant matches, keep wide results if a common tag and broad dates take too long to check together, and drop the incomplete notice when every match was ranked.
+- Mask long hex values under clear secret labels while keeping ordinary IDs and checksums searchable.
+- Recognize eight more key formats without labels and preserve their public prefixes in truncated text.
+- Mask clearly labelled hex keys in stored notes while keeping short commit IDs readable.
+- Search facts now show who acts on whom when a relationship points to the name you searched for.
+- Living entries stay visible when observation dates age or cannot be read. Only readable alias dates limit when an alias works.
+- Repeating the same correction in Python now succeeds after the old note was archived, without changing either note.
+- A refused correction now explains what happened to the old note and names its successor or the note it was folded into when known.
+- Archiving a note with unreadable metadata now explains why a reason cannot be saved. Archiving without a reason still works.
+- An archived name with no current match now shows its own card marked “archived” before any partial match.
+- Looking up a merged name now returns the surviving entry and its links. Current names still take priority.
+- Entity and person cards now show who acts on whom for incoming relationships.
+- Person cards rank literal context matches first, keep other memories, and say how many requested results the preview omits.
+- Project lists show how many names are missing, and long tag lists suggest a narrower query.
+- A stale correction now names the note that already replaced the original. Repeating the same correction still succeeds.
+- Blank notes are refused before storage or queuing, and an existing blank note cannot replace another note.
+- Unsubscribe removes all tags only when you omit the list. An empty list removes none, and invalid subscription and acknowledgement requests leave the agent unchanged.
+- Trigram rebuilds now report read errors and show how many rows they actually processed.
+- BrainBar saves the archive reason with the note and shows it in `brain_expand`. The receipt and saved reason both use the same scrubbed text.
+
+## [1.6.52] - 2027-01-01
+
+### Fixed
+
+- A connection record of the iOS simulator helper no longer turns the session backup check red. A conversation beside it still does.
+
+## [1.6.51] - 2026-12-31
+
+### Added
+
+- Large full-text searches can use up to four readers within the existing deadline when the Mac has idle cores. Set `BRAINLAYER_FTS_READERS=1` to use one.
+
+### Changed
+
+- Preview removal of a project relabel undo file with `--forget-undo --rollback-artifact FILE`. Add `--yes` to remove it after seven full days.
+- Searches in a short date range or a rare tag skip parts of the text index that cannot contain a match.
+- BrainBar asks the running supervisor for job status without starting a command for each check.
+- On a Mac with at least 12 processors, 32 GB of memory and room to spare, the full local check before a push runs its tests in four parts at once and verifies that every selected test ran exactly once.
+- Release checks say why they ran serially and record how many parts ran without changing which results can be reused.
+
+### Fixed
+
+- Before cloning the database, backups now ask macOS to free enough space to keep the Mac’s reserve intact. If space runs short again, they ask once more before compression.
+- The backup warning now includes the space this Mac must keep free and accounts for the next snapshot method and any raw copies left behind.
+- If an interrupted backup leaves two names for one raw copy, the next backup reserves space for it only once.
+- During a backup, the space check shows the age of the last reading and keeps any existing warning. It no longer counts the running backup's own files against the next one.
+- If the Mac cannot check the backup volume type, health uses a labelled reading up to 30 minutes old, just as it does when the check times out.
+- Python saves now warn against retrying when a failed emergency write may still save the note.
+- Python refuses notes containing NUL before writing. Older unreadable notes stay recoverable without keeping the retry worker awake.
+- A fallback search no longer warns about missing results when it found every note with the tag.
+- When you ask about a file, related notes respect your search filters alongside the edit history.
+- File answers again show the branch, plan and start time for up to five editing sessions.
+- A file search still shows related notes when the edit history cannot be read.
+- On Macs with an M1-family chip, a database backup that fails late in the evening gets its last retry while a backup still fits before midnight.
+- On the same Macs, session backups and other long jobs wait if starting them could cost the database backup that last retry. Other Macs keep their own retry times.
+- `brainlayer setup --launchd` now installs all background jobs without a Google API key.
+- `brainlayer mask-at-rest forget-undo` also removes the plan of that masking when it lies beside the undo file. It counts every other file there and leaves it alone.
+- `brainlayer flush` also keeps the refused note and every later one waiting when the store is damaged, is not a database, or changed or was interrupted during the save. If a search vector cannot be made for a waiting note, the note is stored in its turn, and gets its vector later if it is still active then.
+- `install.sh load` no longer stops halfway when macOS gives a very long answer about a job, and the BrainBar updater no longer overlooks a running backup when many processes match.
+- Repeated turns now appear in each session that recorded them. Search shows identical text once and keeps changes such as `<` versus `>` separate.
+- Short corrections such as “Stop.” keep their text and tag when they follow a long agent message.
+- A skipped answer or a submission without text clears its session’s waiting question so a later answer cannot inherit it.
+- Prompt capture now stays off when hooks are disabled or Claude runs non-interactively.
+- A broken Unicode character no longer loses the rest of a question. Stop sees only complete prompts and reports when it included one.
+- Duplicate undo names conflicting notes and keeps a survivor text correction when saved history proves which copy changed.
+- Project label repair opens the database supplied with `--db` without looking up the default store.
+- Undoing a project change keeps later tags and sighting counts. It warns and exits with an error if any notes changed or disappeared.
+- Project relabelling saves only the current batch of undo records and drops an incomplete final line after an interruption.
+- Undoing a search index repair stops if a later edit has changed the indexed words or their location.
+- Deduplication undo stops if a note has disappeared or been replaced, keeping the receipt for retry.
+- Project label undo now records the rows each batch changed and skips notes edited or replaced since then.
+- Project label repair leaves ambiguous folder names alone unless the session or a known repository confirms the spelling.
+- The health check leaves a job down if you pause it while the check is running and retries next time if a pause is in progress.
+- If a resume fails partway through, the next resume skips jobs already confirmed running.
+- The fleet watchdog lets each job's pause expire on time, even when another job stays paused longer.
+- Searches by tag or date no longer reuse a short answer that may have missed matching notes.
+- A search that stopped before checking every note with the requested tag or date now warns you even when it found nothing.
+- Interrupted split release checks now give tests a second to clean up and stop children that started a separate session.
+- When a split release check fails, it keeps the logs and names the last test each part started.
+- Split checks now look for stray build files after all parts have stopped so a sibling's temporary output cannot fail the run.
+- Search now finds new notes when another thread reuses a reader after a write.
+- Graph cleanup keeps path names that own facts, including facts moved during a merge, and shows how many it kept.
+- If Drive cleanup stops partway through, backup coverage no longer counts archives marked for removal.
+- When callers disconnect, alerts show the longest wait and only call BrainBar slow after at least 30 seconds.
+- The plugin saves permanently refused observations in quarantine, shows the file path and continues sending later events.
+- The first-turn smoke check now fails when BrainBar refuses the search, even if it listed the tool.
+- A repeated alert names the file that an acknowledgement belongs in. It said "the primary file", and an acknowledgement written elsewhere did nothing.
+
+## [1.6.50] - 2026-12-30
+
+### Changed
+- For questions of five words or more, local reranking also reads up to ten notes that match the meaning even when the wording differs.
+- For a very long question, local reranking now picks each note's passage by the words of the whole question (its first 16,384 characters), not only its beginning.
+
+### Fixed
+- Local reranking preserves rare exact openings, keeps near copies within their groups and fits more question words into long-note passages.
+- Codex folder imports now pick up new messages after a repeated message was merged with an earlier one.
+- Restoring a Codex transcript with the same size and modification time now triggers a fresh check on the next import.
+- Codex folder imports finish the other files, report how many failed or stayed blocked, and exit with an error if any did.
+- Codex sessions with the numeric ID zero now keep their session context.
+- `brainlayer flush` replays waiting notes in order, so replacements retire the right note, sessions keep their history and separate notes with identical text stay separate. While the store is busy, held by another BrainLayer program or cannot be written, the refused note and every later one stay in the file for the next run.
+- An old waiting note stays in its file if the delivery record belongs to a different reserved ID.
+- If a waiting note moved by `flush --pending-only` matches an existing note, its receipt now works for retries and later replacements.
+- `flush --pending-only` keeps session links and leaves notes that need to stay in order or remain separate for a full flush.
+- File searches now show related notes first when there's no recorded history and give one message when nothing was found.
+- Doctor gives notes imported during startup the usual time to get their search vectors.
+- Searching by note ID with a date and file filter now returns the note only if the file matches.
+- Fan-out searches keep the requested start time even when local midnight falls on a different UTC day.
+- Interrupted topic chain builds leave the previous links intact and can be retried safely.
+- Replacing a YouTube transcript compares the new chapters afresh and preserves links to notes from other sources.
+- Exporting one project to Obsidian leaves other projects' plan notes alone.
+- Obsidian exports report a note with a looping link as failed and continue with the remaining notes.
+- Separate project exports to one Obsidian vault keep distinct histories for files with the same name.
+- Obsidian exports keep session links working after titles stop matching and prevent new plans from taking another plan's note.
+- The nightly backup check no longer flags a session that starts during the check if the next backup will include it.
+- The nightly backup check searches folders down to 256 levels, and calls a search unfinished only after three real nights. Before, a folder 17 levels deep and three runs on one day were enough to turn the menu bar red.
+- `brainlayer code-intel` and the session finish now use the same writer claim as the rest of BrainLayer. Before, one of them and another writer that started at the same moment could both write to the store.
+- A program that is writing to the store keeps its claim when the Mac changes its time zone, or when another program runs in a different zone or language. Before, it could be taken for one that had ended, and a second program could start writing.
+- On a busy Mac the BrainBar updater could overlook a line in the system's answer. It then refused a good app, or took an app you had not yet approved for approved. It now reads the whole answer.
+
 ## [1.6.49] - 2026-12-29
 
 ### Added

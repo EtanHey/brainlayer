@@ -105,13 +105,12 @@ final class StoreResponseClarityTests: XCTestCase {
 
     func testFirstStoreReportsSTOREDAndSecondIdenticalStoreReportsDUPLICATE() throws {
         let tempDir = makeClarityTempDirectory()
-        defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let dbPath = tempDir.appendingPathComponent("brainbar.db").path
         let db = BrainDatabase(path: dbPath)
-        defer { db.close() }
 
         let router = MCPRouter(profile: "full")
+        defer { XCTAssertEqual(finishRoutedStoreFixture(router, database: db, directory: tempDir), .finished) }
         router.setDatabase(db)
         let session = router.makePaletteSession()
         let arguments: [String: Any] = [
