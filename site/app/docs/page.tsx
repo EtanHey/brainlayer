@@ -101,7 +101,7 @@ const sections = [
   },
   {
     title: "Knowledge Graph",
-    desc: "Entity extraction, relation mapping, GliNER integration for EN+HE.",
+    desc: "Entity types, relation types, and how an entity's relevance fades over time.",
     href: "https://etanhey.github.io/brainlayer/kg-spec/",
     icon: (
       <svg

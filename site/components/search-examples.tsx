@@ -89,9 +89,8 @@ function RenderLine({ line }: { line: Line }) {
 
   if (line.type === "claude") {
     return (
-      <span className={`block ${g} text-text-secondary`}>
-        {line.gap && <span className="text-text-dim">{"⏺ "}</span>}
-        {!line.gap && <span className="text-text-dim">{"  "}</span>}
+      <span className={`block pl-[2ch] -indent-[2ch] ${g} text-text-secondary`}>
+        <span className="text-text-dim">{"⏺ "}</span>
         {line.text}
       </span>
     );
@@ -101,7 +100,7 @@ function RenderLine({ line }: { line: Line }) {
     const match = line.text.match(/^(\S+)\s+\(MCP\)\((.+)\)$/);
     if (match) {
       return (
-        <span className={`block ${g}`}>
+        <span className={`block pl-[2ch] -indent-[2ch] ${g}`}>
           <span className="text-text-dim">{"⏺ "}</span>
           <span className="font-medium text-accent">{match[1]}</span>
           <span className="text-text-dim">{" (MCP)"}</span>
@@ -193,16 +192,11 @@ export function SearchExamples() {
             </span>
           </div>
 
-          {/* Body — fixed height with internal scroll */}
+          {/* Body */}
           <div
             role="region"
             aria-label="Example search output"
-            tabIndex={0}
-            className="px-[22px] pt-5 pb-4 font-mono text-[13px] leading-[1.85] h-[340px] overflow-auto whitespace-pre"
-            style={{
-              scrollbarWidth: "thin",
-              scrollbarColor: "#333338 transparent",
-            }}
+            className="px-[22px] pt-5 pb-4 font-mono text-[13px] leading-[1.85] min-h-[446px] sm:min-h-[340px] whitespace-pre-wrap wrap-anywhere"
           >
             {visibleCount >= 1 && (
               <PromptLine text={lines[0].text} active={isInView} />

@@ -1,7 +1,7 @@
 /** One line of a brain_search answer, coloured by its part of the format. */
 export function AnswerLine({ text, first }: { text: string; first: boolean }) {
   return (
-    <span className={`block text-text-dim ${first ? "mt-3" : ""}`}>
+    <span className={`block pl-[5ch] -indent-[5ch] text-text-dim ${first ? "mt-3" : ""}`}>
       {first ? "  ⎿  " : "     "}
       <AnswerText text={text} />
     </span>

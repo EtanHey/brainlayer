@@ -11,7 +11,7 @@ const without = [
 ];
 
 const withBL = [
-  "Keeps the decisions, learnings, and corrections agents store",
+  "Keeps the decisions, learnings, and corrections that agents store",
   "Searches your indexed sessions by meaning and by keyword",
   "Knowledge graph connects entities across sessions",
   "Cross-session memory persists through restarts",

@@ -27,11 +27,11 @@ export function CopyBlock({ text, showDollar, fullWidth }: CopyBlockProps) {
   }
 
   return (
-    <div className={fullWidth ? "" : "mx-auto max-w-[420px]"}>
+    <div className={fullWidth ? "flex flex-col" : "mx-auto max-w-[420px]"}>
       <button
         onClick={copy}
         aria-label={`Copy ${text} to clipboard`}
-        className={`group flex w-full items-center gap-3 rounded-[10px] border border-border bg-bg-card font-mono text-text-secondary transition-colors hover:border-accent ${fullWidth ? "px-3 py-2.5 text-xs" : "px-4 py-3 text-sm"}`}
+        className={`group flex w-full items-center gap-3 rounded-[10px] border border-border bg-bg-card font-mono text-text-secondary transition-colors hover:border-accent ${fullWidth ? "grow px-3 py-2.5 text-xs" : "px-4 py-3 text-sm"}`}
       >
         <code
           className="min-w-0 flex-1 text-left text-text break-words"

@@ -34,14 +34,9 @@ const lines: Line[] = [
   })),
   {
     type: "claude",
-    text: "You moved to passkeys because password resets caused most",
+    text: "You moved to passkeys because password resets caused most support tickets. Email links stay as the fallback.",
     gap: true,
     delay: 2250,
-  },
-  {
-    type: "claude",
-    text: "support tickets. Email links stay as the fallback.",
-    delay: 2350,
   },
 ];
 
@@ -93,11 +88,9 @@ function RenderLine({ line }: { line: Line }) {
   if (line.type === "prompt") return null; // handled separately
 
   if (line.type === "claude") {
-    // First claude line in a group gets the ⏺ marker
     return (
-      <span className={`block ${g} text-text-secondary`}>
-        {line.gap && <span className="text-text-dim">{"⏺ "}</span>}
-        {!line.gap && <span className="text-text-dim">{"  "}</span>}
+      <span className={`block pl-[2ch] -indent-[2ch] ${g} text-text-secondary`}>
+        <span className="text-text-dim">{"⏺ "}</span>
         {line.text}
       </span>
     );
@@ -107,7 +100,7 @@ function RenderLine({ line }: { line: Line }) {
     const match = line.text.match(/^(\S+)\s+\(MCP\)\((.+)\)$/);
     if (match) {
       return (
-        <span className={`block ${g}`}>
+        <span className={`block pl-[2ch] -indent-[2ch] ${g}`}>
           <span className="text-text-dim">{"⏺ "}</span>
           <span className="font-medium text-accent">{match[1]}</span>
           <span className="text-text-dim">{" (MCP)"}</span>
@@ -166,15 +159,12 @@ export function Terminal() {
   return (
     <section className="pb-24">
       <div className="mx-auto max-w-[1200px] px-6">
-        <motion.div
+        <div
+          data-in-view={isInView}
           ref={ref}
           role="group"
           aria-label="Demo terminal showing BrainLayer search results"
-          className="relative mx-auto max-w-[820px] overflow-hidden rounded-2xl border border-white/[0.06] bg-[#0c0c0e] shadow-[0_0_80px_rgba(212,149,106,0.04)]"
-          initial={{ opacity: 1, y: 24 }}
-          whileInView={{ opacity: 1, y: 0 }}
-          viewport={{ once: true, margin: "-40px" }}
-          transition={{ duration: 0.8, ease: "easeOut" }}
+          className="demo-frame relative mx-auto max-w-[820px] overflow-hidden rounded-2xl border border-white/[0.06] bg-[#0c0c0e] shadow-[0_0_80px_rgba(212,149,106,0.04)]"
         >
           {/* Title bar */}
           <div className="flex items-center gap-[7px] border-b border-white/[0.05] bg-white/[0.03] px-[18px] py-3.5">
@@ -199,8 +189,7 @@ export function Terminal() {
           <div
             role="region"
             aria-label="Demo search output"
-            tabIndex={0}
-            className="px-[22px] pt-5 pb-4 font-mono text-[13px] leading-[1.85] min-h-[380px] overflow-x-auto whitespace-pre"
+            className="px-[22px] pt-5 pb-4 font-mono text-[13px] leading-[1.85] min-h-[660px] sm:min-h-[380px] whitespace-pre-wrap wrap-anywhere"
           >
             {visibleCount >= 1 && (
               <PromptLine text={lines[0].text} active={isInView} />
@@ -236,7 +225,7 @@ export function Terminal() {
               <span>{"  🤖 Opus 4.6 (1M context)"}</span>
             </div>
           </div>
-        </motion.div>
+        </div>
       </div>
     </section>
   );

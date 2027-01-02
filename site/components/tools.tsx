@@ -29,8 +29,7 @@ export function Tools() {
           MCP tools
         </div>
         <h2 className="mb-14 text-center font-display text-[clamp(26px,3.5vw,36px)] font-semibold leading-tight tracking-tight text-balance">
-          {PUBLIC_SITE_STATS.brainBarMcpTools}-tool live surface. One memory
-          layer.
+          {PUBLIC_SITE_STATS.brainBarMcpTools} tools. One memory layer.
         </h2>
 
         {BRAINBAR_MCP_TOOL_GROUPS.map((group, index) => (

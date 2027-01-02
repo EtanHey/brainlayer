@@ -65,6 +65,6 @@ markdown_extensions:
   - md_in_html
   - tables
 
-# Pull request pictures live here; they are not part of the manual.
+# All pull request evidence lives here (pictures, recordings, logs, data, readmes); none of it is part of the manual.
 exclude_docs: |
   /evidence/

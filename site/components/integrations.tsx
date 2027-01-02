@@ -62,21 +62,25 @@ export function Integrations() {
         </h2>
 
         <motion.div
-          className="mx-auto grid max-w-[780px] grid-cols-1 gap-6 md:grid-cols-3"
+          className="mx-auto grid max-w-[780px] grid-cols-1 gap-6 md:grid-cols-3 md:gap-y-2.5"
           initial={{ opacity: 1, y: 12 }}
           whileInView={{ opacity: 1, y: 0 }}
           viewport={{ once: true }}
           transition={{ duration: 0.6 }}
         >
           {SETUP_STEPS.map((step) => (
-            <div key={step.num} className="flex flex-col text-left">
-              <div className="mb-2.5 font-mono text-[13px] font-medium text-accent">
+            // The three steps share their rows, so the command boxes line up.
+            <div
+              key={step.num}
+              className="flex flex-col gap-2.5 text-left md:row-span-4 md:grid md:grid-rows-subgrid"
+            >
+              <div className="font-mono text-[13px] font-medium text-accent">
                 {step.num}
               </div>
-              <p className="mb-2.5 text-sm font-light text-text-secondary md:min-h-[40px]">
+              <p className="text-sm font-light text-text-secondary">
                 {step.text}
               </p>
-              <div className="flex flex-col gap-2">
+              <div className="flex flex-col gap-2.5 md:row-span-2 md:grid md:grid-rows-subgrid">
                 {step.cmds.map((cmd) => (
                   <CopyBlock key={cmd} text={cmd} fullWidth />
                 ))}
@@ -94,14 +98,14 @@ export function Integrations() {
           >
             add BrainLayer to your MCP client
           </a>
-          . Following new sessions by itself needs the{" "}
+          . To index new sessions as they happen, also set up the{" "}
           <a
             href="https://etanhey.github.io/brainlayer/quickstart/#background-jobs"
             className="text-accent underline underline-offset-4 transition-colors hover:text-accent-bright"
           >
             background jobs
           </a>
-          , a separate step.
+          .
         </p>
       </div>
     </section>
