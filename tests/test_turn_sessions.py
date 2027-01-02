@@ -586,14 +586,15 @@ def test_clean_text_and_null_project_share_one_vector(store, monkeypatch):
 
     monkeypatch.delenv("BRAINLAYER_ENV_FILE", raising=False)
     monkeypatch.setenv(number_mask.SETTING, "labelled")
-    # A watcher turn queued before masking was enabled. Its id still names the original event.
+    # A watcher turn queued before masking was enabled. Its id must not be made from the number.
     clean = "Bank account [personal-number] is recorded at the orchard."
     events = [turn(A, clean, project=None)]
     b = turn(B, clean.replace("[personal-number]", "12345678"), project=None)
     events.append(b)
     queue_io.enqueue_jsonl_batch(events, source="watcher")
     assert cycle(store) == 2
-    row = store.get_chunk(b["chunk_id"], include_archived=True)
+    assert store.get_chunk(b["chunk_id"], include_archived=True) is None
+    row = store.get_chunk(turn(B, clean, project=None)["chunk_id"], include_archived=True)
     assert (row["content"], row["aggregated_into"]) == (clean, events[0]["chunk_id"])
     assert store.conn.execute("SELECT content_hash FROM chunks ORDER BY rowid").fetchall() == [
         (canonical_content_hash(clean),),

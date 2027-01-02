@@ -1,6 +1,7 @@
 """Labelled personal numbers in stored text. Every number here is synthetic."""
 
 import asyncio
+import hashlib
 import importlib.util
 import io
 import json
@@ -541,6 +542,18 @@ def test_queue_event_carries_the_mark_only_when_on(store, tmp_path, monkeypatch)
     assert ID not in json.dumps(event) and number_mask.MASKED_FIELDS_KEY in json.dumps(event)
 
 
+@pytest.mark.parametrize("tail", ["", "-queued"])
+def test_legacy_watcher_suffix_is_replaced_after_masking(on, store, tail):
+    from brainlayer.dedupe import _legacy_hash
+
+    old = _legacy_hash(BODY)[:16]
+    assert old != normalized_exact_hash(BODY)[:16]
+    event = {"kind": "watcher_chunk", "content": BODY, "chunk_id": f"rt-12345678-{old}{tail}", "created_at": WHEN}
+    _apply_event(store.conn, event)
+    expected = f"rt-12345678-{normalized_exact_hash(MASKED)[:16]}{tail}"
+    assert store.conn.execute("SELECT id, content FROM chunks").fetchall() == [(expected, MASKED)]
+
+
 def test_an_event_queued_before_the_setting_is_masked_by_the_drain(store, tmp_path, monkeypatch):
     monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(tmp_path / "queue"))
     create_flush_callback(Path(store.db_path), arbitrated=True)([entry(tmp_path / "synthetic.jsonl")])
@@ -936,3 +949,334 @@ def test_a_timestamp_is_never_a_labelled_number(on):
         "session_id": "0190a1b2-0000-7000-8000-123456782000",
     }
     assert number_mask.mask_value_for_storage(metadata) == metadata
+
+
+# ── Row ids and id_digest never leak a masked personal number (#2058) ───────
+
+
+def _run_stop_hook(tmp_path, monkeypatch, *, session_id, text, cwd="/work/demo"):
+    hook = load_hook("brainbar-stop-index")
+    monkeypatch.delenv("BRAINLAYER_HOOKS_DISABLED", raising=False)
+    monkeypatch.delenv("CLAUDE_NON_INTERACTIVE", raising=False)
+    monkeypatch.setattr(hook, "PENDING_DIR", tmp_path / "pending")
+    queue = tmp_path / "stop-queue"
+    monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
+    payload = json.dumps({"session_id": session_id, "last_assistant_message": text, "cwd": cwd})
+    monkeypatch.setattr(hook.sys, "stdin", io.StringIO(payload))
+    assert hook.main() is None
+    (note,) = sorted(queue.glob("*.jsonl"))
+    return json.loads(note.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("route", ["stop", "direct", "drain"])
+@pytest.mark.parametrize("suffix", ["ordinary text", "ghp_" + "0" * 36], ids=["plain", "credential"])
+def test_mask_off_keeps_original_turn_identity(route, suffix, store, tmp_path, monkeypatch):
+    monkeypatch.setenv(number_mask.SETTING, "off")
+    session = "identity-test"
+    text = f"Please keep the original identity of this synthetic turn with {suffix}"
+    raw = f"Assistant: {text}"
+    digest = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    expected = f"rt-identity-{digest}"
+    if route == "stop":
+        event = _run_stop_hook(tmp_path, monkeypatch, session_id=session, text=text)
+        assert (event["chunk_id"], event["content_hash"]) == (expected, digest)
+        _apply_hook(store.conn, event)
+    elif route == "direct":
+        store.conn.execute("ALTER TABLE chunks ADD COLUMN chunk_id TEXT")
+        store.conn.execute("ALTER TABLE chunks ADD COLUMN session_id TEXT")
+        indexer = RealtimeIndexer(db_path=str(store.db_path), queue_dir=str(tmp_path / "queue"))
+        try:
+            assert indexer.index_response(session, text, "/work/demo") == expected
+        finally:
+            indexer.close()
+    else:
+        # 1.6.55 RealtimeIndexer queued the raw body and its digest.
+        _apply_hook(store.conn, {"session_id": session, "content": raw, "content_hash": digest})
+    row = store.conn.execute("SELECT id, metadata, content FROM chunks").fetchone()
+    assert (row[0], json.loads(row[1])["id_digest"]) == (expected, digest)
+    assert row[2] == scrub_for_storage(raw)[0]
+
+
+def test_mask_off_stop_replaces_a_lone_surrogate_before_hashing(store, tmp_path, monkeypatch):
+    monkeypatch.setenv(number_mask.SETTING, "off")
+    event = _run_stop_hook(tmp_path, monkeypatch, session_id="surrogate", text=BODY + "\ud800")
+    _apply_hook(store.conn, event)
+    raw = f"Assistant: {BODY}\ufffd"
+    digest = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    assert (event["content"], event["content_hash"]) == (raw, digest)
+    assert store.conn.execute("SELECT id, content FROM chunks").fetchall() == [(f"rt-surrogat-{digest}", raw)]
+
+
+def test_masked_stop_uses_sqlite_text_for_identity(on, store, tmp_path, monkeypatch):
+    text = BODY + "\ud800"
+    event = _run_stop_hook(tmp_path, monkeypatch, session_id="surrogate", text=text)
+    _apply_hook(store.conn, event)
+    row_id, content, metadata = store.conn.execute("SELECT id, content, metadata FROM chunks").fetchone()
+    assert content == f"Assistant: {MASKED}\\ud800"
+    digest = hashlib.sha256(content.encode()).hexdigest()[:16]
+    assert event["content_hash"] == json.loads(metadata)["id_digest"] == digest
+    assert event["chunk_id"] == row_id == f"rt-surrogat-{digest}"
+
+
+def _store_turn_for_hash_audit(route, number, tmp_path, monkeypatch):
+    """Store one synthetic turn carrying an 8-digit account number and return (row_dict, content)."""
+    session_id = "sess-2058-audit"
+    text = (
+        f"Please note Bank account {number} is on file for this synthetic verification test "
+        "covering masked personal numbers in stored turns."
+    )
+    raw_turn = f"Assistant: {text}"
+    raw_digest = hashlib.sha256(raw_turn.encode()).hexdigest()[:16]
+    run_dir = tmp_path / f"{route}-{number}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    if route == "indexer-direct":
+        db_path = run_dir / "direct.db"
+        indexer = RealtimeIndexer(db_path=str(db_path), queue_dir=str(run_dir / "queue"))
+        try:
+            assert indexer.index_response(session_id, text, "/work/demo") is not None
+        finally:
+            indexer.close()
+        with sqlite3.connect(db_path) as conn:
+            cols = [info[1] for info in conn.execute("PRAGMA table_info(chunks)")]
+            values = conn.execute("SELECT * FROM chunks").fetchone()
+        return dict(zip(cols, values, strict=True))
+
+    db = VectorStore(run_dir / "store.db")
+    _ensure_watcher_liveness_schema(db.conn)
+    try:
+        if route == "stop":
+            event = _run_stop_hook(run_dir, monkeypatch, session_id=session_id, text=text)
+            _apply_hook(db.conn, event)
+        elif route == "indexer-queue":
+            queue = run_dir / "indexer-queue"
+            indexer = RealtimeIndexer(db_path=str(db.db_path), queue_dir=str(queue))
+            try:
+                assert indexer.index_response(session_id, text, "/work/demo") is None
+            finally:
+                indexer.close()
+            (event,) = queue_events(queue)
+            assert number not in json.dumps(event)
+            _apply_hook(db.conn, event)
+        elif route == "drain-hook-unmasked":
+            event = {
+                "kind": "hook_chunk",
+                "session_id": session_id,
+                "chunk_id": f"rt-{session_id[:8]}-{raw_digest}",
+                "content": raw_turn,
+                "content_hash": raw_digest,
+                "project": "demo",
+                "source_file": "realtime-hook",
+                "created_at": WHEN,
+            }
+            _apply_hook(db.conn, event)
+        elif route == "drain-hook-legacy-masked":
+            event = {
+                "kind": "hook_chunk",
+                "session_id": session_id,
+                "chunk_id": f"rt-{session_id[:8]}-{raw_digest}",
+                "content": raw_turn.replace(number, MARK),
+                "content_hash": raw_digest,
+                "project": "demo",
+                "source_file": "realtime-hook",
+                "created_at": WHEN,
+                number_mask.MASKED_FIELDS_KEY: ["content"],
+            }
+            _apply_hook(db.conn, event)
+        elif route == "drain-watcher-unmasked":
+            queue = run_dir / "watcher-queue"
+            monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
+            monkeypatch.setenv(number_mask.SETTING, "off")
+            session_file = run_dir / "projects" / "-synthetic" / "synthetic.jsonl"
+            session_file.parent.mkdir(parents=True, exist_ok=True)
+            session_file.touch()
+            assert create_flush_callback(Path(db.db_path), arbitrated=True)([entry(session_file, text)]) == 1
+            monkeypatch.setenv(number_mask.SETTING, "labelled")
+            (event,) = queue_events(queue)
+            _apply_event(db.conn, event)
+        else:
+            raise AssertionError(route)
+
+        cols = [info[1] for info in db.conn.execute("PRAGMA table_info(chunks)")]
+        values = db.conn.execute("SELECT * FROM chunks").fetchone()
+        return dict(zip(cols, values, strict=True))
+    finally:
+        db.close()
+
+
+def _row_hashes(row):
+    hashes = set()
+    for column in ("id", "chunk_id", "brick_id"):
+        value = row.get(column)
+        if isinstance(value, str) and "-" in value:
+            hashes.add(value.rsplit("-", 1)[-1])
+    for column in ("content_hash", "dedupe_hash"):
+        value = row.get(column)
+        if isinstance(value, str) and value:
+            hashes.add(value)
+    raw_meta = row.get("metadata")
+    if isinstance(raw_meta, str) and raw_meta:
+        meta = json.loads(raw_meta)
+        if isinstance(meta, dict) and isinstance(meta.get("id_digest"), str):
+            hashes.add(meta["id_digest"])
+    return hashes
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "stop",
+        "indexer-direct",
+        "indexer-queue",
+        "drain-hook-unmasked",
+        "drain-hook-legacy-masked",
+        "drain-watcher-unmasked",
+    ],
+)
+def test_a_masked_turn_number_cannot_be_guessed_from_any_stored_hash(route, on, tmp_path, monkeypatch):
+    secret = "23456789"
+    row = _store_turn_for_hash_audit(route, secret, tmp_path, monkeypatch)
+    masked_content = row["content"]
+    assert MARK in masked_content and secret not in masked_content
+
+    kept_hashes = _row_hashes(row)
+    assert kept_hashes
+
+    # Try candidates around and including the real 8-digit number against every hash kept in the row.
+    for candidate in range(int(secret) - 1000, int(secret) + 1000):
+        guess = masked_content.replace(MARK, f"{candidate:08d}", 1)
+        full_sha = hashlib.sha256(guess.encode("utf-8", "surrogatepass")).hexdigest()
+        exact = normalized_exact_hash(guess)
+        candidate_hashes = {full_sha, full_sha[:16], canonical_content_hash(guess), exact, exact[:16]}
+        assert kept_hashes.isdisjoint(candidate_hashes), (route, candidate)
+
+    # A different 8-digit number produces the exact same hashes, proving zero dependence on the digits.
+    other = _store_turn_for_hash_audit(route, "87654321", tmp_path, monkeypatch)
+    assert _row_hashes(other) == kept_hashes
+    for column in ("id", "chunk_id", "brick_id", "content_hash", "dedupe_hash", "simhash"):
+        if column in row:
+            assert other[column] == row[column], (route, column)
+
+
+@pytest.mark.parametrize("order", ["direct-then-queue", "queue-then-direct", "indexer-queue-and-stop"])
+def test_storing_a_masked_turn_directly_and_through_the_queue_gives_one_row(order, on, store, tmp_path, monkeypatch):
+    session_id = "sess-2058-dedup"
+    text = "Please note Bank account 23456789 is on file for this synthetic test."
+    cwd = "/work/demo"
+
+    if order in ("direct-then-queue", "queue-then-direct"):
+        # Enable RealtimeIndexer's direct-write path on the same chunks table that drain writes to.
+        store.conn.execute("ALTER TABLE chunks ADD COLUMN chunk_id TEXT")
+        store.conn.execute("ALTER TABLE chunks ADD COLUMN session_id TEXT")
+
+    def write_direct():
+        indexer = RealtimeIndexer(db_path=str(store.db_path), queue_dir=str(tmp_path / "fallback"))
+        try:
+            return indexer.index_response(session_id, text, cwd)
+        finally:
+            indexer.close()
+
+    def write_stop_queue():
+        event = _run_stop_hook(tmp_path / "stop", monkeypatch, session_id=session_id, text=text, cwd=cwd)
+        _apply_hook(store.conn, event)
+        return event["chunk_id"]
+
+    if order == "direct-then-queue":
+        direct_id = write_direct()
+        queued_id = write_stop_queue()
+        assert direct_id == queued_id
+    elif order == "queue-then-direct":
+        queued_id = write_stop_queue()
+        assert write_direct() is None  # INSERT OR IGNORE hits the same primary key.
+    else:
+        queue = tmp_path / "idx-queue"
+        indexer = RealtimeIndexer(db_path=str(store.db_path), queue_dir=str(queue))
+        try:
+            assert indexer.index_response(session_id, text, cwd) is None
+        finally:
+            indexer.close()
+        (idx_event,) = queue_events(queue)
+        stop_event = _run_stop_hook(tmp_path / "stop", monkeypatch, session_id=session_id, text=text, cwd=cwd)
+        assert idx_event["chunk_id"] == stop_event["chunk_id"]
+        assert idx_event["content_hash"] == stop_event["content_hash"]
+        _apply_hook(store.conn, idx_event)
+        _apply_hook(store.conn, stop_event)
+
+    rows = store.conn.execute("SELECT id, content, metadata FROM chunks").fetchall()
+    assert len(rows) == 1
+    row_id, content, metadata = rows[0]
+    expected_digest = hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    assert "23456789" not in content and MARK in content
+    assert row_id == f"rt-{session_id[:8]}-{expected_digest}"
+    assert json.loads(metadata)["id_digest"] == expected_digest
+
+
+def test_a_masked_turn_stored_before_the_change_keeps_its_id_and_merges(on, store, tmp_path, monkeypatch):
+    session_id = "sess-2058-legacy"
+    text = "Please note Bank account 23456789 is on file for this synthetic test."
+    raw_turn = f"Assistant: {text}"
+    masked_turn = raw_turn.replace("23456789", MARK)
+    raw_digest = hashlib.sha256(raw_turn.encode()).hexdigest()[:16]
+    old_id = f"rt-{session_id[:8]}-{raw_digest}"
+
+    # 1. Canonical VectorStore row created before this change (old raw-hash id, masked content).
+    insert_canonical_chunk(
+        store.conn,
+        {
+            "id": old_id,
+            "content": masked_turn,
+            "metadata": {"session_id": session_id, "id_digest": raw_digest},
+            "source_file": "realtime-hook",
+            "project": "demo",
+            "content_type": "assistant_text",
+            "value_type": "high",
+            "source": "realtime",
+            "created_at": WHEN,
+            "conversation_id": session_id,
+            number_mask.MASKED_FIELDS_KEY: ["content"],
+        },
+    )
+    event = _run_stop_hook(tmp_path / "stop", monkeypatch, session_id=session_id, text=text, cwd="/work/demo")
+    assert event["chunk_id"] != old_id
+    _apply_hook(store.conn, event)
+    assert store.conn.execute("SELECT id, content, seen_count FROM chunks").fetchall() == [(old_id, masked_turn, 2)]
+
+    # A 1.6.55 Stop line carries masked text but still names the raw turn.
+    _apply_hook(store.conn, {**event, "chunk_id": old_id, "content_hash": raw_digest})
+    assert store.conn.execute("SELECT id, content, seen_count FROM chunks").fetchall() == [(old_id, masked_turn, 3)]
+
+    # 2. Standalone RealtimeIndexer DB row created before this change (old raw-hash chunk_id, masked content).
+    direct_db = tmp_path / "direct-legacy.db"
+    indexer = RealtimeIndexer(db_path=str(direct_db), queue_dir=str(tmp_path / "q"))
+    try:
+        indexer._insert_realtime_chunk(
+            chunk_id=old_id,
+            session_id=session_id,
+            content=masked_turn,
+            id_digest=raw_digest,
+            project="demo",
+            source_file="/work/demo",
+            created_at=WHEN,
+            numbers_masked=["content"],
+        )
+        indexer._db.commit()
+        assert indexer.index_response(session_id, text, "/work/demo") is None
+    finally:
+        indexer.close()
+    with sqlite3.connect(direct_db) as conn:
+        assert conn.execute("SELECT chunk_id, content FROM chunks").fetchall() == [(old_id, masked_turn)]
+
+
+def test_realtime_indexer_refuses_to_store_or_queue_when_mask_fails(broken, tmp_path):
+    text = "Please note Bank account 23456789 is on file for this synthetic test."
+    queue = tmp_path / "queue"
+    db_path = tmp_path / "direct.db"
+    indexer = RealtimeIndexer(db_path=str(db_path), queue_dir=str(queue))
+    try:
+        with pytest.raises(RuntimeError, match="synthetic failure"):
+            indexer.index_response("sess-2058-fail", text, "/work/demo")
+    finally:
+        indexer.close()
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("SELECT count(*) FROM chunks").fetchone()[0] == 0
+    assert not list(queue.glob("*"))

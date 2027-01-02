@@ -73,8 +73,6 @@ def main():
     if same_turn and not os.path.exists(pending_file):
         pending_file = again_file
 
-    # JSON permits unpaired surrogates. Replace those alone before hashing or binding.
-    response_text = re.sub(r"[\ud800-\udfff]", "\ufffd", response_text)
     try:
         prompt_text = pending_file.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -106,11 +104,17 @@ def publish_turn(payload, session_id, response_text, prompt_text):
     if prompt_text:
         content = f"User: {prompt_text}\n\n{content}"
 
-    # Preserve the old turn identity. The drain hashes the cleaned text for dedupe.
-    digest = hashlib.sha256(content.encode()).hexdigest()[:16]
     now = time.time()
     try:
+        marker = number_mask.masked_fields("content")
+        if not marker:
+            content = re.sub(r"[\ud800-\udfff]", "\ufffd", content)
         clean, findings = secret_scrub.scrub_for_storage(content)
+        # Match sqlite_text without importing the database stack in the hook.
+        if marker and not clean.isascii():
+            clean = clean.encode("utf-8", "backslashreplace").decode("utf-8")
+        # Keep the original turn id when only credentials were scrubbed.
+        digest = hashlib.sha256((clean if marker else content).encode()).hexdigest()[:16]
         if secret_scrub.scrub_for_storage(session_id, numbers=False)[0] != session_id:
             raise ValueError("session identifier requires redaction")
         source_file = payload.get("transcript_path") or "realtime-hook"
@@ -134,7 +138,7 @@ def publish_turn(payload, session_id, response_text, prompt_text):
             "timestamp": now,
             "created_at": datetime.fromtimestamp(now, timezone.utc).isoformat().replace("+00:00", "Z"),
             "metadata": findings,
-            **number_mask.masked_fields("content"),
+            **marker,
         }
     except Exception as exc:
         logger.error("Stop hook refused turn (%s). Check transcript", type(exc).__name__)

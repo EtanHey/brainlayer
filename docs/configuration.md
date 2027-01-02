@@ -964,12 +964,19 @@ If the mask itself fails, the raw text is not stored:
 
 The first three log a line without the text. For the last one, logging is up to the caller.
 
-It does not change rows already stored, session files, backups or the prompt route log. With the
-setting on, a reread through the watcher, index, T3 or the queue finds a row that was masked in place
-under its old id. If you turn it on and read a session again before its old rows are masked, the
-unmasked row can stay beside the new one. Two memories that differ only in a masked number merge. The
-Python write queue can hold unmasked text until the drain runs, but never unmasked tags: they are masked
-before the file is written.
+With masking off, turn ids and `id_digest` stay the same, even when the writer removes a
+credential. With masking on, new hook turns use the masked text for both values. The drain
+also updates the hash in a queued watcher id when it masks the text. With masking on,
+a broken character (an unpaired surrogate) in a Claude Code answer is stored as a visible
+escape such as `\ud800`; with it off, as `�`.
+
+Turning masking on leaves existing rows, session files, backups and the prompt route log
+unchanged. Other rows point to the old ids, so even a row masked in place keeps its id and
+any old `id_digest`. Those values can still reveal a number by checking guesses against them.
+The watcher, index, T3 and queue can find that masked row again under its old id. If you
+reread a session before masking its old rows, an unmasked row can stay beside the new one.
+Two memories that differ only in a masked number merge. The Python queue can hold unmasked
+text until the drain runs. It masks tags before writing the file.
 
 ### Record the questions agents ask
 
