@@ -50,9 +50,10 @@ export function Tools() {
         ))}
 
         <p className="mx-auto mt-8 max-w-[640px] text-[12px] font-light leading-relaxed text-text-dim">
-          The secondary Python transport exposes{" "}
+          The Python library has its own handlers for{" "}
           {PUBLIC_SITE_STATS.pythonMcpTools} tools, including the Python-only{" "}
-          <code className="text-accent">brain_resume</code>.
+          <code className="text-accent">brain_resume</code>. Agents connect to
+          BrainBar, which does not serve that one.
         </p>
       </div>
     </section>

@@ -60,7 +60,7 @@ html {
   html { scroll-behavior: auto; }
   .hero-fade { opacity: 1; animation: none; }
   .animate-pulse { animation: none; }
-  .demo-terminal .dt-cursor, svg .kg-pulse { animation: none; }
+  .demo-terminal .dt-cursor { animation: none; }
   svg .kg-node, svg .kg-edge, svg .kg-label { transition: none; }
 }
 
@@ -136,7 +136,6 @@ body::before {
   border-radius: 3px;
   font-size: 11px;
 }
-.dt-score { color: var(--color-teal); font-weight: 500; }
 
 .dt-cursor {
   display: inline-block;
@@ -172,10 +171,3 @@ body::before {
   transition: opacity 0.4s ease;
 }
 .kg-label.visible { opacity: 1; }
-.kg-pulse { animation: node-pulse 1.5s ease-in-out; }
-@keyframes node-pulse {
-  0% { r: 0; opacity: 0; }
-  30% { opacity: 0.8; }
-  60% { opacity: 1; }
-  100% { opacity: 1; }
-}

@@ -1,3 +1,4 @@
+import { INSTALL_COMMAND } from "@/lib/public-setup";
 import { CopyBlock } from "./copy-block";
 
 export function Hero() {
@@ -50,7 +51,7 @@ export function Hero() {
         </div>
 
         <div className="hero-fade hero-fade-d3">
-          <CopyBlock text="pip install brainlayer" showDollar />
+          <CopyBlock text={INSTALL_COMMAND} showDollar />
         </div>
 
         <p className="hero-fade hero-fade-d4 mt-5 text-[12px] font-light text-text-dim">

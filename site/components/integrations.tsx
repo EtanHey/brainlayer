@@ -2,6 +2,7 @@
 
 import { motion } from "framer-motion";
 import Image from "next/image";
+import { SETUP_STEPS } from "@/lib/public-setup";
 import { CopyBlock } from "./copy-block";
 
 const logos = [
@@ -14,20 +15,6 @@ const logos = [
   { name: "Gemini CLI", src: "/logos/gemini.svg" },
 ];
 
-const steps = [
-  { num: "01", text: "Install from PyPI", cmd: "pip install brainlayer" },
-  {
-    num: "02",
-    text: "Configure MCP and create the local database",
-    cmd: "brainlayer init",
-  },
-  {
-    num: "03",
-    text: "Start indexing and optional BrainBar capture flows",
-    cmd: "brainlayer watch",
-  },
-];
-
 export function Integrations() {
   return (
     <section className="py-20 text-center">
@@ -36,7 +23,7 @@ export function Integrations() {
           Works with
         </div>
         <h2 className="mb-12 font-display text-[clamp(26px,3.5vw,36px)] font-semibold leading-tight tracking-tight text-balance">
-          Any MCP client
+          Any MCP client on your Mac
         </h2>
 
         <motion.div
@@ -81,23 +68,40 @@ export function Integrations() {
           viewport={{ once: true }}
           transition={{ duration: 0.6 }}
         >
-          {steps.map((step) => (
+          {SETUP_STEPS.map((step) => (
             <div key={step.num} className="flex flex-col text-left">
               <div className="mb-2.5 font-mono text-[13px] font-medium text-accent">
                 {step.num}
               </div>
-              <p className="mb-2.5 flex-1 text-sm font-light text-text-secondary">
+              <p className="mb-2.5 text-sm font-light text-text-secondary md:min-h-[60px]">
                 {step.text}
               </p>
-              <CopyBlock text={step.cmd} fullWidth />
+              <div className="flex flex-col gap-2">
+                {step.cmds.map((cmd) => (
+                  <CopyBlock key={cmd} text={cmd} fullWidth />
+                ))}
+              </div>
             </div>
           ))}
         </motion.div>
 
         <p className="mx-auto mt-8 max-w-[680px] text-sm leading-relaxed font-light text-text-secondary">
-          BrainLayer runs local-first. MCP clients talk to the same memory
-          layer, and BrainBar exposes the same formatter and database through a
-          menu-bar capture flow on macOS.
+          For a Mac with Homebrew. Without Claude Code sessions, leave out{" "}
+          <code className="text-xs text-accent">brainlayer index</code>. Then{" "}
+          <a
+            href="https://etanhey.github.io/brainlayer/quickstart/#connect-to-your-editor"
+            className="text-accent underline underline-offset-4 transition-colors hover:text-accent-bright"
+          >
+            add BrainLayer to your MCP client
+          </a>
+          . Following new sessions by itself needs the{" "}
+          <a
+            href="https://etanhey.github.io/brainlayer/quickstart/#background-jobs"
+            className="text-accent underline underline-offset-4 transition-colors hover:text-accent-bright"
+          >
+            background jobs
+          </a>
+          , a separate step.
         </p>
       </div>
     </section>

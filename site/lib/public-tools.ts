@@ -8,11 +8,11 @@ export const BRAINBAR_MCP_TOOL_GROUPS = [
       },
       {
         name: "brain_store",
-        desc: "Persist decisions, learnings, corrections, and capture notes",
+        desc: "Persist decisions, learnings, corrections, and bug causes",
       },
       {
         name: "brain_recall",
-        desc: "Session-aware context, history, plans, and knowledge-base stats",
+        desc: "One session's context, injection events, and knowledge-base stats",
       },
       {
         name: "brain_expand",
@@ -30,7 +30,7 @@ export const BRAINBAR_MCP_TOOL_GROUPS = [
       },
       {
         name: "brain_digest",
-        desc: "Deep-ingest large content and extract entities and relations",
+        desc: "Store a long text as one searchable note and link known entities",
       },
       {
         name: "brain_update",

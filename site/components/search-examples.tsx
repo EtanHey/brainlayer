@@ -2,68 +2,41 @@
 
 import { useRef, useState, useEffect } from "react";
 import { motion, useInView } from "framer-motion";
+import { DATE_ANSWER } from "@/lib/search-answers";
+import { AnswerLine } from "./answer-line";
 
 interface Line {
-  type:
-    | "prompt"
-    | "claude"
-    | "tool"
-    | "output"
-    | "output-first"
-    | "result"
-    | "tag-line";
+  type: "prompt" | "claude" | "tool" | "answer";
   text: string;
   gap?: boolean;
   delay: number;
 }
 
 const lines: Line[] = [
-  { type: "prompt", text: "Show me a compact search example.", delay: 0 },
+  { type: "prompt", text: "Which date format do we store?", delay: 0 },
   {
     type: "claude",
-    text: "Running a search for formatted output handling.",
+    text: "Checking what was decided earlier.",
     gap: true,
     delay: 800,
   },
   {
     type: "tool",
-    text: 'brain_search (MCP)(query: "formatted output tags")',
+    text: 'brain_search (MCP)(query: "date format decision")',
     gap: true,
     delay: 1200,
   },
-  {
-    type: "output-first",
-    text: '┌─ brain_search: "formatted output tags" ─ 1 result',
-    delay: 1500,
-  },
-  { type: "output", text: "│", delay: 1530 },
-  {
-    type: "output",
-    text: "├─ [1] agent-e12c44  score:0.91  imp: 7  2026-03-30",
-    delay: 1590,
-  },
-  {
-    type: "result",
-    text: "│  brainlayer       │ Search formatting omits empty tag lines,",
-    delay: 1620,
-  },
-  {
-    type: "result",
-    text: "│                   │ so terminal output stays clean and compact…",
-    delay: 1650,
-  },
-  { type: "output", text: "│", delay: 1680 },
-  { type: "output", text: "└─", delay: 1710 },
+  ...DATE_ANSWER.map((text, i) => ({
+    type: "answer" as const,
+    text,
+    gap: i === 0,
+    delay: 1500 + i * 60,
+  })),
   {
     type: "claude",
-    text: "When a memory has no tags, the formatter omits the line",
+    text: "ISO 8601 in UTC. The interface converts dates to local time.",
     gap: true,
     delay: 2100,
-  },
-  {
-    type: "claude",
-    text: "instead of printing empty noise. Output stays compact.",
-    delay: 2200,
   },
 ];
 
@@ -109,44 +82,6 @@ function PromptLine({ text, active }: { text: string; active: boolean }) {
   );
 }
 
-function colorize(text: string) {
-  // Box drawing chars get warm copper
-  if (text.match(/^[┌├└│]/) || text === "│") {
-    // Colorize scores, importance, dates
-    const parts = text.split(
-      /(score:\d+\.\d+|imp:\s*\d+|\d{4}-\d{2}-\d{2}|agent-[a-f0-9]+)/g,
-    );
-    return parts.map((part, i) => {
-      if (part.match(/^score:/))
-        return (
-          <span key={i} className="text-[#ad91ff] font-medium">
-            {part}
-          </span>
-        );
-      if (part.match(/^imp:/))
-        return (
-          <span key={i} className="text-teal">
-            {part}
-          </span>
-        );
-      if (part.match(/^\d{4}-/))
-        return (
-          <span key={i} className="text-text-dim">
-            {part}
-          </span>
-        );
-      if (part.match(/^agent-/))
-        return (
-          <span key={i} className="text-accent">
-            {part}
-          </span>
-        );
-      return <span key={i}>{part}</span>;
-    });
-  }
-  return text;
-}
-
 function RenderLine({ line }: { line: Line }) {
   const g = line.gap ? "mt-3" : "";
 
@@ -182,34 +117,7 @@ function RenderLine({ line }: { line: Line }) {
     );
   }
 
-  if (line.type === "output-first") {
-    return (
-      <span className={`block ${g} text-[#d8c1af]`}>
-        {"  ⎿  "}
-        {colorize(line.text)}
-      </span>
-    );
-  }
-
-  if (line.type === "output") {
-    return (
-      <span className={`block ${g} text-[#d8c1af]`}>
-        {"     "}
-        {colorize(line.text)}
-      </span>
-    );
-  }
-
-  if (line.type === "result") {
-    return (
-      <span className="block text-accent-bright">
-        {"     "}
-        {line.text}
-      </span>
-    );
-  }
-
-  return <span className={`block ${g} text-text-secondary`}>{line.text}</span>;
+  return <AnswerLine text={line.text} first={!!line.gap} />;
 }
 
 export function SearchExamples() {
@@ -251,14 +159,14 @@ export function SearchExamples() {
     <section id="examples" className="py-24">
       <div className="mx-auto max-w-[1120px] px-6">
         <div className="mb-3 text-center text-[11px] font-medium uppercase tracking-[0.12em] text-accent">
-          Real Output
+          Example output
         </div>
         <h2 className="mx-auto mb-4 max-w-[680px] text-center font-display text-[clamp(26px,3.8vw,40px)] font-semibold leading-tight tracking-tight text-balance">
-          Compact, formatted, zero noise
+          Compact answers in plain Markdown
         </h2>
         <p className="mx-auto mb-14 max-w-[720px] text-center text-[15px] leading-relaxed font-light text-text-secondary">
-          When a memory has no tags, the formatter omits the line. Output stays
-          clean — same box-drawing format in Claude Code and BrainBar.
+          Each note takes one line for its ID, score, project, date and source,
+          and one for a preview. An agent opens any note in full by its ID.
         </p>
 
         <div
