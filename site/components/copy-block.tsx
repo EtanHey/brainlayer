@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { useEffect, useState } from "react";
 
 interface CopyBlockProps {
   text: string;
@@ -9,31 +9,38 @@ interface CopyBlockProps {
 }
 
 export function CopyBlock({ text, showDollar, fullWidth }: CopyBlockProps) {
-  const [copied, setCopied] = useState(false);
+  const [status, setStatus] = useState<"idle" | "copied" | "error">("idle");
 
-  const copy = useCallback(() => {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
-  }, [text]);
+  useEffect(() => {
+    if (status !== "copied") return;
+    const timer = setTimeout(() => setStatus("idle"), 1500);
+    return () => clearTimeout(timer);
+  }, [status]);
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text);
+      setStatus("copied");
+    } catch {
+      setStatus("error");
+    }
+  }
 
   return (
-    <div className={fullWidth ? "" : "mx-auto max-w-[420px]"}>
+    <div className={fullWidth ? "flex flex-col" : "mx-auto max-w-[420px]"}>
       <button
         onClick={copy}
-        aria-label={copied ? "Copied" : "Copy to clipboard"}
-        className={`group flex w-full items-center gap-3 rounded-[10px] border border-border bg-bg-card font-mono text-text-secondary transition-colors hover:border-accent ${fullWidth ? "px-3 py-2.5 text-xs" : "px-4 py-3 text-sm"}`}
+        aria-label={`Copy ${text} to clipboard`}
+        className={`group flex w-full items-center gap-3 rounded-[10px] border border-border bg-bg-card font-mono text-text-secondary transition-colors hover:border-accent ${fullWidth ? "grow px-3 py-2.5 text-xs" : "px-4 py-3 text-sm"}`}
       >
         <code
-          className="min-w-0 flex-1 text-left text-text overflow-hidden text-ellipsis whitespace-nowrap"
-          title={text}
+          className="min-w-0 flex-1 text-left text-text break-words"
         >
           {showDollar && <span className="text-text-dim">$ </span>}
           {text}
         </code>
         <span className="flex h-5 w-5 shrink-0 items-center justify-center text-text-dim transition-colors group-hover:text-accent">
-          {copied ? (
+          {status === "copied" ? (
             <svg
               width="16"
               height="16"
@@ -61,6 +68,18 @@ export function CopyBlock({ text, showDollar, fullWidth }: CopyBlockProps) {
           )}
         </span>
       </button>
+      <div
+        role="status"
+        className={status === "error" ? "mt-2 text-sm text-text-secondary" : "sr-only"}
+      >
+        {status === "copied" && `Copied ${text}`}
+        {status === "error" && (
+          <>
+            Copy failed. Try again or select the command below.
+            <code className="block select-all text-text">{text}</code>
+          </>
+        )}
+      </div>
     </div>
   );
 }

@@ -5,7 +5,7 @@ import { PUBLIC_SITE_STATS } from "@/lib/public-stats";
 const sections = [
   {
     title: "Quick Start",
-    desc: "Install, configure MCP, and start indexing in 3 commands.",
+    desc: "Install, index your sessions, and connect your MCP client.",
     href: "https://etanhey.github.io/brainlayer/quickstart/",
     icon: (
       <svg
@@ -42,7 +42,7 @@ const sections = [
   },
   {
     title: "MCP Tools",
-    desc: `Python transport guide for search, store, recall, resume, entity, expand, digest, update, tags, and more.`,
+    desc: `The ${PUBLIC_SITE_STATS.brainBarMcpTools} tools BrainBar serves, and the parameters of the main ones.`,
     href: "https://etanhey.github.io/brainlayer/mcp-tools/",
     icon: (
       <svg
@@ -80,8 +80,8 @@ const sections = [
     ),
   },
   {
-    title: "Enrichment",
-    desc: "Auto-enrich chunks with entity extraction, action items, and knowledge graph links.",
+    title: "Retired Enrichment",
+    desc: "What LLM enrichment added before it was retired, and what stays readable.",
     href: "https://etanhey.github.io/brainlayer/enrichment/",
     icon: (
       <svg
@@ -101,7 +101,7 @@ const sections = [
   },
   {
     title: "Knowledge Graph",
-    desc: "Entity extraction, relation mapping, GliNER integration for EN+HE.",
+    desc: "Entity types, relation types, and how an entity's relevance fades over time.",
     href: "https://etanhey.github.io/brainlayer/kg-spec/",
     icon: (
       <svg
@@ -129,7 +129,7 @@ const guides = [
     href: "https://etanhey.github.io/brainlayer/data-locations/",
   },
   {
-    title: "Enrichment Runbook",
+    title: "Retired Enrichment Runbook",
     href: "https://etanhey.github.io/brainlayer/enrichment-runbook/",
   },
   {
@@ -204,9 +204,9 @@ export default function DocsPage() {
               Learn BrainLayer
             </h1>
             <p className="text-lg text-text-secondary font-light max-w-[560px]">
-              Setup, MCP configuration, BrainBar flows, and the{" "}
-              {PUBLIC_SITE_STATS.brainBarMcpTools}-tool live surface for
-              persistent AI-agent context.
+              Setup, MCP configuration, and the{" "}
+              {PUBLIC_SITE_STATS.brainBarMcpTools} tools
+              BrainBar serves to your agents.
             </p>
           </div>
 
