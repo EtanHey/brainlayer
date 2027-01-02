@@ -153,6 +153,7 @@ class JsonlCandidate:
     store: bool = False
     rules: StoreRules | None = None  # of this store only what they name
     weekly: bool = False
+    own_files: bool = False  # never a database, whatever it is called
     identity: tuple[int, ...] = ()  # Absent when resuming an archive from an earlier run.
 
 
@@ -268,6 +269,7 @@ def _discover_jsonl_candidates(
             store=source.store,
             rules=source.root.rules,
             weekly=source.root.weekly,
+            own_files=source.root.own_files,
             identity=source.identity,
         )
         for source in backup_sources.iter_source_files(source_roots, skipped)
@@ -1758,6 +1760,9 @@ def _upload_forever_files(
                     continue  # Its archive is already on Drive.
             else:
                 shutil.copyfile(candidate.path, temp_path)
+                with temp_path.open("rb") as copy:
+                    if _hides_store(candidate, copy):
+                        continue  # The next run leaves it out by name.
             sha256 = _sha256_file(temp_path)
             forever_name = f"{sha256}{suffix}"
             forever_path = Path(tmp_dir) / forever_name
@@ -1829,6 +1834,14 @@ class _HashingReader:
         return self._digest.hexdigest()
 
 
+def _hides_store(candidate: JsonlCandidate, copy: Any) -> bool:
+    """Look again at the bytes that would go up: the file may have changed, or been unreadable, when it was found."""
+    copy.seek(0)
+    found = candidate.own_files and copy.read(16).startswith(backup_sources.SQLITE_HEADS)
+    copy.seek(0)
+    return found
+
+
 def _add_plain_member(
     tar: tarfile.TarFile, candidate: JsonlCandidate, snapshot: Any, *, reserve: Path | None = None
 ) -> tuple[tarfile.TarInfo, str]:
@@ -1842,7 +1855,8 @@ def _add_plain_member(
         info = tar.gettarinfo(fileobj=handle, arcname=_archive_name(candidate))
         reader = _HashingReader(handle)
         tarfile.copyfileobj(reader, _ReserveWriter(snapshot, reserve) if reserve else snapshot, info.size)
-    snapshot.seek(0)
+    if _hides_store(candidate, snapshot):
+        raise session_stores.LeftOut(session_stores.HIDDEN_STORE)
     info.pax_headers = {DIGEST_HEADER: reader.hexdigest()}
     return info, reader.hexdigest()
 
@@ -2391,6 +2405,7 @@ def _read_bundle(path: Path, roots: Sequence[Path | BackupSourceRoot]) -> _Bundl
                 store=live is not None,
                 rules=root.rules,
                 weekly=root.weekly,
+                own_files=root.own_files,
             )
             key = source.path.as_posix()
             bundle.sources.append(source)

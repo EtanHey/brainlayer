@@ -448,7 +448,7 @@ class Skipped:
 
 
 # The first bytes of a database, and of its write-ahead file.
-_SQLITE_HEADS = (b"SQLite format 3\0", b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83")
+SQLITE_HEADS = (b"SQLite format 3\0", b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83")
 
 
 def _stores_with_rules(roots: Sequence[Path | BackupSourceRoot]) -> set[tuple[int, int]]:
@@ -473,7 +473,7 @@ def _is_own_file(root: BackupSourceRoot, path: Path, resolved: Path) -> bool:
         return False
     try:
         with resolved.open("rb") as handle:
-            return not handle.read(16).startswith(_SQLITE_HEADS)
+            return not handle.read(16).startswith(SQLITE_HEADS)
     except OSError:
         return True  # The archive run says that it cannot be read.
 

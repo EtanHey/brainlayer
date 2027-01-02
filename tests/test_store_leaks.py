@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from brainlayer import disk_space, jsonl_backup, session_coverage, session_stores, store_rules
+from brainlayer import backup_sources, disk_space, jsonl_backup, session_coverage, session_stores, store_rules
 from tests.test_backup_nights import night
 from tests.test_session_sources import DAY, GIB, HOUR, archived, home, job, put
 from tests.test_store_rules import (
@@ -34,6 +34,50 @@ from tests.test_store_rules import CURSOR_RULES as CURSOR_ONLY
 
 SIGN_IN = "planted-sign-in-0001-x"
 ATTACHMENTS = ".t3/userdata/attachments"
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_an_attachment_that_becomes_a_database_after_it_was_found_is_left_out(home, job, monkeypatch, unreadable):
+    store = make_t3(home / T3)
+    picture = put(home, f"{ATTACHMENTS}/chat.png", b"a picture", age=2 * HOUR)
+    put(home, f"{ATTACHMENTS}/chat.txt", b"an attachment", age=2 * HOUR)
+    if unreadable:  # The look at its first bytes failed once.
+        picture.write_bytes(store.read_bytes())
+        os.utime(picture, (time.time() - 2 * HOUR,) * 2)
+        monkeypatch.setattr(backup_sources, "_is_own_file", lambda *args: True)
+    else:
+        found = jsonl_backup._discover_jsonl_candidates
+
+        def then_changed(*args, **kwargs):
+            candidates = found(*args, **kwargs)
+            picture.write_bytes(store.read_bytes())
+            return candidates
+
+        monkeypatch.setattr(jsonl_backup, "_discover_jsonl_candidates", then_changed)
+    jsonl_backup.main()
+    assert "source-32/chat.txt" in job.stored() and "source-32/chat.png" not in job.stored()
+    assert session_stores.HIDDEN_STORE in str(job.nightly_rows()[-1]["left_out"])
+
+
+def test_an_attachment_that_becomes_a_database_before_the_second_upload_does_not_go_up(home, job, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_JSONL_FOREVER", "1")
+    store = make_t3(home / "a-database")
+    picture = put(home, f"{ATTACHMENTS}/chat.png", b"a picture", age=2 * HOUR)
+    put(home, f"{ATTACHMENTS}/chat.txt", b"an attachment", age=2 * HOUR)
+    upload = jsonl_backup._upload_forever_files
+
+    def changed_before(candidates, **kwargs):
+        picture.write_bytes(store.read_bytes())
+        return upload(candidates, **kwargs)
+
+    monkeypatch.setattr(jsonl_backup, "_upload_forever_files", changed_before)
+    assert jsonl_backup.main() == 0
+    sent = [path.read_bytes() for path in job.kept.values()]
+    assert b"an attachment" in sent and not any(content.startswith(b"SQLite format 3") for content in sent)
+    # An archive that is taken up again on a later night keeps the rule of its row.
+    [archive] = job.archives()
+    sources = jsonl_backup._read_bundle(archive, backup_sources.source_roots(home)).sources
+    assert len(sources) == 2 and all(source.own_files for source in sources)
 
 
 def change(store: Path, *statements: str) -> Path:

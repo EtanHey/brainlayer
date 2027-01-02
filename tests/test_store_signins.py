@@ -130,6 +130,14 @@ def test_search_factors_shared_starts():
     assert search.text("ashared00000" + tail) == REMOVED + tail
 
 
+def test_a_sign_in_of_digits_is_also_found_as_a_json_number():
+    digits = "9182736455463728190"
+    search = store_rules.SignIns(iter([digits, "1767312345678"]))
+    value = {"id": int(digits), "near": int(digits) - 10**9, "at": 1767312345678, "ok": True, "share": 0.1 + 0.2}
+    assert search.clean([value]) == [{**value, "id": REMOVED}]
+    assert search.matched
+
+
 def no_trace(folder, *values):
     for path in folder.rglob("*"):
         if path.is_file():

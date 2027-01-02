@@ -32,6 +32,7 @@ from .store_rules import JsonKeeper, SignIns, StoreRules, TableRule, Unreadable,
 # Why a store or file is not in tonight's archive. These words reach the log and the health row.
 UNREADABLE = "cannot be read"
 DAMAGED = "damaged, or not a database"
+HIDDEN_STORE = "a database under another name"
 CHANGING = "kept changing while it was copied"
 NO_ROOM = "no free disk space for a copy"
 TOO_LARGE = "too large to look into"
@@ -73,7 +74,8 @@ def remove_copy(path: Path, *, older_than: float | None = None) -> bool:
             names = set(os.listdir(fd))
             databases = ("raw.db", "clean.db") if path.name.startswith(COPY_PREFIX) else ("store.db",)
             allowed = {_OWNER} | {db + suffix for db in databases for suffix in ("", "-wal", "-shm", "-journal")}
-            if _OWNER not in names:
+            marked = _OWNER in names
+            if names and not marked:
                 raise ValueError("no ownership marker")
             for name in names:
                 entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -84,12 +86,17 @@ def remove_copy(path: Path, *, older_than: float | None = None) -> bool:
                     or entry.st_uid != folder.st_uid
                 ):
                     raise ValueError(f"unexpected entry {name!r}")
-            with os.fdopen(os.open(_OWNER, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as marker:
-                if marker.read(512) != _owner(path, folder):
+            if marked:
+                with os.fdopen(os.open(_OWNER, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as marker:
+                    text = marker.read(512)
+                owner = _owner(path, folder)
+                # A run that was killed while it made or removed the folder leaves it empty, or with part of the marker.
+                if text != owner and (len(names) > 1 or not owner.startswith(text)):
                     raise ValueError("ownership marker does not match")
             for name in names - {_OWNER}:
                 os.unlink(name, dir_fd=fd)
-            os.unlink(_OWNER, dir_fd=fd)
+            if marked:
+                os.unlink(_OWNER, dir_fd=fd)
             if not os.path.samestat(folder, path.lstat()):
                 raise ValueError("copy folder changed")
             path.rmdir()

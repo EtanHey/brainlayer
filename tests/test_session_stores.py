@@ -587,19 +587,33 @@ def test_other_owner_and_linked_files_are_left_and_named(tmp_path, monkeypatch, 
     linked.mkdir()
     (other / "raw.db").write_bytes(b"keep")
     (linked / "raw.db").symlink_to(other / "raw.db")
-    original = Path.lstat
+    (other / session_stores._OWNER).write_bytes(session_stores._owner(other, other.lstat()))
+    for path in (other, linked):
+        os.utime(path, (time.time() - 2 * DAY,) * 2)
+    original, inode = os.fstat, other.stat().st_ino
 
-    def foreign(path):
-        info = original(path)
-        if path == other:
-            return os.stat_result((*info[:4], info.st_uid + 1, *info[5:]))
-        return info
+    def foreign(fd):
+        info = original(fd)
+        return os.stat_result((*info[:4], info.st_uid + 1, *info[5:])) if info.st_ino == inode else info
 
-    monkeypatch.setattr(Path, "lstat", foreign)
+    monkeypatch.setattr(os, "fstat", foreign)
     jsonl_backup._cleanup_stale_staging_temps(tmp_path)
     assert (linked / "raw.db").is_symlink() and (other / "raw.db").read_bytes() == b"keep"
     errors = capsys.readouterr().err
-    assert other.name in errors and linked.name in errors
+    assert f"{other.name} (foreign owner)" in errors and linked.name in errors
+
+
+@pytest.mark.parametrize("marker", [None, b"", b".store-chat-1234", b"another folder"])
+def test_an_empty_folder_of_a_killed_run_does_not_stop_the_stores(home, job, marker):
+    """Killed between making the folder and its marker, or between removing them. Other content stays."""
+    folder = job.staging / ".store-chat-1234abcd"
+    folder.mkdir(parents=True)
+    if marker is not None:
+        (folder / session_stores._OWNER).write_bytes(marker)
+    put(home, ".grok/sessions/s.sqlite")
+    assert jsonl_backup.main() == 0
+    assert folder.exists() is (marker == b"another folder")
+    assert bool(job.nightly_rows()[-1].get("left_out")) is (marker == b"another folder")
 
 
 def test_an_owned_copy_that_cannot_be_removed_stops_stores_but_not_plain_files(home, job, monkeypatch, capsys):

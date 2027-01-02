@@ -418,6 +418,7 @@ def plant_t3(path: Path, plant: Planter) -> Path:
         connection.execute("CREATE TABLE padding (words TEXT)")
         connection.execute("INSERT INTO padding VALUES (?)", (plant("a deleted row"),))
         connection.commit()
+        connection.execute("PRAGMA secure_delete = OFF").close()  # Ubuntu's SQLite wipes deleted rows by default.
         connection.execute("DELETE FROM padding")
         connection.commit()
     return path

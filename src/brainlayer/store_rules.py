@@ -278,6 +278,8 @@ class SignIns:
             return self.text(value)
         if isinstance(value, bytes):
             return self.text(value.decode(errors="surrogateescape")).encode(errors="surrogateescape")
+        if isinstance(value, (int, float)) and len(text := str(value)) >= _MIN_SIGNIN:
+            return value if self.text(text) == text else REMOVED  # A sign-in of digits, written without quotes.
         if isinstance(value, list):
             return [self.clean(item) for item in value]
         if isinstance(value, dict):
