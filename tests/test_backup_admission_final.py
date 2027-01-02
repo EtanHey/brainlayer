@@ -11,6 +11,7 @@ import pytest
 from brainlayer import backup_daily as backup
 from brainlayer import backup_heavy_gate as gate
 from brainlayer import job_alerts
+from tests._clock import patch_clock
 from tests.test_backup_disk_gate_reclaimable import GIB, rotation_artifacts, save_rotation_rows
 from tests.test_backup_disk_gate_reclaimable import capacity as _capacity
 
@@ -95,8 +96,8 @@ def test_rotation_deadline_stops_after_each_drive_call(capacity, monkeypatch, sl
     original = getattr(backup, slow)
     calls = []
     clock = [0.0]
-    monkeypatch.setattr(gate.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(backup.time, "monotonic", lambda: clock[0])
+    patch_clock(monkeypatch, gate, monotonic=lambda: clock[0])
+    patch_clock(monkeypatch, backup, monotonic=lambda: clock[0])
     for name in ("build_drive_service", "_find_drive_folder_ids", "_list_drive_backup_files"):
         operation = getattr(backup, name)
 

@@ -94,6 +94,23 @@ def test_json_quoted_label_value_is_redacted(text):
     assert [redaction.provider for redaction in result.redactions] == ["assignment"]
 
 
+def test_json_string_containing_a_quoted_assignment():
+    value = "Abcdef0123" + "Ghij4567Kl" + "mnop89QRST" * 3
+    inner = json.dumps({"env": {"SERVICE_TOKEN": value}})
+    result = scrub_secrets(json.dumps(inner))
+
+    assert json.loads(result.text) == inner.replace(value, "[REDACTED:assignment]")
+    assert [r.original for r in result.redactions] == [value]
+
+
+def test_escaped_labels_preserve_join_keys_paths_and_code():
+    for value in ("abcd1234" * 5, "12345678-abcd-1234-abcd-123456789abc", "/tmp/" + VALUE, "get_token(config)"):
+        text = json.dumps(json.dumps({"SERVICE_TOKEN": value}))
+        assert scrub_secrets(text).text == text
+    text = json.dumps(json.dumps({"key": "project:buildnumber:12345"}))
+    assert scrub_secrets(text).text == text
+
+
 @pytest.mark.parametrize(
     "text, expected",
     [
@@ -147,6 +164,29 @@ def test_path_restart_stays_linear_on_64kb_adversarial_input(unit):
     elapsed = _time_scrub_in_child(text)
 
     assert elapsed < TIME_BOUND_SECONDS, f"{unit!r}: {ADVERSARIAL_BYTES} bytes took {elapsed:.2f}s"
+
+
+@pytest.mark.parametrize(
+    "prefix, unit",
+    [
+        ("", "stable_key=review:quiet-winter-garden:project-checklist "),
+        ("", "stable_key=abcd1-efgh2-ijkl3-mnop4-qrst5 "),
+        ("stable_key=", "quiet-winter-"),
+        ("", "stable_key=" + "AbcDef" * 13 + " "),
+        ("api_key=process.env.", "ABCD_"),
+        ("", "0123456789:"),
+        ("", "0123456789:" + "A" * 36),
+        ("", "0123456789:AA"),
+        ("", "key=aB3dE5gH7jK9mN1p:0123456789:AA" + "0" * 33 + " "),
+    ],
+)
+def test_names_code_references_and_bot_tokens_stay_linear_on_256kb(prefix, unit):
+    size = 256 * 1024
+    text = (prefix + unit * (size // len(unit) + 1))[:size]
+
+    elapsed = _time_scrub_in_child(text)
+
+    assert elapsed < TIME_BOUND_SECONDS, f"{unit!r}: {size} bytes took {elapsed:.2f}s"
 
 
 ANTHROPIC_SHAPE = "sk-ant-api03-" + "0" * 40

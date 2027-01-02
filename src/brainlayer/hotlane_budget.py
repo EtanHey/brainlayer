@@ -1,12 +1,62 @@
 """Daemon-owned rolling CPU evidence; no database scans or sampling subprocess."""
 
 import json
+import math
 import os
+import subprocess
 import sys
 import threading
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+BACKLOG_MAX_WAIT_S = 300
+
+
+def _performance_cores() -> int:
+    if sys.platform == "darwin":
+        return max(
+            1,
+            int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.perflevel0.physicalcpu"], text=True, timeout=5)),
+        )
+    return os.cpu_count() or 1
+
+
+def backlog_max_load() -> float:
+    value = float(os.environ.get("BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD", "") or 2 * _performance_cores())
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD must be finite and nonnegative")
+    return value
+
+
+def index_max_load() -> float:
+    """A broken override or unavailable sysctl must not abort scheduled indexing."""
+    name = "BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD"
+    if name in os.environ:
+        try:
+            if os.environ[name].strip():
+                return backlog_max_load()
+        except ValueError:
+            pass
+    try:
+        limit = 2 * _performance_cores()
+        if name not in os.environ:
+            return limit
+    except (ValueError, OSError, subprocess.SubprocessError):
+        limit = 2 * (os.cpu_count() or 1)
+    print(f"{name}: invalid setting or core count unavailable, using default {limit}")
+    return limit
+
+
+def backlog_yield_reason(db_path: Path, max_load: float) -> str:
+    if (db_path.parent / "hotlane.pause").exists():
+        return "pause marker"
+    try:
+        load = os.getloadavg()[0]
+    except OSError:
+        return "load unavailable"
+    return "high load" if load > max_load else ""
 
 
 class HotlaneCpuSampler:

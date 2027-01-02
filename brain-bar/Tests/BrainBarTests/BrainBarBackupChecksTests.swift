@@ -19,7 +19,8 @@ final class BrainBarBackupChecksTests: XCTestCase {
         uploadAgeHours: Double = 1,
         snapshotVerified: Bool? = true,
         bootstrapped: Bool = true,
-        parked: Bool = false
+        parked: Bool = false,
+        launchd: ObservabilityDocument.Launchd? = nil
     ) -> ObservabilityDocument.Backups {
         ObservabilityDocument.Backups(
             state: "measured", reason: "", inputs: [],
@@ -31,7 +32,7 @@ final class BrainBarBackupChecksTests: XCTestCase {
             dbSnapshot: snapshotVerified.map { verified in
                 .init(lastAt: now.addingTimeInterval(-2 * 3_600), destination: "2026-09-30.db.gz", verified: verified)
             },
-            launchd: .init(label: launchdLabel, bootstrapped: bootstrapped, disabledDirPresent: parked)
+            launchd: launchd ?? .init(label: launchdLabel, bootstrapped: bootstrapped, disabledDirPresent: parked)
         )
     }
 
@@ -59,6 +60,41 @@ final class BrainBarBackupChecksTests: XCTestCase {
             "Both copies are under 36 hours old", "On", "3",
         ])
         XCTAssertEqual(Set(checks.checks.map(\.tone)), [.green])
+    }
+
+    private func verifiedOff() throws -> ObservabilityDocument.Launchd {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let fixture = root.appendingPathComponent("tests/fixtures/observability/launchd/verified-off.json")
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(ObservabilityDocument.Launchd.self, from: Data(contentsOf: fixture))
+    }
+
+    func testVerifiedOffOnBackupsPage() throws {
+        let value = backups(launchd: try verifiedOff())
+        let owner = ObservabilityStatusLine(text: "Maintenance calendar", tone: .green)
+        let checks = BrainBarBackupChecks.derive(value, now: now, jobStatus: owner)
+        let row = try XCTUnwrap(checks.checks.first { $0.id == "job" })
+        XCTAssertEqual(row.value, "Off")
+        XCTAssertEqual(row.tone, .neutral)
+        XCTAssertEqual(checks.summary, "Backup schedule is off")
+        XCTAssertEqual(checks.verdictTone, .neutral)
+        XCTAssertNil(checks.attentionSentence)
+        let failure = ObservabilityStatusLine(text: "Maintenance failed", tone: .red)
+        let failed = BrainBarBackupChecks.derive(value, now: now, jobStatus: failure)
+        XCTAssertEqual(failed.verdictTone, .red)
+        XCTAssertTrue(failed.summary.contains("needs attention"))
+    }
+
+    func testVerifiedOffOnDashboard() throws {
+        let off = try verifiedOff()
+        let status = ObservabilityPresentation.backupStatus(for: backups(launchd: off), now: now)
+        XCTAssertEqual(status.job.text, "Backup schedule: Off")
+        XCTAssertEqual(status.job.tone, .neutral)
+        XCTAssertNil(status.attentionLine)
+        let stale = ObservabilityPresentation.backupStatus(for: backups(freshness: "stale", launchd: off), now: now)
+        XCTAssertEqual(stale.attentionLine?.tone, .red)
     }
 
     func test_the_default_view_never_shows_a_drive_id_file_name_or_launchd_label() {

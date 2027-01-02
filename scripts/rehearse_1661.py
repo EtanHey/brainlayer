@@ -6,10 +6,11 @@ import json
 import os
 import pwd
 import shutil
-import sqlite3
 import tempfile
 from contextlib import closing
 from pathlib import Path
+
+import apsw
 
 
 def safe(path):
@@ -24,7 +25,8 @@ def safe(path):
 
 
 def snapshot(db):
-    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
+    # apsw, like the writer _run holds open: closing a sqlite3 connection here would drop its locks.
+    with closing(apsw.Connection(str(db), flags=apsw.SQLITE_OPEN_READONLY)) as conn:
         rows = conn.execute("SELECT id, project, source_file, content_hash FROM chunks ORDER BY id").fetchall()
         return {
             "integrity": conn.execute("PRAGMA integrity_check").fetchall(),

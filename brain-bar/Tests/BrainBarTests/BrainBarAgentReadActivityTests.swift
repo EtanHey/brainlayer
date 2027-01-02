@@ -5,7 +5,7 @@ import Vision
 
 final class BrainBarAgentReadActivityTests: XCTestCase {
     @MainActor
-    func testReadColourIsDistinctAndVisibleOnBothCardBackgrounds() {
+    func testReadColourIsDistinctAndVisibleOnBothCardBackgrounds() throws {
         func luminance(_ color: NSColor) -> Double {
             let values = [color.redComponent, color.greenComponent, color.blueComponent].map { value in
                 let v = Double(value)
@@ -14,22 +14,29 @@ final class BrainBarAgentReadActivityTests: XCTestCase {
             return values[0] * 0.2126 + values[1] * 0.7152 + values[2] * 0.0722
         }
         for (_, appearance) in NDRenderHarness.appearances {
-            NSAppearance(named: appearance)!.performAsCurrentDrawingAppearance {
-                let color = NDColor.agentRead.usingColorSpace(.sRGB)!
-                for other in [NDColor.accent, NDColor.saved, NDColor.read] {
-                    XCTAssertNotEqual(color, other.usingColorSpace(.sRGB)!)
+            let look = try XCTUnwrap(NSAppearance(named: appearance))
+            look.performAsCurrentDrawingAppearance {
+                guard let color = NDColor.agentRead.usingColorSpace(.sRGB),
+                      let card = NDColor.card.usingColorSpace(.sRGB) else {
+                    return XCTFail("Activity colours must resolve in sRGB")
                 }
-                let a = luminance(color), b = luminance(NDColor.card.usingColorSpace(.sRGB)!)
+                for other in [NDColor.accent, NDColor.saved, NDColor.read] {
+                    guard let resolved = other.usingColorSpace(.sRGB) else {
+                        return XCTFail("Comparison colours must resolve in sRGB")
+                    }
+                    XCTAssertNotEqual(color, resolved)
+                }
+                let a = luminance(color), b = luminance(card)
                 XCTAssertGreaterThanOrEqual((max(a, b) + 0.05) / (min(a, b) + 0.05), 3)
             }
         }
     }
 
     @MainActor
-    func testInventedCallTrafficIncludesQuietAndIndependentBusyStretches() {
+    func testInventedCallTrafficIncludesQuietAndIndependentBusyStretches() throws {
         for range in NDRange.allCases {
-            let wave = BrainBarDesignFixture.inputs(.calm).heroWaves[range]!
-            let calls = wave.agentReads!
+            let wave = try XCTUnwrap(BrainBarDesignFixture.inputs(.calm).heroWaves[range])
+            let calls = try XCTUnwrap(wave.agentReads)
             XCTAssertTrue(calls.prefix(7).allSatisfy { $0 == 0 })
             XCTAssertGreaterThan(calls.max() ?? 0, 0)
             XCTAssertTrue(zip(calls, wave.saves).contains { pair in pair.0 > pair.1 })
@@ -39,21 +46,22 @@ final class BrainBarAgentReadActivityTests: XCTestCase {
     }
 
     @MainActor
-    func testReadLineZeroIsOnAxisAndPeakUsesTheSavedHalf() {
+    /// w487: the line's axis is the one chart's baseline (111.5), the bars' own.
+    func testReadLineZeroIsOnAxisAndPeakUsesTheSharedChart() {
         let canvas = NDActivitySection.canvas
-        let axis = NDWaveform.baseline(canvas, nowTick: true).midY
+        let axis = NDWaveform.charts(canvas, nowTick: true, size: .hero).baselines[0].midY
+        XCTAssertEqual(axis, 111.5)
         XCTAssertEqual(NDActivitySection.agentReadY(count: 0, peak: 12, canvas: canvas), axis)
         XCTAssertEqual(NDActivitySection.agentReadY(count: 12, peak: 12, canvas: canvas),
-                       axis - NDWaveform.halves(.hero).up)
+                       axis - NDWaveform.extents(.hero).saves)
     }
 
     @MainActor
-    func testAllSeriesCaptionsUseTheSelectedBucketSpan() {
-        for range in NDRange.allCases {
-            let wave = BrainBarDesignFixture.inputs(.calm).heroWaves[range]!
-            let span = range.minutes / wave.count
-            XCTAssertEqual(NDActivitySection.agentReadScale(wave, minutes: range.minutes),
-                           BrainBarMenuPresenter.SurfaceSay.upTo(String(wave.agentReads!.max()!), minutes: span))
+    /// w435: the legend no longer carries "up to N/min" per series; the gutter names the span with its count (w487: once).
+    func testAllSeriesCaptionsUseTheSelectedBucketSpan() throws {
+        for (range, unit) in [(NDRange.hour, "/min"), (.threeHours, "/3 min"), (.day, "/24 min")] {
+            let wave = try XCTUnwrap(BrainBarDesignFixture.inputs(.calm).heroWaves[range])
+            XCTAssertEqual(NDActivitySection.scaleUnit(wave, minutes: range.minutes), unit)
         }
     }
 
@@ -250,7 +258,7 @@ final class BrainBarAgentReadActivityTests: XCTestCase {
         for state in ActivityState.allCases {
             for range in NDRange.allCases {
                 let inputs = Self.activityInputs(state, range: range)
-                let wave = inputs.heroWaves[range]!
+                let wave = try XCTUnwrap(inputs.heroWaves[range])
                 let store = NDStore(fixture: inputs, page: .overview)
                 store.range = range
                 let naturalWidth = NSHostingView(rootView: NDActivitySection(store: store)
@@ -279,15 +287,21 @@ final class BrainBarAgentReadActivityTests: XCTestCase {
                         XCTAssertTrue(text.contains("session lines ingested"), context)
                         XCTAssertTrue(text.contains("reads by agents"), context)
                         XCTAssertTrue(text.contains("saved by agents"), context)
-                        let peaks = wave.readable ? [wave.savesPeak, wave.readsPeak, wave.agentReads?.max() ?? 0].filter { $0 > 0 }.count : 0
-                        XCTAssertEqual(text.components(separatedBy: "up to").count - 1, peaks, context)
+                        // w435: the legend no longer says "up to N/min"; the gutter carries the span with its count, once
+                        // (w487: one scale for all three series; the baseline's "0" carries no span).
+                        XCTAssertEqual(text.components(separatedBy: "up to").count - 1, 0, context)
+                        let ticks = NDActivitySection.scaleTicks(wave)
                         let span = max(1, range.minutes / wave.count)
                         let suffix = span == 1 ? "/min" : "/\(span)min"
                         XCTAssertFalse(text.contains(" per "), context)
                         let compactText = text.filter { !$0.isWhitespace }
-                        XCTAssertEqual(compactText.components(separatedBy: suffix).count - 1, peaks, context)
+                        // Vision reads the gutter's stacked small text unreliably (the "/" as "J", "1", "¡" or "Î", and at
+                        // times drops a count: "/min saved /min lines"), so OCR only checks that no chart gains an extra
+                        // caption. The axis's count and y are pinned by `scaleTicks` (BrainBarActivityScaleTests), its
+                        // caption words by `scaleUnit` (BrainBarFirstLookPagesTests), its look by the w487 renders.
+                        XCTAssertLessThanOrEqual(compactText.components(separatedBy: suffix).count - 1, ticks.count, context)
                         if state == .sixDigit {
-                            for total in [wave.savesTotal, wave.readsTotal, wave.agentReads!.reduce(0, +)] {
+                            for total in [wave.savesTotal, wave.readsTotal, try XCTUnwrap(wave.agentReads).reduce(0, +)] {
                                 XCTAssertTrue(text.contains(NDFormat.integer(total)), context)
                             }
                         }

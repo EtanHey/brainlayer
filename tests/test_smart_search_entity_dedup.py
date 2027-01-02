@@ -247,6 +247,16 @@ class TestBrainExpand:
 class TestDigestEntityDedup:
     """Digest should not return duplicate entity references."""
 
+    @staticmethod
+    def _assert_single_stored_entity(result, store, name):
+        matches = [entity for entity in result["entities"] if entity["name"].casefold() == name]
+        assert len(matches) == 1
+        entity_id = matches[0]["entity_id"]
+        assert entity_id
+        stored = store.get_entity(entity_id)
+        assert stored is not None
+        assert stored["name"].casefold() == name
+
     def test_digest_deduplicates_repeated_entity_mentions(self, tmp_path):
         """When content mentions 'golems' twice, entities list should have it only once."""
         from brainlayer.pipeline.digest import digest_content
@@ -264,6 +274,7 @@ class TestDigestEntityDedup:
             title="Meeting about golems",
         )
 
+        self._assert_single_stored_entity(result, store, "golems")
         entity_names_with_types = [(e["name"].lower(), e["entity_type"]) for e in result["entities"]]
         counts = Counter(entity_names_with_types)
         for (name, etype), count in counts.items():
@@ -281,13 +292,7 @@ class TestDigestEntityDedup:
             embed_fn=_dummy_embed,
         )
 
-        # After dedup, brainlayer should appear only once (regardless of casing)
-        entity_ids = [e["entity_id"] for e in result["entities"] if e["entity_id"]]
-        # All mentions of brainlayer should resolve to the same entity_id
-        brainlayer_entities = [e for e in result["entities"] if "brainlayer" in e["name"].lower()]
-        if len(brainlayer_entities) > 0:
-            ids = set(e["entity_id"] for e in brainlayer_entities)
-            assert len(ids) <= 1, f"BrainLayer resolved to multiple entity IDs: {ids}"
+        self._assert_single_stored_entity(result, store, "brainlayer")
 
 
 # ============================================================
@@ -328,22 +333,14 @@ class TestEntityResolutionVectorSimilarity:
             embedding=_varied_embed("person: Etan Heyman"),
         )
 
-        # Resolve should accept an embed_fn for vector similarity fallback
-        # This tests the new signature with embed_fn parameter
-        resolved_id = resolve_entity(
-            "Etan",
-            "person",
-            "discussed brainlayer architecture",
-            store,
-            embed_fn=_varied_embed,
-        )
+        # No shared name tokens or aliases. Only the similar vectors can link these names.
+        with patch.object(store, "search_entities_semantic", wraps=store.search_entities_semantic) as semantic:
+            resolved_id = resolve_entity("River", "person", "discussed architecture", store, embed_fn=_varied_embed)
 
-        # Should resolve to existing entity (exact name won't match, but
-        # the current code already handles this via FTS. The key is it doesn't
-        # create a new entity)
-        # Note: with dummy embeddings all being the same, vector similarity
-        # will always be high, so this tests the pathway exists
-        assert resolved_id is not None
+        assert resolved_id == existing_id
+        semantic.assert_called_once()
+        people = store.conn.cursor().execute("SELECT id FROM kg_entities WHERE entity_type = 'person'")
+        assert list(people) == [(existing_id,)]
 
     def test_resolve_creates_new_when_no_match(self, tmp_path):
         """Entity resolution creates new entity when nothing matches."""

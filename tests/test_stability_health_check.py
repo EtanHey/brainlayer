@@ -34,16 +34,26 @@ def test_health_check_recovers_watchdog_hold_only_when_healing(tmp_path, monkeyp
     from brainlayer import maintenance
 
     calls = []
-    monkeypatch.setattr(maintenance, "recover_fleet_watchdog_hold", lambda **kwargs: calls.append(kwargs))
+    probe = ["launchctl", "print", "gui/123/test.watchdog"]
+    observed = []
+
+    def recovered(**kwargs):
+        kwargs.pop("on_removed")("removed com.brainlayer.drain")
+        kwargs.pop("command_runner")(probe)
+        calls.append(kwargs)
+
+    monkeypatch.setattr(maintenance, "recover_fleet_watchdog_hold", recovered)
     db_path = tmp_path / "fixture.db"
     _make_db(db_path, total=1, vector_rows=1)
 
     def runner(args):
+        if args == probe:
+            observed.append(args)
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     pause = tmp_path / "pause.sentinel"
     alerts = tmp_path / "alerts.json"
-    run_health_check(
+    result = run_health_check(
         HealthCheckConfig(
             db_path=db_path,
             state_path=tmp_path / "health.json",
@@ -56,11 +66,10 @@ def test_health_check_recovers_watchdog_hold_only_when_healing(tmp_path, monkeyp
         socket_request_fn=_ok_canary,
         command_runner=runner,
     )
-    assert calls == (
-        [{"path": pause.with_name("fleet-watchdog-hold.json"), "command_runner": runner, "alert_path": alerts}]
-        if heal
-        else []
-    )
+    removed = [issue.message for issue in result.issues if issue.code == "maintenance_job_removed"]
+    assert removed == (["removed com.brainlayer.drain"] if heal else [])
+    assert observed == ([probe] if heal else [])
+    assert calls == ([{"path": pause.with_name("fleet-watchdog-hold.json"), "alert_path": alerts}] if heal else [])
 
 
 def test_live_watchdog_hold_keeps_health_monitoring_without_healing(tmp_path, monkeypatch):
@@ -298,6 +307,59 @@ def test_48_hour_idle_machine_uses_liveness_and_preserves_real_failures(tmp_path
         )
 
 
+def test_health_tick_clears_a_backup_deferral_alarm_whose_occurrence_ended(tmp_path):
+    """#1987 R1-2: the gate process that escalated exited, and no later gate run will ever clear
+    its alarm (the day ended, the schedule was disabled). The next health tick must."""
+    from brainlayer import backup_deferral_alarm
+
+    now = datetime(2026, 12, 10, 9, tzinfo=UTC)
+    config, watcher, drain, backup = _idle_machine(tmp_path, now, None)
+    key = "backup-snapshot-deferral-alarm"
+    config.job_alert_path.write_text(json.dumps({key: "Backup alarm: the database snapshot has deferred 144 times"}))
+    backup_deferral_alarm.state_path().write_text(
+        json.dumps(
+            {
+                "backup-snapshot": {
+                    "occurrence": "backup-snapshot:all:2026-12-08",
+                    "first_deferred_at": now.timestamp() - 86_400,
+                    "count": 144,
+                    "escalated_at": now.timestamp() - 3_600,
+                }
+            }
+        )
+    )
+    watcher.write_text(json.dumps({"updated_at": now.isoformat(), "poll_count": 100, **IDLE_WATCHER_STALL_FIELDS}))
+    drain.write_text(json.dumps({"updated_at": now.isoformat(), "drain_cycles": 100, "drained_total": 0}))
+    backup.write_text(
+        json.dumps({"attempted_at": now.isoformat(), "status": "no-op", "verified": True, "message": "covered"}) + "\n"
+    )
+    result = _idle_tick(config, now, None)
+    assert key not in json.loads(config.job_alert_path.read_text())
+    assert f"job_alert_{key}" not in [issue.code for issue in result.issues]
+    assert json.loads(backup_deferral_alarm.state_path().read_text()) == {}
+
+
+def test_health_tick_keeps_alarms_and_warns_when_deferral_state_is_unreadable(tmp_path):
+    """#1987 R2-2: malformed state is unknown, never "no rows": nothing is cleared, and it is said."""
+    from brainlayer import backup_deferral_alarm
+
+    now = datetime(2026, 12, 10, 9, tzinfo=UTC)
+    config, watcher, drain, backup = _idle_machine(tmp_path, now, None)
+    key = "backup-snapshot-deferral-alarm"
+    config.job_alert_path.write_text(json.dumps({key: "Backup alarm: the database snapshot has deferred 144 times"}))
+    backup_deferral_alarm.state_path().write_text("{not json")
+    watcher.write_text(json.dumps({"updated_at": now.isoformat(), "poll_count": 100, **IDLE_WATCHER_STALL_FIELDS}))
+    drain.write_text(json.dumps({"updated_at": now.isoformat(), "drain_cycles": 100, "drained_total": 0}))
+    backup.write_text(
+        json.dumps({"attempted_at": now.isoformat(), "status": "no-op", "verified": True, "message": "covered"}) + "\n"
+    )
+    result = _idle_tick(config, now, None)
+    assert key in json.loads(config.job_alert_path.read_text())
+    codes = {issue.code: issue.severity for issue in result.issues}
+    assert codes["backup_deferral_alarm_sweep_failed"] == "warning"
+    assert f"job_alert_{key}" in codes
+
+
 def _write_writer_pidfile(pidfile_dir: Path, db_path: Path, *, pid: int, start_time: str | None = None) -> Path:
     pidfile_dir.mkdir(parents=True, exist_ok=True)
     lines = [str(pid)]
@@ -354,6 +416,7 @@ def test_canary_answered_after_5_5_seconds_succeeds_and_reports_latency(tmp_path
                 raise socket.timeout("timed out")
             return json.dumps(_ok_canary(None, "", 0)).encode() + b"\n"
 
+    monkeypatch.setattr("brainlayer.socket_hygiene.peer_uid", lambda _sock: os.getuid())
     monkeypatch.setattr(health_check.socket, "socket", lambda *_args: DelayedSocket())
     db = tmp_path / "brainlayer.db"
     _make_db(db, total=1, vector_rows=1)
@@ -1311,6 +1374,7 @@ def test_health_does_not_count_retired_producer_backlog(tmp_path, monkeypatch):
         (999999, "old-process", "old-process"),
         (os.getpid(), "old-process", "current-process"),
     ],
+    ids=["holder-is-gone", "pid-was-reused"],
 )
 def test_lock_holder_stale_pidfile_is_ignored_without_false_wedge(
     tmp_path, monkeypatch, pid, recorded_start_time, current_start_time
@@ -1479,9 +1543,23 @@ def test_heal_escalation_site_emits_incident_log(tmp_path, caplog):
     )
 
 
-def test_expired_pause_sentinel_site_emits_incident_log(tmp_path, caplog):
+@pytest.mark.parametrize("renew", [False, True])
+def test_expired_pause_sentinel_site_emits_incident_log(tmp_path, caplog, monkeypatch, renew):
+    from brainlayer import maintenance
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(maintenance, "recover_fleet_watchdog_hold", lambda **kwargs: None)
     db_path = tmp_path / "brainlayer.db"
     pause_path = tmp_path / "pause.sentinel"
+    read = health_check._pause_sentinel_state
+
+    def read_then_renew(config, now):
+        snapshot = read(config, now)
+        if renew:
+            pause_path.write_text(json.dumps({"labels": ["com.test.new"]}))
+        return snapshot
+
+    monkeypatch.setattr(health_check, "_pause_sentinel_state", read_then_renew)
     _make_db(db_path, total=1, vector_rows=1)
     pause_path.write_text(
         json.dumps(
@@ -1499,6 +1577,7 @@ def test_expired_pause_sentinel_site_emits_incident_log(tmp_path, caplog):
             db_path=db_path,
             state_path=tmp_path / "health-state.json",
             pause_sentinel_path=pause_path,
+            heal=True,
             queue_dir=tmp_path / "queue",
             source_jsonl_globs=[],
         ),
@@ -1509,6 +1588,7 @@ def test_expired_pause_sentinel_site_emits_incident_log(tmp_path, caplog):
     )
 
     assert "pause_sentinel_stale" in [issue.code for issue in result.issues]
+    assert pause_path.exists() is renew
     assert any("condition=pause_expired" in message for message in caplog.messages)
 
 
@@ -2902,3 +2982,76 @@ def test_an_old_shape_watcher_payload_turns_ingest_amber_on_the_third_check(tmp_
         active = json.loads(config.badge_state_path.read_text())["alerts"]["active"]
         seen.append({issue["code"]: issue["severity"] for issue in active}.get("outcome_ingest"))
     assert seen == [None, None, "warning", "warning"]
+
+
+@pytest.mark.parametrize("age,color", [(86400, "amber"), (86401, "red")])
+def test_held_notes_report(tmp_path, monkeypatch, age, color):
+    from brainlayer import doctor
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config, state, queue, _ = _queue_backlog_config(tmp_path, heal=False)
+    now = datetime(2026, 9, 8, 11, 30, tzinfo=UTC)
+    side = queue / "a.jsonl.held"
+    first = '{"content":"private fixture","fallback_source_path":"missing"}\n'
+    side.write_text(first * 2 + first.replace("missing", "another"))
+    (queue / "cut.jsonl.held").write_text('{"content":"private fixture')
+    os.utime(side, (now.timestamp() - age,) * 2)
+    (queue / "b.jsonl.held").touch()
+    result = _run_queue_backlog_health(config, _loaded_launchd_runner([]), now=now)
+    report = doctor.DoctorResult(now.isoformat(), True, 0)
+    doctor._check_queue_drain(
+        doctor.DoctorConfig(db_path=config.db_path, queue_dir=queue, drain_health_path=config.drain_health_path),
+        report,
+        True,
+        now,
+        lambda: now,
+    )
+    (issue,) = [i for i in result.issues if i.code.startswith("held_queue")]
+    (check,) = [i for i in report.issues if i.code == issue.code]
+    assert issue.message == check.message
+    assert "2 held" in issue.message and "2026-09-07" in issue.message and "restore" in issue.message
+    assert "1 unreadable" in issue.message and "move" in issue.message and "scopes.yaml" in issue.message
+    assert "private fixture" not in issue.message
+    assert issue.severity == ("critical" if age > 86400 else "warning")
+    assert check.severity == ("fatal" if age > 86400 else "warning")
+    assert json.loads(state.read_text())["verdict"]["checks"]["stores"]["state"] == color
+
+
+def test_held_storage_evidence_and_strict_doctor(tmp_path, monkeypatch):
+    import apsw
+
+    from brainlayer import doctor
+    from brainlayer.held_queue import held_queue_issue
+
+    now = datetime.now(UTC) + timedelta(days=2)
+    side = tmp_path / "a.jsonl.held"
+    db = tmp_path / "copy.db"
+    event = {"fallback_source_path": "missing", "chunk_id": "fallback-1234567890abcdef"}
+    side.write_text(json.dumps(event) + "\n")
+    code, message = held_queue_issue(tmp_path, db, now)
+    assert code == "held_queue" and "unverified" in message and not db.exists()
+    _make_db(db, total=1, vector_rows=1)
+    side.write_text(json.dumps({**event, "chunk_id": "chunk-0"}) + "\n")
+    assert held_queue_issue(tmp_path, db, now)[0] == "held_queue_overdue"
+    side.write_text(json.dumps(event) + "\n")
+    assert held_queue_issue(tmp_path, db, now)[0] == "held_queue_overdue"
+
+    def unavailable(_db):
+        raise apsw.CantOpenError("strict snapshot unavailable")
+
+    monkeypatch.setattr(doctor, "_doctor_db_snapshot", unavailable)
+    config = doctor.DoctorConfig(db_path=db, queue_dir=tmp_path, drain_health_path=tmp_path / "health", read_only=True)
+    report = doctor.DoctorResult(now.isoformat(), True, 0)
+    doctor._check_queue_drain(config, report, True, now, lambda: now)
+    (issue,) = [item for item in report.issues if item.code.startswith("held_queue")]
+    assert issue.severity == "warning" and "unverified" in issue.message
+
+
+def test_damaged_hold_alone_is_visible(tmp_path):
+    from brainlayer.held_queue import held_queue_issue
+
+    side = tmp_path / "damaged.jsonl.held"
+    side.write_text('{"fallback_source_path":"missing"}\n{"content":"private fixture')
+    code, message = held_queue_issue(tmp_path, tmp_path / "absent.db", datetime.now(UTC))
+    assert code == "held_queue" and "1 unreadable" in message and "move" in message
+    assert "private fixture" not in message and "1 held" not in message

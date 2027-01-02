@@ -1,11 +1,13 @@
 """Keep-warm and targeted recovery regressions for the 22 Nov swap incident."""
 
 import threading
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 
 from brainlayer.brainbar_hybrid_helper import HybridSearchHelper
+from tests._clock import patch_clock
 
 
 @pytest.fixture(autouse=True)
@@ -13,15 +15,13 @@ def isolated_keep_warm_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
 
 
-def test_keep_warm_repages_evicted_model_before_request(tmp_path, monkeypatch):
+def test_keep_warm_touches_vectors_without_pinging_the_model(tmp_path, monkeypatch):
+    # A 60 s model ping kept ~2 GB of MPS weights resident around the clock (memory lane,
+    # 10 Dec 2026). The tick still warms a vector sample; it must never encode.
     import brainlayer.mcp._shared as shared
 
-    resident = False
+    embedded = []
     touched = []
-
-    def embed(_query):
-        nonlocal resident
-        resident = True
 
     class Cursor:
         def execute(self, sql, _bindings=()):
@@ -31,24 +31,20 @@ def test_keep_warm_repages_evicted_model_before_request(tmp_path, monkeypatch):
         def fetchone(self):
             return (1,)
 
-    monkeypatch.setattr(shared, "_get_embedding_model", lambda: SimpleNamespace(embed_query=embed))
+    monkeypatch.setattr(shared, "_get_embedding_model", lambda: SimpleNamespace(embed_query=embedded.append))
     monkeypatch.setattr(
         shared,
         "_get_search_vector_store",
         lambda: SimpleNamespace(_binary_index_available=True, _read_cursor=Cursor),
     )
     helper = HybridSearchHelper(tmp_path / "h.sock", tmp_path / "db", request_deadline_seconds=0.1)
+    helper._embedder = SimpleNamespace(embed_query=embedded.append)
     helper._ready = True
     helper._keep_warm_vector_id = "sample"
     helper._next_keep_warm = 0
     helper._keep_warm_if_due()
 
-    def request(_):
-        assert resident, "an evicted model would miss the request deadline"
-        return {"ok": True}
-
-    helper._handle_request = request
-    assert helper._dispatch_with_deadline({"method": "brain_search"}) == {"ok": True}
+    assert embedded == [], "keep-warm must not ping the embedding model"
     assert touched == ["SELECT embedding FROM chunk_vectors_binary WHERE chunk_id = ?"]
     assert helper.last_keep_warm_cost["cpu_seconds"] >= 0
 
@@ -130,7 +126,7 @@ def test_two_overruns_back_off_across_respawns_and_success_resets(tmp_path, monk
     import brainlayer.brainbar_hybrid_helper as module
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    monkeypatch.setattr(module.time, "monotonic", lambda: 1000.0)
+    patch_clock(monkeypatch, module, monotonic=lambda: 1000.0)
 
     class ExpiredTimer:
         daemon = True
@@ -167,7 +163,7 @@ def test_two_overruns_back_off_across_respawns_and_success_resets(tmp_path, monk
     replacement._handle_request = lambda _: {"ok": True}
     assert replacement._dispatch_with_deadline({"method": "status"}) == {"ok": True}
     # A successful tick after cooldown clears the persisted streak.
-    monkeypatch.setattr(module.time, "monotonic", lambda: 1301.0)
+    patch_clock(monkeypatch, module, monotonic=lambda: 1301.0)
     monkeypatch.setattr(ExpiredTimer, "start", lambda _: None)
     replacement._keep_warm_tick = lambda: None
     replacement._keep_warm_if_due()
@@ -175,11 +171,10 @@ def test_two_overruns_back_off_across_respawns_and_success_resets(tmp_path, monk
 
 
 def test_vector_sample_reads_real_vec0_embedding_by_primary_key(tmp_path):
-    import sqlite3
-
+    import apsw
     import sqlite_vec
 
-    with sqlite3.connect(":memory:") as conn:
+    with closing(apsw.Connection(":memory:")) as conn:  # the helper's own library: see test_source_class_migration
         conn.enable_load_extension(True)
         sqlite_vec.load(conn)
         conn.execute(

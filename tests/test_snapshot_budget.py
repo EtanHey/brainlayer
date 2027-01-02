@@ -29,7 +29,7 @@ def db_of_size(tmp_path, monkeypatch):
     from contextlib import nullcontext
 
     monkeypatch.setattr("brainlayer.backup_heavy_gate.backup_heavy_gate", lambda **kw: nullcontext())
-    monkeypatch.setattr("brainlayer.backup_heavy_gate.expected_phase_seconds", lambda: 1)
+    monkeypatch.setattr("brainlayer.backup_heavy_gate.expected_phase_seconds", lambda phase=None: 1)
     monkeypatch.delenv("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS", raising=False)
     monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(tmp_path / "missing.env"))
     monkeypatch.setattr(calendar, "_configured_calendar_start", lambda *_: dt.time(3, 15))
@@ -177,8 +177,9 @@ def test_tiny_window_keeps_the_full_reserve_and_defers_when_work_cannot_fit(db_o
     "start,at,expected",
     [
         (dt.time(14), dt.time(14), 9869),
-        (dt.time(14), dt.time(17, 30), 28800),
-        (dt.time(14), dt.time(16, 45), 28800),
+        # A retry outside the window still cannot spend more than one reservation.
+        (dt.time(14), dt.time(17, 30), 9869),
+        (dt.time(14), dt.time(16, 45), 9869),
         (dt.time(23), dt.time(23, 30), 8069),
         (dt.time(23), dt.time(0, 30), 4469),
     ],

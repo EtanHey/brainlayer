@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
@@ -17,6 +18,14 @@ from .agent_provenance import resolve_source_class
 from .chunk_origin import detect_chunk_origin
 from .content_class import classify_content_class, normalize_content_class
 from .dedupe import DedupeFields, compute_dedupe_fields
+from .number_mask import (
+    MASKED_FIELDS_KEY,
+    mask_for_storage,
+    mask_metadata_for_storage,
+    mask_tags_for_storage,
+    mask_value_for_storage,
+    masked_fields,
+)
 
 CANONICAL_INSERT_COLUMNS = frozenset(
     {
@@ -91,6 +100,24 @@ ENRICHMENT_ONLY_COLUMNS = frozenset(
     }
 )
 
+# Free text that may name a person's number. Paths, identifiers and hashes stay out.
+NUMBER_MASK_COLUMNS = frozenset(
+    {
+        "content",
+        "metadata",
+        "tags",
+        "summary",
+        "summary_v2",
+        "preview_text",
+        "intent",
+        "key_facts",
+        "resolved_query",
+        "resolved_queries",
+        "primary_symbols",
+        "raw_entities_json",
+    }
+)
+
 _ISO_CANDIDATE_COLUMNS = (
     "created_at",
     "last_seen_at",
@@ -126,6 +153,16 @@ def _json_text(value: Any, *, default: str = "{}") -> str:
     return text if text else default
 
 
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def sqlite_text(content: str) -> str:
+    """SQLite TEXT cannot bind an unpaired JSON surrogate. Keep its visible escape."""
+    if not content.isascii() and _SURROGATE.search(content):
+        return content.encode("utf-8", "backslashreplace").decode("utf-8")
+    return content
+
+
 def canonical_content_hash(content: str) -> str:
     """The one content_hash contract: sha256 over the whitespace-stripped content.
 
@@ -136,8 +173,10 @@ def canonical_content_hash(content: str) -> str:
     dedupe removed them. Every writer routed through this module now emits one
     scheme, and a caller-supplied hash never overrides it.
     """
-    return hashlib.sha256(str(content).strip().encode("utf-8")).hexdigest()
+    return hashlib.sha256(str(content).strip().encode("utf-8", "surrogatepass")).hexdigest()
 
+
+_LOOKUP_KEYS = ("dedupe_hash", "simhash", *(f"simhash_band_{i}" for i in range(4)))
 
 # Back-compat alias for existing internal callers.
 _content_hash = canonical_content_hash
@@ -154,11 +193,16 @@ def scrub_chunk_values(values: Mapping[str, Any]) -> dict[str, Any]:
     JSON fields are decoded/normalized before scanning so escaped credentials
     and mapping keys cannot bypass the at-rest policy. Quarantine remains
     metadata only. Already-scrubbed callers retain their findings.
+
+    Labelled personal numbers are masked here when that setting is on, except in
+    fields the caller lists under ``numbers_masked``. The result lists every field
+    done so far, so the next pass over the same row skips them.
     """
     from .pipeline.cloud_scrub import normalize_json_strings
     from .pipeline.secret_scrub import merge_scrub_metadata, scrub_for_storage
 
     clean = dict(values)
+    numbers_done = set(clean.pop(MASKED_FIELDS_KEY, None) or ())
     identity_fields = {"id", "brick_id", "conversation_id", "superseded_by", "aggregated_into"}
     findings: dict[str, Any] = {}
     body_findings: dict[str, Any] = {}
@@ -170,9 +214,16 @@ def scrub_chunk_values(values: Mapping[str, Any]) -> dict[str, Any]:
             continue
         if key != "content" and key not in identity_fields:
             value = normalize_json_strings(value)
-        text, found = scrub_for_storage(value)
+        text, found = scrub_for_storage(value, numbers=False)
         if key in identity_fields and text != value:
             raise ValueError("chunk identifier requires redaction; refusing to change identity")
+        if key in NUMBER_MASK_COLUMNS and key not in numbers_done:
+            masks = {
+                "content": mask_for_storage,
+                "metadata": mask_metadata_for_storage,
+                "tags": mask_tags_for_storage,
+            }
+            text = masks.get(key, mask_value_for_storage)(text)
         clean[key] = json.loads(text) if structured else text
         # Quarantine count describes the body, not keys/derived placeholders.
         findings = merge_scrub_metadata(
@@ -199,9 +250,9 @@ def scrub_chunk_values(values: Mapping[str, Any]) -> dict[str, Any]:
     if clean.get("content") != values.get("content"):
         clean["char_count"] = len(str(clean.get("content") or ""))
         # Caller-supplied dedupe fields describe the pre-scrub text. Recompute.
-        for key in ("dedupe_hash", "simhash", *(f"simhash_band_{i}" for i in range(4))):
+        for key in _LOOKUP_KEYS:
             clean.pop(key, None)
-    return clean
+    return {**clean, **masked_fields(*sorted(numbers_done | (NUMBER_MASK_COLUMNS & clean.keys())))}
 
 
 def prepare_canonical_insert(
@@ -215,6 +266,7 @@ def prepare_canonical_insert(
     from .timestamp_iso import normalize_timestamp
 
     values = scrub_chunk_values(values)
+    values.pop(MASKED_FIELDS_KEY, None)
     content = str(values.get("content") or "")
     if not content.strip():
         raise ValueError("content must be non-empty")
@@ -336,6 +388,11 @@ def insert_canonical_chunk(
     """
     columns = _table_columns(conn, "chunks")
     row = prepare_canonical_insert(values, now=now, columns=columns)
+    if row.get("aggregated_into") is not None:
+        # Never an original, so never a match. Without lookup keys it stays out of
+        # their indexes, and a common text costs the same however often it is said.
+        # Only here, where the row is stored with that column: upsert_chunks leaves it out.
+        row.update(dict.fromkeys(row.keys() & {"content_hash", *_LOOKUP_KEYS}))
     names = [key for key in row if key in columns]
     placeholders = ", ".join("?" for _ in names)
     column_sql = ", ".join(names)

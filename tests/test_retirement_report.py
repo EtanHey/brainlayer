@@ -1,5 +1,6 @@
 """Stale, incomplete and tampered receipts must never give a green row."""
 
+import ast
 import hashlib
 import json
 import subprocess
@@ -32,6 +33,7 @@ def valid():
             "modules": ["brainlayer._build", "brainlayer"],
             "verified_members": 2,
             "controls": 12,
+            "transports": {"requests": "blocked", "httpx": "blocked"},
             "events": [
                 {"phase": "control", "kind": kind}
                 for kind in [
@@ -124,6 +126,10 @@ def test_complete_report_validates():
         (("profiles", 0, "wheel_sha256"), "e" * 64),
         (("profiles", 0, "origin"), "/checkout/src/brainlayer/__init__.py"),
         (("profiles", 0, "controls"), 11),
+        (("profiles", 0, "transports"), {"requests": "absent", "httpx": "absent"}),
+        (("profiles", 0, "transports"), {"requests": "blocked"}),
+        (("profiles", 0, "transports"), {"requests": "blocked", "httpx": "skipped"}),
+        (("profiles", 0, "transports"), None),
         (("profiles", 0, "surfaces"), []),
         (("transport_inventory", "source_inventory"), {}),
         (("transport_inventory", "policy_sha256"), "0" * 64),
@@ -176,3 +182,77 @@ def test_scan_cannot_drop_a_file_and_rehash_inventory():
     report["scan"]["inventory_sha256"] = hashlib.sha256(b"src/brainlayer/__init__.py:" + b"b" * 64).hexdigest()
     with pytest.raises(ValueError, match="incomplete or unbound"):
         validate(report, SHA, NOW)
+
+
+def httpx_absent(profile):
+    profile["transports"]["httpx"] = "absent"
+    profile["controls"] = 10
+    profile["events"] = [event for event in profile["events"] if event["kind"] != "async_http_send"]
+    profile["events"].remove({"phase": "control", "kind": "http_send"})
+
+
+def test_profile_without_httpx_validates_with_its_two_controls_removed():
+    report = valid()
+    httpx_absent(report["profiles"][0])
+    assert validate(report, SHA, NOW)["native_tests"] == 3
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        # Claims httpx absent but still reports 12 controls: the matrix must match the claim.
+        lambda profile: profile.update(transports={"requests": "blocked", "httpx": "absent"}),
+        # Claims httpx blocked but only ran the ten absent-profile controls.
+        lambda profile: (httpx_absent(profile), profile["transports"].update(httpx="blocked")),
+        # Absent httpx can never hide a dropped requests control.
+        lambda profile: (
+            httpx_absent(profile),
+            profile["events"].remove({"phase": "control", "kind": "http_send"}),
+            profile.update(controls=9),
+        ),
+    ],
+)
+def test_transport_absence_cannot_mask_a_missing_control(tamper):
+    report = valid()
+    tamper(report["profiles"][0])
+    with pytest.raises((ValueError, KeyError, TypeError)):
+        validate(report, SHA, NOW)
+
+
+def test_report_without_transport_matrix_fails():
+    report = valid()
+    del report["profiles"][1]["transports"]
+    with pytest.raises(KeyError):
+        validate(report, SHA, NOW)
+
+
+@pytest.mark.parametrize("profiles", [(1,), (0, 1)], ids=["dev-absent", "both-absent"])
+def test_dev_profile_cannot_report_its_declared_httpx_absent(profiles):
+    # httpx is a dev-extra dependency, so a dev install without it dropped mandatory coverage.
+    report = valid()
+    for index in profiles:
+        httpx_absent(report["profiles"][index])
+    with pytest.raises(ValueError, match="transport control matrix invalid"):
+        validate(report, SHA, NOW)
+
+
+def test_httpx_requirement_tracks_the_dev_extra_and_the_probe():
+    import tomllib
+
+    from scripts import retirement_report
+
+    extras = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())["project"]
+    declared = {
+        profile: any(spec.split(">")[0].split("=")[0].split("<")[0].strip() == "httpx" for spec in specs)
+        for profile, specs in (("default", extras["dependencies"]), ("dev", extras["optional-dependencies"]["dev"]))
+    }
+    assert declared == {"default": False, "dev": True}
+    for profile, is_declared in declared.items():
+        assert ("absent" in retirement_report.REQUIRED_HTTPX_STATES[profile]) is not is_declared
+    probe = ast.parse((Path(__file__).resolve().parents[1] / "scripts/retirement_probe.py").read_text())
+    (mirrored,) = [
+        ast.literal_eval(node.value)
+        for node in probe.body
+        if isinstance(node, ast.Assign) and [t.id for t in node.targets] == ["REQUIRED_HTTPX_STATES"]
+    ]
+    assert mirrored == retirement_report.REQUIRED_HTTPX_STATES

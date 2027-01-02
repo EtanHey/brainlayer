@@ -72,6 +72,9 @@ struct NDFooter: View {
 /// The window's unified toolbar: only the centred tabs (the memory count moved into the Memory hub, § 2.3).
 @MainActor final class NDToolbar: NSObject, NSToolbarDelegate {
     static let pages = NSToolbarItem.Identifier("brainbar.nd.pages")
+    // At 2×, a 14 pt trim reduced the leading label gap from 67 to 39 px.
+    // The selected glass then had 23 px at the side and 10 px vertically, requiring another (23 - 10) / 2 = 6.5 pt.
+    private static let pageTabEndTrim: CGFloat = 20.5
     let toolbar: NSToolbar
     private let store: NDStore
 
@@ -97,7 +100,14 @@ struct NDFooter: View {
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         guard id == Self.pages else { return nil }
         let item = NSToolbarItem(itemIdentifier: id)
-        item.view = NSHostingView(rootView: NDPageTabs(store: store).fixedSize().environment(\.ndPalette, .window))
+        // The extra-large toolbar capsule adds room outside the native control's segment spacing.
+        // Tighten the toolbar item around the control while keeping the segment widths.
+        let endPadding: CGFloat = if #available(macOS 26.0, *) { -Self.pageTabEndTrim } else { 0 }
+        let tabs = NDPageTabs(store: store)
+            .padding(.horizontal, endPadding)
+            .fixedSize()
+            .environment(\.ndPalette, .window)
+        item.view = NSHostingView(rootView: tabs)
         item.label = "Pages"
         return item
     }
@@ -132,7 +142,7 @@ struct NDTitleBar: View {
 
 /// The window's page tabs: Overview, Backups, Jobs, each with its count of problems, on the system's segmented control
 /// (`GlassTabSegments`, the same control as the range switch): in the toolbar AppKit draws it as one glass capsule sized
-/// to its labels. The highlight follows the nearest reachable page during a swipe and the picked page on lift.
+/// to its labels. During a swipe and through the settle, the lens follows the presented page position.
 /// R1.12 (§ D): a count is plain text in the label ("Backups 2").
 struct NDPageTabs: View {
     @ObservedObject var store: NDStore
@@ -488,9 +498,11 @@ struct NDActivitySection: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.ndPreviewHover) private var previewHover
 
-    static let gutter: CGFloat = 52
-    /// R1.2: the chart is 820 wide inside its surface: a 52 pt gutter and a 768 pt plot.
-    static let plotWidth: CGFloat = 768
+    /// w435: the gutter holds the chart's scale on one unbroken line; the widest real one, "1,511/24 min" at 11 pt, is
+    /// 70.8 pt, so 78 pt leaves it 6 pt clear of the plot.
+    static let gutter: CGFloat = 78
+    /// R1.2: the chart is 820 wide inside its surface: (w435) a 78 pt gutter and a 742 pt plot.
+    static let plotWidth: CGFloat = 742
     static let plotHeight: CGFloat = 112
     static let headerHeight: CGFloat = 22
 
@@ -538,40 +550,43 @@ struct NDActivitySection: View {
     static let canvas = CGSize(width: plotWidth, height: plotHeight + 8)
 
     @ViewBuilder private func chart(range: NDRange, wave: NDWave?, known: Bool, cut: CGFloat?, waiting: Bool) -> some View {
-        let scales = wave.map { Self.scaleLabels($0, minutes: range.minutes) }
+        let unit = Self.scaleUnit(wave, minutes: range.minutes)
         VStack(alignment: .leading, spacing: 0) {
+            // w435: the three series and their totals. The gutter names the full-height count and span once, for all
+            // three (w487), so the legend does not repeat "up to N/min".
             HStack(spacing: 6) {
                 legend(color: ND.saved, value: known ? wave.map { NDFormat.integer($0.savesTotal) } : nil,
-                       words: Say.savedByAgents, scale: known ? scales?.saves : nil)
+                       words: Say.savedByAgents)
                 legend(color: ND.read, value: known ? wave.map { NDFormat.integer($0.readsTotal) } : nil,
-                       words: Say.readFromConversations, scale: known ? scales?.reads : nil)
+                       words: Say.readFromConversations)
                 legend(color: ND.agentRead, value: known ? wave?.agentReads.map { NDFormat.integer($0.reduce(0, +)) } : nil,
-                       words: Say.readsByAgents, scale: known ? Self.agentReadScale(wave, minutes: range.minutes) : nil)
+                       words: Say.readsByAgents)
             }
             .lineLimit(1)
             .frame(height: Self.headerHeight)
             .accessibilityElement(children: .combine)
             ZStack(alignment: .topLeading) {
-                // "saved" just above the baseline, "read" just below it, in the series' text colours (H1).
-                Text(Say.saved).font(NDType.captionMedium).foregroundStyle(ND.savedText)
-                    .frame(width: Self.gutter, alignment: .leading).position(x: Self.gutter / 2, y: 53)
-                Text(Say.sessionLinesWord).font(NDType.captionMedium).foregroundStyle(ND.readText)
-                    .frame(width: Self.gutter, alignment: .leading).position(x: Self.gutter / 2, y: 72)
-                // w315: each half's full-height count, level with its dashed line, so a height reads without hovering.
-                // Teal when reads by agents set the shared upper scale.
-                ForEach(Self.scaleTicks(wave, known: known), id: \.half) { tick in
-                    Text(NDFormat.integer(tick.count)).font(NDType.captionNumber)
-                        .foregroundStyle(tick.setByAgentReads ? ND.agentRead : ND.t3)
-                        .lineLimit(1).minimumScaleFactor(0.7)
+                // w487: ONE axis for all three series. At the top, the full-height count and its span on one unbroken
+                // line ("3/min", "1,511/24 min"), level with its dashed line, and under it whose scale it is ("all
+                // three": the legend's three); at the baseline, "0", so the axis plainly starts at zero.
+                ForEach(Self.scaleTicks(wave, known: known), id: \.count) { tick in
+                    Text(Self.tickLabel(tick, unit: unit)).font(NDType.captionNumber)
+                        .foregroundStyle(ND.t3)
+                        .lineLimit(1).minimumScaleFactor(0.8)
                         .frame(width: Self.gutter - 6, alignment: .leading)
                         .position(x: (Self.gutter - 6) / 2, y: tick.y)
+                    if tick.count > 0 {
+                        Text(Say.activityAxisName).font(NDType.captionMedium).foregroundStyle(ND.t3).lineLimit(1)
+                            .frame(width: Self.gutter, alignment: .leading)
+                            .position(x: Self.gutter / 2, y: tick.y + Self.lineDrop)
+                    }
                 }
                 .transaction { $0.animation = nil }
                 // Council r2a finding 3: the hover reads the pointer in the plot's own coordinates, the same origin the
                 // rule is drawn from (before, an offset moved the drawing but not the hit area, 52 pt apart).
                 NDWaveform(wave: wave, size: .hero, nowTick: true, hover: shown(wave, cut: cut, waiting: waiting), noDataFrom: cut)
                     .frame(width: Self.plotWidth, height: Self.plotHeight + 8)
-                    // w315 R1 (N5): the reads-by-agents line sits under the bars, so a save bar is never crossed by it.
+                    // w315 R1 (N5): the reads-by-agents line sits under the bars, so no bar is ever crossed by it.
                     .background {
                         ZStack {
                             scaleGuides(wave, known: known)
@@ -640,7 +655,7 @@ struct NDActivitySection: View {
             .accessibilityLabel((waiting ? Say.rangeLoading(store.range.label) + " " : "")
                 + NDModel.waveAccessibility(wave, minutes: range.minutes) + " "
                 + Say.agentReadsAccessibility(wave?.agentReads.map { $0.reduce(0, +) })
-                + Self.scaleAccessibility(wave, known: known))
+                + Self.scaleAccessibility(wave, known: known, minutes: range.minutes))
             let axis = range.axis
             ZStack {
                 HStack {
@@ -688,63 +703,54 @@ struct NDActivitySection: View {
         return min(count - 1, Int(x / (plotWidth / CGFloat(count))))
     }
 
-    static func scaleLabels(_ wave: NDWave, minutes: Int) -> (saves: String?, reads: String?) {
-        let span = max(1, minutes / max(wave.count, 1))
-        return (wave.savesPeak > 0 ? Say.upTo(NDFormat.integer(wave.savesPeak), minutes: span) : nil,
-                wave.readsPeak > 0 ? Say.upTo(NDFormat.integer(wave.readsPeak), minutes: span) : nil)
+    /// w435: the span the axis count is per: "/min", "/3 min", "/24 min" (the bucket's real width).
+    static func scaleUnit(_ wave: NDWave?, minutes: Int) -> String {
+        Say.perSpan(minutes: max(1, minutes / max(wave?.count ?? 1, 1)))
     }
 
-    static func agentReadScale(_ wave: NDWave?, minutes: Int) -> String? {
-        guard let counts = wave?.agentReads, let peak = counts.max(), peak > 0 else { return nil }
-        return Say.upTo(NDFormat.integer(peak), minutes: max(1, minutes / counts.count))
-    }
+    /// w435: the axis count and its span on one unbroken line: "3/min", "36/3 min", "1,511/24 min".
+    static func scaleLabel(_ count: Int, unit: String) -> String { NDFormat.integer(count) + unit }
 
-    /// A reads-by-agents point's y: on the upper half's shared scale (`peak` is `NDWaveform.upPeak`), through the same
-    /// count-to-height rule as the bars, so one read stands exactly as high as one save.
+    /// w487: a tick's words: the full height carries its span ("1,511/24 min"); the baseline is "0".
+    static func tickLabel(_ tick: ScaleTick, unit: String) -> String { tick.count == 0 ? "0" : scaleLabel(tick.count, unit: unit) }
+
+    /// w435: the gutter's two top lines (scale, then whose scale) stand 13 pt apart.
+    static let lineDrop: CGFloat = 13
+
+    /// A reads-by-agents point's y: on the chart's one shared scale (`peak` is `NDWaveform.sharedScale`), through the
+    /// same count-to-height rule as the bars, so one read stands exactly as high as one save or one session line.
     static func agentReadY(count: Int, peak: Int, canvas: CGSize) -> CGFloat {
-        let axis = NDWaveform.baseline(canvas, nowTick: true).midY
-        return axis - NDWaveform.scaledHeight(count, peak: peak, extent: NDWaveform.halves(.hero).up,
+        let axis = NDWaveform.charts(canvas, nowTick: true, size: .hero).baselines[0].midY
+        return axis - NDWaveform.scaledHeight(count, peak: peak, extent: NDWaveform.extents(.hero).saves,
                                               minVisible: NDWaveform.minVisible(.hero))
     }
 
-    /// w315: a half's scale cue: the count its full height stands for, and the y of that height in the canvas.
+    /// w487: one of the axis's two ticks: the full height (the shared count) or the baseline (0), and its y in the canvas.
     struct ScaleTick: Equatable {
-        enum Half: Equatable { case up, down }
-        let half: Half
         let count: Int
         let y: CGFloat
-        /// The upper half's peak came from reads by agents (more than any bucket's saves), so its number is theirs.
-        var setByAgentReads = false
     }
 
-    /// w315: one tick per half that has anything in it: the upper half's (saves and reads by agents, one scale) at the
-    /// top of the tallest possible bar, the lower half's (session lines, scaled apart) at its foot. None while the
-    /// counts are not known; none for an empty half.
+    /// w487: the axis: the full height's tick (the shared count, the largest bucket of any series), then the baseline's
+    /// (0). None while the counts are not known; none for an empty chart.
     static func scaleTicks(_ wave: NDWave?, known: Bool = true, canvas: CGSize = NDActivitySection.canvas) -> [ScaleTick] {
         guard known, let wave, wave.readable else { return [] }
-        let cy = NDWaveform.plot(canvas, nowTick: true).cy
-        let (up, down) = NDWaveform.halves(.hero)
-        var ticks: [ScaleTick] = []
-        let upPeak = NDWaveform.upPeak(wave), downPeak = NDWaveform.downPeak(wave)
-        if upPeak > 0 {
-            ticks.append(ScaleTick(half: .up, count: upPeak, y: cy - 0.5 - up, setByAgentReads: upPeak > wave.savesPeak))
-        }
-        if downPeak > 0 { ticks.append(ScaleTick(half: .down, count: downPeak, y: cy + 0.5 + down)) }
-        return ticks
+        let peak = NDWaveform.sharedScale(wave)
+        guard peak > 0 else { return [] }
+        let base = NDWaveform.charts(canvas, nowTick: true, size: .hero).baselines[0].midY
+        return [ScaleTick(count: peak, y: NDWaveform.chartTop(canvas, nowTick: true)), ScaleTick(count: 0, y: base)]
     }
 
-    static func scaleAccessibility(_ wave: NDWave?, known: Bool) -> String {
-        let ticks = scaleTicks(wave, known: known)
-        guard !ticks.isEmpty else { return "" }
-        return " " + Say.activityScaleAccessibility(up: ticks.first { $0.half == .up }.map { NDFormat.integer($0.count) },
-                                                     down: ticks.first { $0.half == .down }.map { NDFormat.integer($0.count) })
+    static func scaleAccessibility(_ wave: NDWave?, known: Bool, minutes: Int = 60) -> String {
+        guard let top = scaleTicks(wave, known: known).first, let wave else { return "" }
+        return " " + Say.activityScaleAccessibility(NDFormat.integer(top.count), minutes: max(1, minutes / max(wave.count, 1)))
     }
 
-    /// w315: a 1 pt dashed line at each half's full height, the line its gutter number names. Not confirmed (`known`
-    /// false, as whenever the plot is hatched), there are no numbers and no lines.
+    /// w315: a 1 pt dashed line at the chart's full height, the line its gutter number names (the baseline is drawn
+    /// already). Not confirmed (`known` false, as whenever the plot is hatched), there are no numbers and no lines.
     private func scaleGuides(_ wave: NDWave?, known: Bool) -> some View {
         Canvas { context, size in
-            for tick in Self.scaleTicks(wave, known: known, canvas: size) {
+            for tick in Self.scaleTicks(wave, known: known, canvas: size) where tick.count > 0 {
                 var path = Path()
                 path.move(to: CGPoint(x: 0, y: tick.y))
                 path.addLine(to: CGPoint(x: size.width, y: tick.y))
@@ -753,11 +759,12 @@ struct NDActivitySection: View {
         }
     }
 
-    /// Reads by agents are a line, so they cannot be mistaken for ingested session lines; they share the saves' scale.
+    /// Reads by agents are a line, so they cannot be mistaken for ingested session lines; they share the chart's one
+    /// scale (w487).
     private func agentReadPlot(_ wave: NDWave?, cut: CGFloat?) -> some View {
         Canvas { context, size in
             guard let wave, wave.readable, let counts = wave.agentReads, !counts.isEmpty else { return }
-            let peak = NDWaveform.upPeak(wave)
+            let peak = NDWaveform.sharedScale(wave)
             let pitch = size.width / CGFloat(counts.count)
             var path = Path()
             for (index, count) in counts.enumerated() {
@@ -770,23 +777,18 @@ struct NDActivitySection: View {
         }
     }
 
-    private func legend(color: Color, value: String?, words: String, scale: String?) -> some View {
-        // Keep all three series and their scales on the 22 pt header row.
+    private func legend(color: Color, value: String?, words: String) -> some View {
+        // Keep all three series on the 22 pt header row.
         HStack(alignment: .firstTextBaseline, spacing: 3) {
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 8, height: 8).alignmentGuide(.firstTextBaseline) { d in d.height }
-                Text(value ?? NDModel.Number.unknown.value).font(NDType.numberStrong).foregroundStyle(ND.t1)
-                Text(words).font(NDType.caption).foregroundStyle(ND.t2)
-            }
-            if let scale {
-                Text(scale).font(NDType.caption).foregroundStyle(ND.t3)
-            }
+            RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 8, height: 8).alignmentGuide(.firstTextBaseline) { d in d.height }
+            Text(value ?? NDModel.Number.unknown.value).font(NDType.numberStrong).foregroundStyle(ND.t1)
+            Text(words).font(NDType.caption).foregroundStyle(ND.t2)
         }
         .fixedSize(horizontal: true, vertical: false)
     }
 }
 
-/// The hover readout (H2): the bucket's time range, then each half's count and words. An overlay, not a tooltip, so it
+/// The hover readout (H2): the bucket's time range, then each series' count and words. An overlay, not a tooltip, so it
 /// appears with no delay and moves in place.
 struct NDActivityReadout: View {
     let wave: NDWave
@@ -997,6 +999,7 @@ struct NDButtonStyle: ButtonStyle {
 
     /// The page's content height at the page width (852 pt), as SwiftUI lays it out.
     static func content(_ store: NDStore, page: NDPage) -> CGFloat {
+        NDPageHeightProbe.measured?(page)
         let width = NDGrid.windowWidth - 2 * NDGrid.pageSide
         let view: AnyView = switch page {
         case .overview: AnyView(NDOverviewPage(store: store))
@@ -1007,10 +1010,17 @@ struct NDButtonStyle: ButtonStyle {
         return ceil(hosting.sizeThatFits(in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)).height)
     }
 
+    /// The pages the window's height for `page` comes from under `NDWindowSizing`: its own (L17), or all of them (fixed).
+    static func pages(for page: NDPage) -> [NDPage] { NDWindowSizing.perPageHeights ? [page] : NDPage.allCases }
+
     /// The window's height for `page` under `NDWindowSizing`: the page's own (L17), or the tallest page's (fixed).
     static func fitted(_ store: NDStore, page: NDPage, screen: CGFloat?, titleBarHeight: CGFloat = 0) -> CGFloat {
-        guard !NDWindowSizing.perPageHeights else { return window(store, page: page, screen: screen, titleBarHeight: titleBarHeight) }
-        return NDPage.allCases.map { window(store, page: $0, screen: screen, titleBarHeight: titleBarHeight) }.max() ?? 0
+        fitted(pages(for: page).map { content(store, page: $0) }, screen: screen, titleBarHeight: titleBarHeight)
+    }
+
+    /// The same rule for heights already measured.
+    static func fitted(_ contents: [CGFloat], screen: CGFloat?, titleBarHeight: CGFloat) -> CGFloat {
+        contents.map { fittedHeight(needed: ceil($0 + chrome), visibleHeight: screen, titleBarHeight: titleBarHeight) }.max() ?? 0
     }
 
     /// L57 replaces the fixed 40 pt allowance with the actual AppKit title-bar height.
@@ -1034,12 +1044,8 @@ struct NDButtonStyle: ButtonStyle {
         return target
     }
 
-    /// What decides the page's height: the page and the headline's lines.
-    static func key(_ store: NDStore) -> String {
-        let r1 = store.r1
-        let parts: [String] = [store.page.rawValue, r1.headline, r1.unconfirmedDetail ?? ""] + r1.items.map(\.id)
-        return parts.joined(separator: "|")
-    }
+    /// What decides the current page's height (`NDPageFacts`).
+    static func key(_ store: NDStore) -> NDPageFacts { NDPageFacts(store, page: store.page, r1: store.r1) }
 }
 
 private struct NDPreviewHoverKey: EnvironmentKey { static let defaultValue: Int? = nil }
@@ -1054,6 +1060,11 @@ extension EnvironmentValues {
 /// Tests only: each page body the page strip builds (its `onAppear`); after the first layout there must be none.
 @MainActor enum NDPageStripProbe {
     static var built: ((NDPage) -> Void)?
+}
+
+/// Tests only: each page measured for the window's height, one call per layout.
+@MainActor enum NDPageHeightProbe {
+    static var measured: ((NDPage) -> Void)?
 }
 
 /// Tests only: each page the window's root takes, and whether it arrived animated (R1.10.1, R1.10.3).

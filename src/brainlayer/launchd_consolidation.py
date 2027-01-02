@@ -5,13 +5,21 @@ import hashlib
 import json
 import os
 import plistlib
-import re
 import stat
 import sys
 import time
 import uuid
 from pathlib import Path
 
+from .backup_schedule import (
+    PENDING,
+    SCHEDULE_CHANGED,
+    SCHEDULE_HISTORY,
+    SETTING,
+    read_setting,
+    recover_schedule,
+    schedule_idle,
+)
 from .component_jobs import _legacy_configured
 from .consolidation_plan import (
     NEW,
@@ -25,15 +33,17 @@ from .consolidation_plan import (
 )
 from .launcher_policy_reconcile import transition as launcher_policy_transition
 from .launcher_policy_reconcile import validate as validate_launcher_policy
-from .migration_custody import migration_lock, write_launch_agent
+from .migration_custody import migration_archive, migration_lock, write_launch_agent
 from .migration_custody import write_new_file as write_file
 from .migration_journal import archive_replace as update
 from .migration_journal import recover_staging
 from .migration_journal import sync_directory as sync
 from .migration_runtime import LaunchdRuntime, deadline_after, pid_alive, supervisor_ready_grace, wait_supervisor
+from .policy_reconcile import apply_templates as apply_policy_templates
 from .policy_reconcile import log_diff
 from .policy_reconcile import plan as policy_plan
 from .policy_reconcile import versions as policy_versions
+from .script_copy_refresh import helper_plan, publish_helpers, restore_helpers
 from .supervisor_adapters import SupervisorCommands
 from .supervisor_guard import Custody, boot_time, group_exists, start_time
 from .supervisor_jobs import load_components
@@ -127,7 +137,48 @@ def migrate(*, home, **options):
     with migration_lock(home) as control:
         receipt, *destinations = publication_paths(home)
         recover_staging(receipt, control, destinations=destinations)
-        return _migrate(home=home, **options)
+        existing_install = os.path.lexists(receipt)
+        if existing_install:
+            raw = read_owned(receipt)
+            journal = json.loads(raw)
+            if PENDING in journal:
+                runtime = LaunchdRuntime(options["domain"], options["run"], clock=options.get("clock", time))
+                with schedule_idle(home, control):
+                    recover_schedule(home, runtime, receipt, raw, journal)
+        result = _migrate(home=home, **options)
+        if result["phase"] == "rolled_back" and result.get("legacy_helpers") and options.get("helpers"):
+            # Interrupted first install restored legacy custody. Replan from the restored bytes.
+            result = _migrate(home=home, **options)
+        from .job_schedules import SCHEDULES, dispatch_installed, initial_rows
+
+        if result["phase"] == "migrated" and not result.get("restart_fallback") and not dispatch_installed(result):
+            from .launcher_policy_reconcile import dispatch_launcher
+
+            template = options["templates"] / f"{NEW[1]}.plist"
+            if result["keg"] == options["keg"] and dispatch_launcher(plistlib.loads(read_owned(template))):
+                result = _migrate(home=home, **options)
+        if (
+            result["phase"] == "migrated"
+            and not result.get("restart_fallback")
+            and dispatch_installed(result)
+            and SCHEDULES not in result
+        ):
+            from .job_schedules import directory_for
+            from .launchd_calendar import local_now
+
+            raw = read_owned(receipt)
+            if json.loads(raw) != result:
+                raise RuntimeError("schedule migration preimage changed")
+            old_calendar = directory_for(home) if existing_install else None
+            result = result | {SCHEDULES: initial_rows(result, local_now(), legacy_calendar=old_calendar)}
+            update(
+                receipt,
+                raw,
+                json.dumps(result).encode(),
+                migration_archive(home / "Library/LaunchAgents", result),
+                write_file,
+            )
+        return result
 
 
 def revert(home, journal, domain, run, **options):
@@ -137,7 +188,7 @@ def revert(home, journal, domain, run, **options):
     return restore(home, journal, domain, run, **options)
 
 
-def _prepare_launchers(previous, templates, home, python, env_file):
+def _prepare_launchers(previous, templates, home, python, env_file, *, schedule=None):
     job_apps = False
     if previous is None:
         job_apps = True
@@ -155,11 +206,42 @@ def _prepare_launchers(previous, templates, home, python, env_file):
             ):
                 adopted.add(label)
         job_apps = adopted or False
-    return rendered_launchers(templates, home, python, env_file, job_apps=job_apps)
+    prepared = rendered_launchers(templates, home, python, env_file, job_apps=job_apps, backup_schedule=schedule)
+    if previous and previous.get("phase") == "migrated":
+        # Clearing an override can change the calendar and leave the XML key order
+        # different from the template. Reuse the journal's bytes for equal definitions.
+        maintenance = NEW[1]
+        published = bytes.fromhex(previous["published_files"][f"{maintenance}.plist"])
+        if plistlib.dumps(plistlib.loads(published)) == plistlib.dumps(plistlib.loads(prepared[maintenance])):
+            prepared[maintenance] = published
+    return prepared
+
+
+def _validate_published_files(previous):
+    permitted = {f"{label}{suffix}" for label in NEW for suffix in (".plist", ".plist.loaded-keg")}
+    if (
+        not set(previous["published_files"]).issubset(permitted)
+        or not {f"{label}.plist" for label in NEW}.issubset(previous["published_files"])
+        or previous["published_sha256"]
+        != {name: hashlib.sha256(bytes.fromhex(raw)).hexdigest() for name, raw in previous["published_files"].items()}
+    ):
+        raise RuntimeError("invalid published-file custody; operator reconciliation required")
 
 
 def _migrate(
-    *, home, templates, env_file, python, keg, domain, run, alive=pid_alive, verify=None, clock=time, retry=None
+    *,
+    home,
+    templates,
+    env_file,
+    python,
+    keg,
+    domain,
+    run,
+    alive=pid_alive,
+    verify=None,
+    clock=time,
+    retry=None,
+    helpers=None,
 ):
     supervisor_ready_grace()
     agents, control = home / "Library/LaunchAgents", home / ".local/share/brainlayer/supervisor"
@@ -167,23 +249,27 @@ def _migrate(
     runtime = LaunchdRuntime(domain, run, alive=alive, clock=clock)
     previous_bytes = read_owned(receipt) if os.path.lexists(receipt) and retry is None else None
     previous = json.loads(previous_bytes) if previous_bytes is not None else None
+    # A retry starts a fresh migration but retains the setting from the rolled-back receipt.
+    schedule_journal = json.loads(retry) if retry is not None else previous
+    schedule = read_setting(schedule_journal or {})
     if previous is not None:
-        permitted = {f"{label}{suffix}" for label in NEW for suffix in (".plist", ".plist.loaded-keg")}
-        if (
-            not set(previous["published_files"]).issubset(permitted)
-            or not {f"{label}.plist" for label in NEW}.issubset(previous["published_files"])
-            or previous["published_sha256"]
-            != {
-                name: hashlib.sha256(bytes.fromhex(raw)).hexdigest()
-                for name, raw in previous["published_files"].items()
-            }
-        ):
-            raise RuntimeError("invalid published-file custody; operator reconciliation required")
+        _validate_published_files(previous)
     pending = previous is not None and previous.get("phase") == "migrating"
+    missing, changes = helper_plan(home / ".local/lib/brainlayer", helpers or {})
+    if missing:
+        raise RuntimeError("helper disappeared before migration")
     if pending:
         prepared = {label: bytes.fromhex(previous["published_files"][f"{label}.plist"]) for label in NEW}
     else:
-        prepared = _prepare_launchers(previous, templates, home, python, env_file)
+        prepared = _prepare_launchers(previous, templates, home, python, env_file, schedule=schedule)
+        if previous and previous.get("phase") == "migrated" and previous["keg"] != keg:
+            from .launcher_policy_reconcile import dispatch_launcher
+
+            before = bytes.fromhex(previous["published_files"][f"{NEW[1]}.plist"])
+            if not dispatch_launcher(plistlib.loads(before)) and dispatch_launcher(plistlib.loads(prepared[NEW[1]])):
+                # Complete the keg handoff first. A failed restart must leave a legacy
+                # calendar that its restored binary understands.
+                prepared[NEW[1]] = before
         launcher_env = plistlib.loads(prepared[NEW[0]])["EnvironmentVariables"]
         if not _legacy_configured(launcher_env, env_file, contents=read_owned(env_file).decode()):
             raise RuntimeError("new daemon is configured OFF; refusing handoff")
@@ -264,7 +350,7 @@ def _migrate(
                 remember_started(label, current)
 
     def reconcile_launchers(journal, expected_receipt, pending, *, recovering, held_locks=None):
-        validate_launcher_policy(pending)
+        validate_launcher_policy(pending, inactive_calendar=schedule is not None and not schedule["enabled"])
         changed = set(pending["diff"])
         own_locks = held_locks is None and "com.brainlayer.maintenance" in changed
         locks = _acquire_maintenance_idle(home) if own_locks else (held_locks or [])
@@ -430,6 +516,7 @@ def _migrate(
                     raise RuntimeError(f"replacement changed; refusing rollback unlink: {path}")
                 path.unlink()
                 sync(path.parent)
+        restore_helpers(home, journal.get("legacy_helpers"))
         for name, location in locations.items():
             source, copy = agents / name, archive / name
             if location == "archive":
@@ -518,6 +605,11 @@ def _migrate(
 
         def completed(keg_value, daemon_bytes, fallback=False, reconciled=False):
             result = previous | dict(phase="migrated", keg=keg_value, daemon_pinned=pinned_daemon(daemon_bytes).hex())
+            if reconciled and restarting.get("helper_changes"):
+                legacy = dict(previous.get("legacy_helpers", {}))
+                for name, (old, new) in restarting["helper_changes"].items():
+                    legacy[name] = [legacy[name][0] if name in legacy else old, new]
+                result["legacy_helpers"] = legacy
             if reconciled and (policy := restarting.get("policy_reconcile")):
                 result.update(
                     manifest_bytes=policy["new_bytes"],
@@ -549,10 +641,13 @@ def _migrate(
         try:
             if publication_failure is not None:
                 raise publication_failure
+            if recovering:
+                publish_helpers(home, restarting.get("helper_changes"), check_only=True, helpers=helpers)
             stopping = True
             stop(NEW[0], initial_state)
             stopped_daemon = True
             wait_custody(control / "calendar", clock=clock)
+            publish_helpers(home, restarting.get("helper_changes"), helpers=helpers)
             replace_known(manifest, allowed_manifests, new_manifest, write_file)
             replace_known(daemon_path, allowed_daemons, requested_daemon, write_launch_agent)
             bootstrap(NEW[0], daemon_path)
@@ -604,6 +699,7 @@ def _migrate(
                         raise RuntimeError("unowned replacement prevents restart rollback")
                 if not kept and any(alive(pid) for pid in runtime.observed_pids.get(NEW[0], set())):
                     raise RuntimeError("original supervisor still lives; refusing restart bootstrap")
+                restore_helpers(home, restarting.get("helper_changes"))
                 replace_known(daemon_path, allowed_daemons, fallback_daemon, write_launch_agent)
                 replace_known(manifest, allowed_manifests, old_manifest, write_file)
                 for marker in marker_paths:
@@ -628,15 +724,7 @@ def _migrate(
             raise RuntimeError("keg restart failed; markers/journal and supervisor readiness restored") from failure
 
     if os.path.lexists(receipt) and retry is None:
-        archive = Path(previous["archive"])
-        if (
-            archive.parent != agents
-            or not re.fullmatch(r"\.archive-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}", archive.name)
-            or archive.resolve() != archive.absolute()
-            or archive.stat().st_uid != os.getuid()
-            or stat.S_IMODE(archive.stat().st_mode) != 0o700
-        ):
-            raise RuntimeError("migration archive custody changed")
+        archive = migration_archive(agents, previous)
         recover_staging(receipt, archive, destinations=publication_paths(home)[1:])
         if previous.get("phase") in {"rolled_back", "reverted"}:
             restored = snapshot_legacy(agents, env_file, domain, run)
@@ -663,6 +751,7 @@ def _migrate(
                 verify=verify,
                 clock=clock,
                 retry=previous_bytes,
+                helpers=helpers,
             )
         if pending:
             try:
@@ -684,10 +773,13 @@ def _migrate(
         if previous.get("phase") != "migrated":
             raise RuntimeError("unknown migration phase; operator reconciliation required")
         try:
-            launcher_policy = launcher_policy_transition(previous, prepared)
+            launcher_policy = launcher_policy_transition(
+                previous, prepared, inactive_calendar=schedule is not None and not schedule["enabled"]
+            )
         except ValueError as failure:
             raise RuntimeError(str(failure)) from failure
         if launcher_policy:
+            publish_helpers(home, changes, check_only=True, helpers=helpers)
             restarting = previous | dict(phase="migrating", launcher_policy_reconcile=launcher_policy)
             changes_maintenance = "com.brainlayer.maintenance" in launcher_policy["diff"]
             locks = _acquire_maintenance_idle(home) if changes_maintenance else []
@@ -723,7 +815,7 @@ def _migrate(
             marker = agents / f"{label}.plist.loaded-keg"
             if label not in disabled and read_owned(marker) != (previous["keg"] + "\n").encode():
                 raise RuntimeError("replacement marker differs from journal")
-        if previous["keg"] == keg:
+        if previous["keg"] == keg and not changes:
             return previous
         _, calendar_pid = observe(NEW[1])
         if calendar_pid is not None and alive(calendar_pid):
@@ -735,6 +827,9 @@ def _migrate(
             restart_state=runtime.observe(NEW[0]),
             requested_daemon=prepared[NEW[0]].hex(),
         )
+        if changes:
+            publish_helpers(home, changes, check_only=True, helpers=helpers)
+            restarting["helper_changes"] = changes
         if policy := policy_plan(previous, templates):
             restarting["policy_reconcile"] = policy
         restarting_bytes = json.dumps(restarting).encode()
@@ -756,7 +851,8 @@ def _migrate(
     wait_custody(control, clock=clock)
     wait_custody(control / "calendar", clock=clock)
     snapshot = snapshot_legacy(agents, env_file, domain, run)
-    components = snapshot["components"]
+    # Legacy plists may predate this keg's policy; "files" keeps their exact bytes for rollback.
+    components = apply_policy_templates(snapshot["components"], templates)
     files = {name: bytes.fromhex(raw) for name, raw in snapshot["files"].items()}
     states = snapshot["states"]
     refused = [
@@ -772,6 +868,7 @@ def _migrate(
     ]
     if refused:
         raise RuntimeError(f"loaded preimage is not revertible without changing operator state: {refused}")
+    publish_helpers(home, changes, check_only=True, helpers=helpers)
     archive = agents / (".archive-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:8])
     archive.mkdir(mode=0o700)
     staged_manifest = archive / "jobs.json"
@@ -794,6 +891,13 @@ def _migrate(
         daemon_pinned=pinned_daemon(prepared[NEW[0]]).hex(),
         manifest_bytes=read_owned(staged_manifest).hex(),
     )
+    if changes:
+        journal["legacy_helpers"] = changes
+    if schedule is not None:
+        journal[SETTING] = schedule
+    for key in (SCHEDULE_CHANGED, SCHEDULE_HISTORY, "job_schedules_v2", "independent_schedules"):
+        if schedule_journal is not None and key in schedule_journal:
+            journal[key] = schedule_journal[key]
     initial_receipt = json.dumps(journal).encode()
     known_receipts.add(initial_receipt)
     if retry is None:
@@ -831,6 +935,7 @@ def _migrate(
             if label not in REVIVERS and state["loaded"]:
                 stop(label, state)
                 stopped.add(label)
+        publish_helpers(home, changes, helpers=helpers)
         manifest_bytes = read_owned(staged_manifest)
         publish(manifest, manifest_bytes, write_file)
         for label, raw in prepared.items():

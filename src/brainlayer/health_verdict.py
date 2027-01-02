@@ -111,6 +111,8 @@ class Facts:
     backup_snapshot_local_removed: bool = False
     backup_offsite_verified_at: Any = UNOBSERVED
     transcripts_verified_at: Any = UNOBSERVED
+    transcripts_uncovered: Any = UNOBSERVED  # True: sessions on this Mac that no archive holds (session_coverage)
+    transcripts_missing: Mapping[str, Any] | None = None  # {"files", "tools"} of that gap; words only, never the state
     drive_auth: Any = UNOBSERVED  # "ok" | "refresh_failed" | "consent_needed"
     integrity: Any = UNOBSERVED  # "ok" | "corrupt" (confirmed results only)
     watcher_updated_at: Any = UNOBSERVED
@@ -140,6 +142,9 @@ class Facts:
     notes: tuple[Note, ...] = ()
     check_notes: Mapping[str, str] = field(default_factory=dict)
     check_codes: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    search_store_missing: bool = False
+    held_queue_severity: str | None = None
+    search_helper_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -250,6 +255,10 @@ def _hours(seconds: float) -> str:
     return f"{seconds / HOURS:.1f} h"
 
 
+# Why a red copy check has no age. Without it a reader cannot tell "never copied" from "nobody said".
+NO_COPY = "no_copy"
+
+
 def _verified_age(
     observed: Any,
     prior: Mapping[str, Any],
@@ -262,7 +271,7 @@ def _verified_age(
     if clock is None:
         if observed is UNOBSERVED:
             return _Raw(UNKNOWN, "receipts could not be read", threshold_s=red, evidence=False)
-        return _Raw(RED, "no verified copy on record", threshold_s=red)
+        return _Raw(RED, "no verified copy on record", threshold_s=red, typed={"cause": NO_COPY})
     age = max(0.0, (now - clock).total_seconds())
     state = _age_state(age, amber, red)
     note = f"newest verified copy {_hours(age)} old"
@@ -582,6 +591,37 @@ def _raw_checks(
             t.transcripts_red_s,
         ),
     }
+    measured = facts.transcripts_uncovered is not UNOBSERVED
+    if facts.transcripts_uncovered if measured else p("transcripts").get("uncovered") is True:
+        # A fresh archive that leaves sessions out is not a good copy. No clock: waking up is no excuse.
+        # A lost measurement is not a closed gap: only a new measurement without one clears this.
+        copy = raw["transcripts"]
+        late = f"; {copy.note}" if copy.state in (AMBER, RED) else ""
+        kept_clock = copy.clock.astimezone(UTC).isoformat() if copy.clock is not None else None
+        held = "" if measured else " (no measurement this check; the last known gap holds)"
+        # The gap and the copy's own age are two faults, and the menu names them apart: ``late`` is a copy whose
+        # age is known and past its red line. No count and no tool: it could not be confirmed that every session
+        # is backed up, and the note says so too.
+        missing = facts.transcripts_missing if measured else None
+        fault = (
+            "some sessions are not backed up"
+            if missing
+            else "it could not be confirmed that every session is backed up"
+        )
+        raw["transcripts"] = _Raw(
+            RED,
+            f"{fault}{held}{late}",
+            age_s=copy.age_s,
+            threshold_s=copy.threshold_s,
+            keep={"clock": kept_clock, "uncovered": True},
+            typed={
+                **copy.typed,
+                "gap": {
+                    "late": copy.state == RED and copy.age_s is not None,
+                    **(missing or {"files": None, "tools": []}),
+                },
+            },
+        )
     raw["backup_local"].note = raw["backup_local"].note.replace("verified copy", "verified snapshot")
     if facts.backup_snapshot_local_removed and _aware(facts.backup_local_verified_at) is not None:
         raw["backup_local"].note += "; local copy unavailable after Drive verification"
@@ -655,7 +695,16 @@ def _raw_checks(
         graced=pending.graced,
         typed={"cause": cause},
     )
-    raw["search"] = _counter(facts.search_canary_ok, p("search"), t.canary_red_failures)
+    # Held copies are outside the live queue. A successful canary cannot clear them.
+    if facts.held_queue_severity:
+        stores = raw["stores"]
+        floor = RED if facts.held_queue_severity == "critical" else AMBER
+        if _RANK[stores.state] < _RANK[floor]:
+            stores.state = floor
+            stores.typed = {"cause": "queue"}
+            stores.amber_s = None
+    search_limit = 1 if facts.search_store_missing else t.canary_red_failures
+    raw["search"] = _counter(facts.search_canary_ok, p("search"), search_limit)
 
     disk = (facts.disk_free_bytes, facts.disk_peak_bytes, facts.disk_floor_bytes)
     if any(value is UNOBSERVED or value is None for value in disk):
@@ -727,6 +776,8 @@ def evaluate(facts: Facts, prior: Mapping[str, Any] | None = None, thresholds: T
         r = raw[name]
         before = prior_checks.get(name) if isinstance(prior_checks.get(name), Mapping) else {}
         prior_state = before.get("state") if before.get("state") in _RANK else None
+        if name == "search" and prior_state == AMBER and before.get("helper_only") is True:
+            prior_state = GREEN  # The helper warning does not start search recovery hysteresis.
         unknown_ticks = int(before.get("unknown_ticks") or 0)
         good_ticks = int(before.get("good_ticks") or 0)  # consecutive observed good ticks
         deadline = _parse(before.get("catch_up_until"))
@@ -778,13 +829,17 @@ def evaluate(facts: Facts, prior: Mapping[str, Any] | None = None, thresholds: T
                     if deadline is not None and now <= deadline:
                         state = AMBER
                         note = f"{note}; Mac was not running, catch-up run has until {_iso(deadline)}"
+        # Apply after recovery so an answered fallback still advances the real search counter.
+        if name == "search" and facts.search_helper_failed and state == GREEN:
+            state = AMBER
+            r.keep["helper_only"] = True
         if r.clock is not None and r.amber_s is not None and r.threshold_s is not None and state == r.state:
             since_at = r.clock + timedelta(
                 seconds=r.threshold_s if state == RED else r.amber_s if state == AMBER else 0
             )
             since = _iso(since_at)
         else:
-            since = before.get("since") if state == prior_state and before.get("since") else _iso(now)
+            since = before.get("since") if state == before.get("state") and before.get("since") else _iso(now)
         state_checks[name] = {
             "state": state,
             "since": since,
@@ -910,6 +965,7 @@ class BackupFacts:
     drive: tuple[datetime, str] | None  # (receipt time, drive_event) of the newest Drive outcome
     integrity: Any
     snapshot_local_removed: bool = False
+    local_archive: tuple[str, datetime] | None = None
 
     def facts_kwargs(self) -> dict[str, Any]:
         """Authoritative backup observations for the policy, after a successful receipt read."""
@@ -979,6 +1035,7 @@ def backup_facts(receipts: Iterable[Mapping[str, Any]], *, as_of: datetime | Non
         offsite_verified_at=max(offsite.values(), default=None),
         drive=drive,
         integrity=integrity[1] if integrity else UNOBSERVED,
+        local_archive=max(local.items(), key=lambda item: item[1], default=None),
     )
 
 

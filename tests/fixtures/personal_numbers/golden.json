@@ -1,0 +1,775 @@
+{
+  "about": "Labelled personal numbers masked in stored text. Asserted by tests/test_number_mask.py and PersonalNumberMaskTests.swift. Every number is synthetic.",
+  "cases": [
+    {
+      "name": "hebrew id",
+      "input": "ת.ז 123456782 של דוגמה",
+      "output": "ת.ז [personal-number] של דוגמה"
+    },
+    {
+      "name": "hebrew id with gershayim",
+      "input": "מספר ת״ז: 123456782, תודה",
+      "output": "מספר ת״ז: [personal-number], תודה"
+    },
+    {
+      "name": "hebrew id words",
+      "input": "תעודת זהות 123456782",
+      "output": "תעודת זהות [personal-number]"
+    },
+    {
+      "name": "eight digit id keeps its implied zero",
+      "input": "ת.ז 12345674",
+      "output": "ת.ז [personal-number]"
+    },
+    {
+      "name": "english id",
+      "input": "Israeli ID: 123456782 was sent",
+      "output": "Israeli ID: [personal-number] was sent"
+    },
+    {
+      "name": "capital id",
+      "input": "ID 123456782",
+      "output": "ID [personal-number]"
+    },
+    {
+      "name": "lower case id is not a label",
+      "input": "id 123456782",
+      "output": "id 123456782"
+    },
+    {
+      "name": "passport",
+      "input": "passport is 123456782",
+      "output": "passport is [personal-number]"
+    },
+    {
+      "name": "separated digits",
+      "input": "id number 123-456-782",
+      "output": "id number [personal-number]"
+    },
+    {
+      "name": "label after the number",
+      "input": "123456782 (ת.ז)",
+      "output": "[personal-number] (ת.ז)"
+    },
+    {
+      "name": "id checksum fails",
+      "input": "ת.ז 123456789",
+      "output": "ת.ז 123456789"
+    },
+    {
+      "name": "bank account",
+      "input": "bank account 1234567",
+      "output": "bank account [personal-number]"
+    },
+    {
+      "name": "bank account kept year",
+      "input": "bank account 2024",
+      "output": "bank account 2024"
+    },
+    {
+      "name": "account number",
+      "input": "Account number: 12-345-678901.",
+      "output": "Account number: [personal-number]."
+    },
+    {
+      "name": "bare account",
+      "input": "account 12345678",
+      "output": "account [personal-number]"
+    },
+    {
+      "name": "login account",
+      "input": "login account 12345678",
+      "output": "login account 12345678"
+    },
+    {
+      "name": "hebrew bank account",
+      "input": "חשבון בנק 123456",
+      "output": "חשבון בנק [personal-number]"
+    },
+    {
+      "name": "hebrew branch then account",
+      "input": "סניף 123 חשבון 456789",
+      "output": "סניף 123 חשבון [personal-number]"
+    },
+    {
+      "name": "bare nine digits stay",
+      "input": "order 123456782 shipped",
+      "output": "order 123456782 shipped"
+    },
+    {
+      "name": "bare long number stays",
+      "input": "build 20241105123456",
+      "output": "build 20241105123456"
+    },
+    {
+      "name": "card stays",
+      "input": "card 4111 1111 1111 1111",
+      "output": "card 4111 1111 1111 1111"
+    },
+    {
+      "name": "iban stays",
+      "input": "IBAN GB82 WEST 1234 5698 7654 32",
+      "output": "IBAN GB82 WEST 1234 5698 7654 32"
+    },
+    {
+      "name": "card beside a labelled id stays",
+      "input": "ת.ז 123456782 4111 1111 1111 1111",
+      "output": "ת.ז [personal-number] 4111 1111 1111 1111"
+    },
+    {
+      "name": "id described after a card",
+      "input": "4111 1111 1111 1111 123456782 (ID number)",
+      "output": "4111 1111 1111 1111 [personal-number] (ID number)"
+    },
+    {
+      "name": "label on the line above",
+      "input": "ת.ז\n123456782\nסוף",
+      "output": "ת.ז\n[personal-number]\nסוף"
+    },
+    {
+      "name": "label expires after one line",
+      "input": "ת.ז\nשלום\n123456782",
+      "output": "ת.ז\nשלום\n123456782"
+    },
+    {
+      "name": "two on one line",
+      "input": "ת.ז 123456782 חשבון 123456",
+      "output": "ת.ז [personal-number] חשבון [personal-number]"
+    },
+    {
+      "name": "direction marks",
+      "input": "‏ת.ז‏ ‪123456782‬",
+      "output": "‏ת.ז‏ ‪[personal-number]‬"
+    },
+    {
+      "name": "inside an identifier",
+      "input": "ID-123456782-x passport123456782",
+      "output": "ID-123456782-x passport123456782"
+    },
+    {
+      "name": "arabic digits",
+      "input": "account ١٢٣٤٥٦٧, ٣٤",
+      "output": "account [personal-number], ٣٤"
+    },
+    {
+      "name": "json number becomes a string",
+      "input": "{\"account_number\": 12345678, \"n\": 12345678}",
+      "output": "{\"account_number\": \"[personal-number]\", \"n\": 12345678}"
+    },
+    {
+      "name": "json string",
+      "input": "{\"ת.ז\": \"123456782\", \"שם\": \"דוגמה\"}",
+      "output": "{\"ת.ז\": \"[personal-number]\", \"שם\": \"דוגמה\"}"
+    },
+    {
+      "name": "json hebrew stays readable",
+      "input": "{\"note\": \"שלום, ת.ז 123456782 \\\"כאן\\\"\"}",
+      "output": "{\"note\": \"שלום, ת.ז [personal-number] \\\"כאן\\\"\"}"
+    },
+    {
+      "name": "escaped json stays escaped",
+      "input": "{\"note\": \"\\u05ea.\\u05d6 123456782 \\ud83d\\ude00\"}",
+      "output": "{\"note\": \"\\u05ea.\\u05d6 [personal-number] \\ud83d\\ude00\"}"
+    },
+    {
+      "name": "json type and value",
+      "input": "{\"type\": \"ID\", \"value\": \"123456782\"}",
+      "output": "{\"type\": \"ID\", \"value\": \"[personal-number]\"}"
+    },
+    {
+      "name": "json label pair",
+      "input": "[\"passport\", \"123456782\"]",
+      "output": "[\"passport\", \"[personal-number]\"]"
+    },
+    {
+      "name": "json inside json",
+      "input": "{\"body\": \"{\\\"bank account\\\": \\\"123456\\\"}\"}",
+      "output": "{\"body\": \"{\\\"bank account\\\": \\\"[personal-number]\\\"}\"}"
+    },
+    {
+      "name": "json over lines",
+      "input": "{\n  \"account number\": [\n    12345678\n  ]\n}",
+      "output": "{\n  \"account number\": [\n    12345678\n  ]\n}"
+    },
+    {
+      "name": "json value on the next line",
+      "input": "{\n  \"account number\":\n    12345678\n}",
+      "output": "{\n  \"account number\":\n    \"[personal-number]\"\n}"
+    },
+    {
+      "name": "json keeps spacing and duplicate keys",
+      "input": "{\"tz\" : \"123456782\",\"a\":1.0,\"a\":1e5}",
+      "output": "{\"tz\" : \"[personal-number]\",\"a\":1.0,\"a\":1e5}"
+    },
+    {
+      "name": "json line in prose",
+      "input": "קלט:\n{\"tz\": \"123456782\"}\nסוף",
+      "output": "קלט:\n{\"tz\": \"[personal-number]\"}\nסוף"
+    },
+    {
+      "name": "broken json is text",
+      "input": "{\"tz\": \"123456782\" \\",
+      "output": "{\"tz\": \"123456782\" \\"
+    },
+    {
+      "name": "lone surrogate escape",
+      "input": "{\"note\": \"\\ud800 ID 123456782\"}",
+      "output": "{\"note\": \"\\ud800 ID [personal-number]\"}"
+    },
+    {
+      "name": "lone surrogate beside hebrew",
+      "input": "{\"note\": \"\\ud800 ת.ז 123456782\"}",
+      "output": "{\"note\": \"\\ud800 ת.ז [personal-number]\"}"
+    },
+    {
+      "name": "windows line ends",
+      "input": "passport 123456782\r\nnext",
+      "output": "passport [personal-number]\r\nnext"
+    },
+    {
+      "name": "already masked",
+      "input": "ת.ז [personal-number]",
+      "output": "ת.ז [personal-number]"
+    },
+    {
+      "name": "sharp s folds",
+      "input": "[\"paßport\", \"123456782\"]",
+      "output": "[\"paßport\", \"[personal-number]\"]"
+    },
+    {
+      "name": "card after a bank label stays",
+      "input": "bank account 4111 1111 1111 1111",
+      "output": "bank account 4111 1111 1111 1111"
+    },
+    {
+      "name": "unspaced card after a bank label stays",
+      "input": "account number: 4111111111111111",
+      "output": "account number: 4111111111111111"
+    },
+    {
+      "name": "account beside a kept card",
+      "input": "bank account 12345678 4111 1111 1111 1111",
+      "output": "bank account [personal-number] 4111 1111 1111 1111"
+    },
+    {
+      "name": "date after a bank label stays",
+      "input": "bank account 2026-12-24",
+      "output": "bank account 2026-12-24"
+    },
+    {
+      "name": "compact date after a bank label stays",
+      "input": "bank account 20261224",
+      "output": "bank account 20261224"
+    },
+    {
+      "name": "day first date after a bank label stays",
+      "input": "account number 24-12-2026",
+      "output": "account number 24-12-2026"
+    },
+    {
+      "name": "month first date after a bank label stays",
+      "input": "account 12-24-2026",
+      "output": "account 12-24-2026"
+    },
+    {
+      "name": "date and time after a bank label stay",
+      "input": "Account 2024-01-15 10:00",
+      "output": "Account 2024-01-15 10:00"
+    },
+    {
+      "name": "date and full time after a bank label stay",
+      "input": "Account 2024-01-15 10-30-59",
+      "output": "Account 2024-01-15 10-30-59"
+    },
+    {
+      "name": "two dates after a bank label stay",
+      "input": "account 2024-01-15 - 2024-02-15",
+      "output": "account 2024-01-15 - 2024-02-15"
+    },
+    {
+      "name": "date and one digit hour after a bank label stay",
+      "input": "bank account 2026-12-24 9:30",
+      "output": "bank account 2026-12-24 9:30"
+    },
+    {
+      "name": "day first date and one digit hour after a hebrew bank label stay",
+      "input": "חשבון בנק 24-12-2026 - 9:05:59",
+      "output": "חשבון בנק 24-12-2026 - 9:05:59"
+    },
+    {
+      "name": "impossible minutes after a date are an account number",
+      "input": "bank account 2026-12-24 9:75",
+      "output": "bank account [personal-number]:75"
+    },
+    {
+      "name": "one digit before minutes without a date is an account number",
+      "input": "bank account 12345678 9:30",
+      "output": "bank account [personal-number]:30"
+    },
+    {
+      "name": "one digit day is not an hour",
+      "input": "bank account 2026-12-2:30",
+      "output": "bank account [personal-number]:30"
+    },
+    {
+      "name": "date and time after an id label stay",
+      "input": "ID 02-12-2026 10:30",
+      "output": "ID 02-12-2026 10:30"
+    },
+    {
+      "name": "day first date and time after an id label stay",
+      "input": "ID 28-12-2026 10:30",
+      "output": "ID 28-12-2026 10:30"
+    },
+    {
+      "name": "impossible date is an account number",
+      "input": "account 2026-02-31",
+      "output": "account [personal-number]"
+    },
+    {
+      "name": "date after a hebrew bank label stays",
+      "input": "חשבון בנק 24-12-2026",
+      "output": "חשבון בנק 24-12-2026"
+    },
+    {
+      "name": "github account stays",
+      "input": "GitHub account 1234567",
+      "output": "GitHub account 1234567"
+    },
+    {
+      "name": "gitlab account number stays",
+      "input": "gitlab.com account number 1234567",
+      "output": "gitlab.com account number 1234567"
+    },
+    {
+      "name": "x account stays",
+      "input": "my X account: 1234567890",
+      "output": "my X account: 1234567890"
+    },
+    {
+      "name": "public user account stays",
+      "input": "GitHub's user account 1234567",
+      "output": "GitHub's user account 1234567"
+    },
+    {
+      "name": "bank named beside a site is masked",
+      "input": "bank X account 1234567",
+      "output": "bank X account [personal-number]"
+    },
+    {
+      "name": "one space after the bank word",
+      "input": "bank GitHub account 1234567",
+      "output": "bank GitHub account [personal-number]"
+    },
+    {
+      "name": "two spaces after the bank word",
+      "input": "bank  X account 1234567",
+      "output": "bank  X account [personal-number]"
+    },
+    {
+      "name": "many spaces after the bank word",
+      "input": "my bank            X account 1234567",
+      "output": "my bank            X account [personal-number]"
+    },
+    {
+      "name": "more spaces than the label window",
+      "input": "bank                                                                      X account 1234567",
+      "output": "bank                                                                      X account [personal-number]"
+    },
+    {
+      "name": "tab after the bank word",
+      "input": "bank\tX account 1234567",
+      "output": "bank\tX account [personal-number]"
+    },
+    {
+      "name": "no-break space after the bank word",
+      "input": "bank X account 1234567",
+      "output": "bank X account [personal-number]"
+    },
+    {
+      "name": "spaced hyphen after the bank word",
+      "input": "bank - X account 1234567",
+      "output": "bank - X account [personal-number]"
+    },
+    {
+      "name": "hyphen after the bank word",
+      "input": "bank-X account 1234567",
+      "output": "bank-X account [personal-number]"
+    },
+    {
+      "name": "colon after the bank word",
+      "input": "Bank: X account 1234567",
+      "output": "Bank: X account [personal-number]"
+    },
+    {
+      "name": "possessive bank before a site",
+      "input": "the bank's  X account 1234567",
+      "output": "the bank's  X account [personal-number]"
+    },
+    {
+      "name": "quoted bank word with a possessive beside a site",
+      "input": "the \"bank\"'s X account 1234567",
+      "output": "the \"bank\"'s X account [personal-number]"
+    },
+    {
+      "name": "branch before a site",
+      "input": "branch  X account 1234567",
+      "output": "branch  X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank, one space",
+      "input": "בנק X account 1234567",
+      "output": "בנק X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank, two spaces",
+      "input": "בנק  X account 1234567",
+      "output": "בנק  X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank, tab",
+      "input": "הבנק\tX account 1234567",
+      "output": "הבנק\tX account [personal-number]"
+    },
+    {
+      "name": "hebrew bank, no-break space",
+      "input": "בנק X account 1234567",
+      "output": "בנק X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank, hyphen",
+      "input": "בנק-X account 1234567",
+      "output": "בנק-X account [personal-number]"
+    },
+    {
+      "name": "hebrew branch before a site",
+      "input": "סניף  X account 1234567",
+      "output": "סניף  X account [personal-number]"
+    },
+    {
+      "name": "bank word on the line above in json",
+      "input": "{\"note\": \"bank\\nX account 1234567\"}",
+      "output": "{\"note\": \"bank\\nX account [personal-number]\"}"
+    },
+    {
+      "name": "spaces before a site stay public",
+      "input": "my   GitHub   account 1234567",
+      "output": "my   GitHub   account 1234567"
+    },
+    {
+      "name": "bank in the sentence before stays public",
+      "input": "I called the bank. GitHub account 1234567",
+      "output": "I called the bank. GitHub account 1234567"
+    },
+    {
+      "name": "two words between the bank word and a site",
+      "input": "the bank follows my GitHub account 1234567",
+      "output": "the bank follows my GitHub account [personal-number]"
+    },
+    {
+      "name": "bank name before a site",
+      "input": "Bank Leumi X account 1234567",
+      "output": "Bank Leumi X account [personal-number]"
+    },
+    {
+      "name": "three words between, the limit",
+      "input": "the bank called about my GitHub account 1234567",
+      "output": "the bank called about my GitHub account [personal-number]"
+    },
+    {
+      "name": "four words between stays public",
+      "input": "the bank called me about my GitHub account 1234567",
+      "output": "the bank called me about my GitHub account 1234567"
+    },
+    {
+      "name": "sentence end after a bank name stays public",
+      "input": "I use Bank Leumi. My GitHub account 1234567",
+      "output": "I use Bank Leumi. My GitHub account 1234567"
+    },
+    {
+      "name": "bank account before a site",
+      "input": "bank account X account 1234567",
+      "output": "bank account X account [personal-number]"
+    },
+    {
+      "name": "branch number before a site",
+      "input": "branch 12 X account 1234567",
+      "output": "branch 12 X account [personal-number]"
+    },
+    {
+      "name": "a hyphenated word counts as one",
+      "input": "Bank Leumi le-Israel head-office X account 1234567",
+      "output": "Bank Leumi le-Israel head-office X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank name before a site",
+      "input": "בנק לאומי X account 1234567",
+      "output": "בנק לאומי X account [personal-number]"
+    },
+    {
+      "name": "hebrew three words between, the limit",
+      "input": "הבנק שאל על חשבוני GitHub account 1234567",
+      "output": "הבנק שאל על חשבוני GitHub account [personal-number]"
+    },
+    {
+      "name": "hebrew four words between stays public",
+      "input": "הבנק שאל אותי על חשבוני GitHub account 1234567",
+      "output": "הבנק שאל אותי על חשבוני GitHub account 1234567"
+    },
+    {
+      "name": "hebrew sentence end between stays public",
+      "input": "הלכתי לבנק לאומי. GitHub account 1234567",
+      "output": "הלכתי לבנק לאומי. GitHub account 1234567"
+    },
+    {
+      "name": "hebrew abbreviation counts as one word",
+      "input": "בנק לאומי לישראל בע\"מ X account 1234567",
+      "output": "בנק לאומי לישראל בע\"מ X account [personal-number]"
+    },
+    {
+      "name": "hebrew branch name before a site",
+      "input": "סניף רחוב הרצל X account 1234567",
+      "output": "סניף רחוב הרצל X account [personal-number]"
+    },
+    {
+      "name": "bank word outside the label window",
+      "input": "bank aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb X account 1234567",
+      "output": "bank aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb X account [personal-number]"
+    },
+    {
+      "name": "long prose before a site stays public",
+      "input": "we moved every one of our small open tools over to my new GitHub account 1234567",
+      "output": "we moved every one of our small open tools over to my new GitHub account 1234567"
+    },
+    {
+      "name": "bank account after a site name",
+      "input": "GitHub pays my bank account 12345678",
+      "output": "GitHub pays my bank account [personal-number]"
+    },
+    {
+      "name": "id then a phone stays",
+      "input": "ת.ז 123456782 0501234567",
+      "output": "ת.ז 123456782 0501234567"
+    },
+    {
+      "name": "id then a short number stays",
+      "input": "ID 123456782 42",
+      "output": "ID 123456782 42"
+    },
+    {
+      "name": "id then a card",
+      "input": "passport 123456782 4111 1111 1111 1111",
+      "output": "passport [personal-number] 4111 1111 1111 1111"
+    },
+    {
+      "name": "eight digit id then a number stays",
+      "input": "ת.ז 12345674 42",
+      "output": "ת.ז 12345674 42"
+    },
+    {
+      "name": "wrong checksum then a number stays",
+      "input": "passport 123456789 42",
+      "output": "passport 123456789 42"
+    },
+    {
+      "name": "json key stays",
+      "input": "{\"passport 123456782\": \"a\", \"passport 000000000\": \"b\"}",
+      "output": "{\"passport 123456782\": \"a\", \"passport 000000000\": \"b\"}"
+    },
+    {
+      "name": "json key stays and its value is masked",
+      "input": "{\"passport 123456782\": \"passport 123456782\"}",
+      "output": "{\"passport 123456782\": \"passport [personal-number]\"}"
+    },
+    {
+      "name": "json key at a line start stays",
+      "input": "{\n\"a\": 1,\n\"passport 123456782\"\n: \"ID 123456782\"\n}",
+      "output": "{\n\"a\": 1,\n\"passport 123456782\"\n: \"ID [personal-number]\"\n}"
+    },
+    {
+      "name": "json words python writes",
+      "input": "{\"a\": NaN, \"b\": [Infinity, -Infinity], \"note\": \"passport 123456782\"}",
+      "output": "{\"a\": NaN, \"b\": [Infinity, -Infinity], \"note\": \"passport [personal-number]\"}"
+    },
+    {
+      "name": "hebrew vowel points do not split a word",
+      "input": "בנק קַטָן אחד שני X account 1234567",
+      "output": "בנק קַטָן אחד שני X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank written with vowel points",
+      "input": "בָּנְק X account 1234567",
+      "output": "בָּנְק X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank with vowel points and a short number",
+      "input": "בָּנְק X account 12345",
+      "output": "בָּנְק X account [personal-number]"
+    },
+    {
+      "name": "bank, a long gap, a site and a short number",
+      "input": "bank                                                                                X account 12345",
+      "output": "bank                                                                                X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank, a long gap, a site and a short number",
+      "input": "בנק                                                                                X account 12345",
+      "output": "בנק                                                                                X account [personal-number]"
+    },
+    {
+      "name": "riverbank is not a bank word",
+      "input": "riverbank X account 1234567",
+      "output": "riverbank X account 1234567"
+    },
+    {
+      "name": "databank is not a bank word",
+      "input": "the databank GitHub account 1234567",
+      "output": "the databank GitHub account 1234567"
+    },
+    {
+      "name": "hyphen before a bank word",
+      "input": "e-bank X account 1234567",
+      "output": "e-bank X account [personal-number]"
+    },
+    {
+      "name": "git branch before a site",
+      "input": "git branch: GitHub account 1234567",
+      "output": "git branch: GitHub account [personal-number]"
+    },
+    {
+      "name": "hebrew prefix on the bank word",
+      "input": "בבנק X account 1234567",
+      "output": "בבנק X account [personal-number]"
+    },
+    {
+      "name": "hebrew long prefix on the bank word",
+      "input": "מהבנק X account 1234567",
+      "output": "מהבנק X account [personal-number]"
+    },
+    {
+      "name": "Ltd. does not end the sentence",
+      "input": "Bank Leumi Ltd. X account 1234567",
+      "output": "Bank Leumi Ltd. X account [personal-number]"
+    },
+    {
+      "name": "no. does not end the sentence",
+      "input": "Bank no. 10 X account 1234567",
+      "output": "Bank no. 10 X account [personal-number]"
+    },
+    {
+      "name": "Inc. does not end the sentence",
+      "input": "First Bank Inc. X account 1234567",
+      "output": "First Bank Inc. X account [personal-number]"
+    },
+    {
+      "name": "Co. does not end the sentence",
+      "input": "bank & Co. X account 1234567",
+      "output": "bank & Co. X account [personal-number]"
+    },
+    {
+      "name": "Corp. does not end the sentence",
+      "input": "Bank Corp. X account 1234567",
+      "output": "Bank Corp. X account [personal-number]"
+    },
+    {
+      "name": "St. does not end the sentence",
+      "input": "Bank St. James X account 1234567",
+      "output": "Bank St. James X account [personal-number]"
+    },
+    {
+      "name": "a dot after a digit does not end the sentence",
+      "input": "bank branch 10. X account 1234567",
+      "output": "bank branch 10. X account [personal-number]"
+    },
+    {
+      "name": "initials do not end the sentence",
+      "input": "Bank of N.Y. X account 1234567",
+      "output": "Bank of N.Y. X account [personal-number]"
+    },
+    {
+      "name": "a dot inside a word does not end the sentence",
+      "input": "bank.com X account 1234567",
+      "output": "bank.com X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank with an abbreviation",
+      "input": "בנק לאומי Ltd. X account 1234567",
+      "output": "בנק לאומי Ltd. X account [personal-number]"
+    },
+    {
+      "name": "a cut abbreviation does not hide the bank word",
+      "input": "Bank Leumi Ltd.                                                    X account 1234567",
+      "output": "Bank Leumi Ltd.                                                    X account [personal-number]"
+    },
+    {
+      "name": "sentence end after the bank stays public",
+      "input": "I went to the bank. My X account 1234567",
+      "output": "I went to the bank. My X account 1234567"
+    },
+    {
+      "name": "hebrew sentence end after the bank stays public",
+      "input": "הייתי בבנק. X account 1234567",
+      "output": "הייתי בבנק. X account 1234567"
+    },
+    {
+      "name": "exclamation mark ends the sentence",
+      "input": "to the bank! My X account 1234567",
+      "output": "to the bank! My X account 1234567"
+    },
+    {
+      "name": "a longer word ending like an abbreviation ends the sentence",
+      "input": "the bank has a disco. My X account 1234567",
+      "output": "the bank has a disco. My X account 1234567"
+    },
+    {
+      "name": "a exclamation mark after a cut word ends the sentence",
+      "input": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp! X account 1234567",
+      "output": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp! X account 1234567"
+    },
+    {
+      "name": "a question mark after a cut word ends the sentence",
+      "input": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp? X account 1234567",
+      "output": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp? X account 1234567"
+    },
+    {
+      "name": "a cjk full stop after a cut word ends the sentence",
+      "input": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp。 X account 1234567",
+      "output": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp。 X account 1234567"
+    },
+    {
+      "name": "a full-width exclamation mark after a cut word ends the sentence",
+      "input": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp！ X account 1234567",
+      "output": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp！ X account 1234567"
+    },
+    {
+      "name": "a full-width question mark after a cut word ends the sentence",
+      "input": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp？ X account 1234567",
+      "output": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp？ X account 1234567"
+    },
+    {
+      "name": "a dot after a cut word may follow an abbreviation",
+      "input": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp. X account 1234567",
+      "output": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp. X account [personal-number]"
+    },
+    {
+      "name": "four whole words in view after a long gap",
+      "input": "bank                                                                                red blue green black X account 1234567",
+      "output": "bank                                                                                red blue green black X account 1234567"
+    },
+    {
+      "name": "three whole words in view after a long gap",
+      "input": "bank                                                                                red blue green X account 1234567",
+      "output": "bank                                                                                red blue green X account [personal-number]"
+    },
+    {
+      "name": "hebrew ltd. does not end the sentence",
+      "input": "בנק לאומי בע\"מ. X account 1234567",
+      "output": "בנק לאומי בע\"מ. X account [personal-number]"
+    },
+    {
+      "name": "hebrew ltd. with a gershayim does not end the sentence",
+      "input": "בנק לאומי בע״מ. X account 1234567",
+      "output": "בנק לאומי בע״מ. X account [personal-number]"
+    }
+  ]
+}

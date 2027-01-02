@@ -51,7 +51,7 @@ import XCTest
             UploadCase(name: "drive-error-red", progress: try progress(),
                        driveFault: .init(text: Say.signedOutValue, severity: .red)),
             UploadCase(name: "drive-error-amber", progress: try progress(),
-                       driveFault: .init(text: Say.lastUpload(NDFormat.ageText(27 * 3600)), severity: .orange)),
+                       driveFault: .init(text: Say.databaseAgo(NDFormat.ageText(27 * 3600)), severity: .orange)),
             UploadCase(name: "many-hours", progress: try progress(confirmed: 61, checkpointAge: 40, startedAgo: 20 * 3600)),
         ]
     }

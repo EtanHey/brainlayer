@@ -100,6 +100,8 @@ def _build_db(path: Path, case: CaseDefinition, pid_root: Path) -> None:
             "actor = 'fixture-builder', duration_seconds = 0 WHERE from_pattern = 'runtime-ddl'",
             (GENERATED_AT.timestamp(),),
         )
+        # The store sampled those uuids into its planner statistics before they were pinned; sample again.
+        store.conn.execute("ANALYZE migration_events")
         if case.failure == "missing_source_class":
             store.conn.execute("DROP INDEX idx_chunks_source_class")
             store.conn.execute("ALTER TABLE chunks DROP COLUMN source_class")

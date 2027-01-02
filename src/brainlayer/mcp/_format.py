@@ -447,7 +447,9 @@ def format_digest_result(result: dict) -> str:
     return "\n".join(lines)
 
 
-def format_kg_search(entity_name: str, results: list[dict], facts: list[dict], query: str) -> str:
+def format_kg_search(
+    entity_name: str, results: list[dict], facts: list[dict], query: str, *, detail: str = "compact"
+) -> str:
     """Format entity-aware KG hybrid search results."""
     total = len(results)
     lines = [f'## Search results for "{_truncate(query, 50)}" - {total} of {total} shown']
@@ -474,5 +476,9 @@ def format_kg_search(entity_name: str, results: list[dict], facts: list[dict], q
         lines.append(f"### {i + 1}. {title}")
         lines.append(f"- Source: {source}")
         lines.append(f"- Date: {date}")
-        lines.append(f"- Preview: {_truncate(snippet or summary, 200)}")
+        if detail == "full":
+            lines.append(f"- ID: {r['chunk_id']}")
+            lines.extend(["- Content:", "", r["content"]])
+        else:
+            lines.append(f"- Preview: {_truncate(snippet or summary, 200)}")
     return "\n".join(lines)

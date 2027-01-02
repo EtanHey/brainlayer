@@ -345,6 +345,9 @@ class TestHealthScoring:
 
     def test_score_module_importable(self):
         """The scoring module should be importable."""
+        from scripts import score_entity_health
+
+        assert callable(score_entity_health.score_entity)
 
     def test_load_contracts(self, contracts_path):
         from scripts.score_entity_health import load_contracts
@@ -414,8 +417,7 @@ class TestHealthScoring:
 
         contracts = load_contracts(str(contracts_path))
         result = score_entity(populated_store, "ent-coach", "agent", contracts["agent"])
-        # capabilities is partially there in metadata, memory_domains is missing
-        assert isinstance(result["missing_required"], list)
+        assert result["missing_required"] == ["memory_domains"]
 
     def test_tool_entity_scoring(self, populated_store, contracts_path):
         """BrainLayer (tool) should also get scored."""

@@ -123,3 +123,22 @@ def test_sampler_rejects_live_production_db_path():
             snapshot_path="~/.local/share/brainlayer/brainlayer.db",
             output_path="/tmp/unused.jsonl",
         )
+
+
+def test_sampler_protects_both_homes_after_home_changes(tmp_path, monkeypatch):
+    from brainlayer.eval import enrichment_gold
+
+    relative = ".local/share/brainlayer/brainlayer.db"
+    original = tmp_path / "original" / relative
+    current = tmp_path / "current" / relative
+    monkeypatch.setattr(enrichment_gold, "LIVE_BRAINLAYER_DB", original)
+    monkeypatch.setenv("HOME", str(tmp_path / "current"))
+
+    for live in (original, current):
+        live.parent.mkdir(parents=True)
+        live.touch()
+        alias = live.parent / "alias.db"
+        alias.symlink_to(live)
+        for path in (live, alias):
+            with pytest.raises(ValueError, match="live BrainLayer DB"):
+                enrichment_gold.sample_enrichment_gold(snapshot_path=path, output_path=tmp_path / "unused.jsonl")

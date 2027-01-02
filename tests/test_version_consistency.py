@@ -61,13 +61,22 @@ end
 """,
         encoding="utf-8",
     )
+    (tap_root / "Formula").mkdir()
+    _write_formula(tap_root, package_version)
     return fixture_root, tap_root, package_version
+
+
+def _write_formula(tap_root: Path, version: str) -> None:
+    (tap_root / "Formula/brainlayer.rb").write_text(
+        f'class Brainlayer < Formula\n  url "https://example.invalid/brainlayer-{version}.tar.gz"\nend\n'
+    )
 
 
 def _run(
     fixture_root: Path,
     tap_root: Path,
     *,
+    args: tuple[str, ...] = (),
     git_tag: str | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -79,7 +88,7 @@ def _run(
     }
     if git_tag is not None:
         env["BRAINLAYER_VERSION_CHECK_GIT_TAG"] = git_tag
-    return subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True, env=env, timeout=30)
+    return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True, env=env, timeout=30)
 
 
 def _write_cask_version(tap_root: Path, version: str) -> None:
@@ -159,6 +168,7 @@ def test_version_check_accepts_four_part_interim_with_three_part_bundle_short_ve
     cask = tap_root / "Casks" / "brainbar.rb"
     cask.write_text(cask.read_text(encoding="utf-8").replace(package_version, interim_version), encoding="utf-8")
 
+    _write_formula(tap_root, interim_version)
     result = _run(fixture_root, tap_root, git_tag=f"v{interim_version}")
 
     assert result.returncode == 0, result.stderr
@@ -184,17 +194,17 @@ def test_version_check_allows_lagging_cask_with_a_stated_reason(tmp_path: Path) 
         fixture_root,
         tap_root,
         git_tag=f"v{package_version}",
-        extra_env={"BRAINLAYER_VERSION_CHECK_CASK_LAG_REASON": "no BrainBar release for 1.5.11"},
+        extra_env={"BRAINLAYER_VERSION_CHECK_CASK_LAG_REASON": f"no BrainBar release for {package_version}"},
     )
 
     assert result.returncode == 0, result.stderr
     assert (
         f"WARN: Casks/brainbar.rb is 1.5.9 (package {package_version}) "
-        "— allowed: no BrainBar release for 1.5.11" in result.stdout
+        f"— allowed: no BrainBar release for {package_version}" in result.stdout
     )
     assert (
         f"PASS: BrainLayer/BrainBar {package_version} release metadata is consistent "
-        "(cask 1.5.9 lag allowed: no BrainBar release for 1.5.11)" in result.stdout
+        f"(cask 1.5.9 lag allowed: no BrainBar release for {package_version})" in result.stdout
     )
 
 
@@ -217,7 +227,7 @@ def test_version_check_fails_when_cask_is_ahead_even_with_a_reason(tmp_path: Pat
         fixture_root,
         tap_root,
         git_tag=f"v{package_version}",
-        extra_env={"BRAINLAYER_VERSION_CHECK_CASK_LAG_REASON": "no BrainBar release for 1.5.11"},
+        extra_env={"BRAINLAYER_VERSION_CHECK_CASK_LAG_REASON": f"no BrainBar release for {package_version}"},
     )
 
     assert result.returncode == 1
@@ -233,7 +243,7 @@ def test_version_check_fails_for_an_uncomparable_cask_version_even_with_a_reason
         fixture_root,
         tap_root,
         git_tag=f"v{package_version}",
-        extra_env={"BRAINLAYER_VERSION_CHECK_CASK_LAG_REASON": "no BrainBar release for 1.5.11"},
+        extra_env={"BRAINLAYER_VERSION_CHECK_CASK_LAG_REASON": f"no BrainBar release for {package_version}"},
     )
 
     assert result.returncode == 1
@@ -340,8 +350,8 @@ def test_version_check_ignores_an_inherited_cask_lag_reason(tmp_path: Path, monk
     reason, allowed the lag, returned 0, and this file's two "fails without a reason" tests went
     RED for a change that had nothing to do with them.
     """
-    monkeypatch.setenv("BRAINLAYER_VERSION_CHECK_CASK_LAG_REASON", "operator's own release reason")
     fixture_root, tap_root, package_version = _copy_version_fixture(tmp_path)
+    monkeypatch.setenv("BRAINLAYER_VERSION_CHECK_CASK_LAG_REASON", f"no BrainBar release for {package_version}")
     _write_cask_version(tap_root, "1.5.9")
 
     result = _run(fixture_root, tap_root, git_tag=f"v{package_version}")
@@ -404,3 +414,90 @@ def test_installed_mode_ignores_stale_sibling_checkout_and_git_tag(tmp_path):
     )
     assert result.returncode == 1
     assert "BrainBar=0.0.1" in result.stderr
+
+
+@pytest.mark.parametrize("lag", [False, True])
+@pytest.mark.parametrize("actual", ["0.0.1", "99.0.0", "missing", "unreadable", "unresolved"])
+def test_formula_required_even_with_cask_allowance(tmp_path, actual, lag):
+    root, tap, version = _copy_version_fixture(tmp_path)
+    formula = tap / "Formula/brainlayer.rb"
+    if actual == "missing":
+        formula.unlink()
+    elif actual == "unreadable":
+        formula.write_bytes(b"\xff")
+    elif actual == "unresolved":
+        formula.write_text(f'class Brainlayer < Formula\n  resource "other" do\n    version "{version}"\n  end\nend\n')
+    else:
+        _write_formula(tap, actual)
+    env = {}
+    if lag:
+        _write_cask_version(tap, "0.0.1")
+        env["BRAINLAYER_VERSION_CHECK_CASK_LAG_REASON"] = f"no BrainBar release for {version}"
+    result = _run(root, tap, git_tag=f"v{version}", extra_env=env)
+    assert result.returncode == 1
+    assert f"Formula/brainlayer.rb version is '{actual}', expected '{version}'" in result.stderr
+
+
+@pytest.mark.parametrize("reason", ["because", "no BrainBar release for 0.0.1", "no BrainBar release for {version} "])
+def test_lag_requires_exact_reason(tmp_path, reason):
+    root, tap, version = _copy_version_fixture(tmp_path)
+    _write_cask_version(tap, "0.0.1")
+    result = _run(
+        root,
+        tap,
+        git_tag=f"v{version}",
+        extra_env={"BRAINLAYER_VERSION_CHECK_CASK_LAG_REASON": reason.format(version=version)},
+    )
+    assert result.returncode == 1
+    assert f"no BrainBar release for {version}" in result.stderr
+
+
+def test_stable_version_stanza_overrides_url(tmp_path):
+    root, tap, version = _copy_version_fixture(tmp_path)
+    formula = tap / "Formula/brainlayer.rb"
+    formula.write_text(
+        'class Brainlayer < Formula\n  stable do\n    url "https://example.invalid/latest"\n'
+        f'    version "{version}"\n  end\nend\n'
+    )
+    assert _run(root, tap, git_tag=f"v{version}").returncode == 0
+    _write_formula(tap, version)
+    formula.write_text(formula.read_text().replace("\nend", '\n  version "0.0.1"\nend'))
+    assert _run(root, tap, git_tag=f"v{version}").returncode == 1
+
+
+@pytest.mark.parametrize("actual", ["0.0.1", "99.0.0", "unknown"])
+def test_before_tap_update_only_allows_older_formula(tmp_path, actual):
+    root, tap, version = _copy_version_fixture(tmp_path)
+    _write_formula(tap, actual)
+    result = _run(root, tap, git_tag=f"v{version}", args=("--before-tap-update",))
+    if actual == "0.0.1":
+        assert result.returncode == 0
+        assert "PASS: --before-tap-update only" in result.stdout
+        assert "WARN" in result.stdout
+    else:
+        assert result.returncode == 1
+
+
+@pytest.mark.parametrize("cask", ["0.0.1", "99.0.0"])
+def test_before_tap_update_allows_formula_and_cask_to_be_older(tmp_path, cask):
+    # The app is built from the tag, so both tap files are still old in every normal release.
+    root, tap, version = _copy_version_fixture(tmp_path)
+    _write_formula(tap, "0.0.1")
+    _write_cask_version(tap, cask)
+    assert _run(root, tap, git_tag=f"v{version}").returncode == 1
+    result = _run(root, tap, git_tag=f"v{version}", args=("--before-tap-update",))
+    if cask == "0.0.1":
+        assert result.returncode == 0
+        assert result.stdout.count("WARN") == 2
+    else:
+        assert result.returncode == 1
+        assert f"Casks/brainbar.rb version is '{cask}'" in result.stderr
+
+
+def test_commented_formula_line_does_not_count(tmp_path):
+    root, tap, version = _copy_version_fixture(tmp_path)
+    _write_formula(tap, "0.0.1")
+    formula = tap / "Formula/brainlayer.rb"
+    good = f'  # url "https://example.invalid/brainlayer-{version}.tar.gz"\n'
+    formula.write_text(formula.read_text().replace("  url", good + "  url", 1))
+    assert _run(root, tap, git_tag=f"v{version}").returncode == 1

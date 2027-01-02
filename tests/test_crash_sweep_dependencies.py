@@ -16,8 +16,14 @@ def load_gate():
     return gate
 
 
-def test_every_marked_sweep_and_transitive_dependency_requires_sweeps():
-    gate = load_gate()
+@pytest.fixture(scope="module")
+def repo_gate():
+    """One scan of this repository for the whole file; tests on an invented tree load their own gate."""
+    return load_gate()
+
+
+def test_every_marked_sweep_and_transitive_dependency_requires_sweeps(repo_gate):
+    gate = repo_gate
     reached = gate.sweep_dependencies()
     marked = {
         path.relative_to(ROOT).as_posix()
@@ -48,6 +54,8 @@ def test_every_marked_sweep_and_transitive_dependency_requires_sweeps():
         "scripts/run_tests.sh",
         "scripts/check_stray_apps.py",
         "src/brainlayer/vector_store.py",  # Imported by the recovery-oracle collection conftest.
+        "src/brainlayer/mcp/tools.py",  # Loaded on first use by its package, through a literal name.
+        "src/brainlayer/mcp/search_handler.py",
         "tests/benchmarks/conftest.py",
         "tests/recovery_oracle/conftest.py",
     } <= reached
@@ -90,8 +98,8 @@ def test_added_sweep_imports_are_followed_without_updating_a_path_list(tmp_path)
         assert gate.required("pull_request", [name], [], root=tmp_path), name
 
 
-def test_withdrawn_unrelated_modules_skip_the_migration_sweeps():
-    gate = load_gate()
+def test_withdrawn_unrelated_modules_skip_the_migration_sweeps(repo_gate):
+    gate = repo_gate
     for name in ("maintenance_calendar", "maintenance", "watcher", "watcher_bridge", "backup_daily"):
         path = f"src/brainlayer/{name}.py"
         assert path not in gate.sweep_dependencies()
@@ -112,6 +120,15 @@ def test_unresolved_import_fails_instead_of_skipping_sweeps(tmp_path, module):
         gate.sweep_dependencies(tmp_path)
 
 
+def test_the_runner_needs_no_model_library_to_follow_the_imports(monkeypatch):
+    """The selector's runner has none of these; one it cannot place stops every pull request."""
+    gate = load_gate()
+    absent = {"sentence_transformers", "transformers", "torch", "tokenizers", "safetensors"}
+    original = gate.external_module
+    monkeypatch.setattr(gate, "external_module", lambda name: name.split(".")[0] not in absent and original(name))
+    assert "src/brainlayer/bge_direct.py" in gate.sweep_dependencies()
+
+
 def test_declared_optional_dependency_does_not_require_loading_its_model(tmp_path, monkeypatch):
     gate = load_gate()
     (tmp_path / "tests").mkdir()
@@ -124,6 +141,28 @@ def test_declared_optional_dependency_does_not_require_loading_its_model(tmp_pat
         gate, "external_module", lambda name: False if name == "tree_sitter_languages" else original(name)
     )
     assert "tests/test_cut.py" in gate.sweep_dependencies(tmp_path)
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_drive_client_import_requires_its_declared_distribution(tmp_path, monkeypatch, declared):
+    gate = load_gate()
+    monkeypatch.setattr(gate, "external_module", lambda name: name == "pytest")
+    (tmp_path / "tests").mkdir()
+    sweep = "tests/test_cut.py"
+    (tmp_path / sweep).write_text("""\
+import pytest
+from googleapiclient.discovery import build
+@pytest.mark.crash_sweep
+def test_cut(): pass
+""")
+    dependencies = '["google-api-python-client>=2.0"]' if declared else "[]"
+    (tmp_path / "pyproject.toml").write_text(f"[project]\ndependencies = {dependencies}\n")
+
+    if declared:
+        assert gate.required("pull_request", [sweep], [], root=tmp_path)
+    else:
+        with pytest.raises(RuntimeError, match=r"Unresolved import 'googleapiclient\.discovery'"):
+            gate.sweep_dependencies(tmp_path)
 
 
 def test_external_resolution_does_not_execute_package_initializers(tmp_path, monkeypatch):

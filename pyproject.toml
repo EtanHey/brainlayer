@@ -1,6 +1,6 @@
 [project]
 name = "brainlayer"
-version = "1.6.21"
+version = "1.6.55"
 description = "Persistent local memory for AI agents — 16 BrainBar MCP tools, semantic search, knowledge graph, SQLite"
 license = {text = "Apache-2.0"}
 readme = "README.md"
@@ -9,11 +9,13 @@ keywords = ["mcp", "memory", "knowledge-graph", "ai-agent", "claude", "semantic-
 requires-python = ">=3.11"
 dependencies = [
     # Vector DB (sqlite-vec via APSW)
-    "apsw>=3.45.0",
+    "apsw>=3.49.0",
     "sqlite-vec>=0.1.3",  # CVE-2024-46488 fixed in 0.1.3
 
     # Embeddings (local bge-large-en-v1.5)
     "sentence-transformers>=2.2.0",
+    "tokenizers>=0.23.1,<1",  # Imported by bge_direct; transformers asks for the same floor
+    "safetensors>=0.8.0,<1",  # Imported by bge_direct; transformers asks for the same floor
 
     # MCP server
     "mcp>=2.0.0,<3.0.0",
@@ -76,6 +78,7 @@ telemetry = [
 ]
 dev = [
     "deepchecks>=0.19.1",
+    "httpx>=0.27",  # Tests only: the retirement guards prove an installed httpx is refused
     "numpy<2",
     "pytest>=7.3.0",
     "pytest-asyncio>=0.21.0",

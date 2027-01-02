@@ -165,16 +165,11 @@ def run_temporal_chains(
     Returns:
         Dict with counts: files_analyzed, chains_created
     """
-    if force:
-        vector_store.clear_topic_chains(project)
-
-    # Check if chains already exist
-    stats = vector_store.get_topic_chain_stats()
-    if stats["total_chains"] > 0 and not force:
-        logger.info(
-            "Topic chains already exist (%d chains). Use --force to rebuild.",
-            stats["total_chains"],
-        )
+    project = project or None
+    cursor = vector_store.conn.cursor()
+    scope_query = "SELECT 1 FROM topic_chains WHERE project IS ? LIMIT 1"
+    if not force and cursor.execute(scope_query, (project,)).fetchone():
+        logger.info("Topic chains already exist for this scope. Use --force to rebuild.")
         return {
             "files_analyzed": 0,
             "chains_created": 0,
@@ -189,13 +184,29 @@ def run_temporal_chains(
 
     # Build chains
     chains = build_topic_chains(file_map, project=project)
+    if chains and (project or not force):
+        # Global rows can span projects. Reuse the exact directed link without
+        # claiming ownership of it or collapsing links on different files.
+        query = "SELECT file_path, session_a, session_b FROM topic_chains"
+        if project:
+            query += " WHERE project IS NULL"
+        pending = {(c["file_path"], c["session_a"], c["session_b"]): c for c in chains}
+        for link in cursor.execute(query):
+            pending.pop(link, None)
+        chains = list(pending.values())
+        if not chains and not force:
+            return {"files_analyzed": 0, "chains_created": 0}
     logger.info("Found %d topic chains", len(chains))
 
-    # Store
-    if chains:
-        count = vector_store.store_topic_chains(chains)
-    else:
-        count = 0
+    # A single published row marks the scope complete. Clear and publish together,
+    # after the file history and links have been built outside the write transaction.
+    count = 0
+    if force or chains:
+        with vector_store.conn:
+            if force:
+                vector_store.clear_topic_chains(project)
+            if chains:
+                count = vector_store.store_topic_chains(chains)
 
     return {
         "files_analyzed": len(file_map),

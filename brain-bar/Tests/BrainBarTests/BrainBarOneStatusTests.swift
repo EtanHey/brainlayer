@@ -149,9 +149,7 @@ final class BrainBarOneStatusTests: XCTestCase {
     }
 
     private func rig(_ inputs: BrainBarStatusInputs) throws -> Rig {
-        guard case let .readable(base) = BrainBarDashboardFixture.healthyObservabilityResult else {
-            throw XCTSkip("fixture must be readable")
-        }
+        let base = try BrainBarDashboardFixture.healthyObservabilityResult.requiredFixtureDocument()
         let backups: ObservabilityDocument.Backups = if case let .measured(value) = inputs.backups { value } else { T.backups() }
         let document = base.replacingBackupsForStatusTests(backups, generatedAt: inputs.now)
         var config = BrainLayerConfig.defaultConfig

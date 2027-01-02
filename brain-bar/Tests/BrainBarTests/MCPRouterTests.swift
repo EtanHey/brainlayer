@@ -151,6 +151,27 @@ final class MCPRouterTests: XCTestCase {
         XCTAssertEqual((experimental?["claude/channel"] as? [String: Any])?.isEmpty, true)
     }
 
+    func testInitializeReturnsBrainLayerIdentity() throws {
+        let router = MCPRouter(profile: "full", backupWriterStartedAtUnix: 1_234.5,
+                               serverVersion: "9.8.7")
+        let response = router.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize"])
+        let result = try XCTUnwrap(response["result"] as? [String: Any])
+        let info = try XCTUnwrap(result["serverInfo"] as? [String: Any])
+        XCTAssertEqual(info["name"] as? String, "brainbar")
+        XCTAssertEqual(info["version"] as? String, "9.8.7")
+        XCTAssertEqual(info["title"] as? String, "BrainLayer")
+        XCTAssertEqual(info["description"] as? String,
+                       "Persistent local memory: semantic search, knowledge graph, SQLite, and 16 BrainBar MCP tools.")
+        XCTAssertEqual(info["websiteUrl"] as? String, "https://brainlayer.etanheyman.com")
+        let icons = try XCTUnwrap(info["icons"] as? [[String: Any]])
+        XCTAssertEqual(icons.count, 1)
+        XCTAssertEqual(icons.first?["src"] as? String, "https://brainlayer.etanheyman.com/logos/brainlayer.svg")
+        XCTAssertEqual(icons.first?["mimeType"] as? String, "image/svg+xml")
+        XCTAssertEqual(icons.first?["sizes"] as? [String], ["any"])
+        XCTAssertEqual(info["backupWriterStartedAtUnix"] as? Double, 1_234.5)
+        XCTAssertEqual(info["backupSnapshotInProgress"] as? Bool, false)
+    }
+
     func testResourcesListReturnsNoPreloadedResources() throws {
         let tempDB = brainBarTestTemporaryPath() + "brainbar-resources-\(UUID().uuidString).db"
         defer { removeBrainBarTestDatabase(tempDB) }
@@ -530,7 +551,8 @@ final class MCPRouterTests: XCTestCase {
                 metadata: [
                     "content": "helper must not overwrite MCP content",
                     "isError": true,
-                    "structuredContent": ["query": "techgym speakers workshop"]
+                    "structuredContent": ["query": "techgym speakers workshop"],
+                    "limits": ["speakers-workshop", NSNull(), NSNull(), NSNull(), 8.0] as [Any]
                 ]
             )
         )
@@ -542,6 +564,7 @@ final class MCPRouterTests: XCTestCase {
             "id": 17,
             "method": "tools/call",
             "params": [
+                "_meta": ["brainlayer/timing": true],
                 "name": "brain_search",
                 "arguments": [
                     "query": "techgym speakers workshop",
@@ -571,8 +594,9 @@ final class MCPRouterTests: XCTestCase {
         XCTAssertEqual(helper.requests.first?["importance_min"] as? Double, 8)
         XCTAssertEqual(helper.requests.first?["detail"] as? String, "compact")
         XCTAssertNotNil(result["structuredContent"])
-        let route = try XCTUnwrap(result["_meta"] as? [String: String])
-        XCTAssertEqual(route, ["s": "h"])
+        let route = try XCTUnwrap(result["_meta"] as? [String: Any])
+        XCTAssertNotNil(route["ms"] as? [String: Decimal])
+        XCTAssertEqual(route["s"] as? String, "h")
         XCTAssertNil((result["structuredContent"] as? [String: Any])?["query"])
         XCTAssertNil(result["isError"], "Hybrid helper metadata must not overwrite reserved MCP result keys.")
         XCTAssertNotNil(result["content"] as? [[String: Any]], "Hybrid helper metadata must not overwrite MCP content.")
@@ -596,7 +620,7 @@ final class MCPRouterTests: XCTestCase {
     func testBrainSearchFullHybridGatesOnlyKGPreamble() throws {
         let path = NSTemporaryDirectory() + "diet-full-\(UUID().uuidString).db"
         let db = BrainDatabase(path: path)
-        defer { db.close(); try? FileManager.default.removeItem(atPath: path) }
+        defer { db.close(); removeBrainBarTestDatabase(path) }
         let preamble = "## Search results for fixture\n\n### KG Facts for Fixture\n- fixture depends_on target\n"
         let body = "\n### 1. Fixture preview\n- ID: full-id\n- Preview: Body mentions KG Facts and must survive"
         let helper = RecordingHybridSearchClient(response: HybridSearchResponse(
@@ -620,7 +644,7 @@ final class MCPRouterTests: XCTestCase {
     func testBrainSearchHybridCompactUsesCanonicalPointersAndPreservesMetadata() throws {
         let path = NSTemporaryDirectory() + "diet-hybrid-\(UUID().uuidString).db"
         let db = BrainDatabase(path: path)
-        defer { db.close(); try? FileManager.default.removeItem(atPath: path) }
+        defer { db.close(); removeBrainBarTestDatabase(path) }
         let structured: [String: Any] = [
             "total": 1, "results": [["chunk_id": "hybrid-canonical-id", "score": 0.9876,
                                      "project": "fixture", "date": "2026-10-01", "snippet": "Hybrid fixture preview",
@@ -709,6 +733,7 @@ final class MCPRouterTests: XCTestCase {
             "id": 177,
             "method": "tools/call",
             "params": [
+                "_meta": ["brainlayer/timing": true],
                 "name": "brain_search",
                 "arguments": ["query": "fallback", "num_results": 3]
             ] as [String: Any]
@@ -722,9 +747,10 @@ final class MCPRouterTests: XCTestCase {
         XCTAssertTrue(text.contains("fallback result from BrainBar database search"), text)
         XCTAssertTrue(text.contains("fallback-fts"), "Compact results retain canonical chunk IDs")
         XCTAssertNil(result["structuredContent"])
-        let route = try XCTUnwrap(result["_meta"] as? [String: String])
-        XCTAssertEqual(route["s"], "l")
-        XCTAssertEqual(route["why"], "helper_error")
+        let route = try XCTUnwrap(result["_meta"] as? [String: Any])
+        XCTAssertNotNil(route["ms"] as? [String: Decimal])
+        XCTAssertEqual(route["s"] as? String, "l")
+        XCTAssertEqual(route["why"] as? String, "helper_error")
     }
 
     func testBrainSearchFallsBackToBrainBarDatabaseWhenHybridHelperReturnsEmptyResults() throws {
@@ -763,6 +789,39 @@ No results found.
         let text = try toolText(response)
         XCTAssertTrue(text.contains("brainlayer live search fallback result from Swift database"), text)
         XCTAssertFalse(text.contains("No results found."), text)
+
+        // A correct empty helper answer must stay empty on the local retry.
+        db.exec("UPDATE chunks SET tags = '[\"axb\"]' WHERE id = 'empty-helper-fallback-result'")
+        let mismatch = try toolText(router.handle(toolCall(id: 180, name: "brain_search", arguments: [
+            "query": "brainlayer", "tag": "a_b"
+        ])))
+        XCTAssertTrue(mismatch.contains("No results found."), mismatch)
+        db.exec("ALTER TABLE chunks ADD COLUMN invalid_at TEXT")
+        db.exec("UPDATE chunks SET invalid_at = '2026-01-01' WHERE id = 'empty-helper-fallback-result'")
+        let retired = try toolText(router.handle(toolCall(id: 181, name: "brain_search", arguments: [
+            "query": "empty-helper-fallback-result"
+        ])))
+        XCTAssertTrue(retired.contains("No results found."), retired)
+        XCTAssertEqual(helper.requests.count, 3)
+    }
+
+    func testBrainTagsSpellingWorksInBrainSearch() throws {
+        let path = brainBarTestTemporaryPath() + "tag-roundtrip-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertChunk(id: "public-note", content: "roundtrip needle", sessionId: "s1",
+                           project: "p", contentType: "note", importance: 5, tags: #"["PR-2048"]"#)
+        let router = MCPRouter(profile: "full")
+        router.setDatabase(db)
+        let listed = try toolText(router.handle(toolCall(id: 182, name: "brain_tags", arguments: ["query": "pr-"])))
+        XCTAssertTrue(listed.contains("PR-2048 (1)"), listed)
+        for tag in ["PR-2048", ""] {
+            let text = try toolText(router.handle(toolCall(id: 183, name: "brain_search", arguments: [
+                "query": "needle", "tag": tag
+            ])))
+            XCTAssertTrue(text.contains("public-note"), text)
+        }
     }
 
     func testBrainStoreMCPResultIsPlainAndShowsTagsWithoutContent() throws {
@@ -850,7 +909,159 @@ No results found.
         XCTAssertTrue(optedIn.contains("works_on: BrainLayer"), optedIn)
     }
 
-    func testBrainSearchFallbackMarksExpiredKGFactsInEntityHeader() throws {
+    func testSearchFactsRespectRelationDirectionFromBothNames() throws {
+        let path = brainBarTestTemporaryPath() + "fact-direction-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertEntity(id: "a", type: "person", name: "Ada")
+        try db.insertEntity(id: "b", type: "person", name: "Ben")
+        try db.insertRelation(sourceId: "a", targetId: "b", relationType: "manages")
+        try db.insertChunk(id: "hit", content: "Ada and Ben", sessionId: "s", project: "p",
+                           contentType: "assistant_text", importance: 5)
+        let router = MCPRouter(profile: "full", hybridSearchClient: RecordingHybridSearchClient())
+        router.setDatabase(db)
+        func search(_ name: String) throws -> String {
+            try toolText(router.handle(toolCall(id: 1, name: "brain_search", arguments: [
+                "query": name, "include_kg": true
+            ])))
+        }
+        let outgoing = try search("Ada")
+        XCTAssertTrue(outgoing.contains("## Entity: Ada"), outgoing)
+        XCTAssertTrue(outgoing.contains("- manages: Ben"), outgoing)
+        let incoming = try search("Ben")
+        XCTAssertTrue(incoming.contains("- Ada manages Ben"), incoming)
+        XCTAssertFalse(incoming.contains("- manages: Ada"), incoming)
+    }
+
+    func testNativeFactSameName() throws {
+        let path = brainBarTestTemporaryPath() + "same-name-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertEntity(id: "first", type: "company", name: "Quillon")
+        try db.insertEntity(id: "second", type: "project", name: "Quillon")
+        try db.insertEntity(id: "third", type: "tool", name: "Widget")
+        for i in 1...5 {
+            try db.insertRelation(sourceId: "second", targetId: "third", relationType: "uses_\(i)")
+        }
+        try db.insertChunk(id: "hit", content: "Quillon search result", sessionId: "s",
+                           project: "test", contentType: "assistant_text", importance: 5)
+        let router = MCPRouter(profile: "full", hybridSearchClient: RecordingHybridSearchClient())
+        func check(_ hasFirstFact: Bool) throws {
+            router.setDatabase(db)
+            let text = try toolText(router.handle(toolCall(id: 176, name: "brain_search", arguments: [
+                "query": "Quillon", "include_kg": true
+            ])))
+            for i in 1...5 {
+                XCTAssertTrue(text.contains("uses_\(i): Widget"), "missing same-name fact \(i) in \(text)")
+            }
+            XCTAssertEqual(text.contains("Widget owned_by Quillon"), hasFirstFact, "wrong same-name facts \(text)")
+        }
+        try check(false)
+        try db.insertRelation(sourceId: "third", targetId: "first", relationType: "owned_by")
+        try check(true)
+        XCTAssertEqual(sqlite3_exec(db.dbHandle, "UPDATE kg_entities SET expired_at='2000' WHERE id='first'",
+                                    nil, nil, nil), SQLITE_OK)
+        try check(false)
+        let cache = EntityCache()
+        cache.load(from: db)
+        XCTAssertEqual(cache.detectEntities(in: "Quillon").map(\.id), ["second"], "expired namesake cached")
+    }
+
+    func testQuotedJSONRPCFactVisibility() throws {
+        struct Example: Decodable {
+            let text: String
+            let tag: String?
+            let hidden: Bool
+        }
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../tests/fixtures/quoted_jsonrpc.json").standardizedFileURL
+        let examples = try JSONDecoder().decode([Example].self, from: Data(contentsOf: url))
+        let path = brainBarTestTemporaryPath() + "quoted-json-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let handle = try XCTUnwrap(db.dbHandle)
+        func execute(_ sql: String) throws {
+            guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else {
+                throw NSError(domain: String(cString: sqlite3_errmsg(handle)), code: 1)
+            }
+        }
+        try execute("""
+            ALTER TABLE kg_relations ADD COLUMN source_chunk_id TEXT;
+            INSERT INTO kg_entities(id, entity_type, name) VALUES ('p','person','Zephyrine'), ('q','company','Quillon');
+            INSERT INTO chunks(id, content, source_file, metadata) VALUES ('note','initial','fixture','{}');
+            INSERT INTO kg_relations(id, source_id, target_id, relation_type, source_chunk_id)
+                VALUES ('r','p','q','works_at','note');
+            """)
+        for example in examples {
+            let text = example.text.replacingOccurrences(of: "@padding@", with: String(repeating: "x", count: 100_000))
+            let tags = example.tag.map { "[\"\($0)\"]" } ?? "[]"
+            try execute("""
+                UPDATE chunks SET content='\(text.replacingOccurrences(of: "'", with: "''"))', tags='\(tags)' WHERE id='note'
+                """)
+            XCTAssertEqual(try db.lookupEntityFacts(entityIDs: ["p"]).isEmpty, example.hidden, example.text)
+        }
+    }
+
+    func testNativeFactVisibilityBeforeLimit() throws {
+        let path = brainBarTestTemporaryPath() + "native-facts-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let handle = try XCTUnwrap(db.dbHandle)
+        func execute(_ sql: String) throws {
+            guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else {
+                throw NSError(domain: String(cString: sqlite3_errmsg(handle)), code: 1)
+            }
+        }
+        try execute("""
+            ALTER TABLE chunks ADD COLUMN source_class TEXT;
+            ALTER TABLE chunks ADD COLUMN invalid_at TEXT;
+            ALTER TABLE kg_relations ADD COLUMN source_chunk_id TEXT;
+            ALTER TABLE kg_relations ADD COLUMN confidence REAL DEFAULT 1;
+            CREATE INDEX IF NOT EXISTS idx_kg_relations_target ON kg_relations(target_id);
+            """)
+        let fixture = try XCTUnwrap(Bundle.module.url(forResource: "native-facts", withExtension: "sql", subdirectory: "Fixtures"))
+        try execute(String(contentsOf: fixture, encoding: .utf8))
+        try db.insertChunk(id: "hit", content: "Zephyrine search result", sessionId: "s",
+                           project: "test", contentType: "assistant_text", importance: 5)
+        let router = MCPRouter(profile: "full", hybridSearchClient: RecordingHybridSearchClient())
+        router.setDatabase(db)
+        let structured: [String: Any] = [
+            "total": 1, "results": [["chunk_id": "helper-hit", "snippet": "Hybrid fixture preview", "score": 0.9]]
+        ]
+        let helper = RecordingHybridSearchClient(response: HybridSearchResponse(
+            text: "helper answer", metadata: ["structuredContent": structured]
+        ))
+        let hybrid = MCPRouter(profile: "full", hybridSearchClient: helper)
+        hybrid.setDatabase(db)
+        let calls: [(MCPRouter, String, [String: Any])] = [
+            (router, "brain_search", ["query": "Zephyrine", "include_kg": true]),
+            (hybrid, "brain_search", ["query": "Zephyrine", "include_kg": true]),
+            (router, "brain_entity", ["query": "Zephyrine"]),
+            (router, "brain_get_person", ["name": "Zephyrine"])
+        ]
+        for count in [0, 25] {
+            for i in 0..<count {
+                try execute("""
+                    INSERT INTO kg_relations(id, source_id, target_id, relation_type, source_chunk_id)
+                    VALUES ('crowd\(i)', 'p', 'q', 'omit_\(i)', 'private')
+                    """)
+            }
+            for (client, name, args) in calls {
+                let text = try toolText(client.handle(toolCall(id: 175, name: name, arguments: args)))
+                if client === hybrid { XCTAssertTrue(text.contains("helper-hit"), text) }
+                XCTAssertFalse(text.contains("omit_"), "hidden fact leaked via \(name) \(count) \(text)")
+                for expected in ["show_kept", "show_direct", "show_none"] {
+                    XCTAssertTrue(text.contains(expected), "\(name) \(count) \(text)")
+                }
+            }
+        }
+    }
+
+    func testBrainSearchFallbackOmitsExpiredKGFactsInEntityHeader() throws {
         let tempDB = brainBarTestTemporaryPath() + "brainbar-hybrid-fallback-expired-kg-\(UUID().uuidString).db"
         defer { removeBrainBarTestDatabase(tempDB) }
         let db = BrainDatabase(path: tempDB)
@@ -891,11 +1102,12 @@ No results found.
             "num_results": 3
         ])))
 
-        XCTAssertTrue(text.contains("## Entity: Noa"), text)
-        XCTAssertTrue(text.contains("- cto_of: Domica (expired 2026-05-24)"), text)
+        XCTAssertFalse(text.contains("## Entity: Noa"), text)
+        XCTAssertFalse(text.contains("cto_of"), text)
+        XCTAssertTrue(text.contains("fallback result"), text)
     }
 
-    func testBrainSearchFallbackMarksLapsedValidUntilWithoutExpiredStamp() throws {
+    func testBrainSearchFallbackOmitsLapsedValidUntilWithoutExpiredStamp() throws {
         let tempDB = brainBarTestTemporaryPath() + "brainbar-hybrid-fallback-lapsed-kg-\(UUID().uuidString).db"
         defer { removeBrainBarTestDatabase(tempDB) }
         let db = BrainDatabase(path: tempDB)
@@ -936,7 +1148,8 @@ No results found.
             "num_results": 3
         ])))
 
-        XCTAssertTrue(text.contains("- cto_of: Domica (expired 2025-05-24)"), text)
+        XCTAssertFalse(text.contains("cto_of"), text)
+        XCTAssertTrue(text.contains("fallback result"), text)
     }
 
     func testReadToolsUseReadonlyReadDatabaseWhenWriteHandleIsUnavailable() throws {
@@ -1918,6 +2131,45 @@ No results found.
         XCTAssertTrue(text.contains("kg-search-ta"), "Compact results retain canonical chunk IDs")
     }
 
+    func testReadAnswerArchivedNameShowsOwnCardAndMemories() throws {
+        let path = brainBarTestTemporaryPath() + "archived-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertEntity(id: "a", type: "person", name: "Ben")
+        try db.insertEntity(id: "b", type: "person", name: "Benjamin")
+        try db.insertChunk(id: "memo", content: "Ben worked here", sessionId: "s", project: "p",
+                           contentType: "user_message", importance: 5)
+        try db.linkEntityChunk(entityId: "a", chunkId: "memo")
+        db.exec("ALTER TABLE kg_entities ADD COLUMN status TEXT DEFAULT 'active'")
+        db.exec("UPDATE kg_entities SET status='archived' WHERE id='a'")
+        let router = MCPRouter(profile: "full")
+        router.setDatabase(db)
+        for (tool, key) in [("brain_entity", "query"), ("brain_get_person", "name")] {
+            let text = try toolText(router.handle(toolCall(id: 1, name: tool, arguments: [key: "Ben"])))
+            XCTAssertTrue(text.hasPrefix("## Entity: Ben (archived)"), text)
+            if tool == "brain_get_person" { XCTAssertTrue(text.contains("Ben worked here"), text) }
+        }
+    }
+
+    func testReadAnswerRelationDirectionOnBothCards() throws {
+        let path = brainBarTestTemporaryPath() + "directions-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertEntity(id: "a", type: "person", name: "Ada")
+        try db.insertEntity(id: "b", type: "person", name: "Ben")
+        try db.insertRelation(sourceId: "a", targetId: "b", relationType: "manages")
+        try db.insertRelation(sourceId: "b", targetId: "a", relationType: "manages")
+        let router = MCPRouter(profile: "full")
+        router.setDatabase(db)
+        for (tool, key) in [("brain_entity", "query"), ("brain_get_person", "name")] {
+            let text = try toolText(router.handle(toolCall(id: 1, name: tool, arguments: [key: "Ben"])))
+            XCTAssertTrue(text.contains("- Ada manages Ben"), text)
+            XCTAssertEqual(text.components(separatedBy: "- manages: Ada").count, 2, text)
+        }
+    }
+
     func testBrainEntityUsesPythonSimpleEntityStructure() throws {
         let tempDB = brainBarTestTemporaryPath() + "brainbar-entity-\(UUID().uuidString).db"
         defer { removeBrainBarTestDatabase(tempDB) }
@@ -1953,6 +2205,50 @@ No results found.
         XCTAssertTrue(text.contains("### KG Facts"))
         XCTAssertTrue(text.contains("used_by: Claude Code"))
         XCTAssertFalse(text.contains("### Recent context"))
+    }
+
+    func testReadAnswerProjectCountExcludesEmptyNames() throws {
+        let path = brainBarTestTemporaryPath() + "projects-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let router = MCPRouter(profile: "full")
+        router.setDatabase(db)
+        let request = toolCall(id: 1, name: "brain_recall", arguments: ["mode": "stats"])
+        for index in 0...13 {
+            try db.insertChunk(id: "m\(index)", content: "Note \(index)", sessionId: "s",
+                               project: index == 0 ? "" : "p\(index)", contentType: "note", importance: 5)
+            if index == 12 {
+                XCTAssertFalse(try toolText(router.handle(request)).contains("12 of"))
+            }
+        }
+        let text = try toolText(router.handle(request))
+        XCTAssertTrue(text.contains("12 of 13"), text)
+        XCTAssertFalse(text.contains("p9"), text)
+    }
+
+    func testReadAnswerTagLimitOffersNarrowerQueryOnlyWhenCut() throws {
+        let path = brainBarTestTemporaryPath() + "tags-limit-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let router = MCPRouter(profile: "full")
+        router.setDatabase(db)
+        func tags(_ query: String) throws -> String {
+            try toolText(router.handle(toolCall(id: 1, name: "brain_tags", arguments: ["query": query])))
+        }
+        let names = (1...50).map { String(format: "release-%02d", $0) }
+        let json = String(decoding: try JSONEncoder().encode(names), as: UTF8.self)
+        try db.insertChunk(id: "first", content: "First", sessionId: "s", project: "p",
+                           contentType: "note", importance: 5, tags: json)
+        XCTAssertFalse(try tags("release-").contains("more"))
+        try db.insertChunk(id: "last", content: "Last", sessionId: "s", project: "p",
+                           contentType: "note", importance: 5, tags: #"["release-51"]"#)
+        let text = try tags("release-")
+        XCTAssertTrue(text.contains("more") && text.contains("query"))
+        XCTAssertTrue(text.contains("release-50"))
+        XCTAssertFalse(text.contains("release-51"))
+        XCTAssertTrue(try tags("release-51").contains("release-51 (1)"))
     }
 
     func testBrainRecallStatsIncludesProjectAndTypeLists() throws {
@@ -2001,6 +2297,20 @@ No results found.
             XCTAssertTrue(text.contains("Schema validation error: mode must be one of"), text)
             XCTAssertFalse(text.contains("BrainLayer Stats"), text)
         }
+    }
+
+    func testBrainRecallStatsDoesNotReadGraph() throws {
+        let path = brainBarTestTemporaryPath() + "stats-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertChunk(id: "1", content: "note", sessionId: "s", project: "p", contentType: "note", importance: 5)
+        let expected = TextFormatter.formatStats(StatsResult(payload: try db.recallStats()))
+        db.exec("ALTER TABLE kg_relations RENAME TO unavailable_relations")
+        let router = MCPRouter(profile: "full")
+        router.setDatabase(db)
+        let text = try toolText(router.handle(toolCall(id: 140, name: "brain_recall", arguments: ["mode": "stats"])))
+        XCTAssertEqual(Array(text.utf8), Array(expected.utf8))
     }
 
     func testBrainRecallWorkingModesPreserveResponseContracts() throws {
@@ -2133,6 +2443,78 @@ No results found.
         XCTAssertTrue(text.contains("ID|score|project|date|source"), "Should label compact result columns")
     }
 
+    func testArchiveMalformedMetadataRefusesOnlyWithReason() throws {
+        let path = brainBarTestTemporaryPath() + "malformed-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertChunk(id: "old", content: "estimate", sessionId: "s", project: "p",
+                           contentType: "assistant_text", importance: 5)
+        try sqliteExec(path: path, sql: "UPDATE chunks SET metadata='{broken'")
+        let router = MCPRouter(profile: "full")
+        router.setDatabase(db)
+        let request = toolCall(id: 1, name: "brain_archive", arguments: ["chunk_id": "old", "reason": "obsolete"])
+        let result = try XCTUnwrap(router.handle(request)["result"] as? [String: Any])
+        XCTAssertEqual(result["isError"] as? Bool, true)
+        let text = try XCTUnwrap((result["content"] as? [[String: Any]])?.first?["text"] as? String)
+        XCTAssertTrue(text.contains("cannot add archive reason"), text)
+        XCTAssertNil(try db.getChunk(id: "old")?["archived_at"] as? String)
+        XCTAssertEqual(try chunkMetadata(path: path, content: "estimate"), "{broken")
+        XCTAssertTrue(try db.archiveChunk(id: "old"))
+        XCTAssertNotNil(try db.getChunk(id: "old")?["archived_at"] as? String)
+        XCTAssertEqual(try chunkMetadata(path: path, content: "estimate"), "{broken")
+    }
+
+    func testArchiveKeepsScrubbedReasonForExpansion() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("archive.db").path
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let router = MCPRouter(profile: "full")
+        router.setDatabase(db)
+        try db.insertChunk(id: "old", content: "estimate", sessionId: "s", project: "p", contentType: "assistant_text", importance: 5)
+        try sqliteExec(path: path, sql: #"UPDATE chunks SET metadata='{"prior":42}'"#)
+        let expand = toolCall(id: 1, name: "brain_expand", arguments: ["chunk_id": "old"])
+        XCTAssertFalse(try toolText(router.handle(expand)).contains("Archive reason"))
+        let token = "ghp_" + String(repeating: "0", count: 36)
+        let request = toolCall(id: 2, name: "brain_archive", arguments: ["chunk_id": "old", "reason": "obsolete \(token)"])
+        try sqliteExec(path: path, sql: """
+            CREATE TRIGGER reject_reason BEFORE UPDATE OF metadata ON chunks BEGIN
+                SELECT RAISE(ABORT, 'fixture');
+            END;
+            """)
+        XCTAssertEqual((router.handle(request)["result"] as? [String: Any])?["isError"] as? Bool, true)
+        XCTAssertNil(try db.getChunk(id: "old")?["archived_at"] as? String)
+        try sqliteExec(path: path, sql: "DROP TRIGGER reject_reason")
+        let receipt = try toolText(router.handle(request))
+        let expanded = try toolText(router.handle(expand))
+        let metadata = try XCTUnwrap(try chunkMetadata(path: path, content: "estimate"))
+        for text in [receipt, expanded, metadata] {
+            XCTAssertFalse(text.contains(token))
+            XCTAssertTrue(text.contains("obsolete [REDACTED:github]"))
+        }
+        let fields = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(metadata.utf8)) as? [String: Any])
+        XCTAssertEqual(fields["prior"] as? Int, 42)
+        XCTAssertEqual(fields["archive_reason"] as? String, "obsolete [REDACTED:github]")
+        XCTAssertNotNil(try db.getChunk(id: "old")?["archived_at"] as? String)
+
+        PersonalNumberMask.enabledForTesting = true
+        defer { PersonalNumberMask.enabledForTesting = nil }
+        let maskedRequest = toolCall(id: 3, name: "brain_archive",
+            arguments: ["chunk_id": "old", "reason": "Bank account 12345678 is obsolete"])
+        for text in [try toolText(router.handle(maskedRequest)), try toolText(router.handle(expand))] {
+            XCTAssertTrue(text.contains("Bank account [personal-number] is obsolete"))
+            XCTAssertFalse(text.contains("12345678"))
+        }
+        try sqliteExec(path: path, sql: "UPDATE chunks SET metadata='[]', archived_at=NULL")
+        XCTAssertThrowsError(try db.archiveChunk(id: "old", reason: "keep the array"))
+        XCTAssertNil(try db.getChunk(id: "old")?["archived_at"] as? String)
+        XCTAssertEqual(try chunkMetadata(path: path, content: "estimate"), "[]")
+        XCTAssertTrue(try db.archiveChunk(id: "old"))
+        XCTAssertFalse(try toolText(router.handle(expand)).contains("Archive reason"))
+    }
+
     func testBrainArchiveHidesChunkFromDefaultSearch() throws {
         let tempDB = brainBarTestTemporaryPath() + "brainbar-archive-\(UUID().uuidString).db"
         defer { removeBrainBarTestDatabase(tempDB) }
@@ -2222,6 +2604,56 @@ No results found.
         XCTAssertTrue(newText.contains("new-chunk"))
     }
 
+    func testReadAnswerPersonContextRanksLiteralContentAndSummaryWithoutFiltering() throws {
+        let path = brainBarTestTemporaryPath() + "context-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertEntity(id: "b", type: "person", name: "Ben")
+        let notes = ["budget for renewal", "rateXA", "rate%_", "summary only"]
+        for (index, note) in notes.enumerated() {
+            try db.insertChunk(id: "m\(index)", content: note, sessionId: "s", project: "p",
+                               contentType: "note", importance: 5)
+            try db.linkEntityChunk(entityId: "b", chunkId: "m\(index)", relevance: 1 - Double(index) / 10)
+        }
+        db.exec("UPDATE chunks SET summary='rate%_' WHERE id='m3'")
+        let router = MCPRouter(profile: "full")
+        router.setDatabase(db)
+        func memories(_ context: String, _ limit: Int) throws -> [String] {
+            let text = try toolText(router.handle(toolCall(id: 1, name: "brain_get_person", arguments: [
+                "name": "Ben", "context": context, "num_memories": limit
+            ])))
+            return text.components(separatedBy: "\n").filter { $0.hasPrefix("- ") }.map { String($0.dropFirst(2)) }
+        }
+        XCTAssertEqual(try memories("renewal budget", 4), notes)
+        XCTAssertEqual(try memories("RATE%_", 3), ["rate%_", "summary only", "budget for renewal"])
+        XCTAssertEqual(try memories("rate_", 2), Array(notes.prefix(2)))
+        XCTAssertEqual(try memories("%", 1), ["rate%_"])
+    }
+
+    func testReadAnswerPersonDisclosesOmittedMemoriesWithinRequestedLimit() throws {
+        let path = brainBarTestTemporaryPath() + "person-limit-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertEntity(id: "b", type: "person", name: "Ben")
+        for index in 1...51 {
+            try db.insertChunk(id: "m\(index)", content: "Note \(index)", sessionId: "s", project: "p",
+                               contentType: "note", importance: 5)
+            try db.linkEntityChunk(entityId: "b", chunkId: "m\(index)")
+        }
+        let router = MCPRouter(profile: "full")
+        router.setDatabase(db)
+        func card(_ count: Int) throws -> String {
+            try toolText(router.handle(toolCall(id: 1, name: "brain_get_person", arguments: [
+                "name": "Ben", "num_memories": count
+            ])))
+        }
+        XCTAssertFalse(try card(5).contains("more"))
+        XCTAssertTrue(try card(10).contains("5 more"))
+        XCTAssertTrue(try card(51).contains("45 more"))
+    }
+
     func testBrainGetPersonReturnsRelationsAndMemories() throws {
         let tempDB = brainBarTestTemporaryPath() + "brainbar-person-\(UUID().uuidString).db"
         defer { removeBrainBarTestDatabase(tempDB) }
@@ -2297,6 +2729,260 @@ No results found.
     }
 
     // MARK: - brain_store queue fallback
+
+    func testLockedStoreDoesNotAttemptAnyOfTwoHundredWaitingNotes() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let backlog = (0..<200).map { "waiting-\($0)" }
+        let lines = backlog.map { #"{"content":"\#($0)","chunk_id":"id-\#($0)","tags":[],"importance":5,"source":"mcp"}"# }
+        try (lines.joined(separator: "\n") + "\n").write(to: queue, atomically: true, encoding: .utf8)
+
+        // Isolate the request's pass from startup and deferred retries.
+        let drains = DispatchQueue(label: "test.locked-backlog")
+        let router = MCPRouter(profile: "full", pendingStoreDrainQueue: drains)
+        drains.suspend()
+        defer { drains.resume(); XCTAssertTrue(router.stopPendingStoreDrains()) }
+        router.setDatabase(db)
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(path, &writer, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil), SQLITE_OK)
+        let handle = try XCTUnwrap(writer)
+        defer { sqlite3_close(handle) }
+        XCTAssertEqual(sqlite3_exec(handle, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        var attempts = 0
+        db.onStoreTransactionForTesting = { attempts += 1 }
+        let request = toolCall(id: 1, name: "brain_store", arguments: ["content": "incoming"])
+        let result = try XCTUnwrap(router.handle(request)["result"] as? [String: Any])
+        XCTAssertEqual(result["status"] as? String, "DEFERRED")
+        XCTAssertEqual(attempts, 1, "only the direct write")
+        let pending = try String(contentsOf: queue, encoding: .utf8).split(separator: "\n").map(String.init)
+        XCTAssertEqual(pending.count, 201)
+        XCTAssertEqual(Array(pending.dropLast()), lines)
+        XCTAssertTrue(db.flushPendingStores(busyTimeoutMillis: 25, retries: 0).isEmpty)
+        db.onStoreTransactionForTesting = nil
+        XCTAssertEqual(attempts, 2, "a locked pass must stop after one additional attempt")
+        XCTAssertEqual(sqlite3_exec(handle, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+        _ = db.flushPendingStores()
+        XCTAssertEqual(db.pendingStoreQueueSnapshot().depth, 0)
+        XCTAssertEqual(try chunkContents(path: path).sorted(), (backlog + ["incoming"]).sorted())
+    }
+
+    func testLockedReplayDoesNotGiveAWaitingLineItsNeighboursQueueID() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let first = #"{"content":"already stored","queue_id":"known","tags":[],"importance":5,"source":"mcp"}"#
+        let twins = ["one", "two"].map {
+            #"{"content":"same words","project":"\#($0)","chunk_id":"id-\#($0)","tags":["a/b"],"importance":5,"source":"mcp","supersedes":"old-\#($0)"}"#
+        }
+        try (first + "\n").write(to: queue, atomically: true, encoding: .utf8)
+        XCTAssertEqual(db.flushPendingStores().count, 1)
+
+        let writer = try openSQLiteConnection(path: path)
+        defer { sqlite3_close(writer) }
+        func flushWhileLocked(_ lines: [String]) throws -> Data {
+            try (lines.joined(separator: "\n") + "\n").write(to: queue, atomically: true, encoding: .utf8)
+            XCTAssertEqual(sqlite3_exec(writer, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+            XCTAssertEqual(db.flushPendingStores(busyTimeoutMillis: 1, retries: 0).count, 0)
+            XCTAssertEqual(sqlite3_exec(writer, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+            return try Data(contentsOf: queue)
+        }
+        // The first line only has to be dropped, so the lock is met at the second.
+        // Lines that need no place of their own may move up: the stored one leaves the file.
+        let recovery = #"{"content":"left\u0000right","tags":[],"importance":5,"source":"mcp"}"#
+        let numbered = #"{"content":"numbered","queue_id":"own","tags":[],"importance":5,"source":"mcp"}"#
+        let moved = try flushWhileLocked([first, numbered, recovery, numbered, "damaged"])
+        XCTAssertEqual(moved.split(separator: 0x0A).count, 4)
+        XCTAssertEqual(moved.split(separator: 0x0A).dropFirst().map { String(decoding: $0, as: UTF8.self) },
+                       [recovery, numbered, "damaged"], "what waits keeps its bytes")
+
+        let whole = try flushWhileLocked([first] + twins)
+        XCTAssertEqual(String(decoding: whole, as: UTF8.self), ([first] + twins).joined(separator: "\n") + "\n",
+                       "the second twin is known by its place, so nothing moves")
+
+        XCTAssertEqual(db.flushPendingStores().count, 2, "neither is taken for the other")
+        XCTAssertEqual(try chunkContents(path: path).filter { $0 == "same words" }.count, 2)
+        XCTAssertEqual(db.pendingStoreQueueSnapshot().depth, 0)
+    }
+
+    func testTenContendedStoresShareOneRepeatingScanForDamagedLine() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: dir.appendingPathComponent("brainbar.db").path)
+        defer { db.close() }
+        try Data("damaged\n".utf8).write(to: queue)
+        let drains = DispatchQueue(label: "test.shared-scan")
+        let router = MCPRouter(profile: "full", pendingStoreDrainQueue: drains)
+        let repeating = DispatchSemaphore(value: 0)
+        let once = DispatchSemaphore(value: 0)
+        router.observeScanScheduledForTesting { ownsRetry in
+            (ownsRetry ? repeating : once).signal()
+        }
+        let lock = open(dir.appendingPathComponent(".pending-stores.jsonl.lock").path, O_CREAT | O_RDWR, 0o600)
+        guard lock >= 0 else { return XCTFail("cannot open queue lock") }
+        drains.suspend()
+        defer { XCTAssertTrue(router.stopPendingStoreDrains()) }
+        do {
+            defer { close(lock); drains.resume() }
+            XCTAssertEqual(flock(lock, LOCK_EX | LOCK_NB), 0)
+            router.setDatabase(db)
+            for id in 1...10 {
+                let request = toolCall(id: id, name: "brain_store", arguments: ["content": "contended-\(id)"])
+                let result = try XCTUnwrap(router.handle(request)["result"] as? [String: Any])
+                XCTAssertEqual(result["status"] as? String, "STORED")
+            }
+        }
+        let deadline = DispatchTime.now() + .seconds(5)
+        // Startup and ten handoffs yield one owner and ten single passes.
+        for _ in 1...10 { XCTAssertEqual(once.wait(timeout: deadline), .success) }
+        XCTAssertEqual(repeating.wait(timeout: deadline), .success)
+        XCTAssertEqual(repeating.wait(timeout: deadline), .success, "damaged line keeps the owner retrying")
+    }
+
+    func testStoresDuringHundredNoteDrainAreKeptExactlyOnce() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let backlog = (0..<100).map { "waiting-\($0)" }
+        let incoming = (0..<25).map { "incoming-\($0)" }
+        let lines = backlog.map { #"{"content":"\#($0)","chunk_id":"id-\#($0)","tags":[],"importance":5,"source":"mcp"}"# }
+        try (lines.joined(separator: "\n") + "\n").write(to: queue, atomically: true, encoding: .utf8)
+
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        db.pendingStoreReplayDurabilityBarrierForTesting = { [unowned db] in
+            entered.signal()
+            XCTAssertEqual(release.wait(timeout: .now() + 30), .success)
+            try db.syncCommittedWritesToStableStorage()
+        }
+        let drains = DispatchQueue(label: "test.hundred-note-drain")
+        let router = MCPRouter(profile: "full", pendingStoreDrainQueue: drains)
+        defer {
+            release.signal()
+            XCTAssertTrue(router.stopPendingStoreDrains())
+        }
+        router.setDatabase(db)
+        guard entered.wait(timeout: .now() + 10) == .success else { return XCTFail("drain never reached barrier") }
+        for (index, content) in incoming.enumerated() {
+            let request = toolCall(id: index + 1, name: "brain_store", arguments: ["content": content])
+            let result = try XCTUnwrap(router.handle(request)["result"] as? [String: Any])
+            XCTAssertTrue(["STORED", "DEFERRED"].contains(result["status"] as? String ?? ""), content)
+            XCTAssertNotNil(result["chunk_id"])
+        }
+        release.signal()
+        drains.sync {}
+        db.pendingStoreReplayDurabilityBarrierForTesting = nil
+        _ = db.flushPendingStores()
+        XCTAssertEqual(db.pendingStoreQueueSnapshot().depth, 0)
+        XCTAssertEqual(try chunkContents(path: path).sorted(), (backlog + incoming).sorted())
+    }
+
+    func testBlankNotesCannotBeStoredQueuedOrUsedAsReplacements() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let router = MCPRouter(profile: "full", dbPath: path)
+        router.setDatabase(db)
+        for blank in ["", " \t\n\u{2003}"] {
+            let request = toolCall(id: 1, name: "brain_store", arguments: ["content": blank])
+            for backup in [false, true] {
+                let response = router.handle(request, deferStoreForBackup: backup)
+                let result = try XCTUnwrap(response["result"] as? [String: Any])
+                XCTAssertEqual(result["isError"] as? Bool, true)
+                XCTAssertNil(result["status"])
+                XCTAssertNil(result["chunk_id"])
+                XCTAssertTrue((result["content"] as? [[String: String]])?.first?["text"]?.contains("REJECTED") == true)
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+        XCTAssertEqual(try chunkContents(path: path), [])
+        for text in ["!?", "אור"] {
+            let response = router.handle(toolCall(id: 2, name: "brain_store", arguments: ["content": text]))
+            XCTAssertEqual((response["result"] as? [String: Any])?["status"] as? String, "STORED")
+        }
+        for (id, text) in [("old", "keep this"), ("legacy", " \t\u{2003}")] {
+            try db.insertChunk(id: id, content: text, sessionId: "s", project: "p", contentType: "assistant_text", importance: 5)
+        }
+        let response = router.handle(toolCall(id: 3, name: "brain_supersede",
+            arguments: ["old_chunk_id": "old", "new_chunk_id": "legacy"]))
+        XCTAssertEqual((response["result"] as? [String: Any])?["isError"] as? Bool, true)
+        XCTAssertNil(try db.getChunk(id: "old")?["superseded_by"] as? String)
+    }
+
+    func testBrainStoreRejectsNULBeforeAcceptanceAndKeepsOldLine() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let router = MCPRouter(profile: "full", dbPath: path)
+        router.setDatabase(db)
+        let request = toolCall(id: 1, name: "brain_store", arguments: ["content": "left\u{0}right"])
+        for backup in [false, true] {
+            let response = router.handle(request, deferStoreForBackup: backup)
+            let result = try XCTUnwrap(response["result"] as? [String: Any])
+            XCTAssertEqual(result["isError"] as? Bool, true)
+            XCTAssertNil(result["status"])
+            XCTAssertNil(result["chunk_id"])
+            let text = (result["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+            XCTAssertTrue(text.contains("REJECTED") && text.contains("NUL"), text)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+        let legacy = Data(#"{"content":"left\u0000right","tags":[],"importance":5,"source":"mcp"}"#.utf8)
+        try legacy.write(to: queue)
+        let response = router.handle(toolCall(id: 2, name: "brain_store", arguments: ["content": "whole"]))
+        XCTAssertEqual((response["result"] as? [String: Any])?["status"] as? String, "STORED")
+        XCTAssertEqual(try chunkContents(path: path), ["whole"])
+        XCTAssertEqual(try Data(contentsOf: queue), legacy)
+        db.pendingStoreSyncForTesting = { _ in XCTFail("unchanged recovery line must not be rewritten") }
+        XCTAssertTrue(db.flushPendingStores().isEmpty)
+    }
+
+    func testDeferredAppendAfterTornTailCanReplay() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let router = MCPRouter(profile: "full", dbPath: path)
+        let torn = Data([0x7b, 0xc3, 0x28])
+        try torn.write(to: queue)
+        let response = router.handle(toolCall(id: 1, name: "brain_store", arguments: ["content": "whole"]),
+                                     deferStoreForBackup: true)
+        XCTAssertEqual((response["result"] as? [String: Any])?["status"] as? String, "DEFERRED")
+        XCTAssertEqual(db.flushPendingStores().count, 1)
+        XCTAssertEqual(try chunkContents(path: path), ["whole"])
+        XCTAssertEqual(try Data(contentsOf: queue), torn + Data([10]))
+    }
 
     func testDeferredReceiptSyncsAncestorsCreatedByRouterSnapshot() throws {
         let tempDir = makeTempTestDirectory()
@@ -2410,7 +3096,10 @@ No results found.
             release.signal()
         }
         XCTAssertEqual(finished.wait(timeout: .now() + 5), .success)
-        let retained = try Data(contentsOf: queuePath)
+        // Roll back the separator too, including when only the directory sync failed.
+        var retained = try Data(contentsOf: queuePath)
+        XCTAssertEqual(retained.popLast(), 10)
+        try retained.write(to: queuePath)
         for failureIndex in 1...2 {
             var syncCount = 0
             db.pendingStoreSyncForTesting = { fd in
@@ -3001,6 +3690,220 @@ No results found.
         )
     }
 
+    func testDirectStoresAndRealChunkIDsDoNotRequireReceiptColumns() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = BrainDatabase(path: dir.appendingPathComponent("brainbar.db").path)
+        defer { db.close() }
+        let broken = "CREATE TABLE brainbar_deferred_receipts (unrelated TEXT)"
+        XCTAssertEqual(sqlite3_exec(db.dbHandle, broken, nil, nil, nil), SQLITE_OK)
+        let stored = try db.store(content: "real note", tags: [], importance: 5, source: "mcp")
+        XCTAssertEqual(try db.getChunk(id: stored.chunkID)?["content"] as? String, "real note")
+        XCTAssertEqual(try db.updateChunk(id: stored.chunkID, tags: ["real"]), ["real"])
+        XCTAssertTrue(try db.archiveChunk(id: stored.chunkID))
+        XCTAssertThrowsError(try db.getChunk(id: "missing"))
+    }
+
+    func testWaitingReplacementInSecondPositionIsAtomic() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let path = dir.appendingPathComponent("test.db").path
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let old = try db.store(content: "old", tags: [], importance: 5, source: "mcp", conversationID: "session")
+        _ = try db.store(content: "old", tags: [], importance: 5, source: "mcp", chunkID: "manual-link",
+                         queueID: "link", conversationID: "session")
+        let first = #"{"content":"first"}"#
+        let second = #"{"content":"new","supersedes":"manual-link","chunk_id":"manual-new"}"#
+        try Data((first + "\n" + second + "\n").utf8).write(to: queue)
+        try sqliteExec(path: path, sql: """
+            CREATE TRIGGER fail_retirement BEFORE UPDATE OF superseded_by ON chunks
+            BEGIN SELECT RAISE(ABORT, 'retry'); END;
+            """)
+        XCTAssertEqual(db.flushPendingStores().count, 1)
+        XCTAssertNil(try db.getChunk(id: "manual-new"))
+        XCTAssertTrue(try String(contentsOf: queue, encoding: .utf8).contains("supersedes"))
+        try sqliteExec(path: path, sql: "DROP TRIGGER fail_retirement")
+        XCTAssertEqual(db.flushPendingStores().count, 1)
+        XCTAssertEqual(try db.getChunk(id: old.chunkID)?["superseded_by"] as? String, "manual-new")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+    }
+
+    func testWaitingPersonalAndMissingTargetsStillDeliver() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: dir.appendingPathComponent("test.db").path)
+        defer { db.close() }
+        _ = try db.store(content: "family", tags: [], importance: 5, source: "mcp", chunkID: "manual-old")
+        _ = try db.store(content: "saved", tags: [], importance: 5, source: "mcp", chunkID: "manual-direct")
+        let lines = [
+            #"{"content":"saved","chunk_id":"manual-direct"}"#,
+            #"{"content":"new","supersedes":"manual-old"}"#,
+            #"{"content":"other","supersedes":"missing"}"#,
+            #"{"content":"last","supersedes":""}"#,
+        ]
+        try Data(lines.joined(separator: "\n").utf8).write(to: queue)
+        XCTAssertEqual(db.flushPendingStores().count, 4)
+        XCTAssertNil(try db.getChunk(id: "manual-old")?["superseded_by"] as? String)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+    }
+
+    func testWaitingRefusedReplacementStillDelivers() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: dir.appendingPathComponent("test.db").path)
+        defer { db.close() }
+        _ = try db.store(content: "old", tags: [], importance: 5, source: "mcp", chunkID: "manual-old")
+        _ = try db.store(content: "kept", tags: [], importance: 5, source: "mcp", chunkID: "manual-kept")
+        XCTAssertTrue(try db.archiveChunk(id: "manual-kept"))
+        let lines = [
+            #"{"content":"kept","chunk_id":"manual-kept","supersedes":"manual-old"}"#,
+            #"{"content":"after"}"#,
+        ]
+        try Data(lines.joined(separator: "\n").utf8).write(to: queue)
+        XCTAssertEqual(db.flushPendingStores().count, 2)
+        XCTAssertNil(try db.getChunk(id: "manual-old")?["superseded_by"] as? String)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+    }
+
+    func testWaitingSharedIDsAndOutsideAppend() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: dir.appendingPathComponent("test.db").path)
+        defer { db.close() }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("tests/fixtures/pending-store-ids.json")
+        let cases = try JSONDecoder().decode([[String: String]].self, from: Data(contentsOf: fixture))
+        let lines = cases.map { Data(($0["line"]! + "\n").utf8) }
+        try lines[0].write(to: queue)
+        db.pendingStoreReplayDurabilityBarrierForTesting = {
+            let handle = try FileHandle(forWritingTo: queue)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            for line in lines.dropFirst() { try handle.write(contentsOf: line) }
+        }
+        XCTAssertEqual(db.flushPendingStores().count, 1)
+        XCTAssertEqual(try Data(contentsOf: queue), lines.reduce(Data(), +))
+        db.pendingStoreReplayDurabilityBarrierForTesting = nil
+        XCTAssertEqual(db.flushPendingStores().count, cases.count - 1)
+        for row in cases {
+            XCTAssertTrue(try db.hasStoredQueuedItemForTesting(queueID: row["expected"]!))
+        }
+    }
+
+    func testWaitingCrashAcrossReaders() throws {
+        guard let python = ProcessInfo.processInfo.environment["WAITREADERS_PYTHON"] else {
+            throw XCTSkip("Cross-reader crash case skipped because WAITREADERS_PYTHON is unset. Set it to the BrainLayer test interpreter.")
+        }
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let path = dir.appendingPathComponent("waitreaders.db").path
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        func runPython(_ mode: String, expected: Int32 = 0) throws {
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: python)
+            child.arguments = [root.appendingPathComponent("tests/fixtures/pending_replay.py").path, path, mode]
+            var env = ProcessInfo.processInfo.environment
+            env["BRAINLAYER_DB"] = path
+            env["PYTHONPATH"] = root.appendingPathComponent("src").path
+            env["BRAINLAYER_QUEUE_DIR"] = dir.appendingPathComponent("queue").path
+            env["BRAINLAYER_FORBID_EMBEDDING_MODEL"] = "1"
+            env["BRAINLAYER_FORBID_BRAINBAR_SOCKET"] = "1"
+            child.environment = env
+            try child.run()
+            child.waitUntilExit()
+            XCTAssertEqual(child.terminationStatus, expected)
+        }
+        try runPython("initialize")
+        let first = BrainDatabase(path: path)
+        try Data(#"{"content":"orchid"}"#.utf8).write(to: queue)
+        first.pendingStoreReplayDurabilityBarrierForTesting = {
+            throw BrainDatabase.DBError.exec(SQLITE_IOERR, "stop before rewrite")
+        }
+        XCTAssertEqual(first.flushPendingStores().count, 1)
+        first.close()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: queue.path))
+        try runPython("replay")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+        try Data(#"{"content":"lilac"}"#.utf8).write(to: queue)
+        try runPython("crash", expected: 73)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: queue.path))
+        let restarted = BrainDatabase(path: path)
+        defer { restarted.close() }
+        XCTAssertTrue(restarted.flushPendingStores().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+        XCTAssertEqual(try chunkContents(path: path).sorted(), ["lilac", "orchid"])
+    }
+
+    func testDeferredRepeatUnderSQLiteLockStillResolvesAfterBarrierFailureAndRestart() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let drains = DispatchQueue(label: "test.deferred-repeat")
+        drains.suspend()
+        defer { drains.resume(); drains.sync {} }
+        let router = MCPRouter(profile: "full", pendingStoreDrainQueue: drains)
+        router.setDatabase(db)
+        let session = router.makePaletteSession()
+        let request = toolCall(id: 1, name: "brain_store", arguments: ["content": "twice", "project": "repeat"])
+        let first = try XCTUnwrap(router.handle(request, session: session)["result"] as? [String: Any])
+        let original = try XCTUnwrap(first["chunk_id"] as? String)
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(path, &writer, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil), SQLITE_OK)
+        let handle = try XCTUnwrap(writer)
+        defer { sqlite3_close(handle) }
+        XCTAssertEqual(sqlite3_exec(handle, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        let repeatResult = try XCTUnwrap(router.handle(request, session: session)["result"] as? [String: Any])
+        XCTAssertEqual(sqlite3_exec(handle, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(repeatResult["status"] as? String, "DEFERRED")
+        let promised = try XCTUnwrap(repeatResult["chunk_id"] as? String)
+        let before = try Data(contentsOf: queue)
+        db.pendingStoreReplayDurabilityBarrierForTesting = {
+            throw BrainDatabase.DBError.exec(SQLITE_IOERR, "injected sync failure")
+        }
+        XCTAssertEqual(db.flushPendingStores().map(\.storedChunk.chunkID), [original])
+        XCTAssertEqual(try Data(contentsOf: queue), before)
+        db.close()
+
+        let restarted = BrainDatabase(path: path)
+        defer { restarted.close() }
+        XCTAssertTrue(restarted.flushPendingStores().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+        XCTAssertEqual(try chunkContents(path: path), ["twice"])
+        XCTAssertEqual(try restarted.getChunk(id: promised)?["id"] as? String, original)
+        XCTAssertEqual(try restarted.search(query: promised, limit: 1).first?["chunk_id"] as? String, original)
+        XCTAssertTrue(try restarted.search(query: promised, limit: 1, project: "different").isEmpty)
+        let reader = MCPRouter(profile: "full")
+        reader.setDatabase(restarted)
+        let expand = toolCall(id: 2, name: "brain_expand", arguments: ["chunk_id": promised])
+        XCTAssertTrue(try toolText(reader.handle(expand)).contains("twice"))
+        XCTAssertEqual(try restarted.updateChunk(id: promised, tags: ["found"]), ["found"])
+        XCTAssertTrue(try restarted.archiveChunk(id: promised))
+        XCTAssertTrue(try restarted.search(query: promised, limit: 1).isEmpty)
+        XCTAssertNotNil(try restarted.getChunk(id: original)?["archived_at"] as? String)
+    }
+
     func testBrainStoreMCPWriteBudgetQueuesPromptlyUnderSQLiteLock() throws {
         let tempDir = makeTempTestDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -3387,6 +4290,158 @@ No results found.
         XCTAssertFalse(FileManager.default.fileExists(atPath: drainingQueuePath.path))
     }
 
+    func testReplayLimitInterruptedPassKeepsLegacyPositions() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let bytes = Data("""
+        {"content":"first","tags":[],"importance":5,"source":"mcp","queue_id":"one"}
+        {"content":"legacy","tags":[],"importance":5,"source":"mcp"}
+        {"content":"last","tags":[],"importance":5,"source":"mcp","queue_id":"three"}
+        """.utf8)
+        try bytes.write(to: queue)
+        var attempted = false
+        db.onStoreTransactionForTesting = { attempted = true }
+        let first = db.flushPendingStores(shouldReplay: { !attempted })
+        db.onStoreTransactionForTesting = nil
+        XCTAssertEqual(first.count, 1)
+        XCTAssertEqual(try Data(contentsOf: queue), bytes)
+        XCTAssertEqual(db.flushPendingStores().count, 2)
+        XCTAssertEqual(try chunkContents(path: path), ["first", "legacy", "last"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+    }
+
+    func testReplayLimitYieldsToWaitingAppend() throws {
+        try checkReplayYield(forBackup: false)
+    }
+
+    func testReplayLimitYieldsToBackup() throws {
+        try checkReplayYield(forBackup: true)
+    }
+
+    private func checkReplayYield(forBackup: Bool) throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let backlog = (0..<32).map { "waiting-\($0)" }
+        let lines = backlog.map { #"{"content":"\#($0)","chunk_id":"\#($0)","tags":[],"importance":5,"source":"mcp"}"# }
+        let bytes = Data((lines.joined(separator: "\n") + "\n").utf8)
+        try bytes.write(to: queue)
+
+        // Hold the first transaction until the competing request is observable.
+        // A non-yielding pass blocks on the second note until the save has answered.
+        let first = DispatchSemaphore(value: 0)
+        let resumeFirst = DispatchSemaphore(value: 0)
+        let remaining = DispatchGroup()
+        remaining.enter()
+        var attempts = 0
+        db.onStoreTransactionForTesting = {
+            attempts += 1
+            if attempts == 1 {
+                first.signal()
+                XCTAssertEqual(resumeFirst.wait(timeout: .now() + 10), .success)
+            } else if attempts == 2 {
+                XCTAssertEqual(remaining.wait(timeout: .now() + 10), .success)
+            }
+        }
+        let yielded = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        let router = MCPRouter(profile: "full", dbPath: path, onPendingStoresFlushed: { items in
+            if items.count == 1 {
+                XCTAssertEqual(items.first?.storedChunk.chunkID, backlog.first)
+                yielded.signal()
+                // Keep later passes out of the file until the receipt and bytes
+                // have been checked. The callback runs after both locks are free.
+                XCTAssertEqual(remaining.wait(timeout: .now() + 10), .success)
+            } else {
+                XCTAssertEqual(items.count, backlog.count)
+                finished.signal()
+            }
+        })
+        defer {
+            resumeFirst.signal()
+            router.backupSnapshotFinished()
+            XCTAssertTrue(router.stopPendingStoreDrains())
+        }
+        router.setDatabase(db)
+        do {
+            defer { remaining.leave() }
+            guard first.wait(timeout: .now() + 5) == .success else { return XCTFail("Replay never started") }
+            if forBackup {
+                router.backupSnapshotStarted()
+                resumeFirst.signal()
+                // The backup alone must interrupt replay, before the save even starts.
+                XCTAssertEqual(yielded.wait(timeout: .now() + 5), .success)
+            } else {
+                db.failNextStoreWithBusyForTesting = true
+            }
+            let call = toolCall(id: 2, name: "brain_store", arguments: ["content": "second save"])
+            let response = BrainDatabase.$appendWaitingForTesting.withValue({ resumeFirst.signal() }) {
+                router.handle(call, deferStoreForBackup: forBackup)
+            }
+            let receipt = try XCTUnwrap(response["result"] as? [String: Any])
+            XCTAssertEqual(receipt["status"] as? String, "DEFERRED")
+            guard receipt["isError"] as? Bool != true else { return }
+            if !forBackup { XCTAssertEqual(yielded.wait(timeout: .now() + 5), .success) }
+            let file = try Data(contentsOf: queue)
+            XCTAssertTrue(file.starts(with: bytes))
+            XCTAssertEqual(file.split(separator: 0x0A).count, backlog.count + 1)
+            XCTAssertEqual(try chunkContents(path: path), [backlog[0]])
+        }
+        if forBackup { router.backupSnapshotFinished() }
+        XCTAssertEqual(finished.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(try chunkContents(path: path), backlog + ["second save"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+    }
+
+    func testReplayLimitAnswersBeforeBacklogAndDrainsWithoutAnotherRequest() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let drains = DispatchQueue(label: "test.receipt-before-replay")
+        let replayed = DispatchSemaphore(value: 0)
+        let backlog = (0..<64).map { "waiting-\($0)" }
+        let router = MCPRouter(profile: "full", pendingStoreDrainQueue: drains, onPendingStoresFlushed: { items in
+            XCTAssertEqual(items.map { $0.storedChunk.chunkID }, backlog)
+            replayed.signal()
+        })
+        defer { XCTAssertTrue(router.stopPendingStoreDrains()) }
+        router.setDatabase(db)
+        drains.sync {} // Startup saw an empty file. Only this save can initiate replay.
+        drains.suspend()
+        do {
+            defer { drains.resume() }
+            let lines = backlog.map { #"{"content":"\#($0)","chunk_id":"\#($0)","tags":[],"importance":5,"source":"mcp"}"# }
+            let bytes = Data((lines.joined(separator: "\n") + "\n").utf8)
+            try bytes.write(to: queue)
+            let call = toolCall(id: 1, name: "brain_store", arguments: ["content": "incoming"])
+            let result = try XCTUnwrap(router.handle(call)["result"] as? [String: Any])
+            XCTAssertEqual(result["status"] as? String, "STORED")
+            XCTAssertEqual(result["flushed_count"] as? Int, 0)
+            XCTAssertEqual((result["_brainbarFlushedQueuedChunks"] as? [[String: Any]])?.count, 0)
+            XCTAssertEqual(try chunkContents(path: path), ["incoming"])
+            XCTAssertEqual(try Data(contentsOf: queue), bytes)
+        }
+        XCTAssertEqual(replayed.wait(timeout: .now() + 15), .success)
+        XCTAssertEqual(try chunkContents(path: path), ["incoming"] + backlog)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+    }
+
     func testBrainStoreFlushesPendingQueueAfterSuccessfulStore() throws {
         let tempDir = makeTempTestDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -3404,7 +4459,9 @@ No results found.
         let db = BrainDatabase(path: dbPath)
         defer { db.close() }
 
-        let router = MCPRouter(profile: "full")
+        let replayed = DispatchSemaphore(value: 0)
+        let router = MCPRouter(profile: "full", onPendingStoresFlushed: { _ in replayed.signal() })
+        defer { XCTAssertTrue(router.stopPendingStoreDrains()) }
         router.setDatabase(db)
 
         let response = router.handle([
@@ -3423,14 +4480,9 @@ No results found.
 
         let result = response["result"] as? [String: Any]
         XCTAssertNil(result?["isError"])
-        XCTAssertEqual(result?["flushed_count"] as? Int, 1)
-        let flushed = result?["_brainbarFlushedQueuedChunks"] as? [[String: Any]]
-        XCTAssertEqual(flushed?.count, 1)
-        XCTAssertNotNil(flushed?.first?["chunk_id"] as? String)
-        XCTAssertNotNil(flushed?.first?["rowid"])
-        XCTAssertNil(flushed?.first?["content"])
-        XCTAssertNil(flushed?.first?["tags"])
-        XCTAssertNil(flushed?.first?["importance"])
+        XCTAssertEqual(result?["flushed_count"] as? Int, 0)
+        XCTAssertEqual((result?["_brainbarFlushedQueuedChunks"] as? [[String: Any]])?.count, 0)
+        XCTAssertEqual(replayed.wait(timeout: .now() + 5), .success)
         XCTAssertFalse(FileManager.default.fileExists(atPath: queuePath.path), "successful store should drain the pending queue")
 
         let contents = try chunkContents(path: dbPath)
@@ -3456,7 +4508,11 @@ No results found.
         defer { db.close() }
         db.failNextStoreWithBusyForTesting = true
 
-        let router = MCPRouter(profile: "full")
+        let replayed = DispatchSemaphore(value: 0)
+        let drains = DispatchQueue(label: "test.queued-save-replay")
+        let router = MCPRouter(profile: "full", pendingStoreDrainQueue: drains, onPendingStoresFlushed: { _ in replayed.signal() })
+        defer { XCTAssertTrue(router.stopPendingStoreDrains()) }
+        drains.suspend()
         router.setDatabase(db)
 
         let response = router.handle([
@@ -3473,32 +4529,20 @@ No results found.
             ] as [String: Any]
         ])
 
+        drains.resume()
         let result = response["result"] as? [String: Any]
         XCTAssertNil(result?["isError"])
         // The live write queued (busy DB), but the existing backlog must still drain.
         XCTAssertEqual(result?["queued"] as? Bool, true)
-        XCTAssertEqual(result?["flushed_count"] as? Int, 1)
-        let flushed = result?["_brainbarFlushedQueuedChunks"] as? [[String: Any]]
-        XCTAssertEqual(flushed?.count, 1)
-        // Receipts stay privacy-stripped (chunk_id + rowid only), matching the .stored path.
-        XCTAssertNotNil(flushed?.first?["chunk_id"] as? String)
-        XCTAssertNotNil(flushed?.first?["rowid"])
-        XCTAssertNil(flushed?.first?["content"])
-        XCTAssertNil(flushed?.first?["tags"])
-        XCTAssertNil(flushed?.first?["importance"])
+        XCTAssertEqual(result?["flushed_count"] as? Int, 0)
+        XCTAssertEqual((result?["_brainbarFlushedQueuedChunks"] as? [[String: Any]])?.count, 0)
+        XCTAssertEqual(replayed.wait(timeout: .now() + 5), .success)
 
-        // Only the just-queued LIVE chunk remains queued (the seeded backlog item was drained).
-        let queuedPayloadAfterFlush = try XCTUnwrap(readSinglePendingStorePayload(queuePath: queuePath))
-        XCTAssertEqual(queuedPayloadAfterFlush["content"] as? String, "Live write queues but still triggers flush")
-
-        // The pre-seeded backlog item flushed to the DB exactly once; the live chunk did not.
-        let contents = try chunkContents(path: dbPath)
-        XCTAssertEqual(
-            contents.filter { $0 == "Queued item should flush even when live write queues" }.count,
-            1,
-            "the seeded backlog item should be stored exactly once"
-        )
-        XCTAssertFalse(contents.contains("Live write queues but still triggers flush"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queuePath.path))
+        XCTAssertEqual(try chunkContents(path: dbPath), [
+            "Queued item should flush even when live write queues",
+            "Live write queues but still triggers flush"
+        ])
     }
 
     func testBrainStoreFlushKeepsMalformedQueueLines() throws {
@@ -3519,7 +4563,9 @@ No results found.
         let db = BrainDatabase(path: dbPath)
         defer { db.close() }
 
-        let router = MCPRouter(profile: "full")
+        let replayed = DispatchSemaphore(value: 0)
+        let router = MCPRouter(profile: "full", onPendingStoresFlushed: { _ in replayed.signal() })
+        defer { XCTAssertTrue(router.stopPendingStoreDrains()) }
         router.setDatabase(db)
 
         let response = router.handle([
@@ -3538,14 +4584,9 @@ No results found.
 
         let result = response["result"] as? [String: Any]
         XCTAssertNil(result?["isError"])
-        XCTAssertEqual(result?["flushed_count"] as? Int, 1)
-        let flushed = result?["_brainbarFlushedQueuedChunks"] as? [[String: Any]]
-        XCTAssertEqual(flushed?.count, 1)
-        XCTAssertNotNil(flushed?.first?["chunk_id"] as? String)
-        XCTAssertNotNil(flushed?.first?["rowid"])
-        XCTAssertNil(flushed?.first?["content"])
-        XCTAssertNil(flushed?.first?["tags"])
-        XCTAssertNil(flushed?.first?["importance"])
+        XCTAssertEqual(result?["flushed_count"] as? Int, 0)
+        XCTAssertEqual((result?["_brainbarFlushedQueuedChunks"] as? [[String: Any]])?.count, 0)
+        XCTAssertEqual(replayed.wait(timeout: .now() + 5), .success)
 
         let remainingText = try String(contentsOf: queuePath, encoding: .utf8)
         XCTAssertEqual(remainingText.trimmingCharacters(in: .whitespacesAndNewlines), "not-json")
@@ -3573,7 +4614,9 @@ No results found.
         let db = BrainDatabase(path: dbPath)
         defer { db.close() }
 
-        let router = MCPRouter(profile: "full")
+        let replayed = DispatchSemaphore(value: 0)
+        let router = MCPRouter(profile: "full", onPendingStoresFlushed: { _ in replayed.signal() })
+        defer { XCTAssertTrue(router.stopPendingStoreDrains()) }
         router.setDatabase(db)
 
         let response = router.handle([
@@ -3592,14 +4635,9 @@ No results found.
 
         let result = response["result"] as? [String: Any]
         XCTAssertNil(result?["isError"])
-        XCTAssertEqual(result?["flushed_count"] as? Int, 1)
-        let flushed = result?["_brainbarFlushedQueuedChunks"] as? [[String: Any]]
-        XCTAssertEqual(flushed?.count, 1)
-        XCTAssertNotNil(flushed?.first?["chunk_id"] as? String)
-        XCTAssertNotNil(flushed?.first?["rowid"])
-        XCTAssertNil(flushed?.first?["content"])
-        XCTAssertNil(flushed?.first?["tags"])
-        XCTAssertNil(flushed?.first?["importance"])
+        XCTAssertEqual(result?["flushed_count"] as? Int, 0)
+        XCTAssertEqual((result?["_brainbarFlushedQueuedChunks"] as? [[String: Any]])?.count, 0)
+        XCTAssertEqual(replayed.wait(timeout: .now() + 5), .success)
 
         let remainingData = try Data(contentsOf: queuePath)
         XCTAssertEqual(remainingData, invalidLine)
@@ -3747,6 +4785,14 @@ No results found.
         let queuedText = try String(contentsOf: queuePath, encoding: .utf8)
         let lines = queuedText.split(whereSeparator: \.isNewline)
         XCTAssertEqual(lines.count, iterations)
+        let queuedContents = try lines.map {
+            try JSONDecoder().decode(BrainDatabase.PendingStoreItem.self, from: Data($0.utf8)).content
+        }
+        XCTAssertEqual(
+            queuedContents.sorted(),
+            (0..<iterations).map { "Concurrent queue item \($0)" }.sorted(),
+            "Every submitted text must be queued exactly once"
+        )
     }
 
     func testPendingStoreRetryReusesReceiptOnlyWithinConversationAndProject() throws {
@@ -3758,9 +4804,11 @@ No results found.
         let db = BrainDatabase(path: tempDir.appendingPathComponent("brainbar.db").path)
         defer { db.close() }
 
-        func queue(project: String, conversation: String) throws -> (queueID: String, queuedAt: String, chunkID: String) {
+        func queue(
+            project: String, conversation: String, tags: [String] = ["retry"]
+        ) throws -> (queueID: String, queuedAt: String, chunkID: String) {
             try db.queuePendingStore(
-                content: "same retry payload", tags: ["retry"], importance: 5,
+                content: "same retry payload", tags: tags, importance: 5,
                 source: "mcp", project: project, conversationID: conversation
             )
         }
@@ -3771,7 +4819,11 @@ No results found.
         XCTAssertEqual(retry.queuedAt, first.queuedAt)
         XCTAssertNotEqual(try queue(project: "two", conversation: "session-a").chunkID, first.chunkID)
         XCTAssertNotEqual(try queue(project: "one", conversation: "session-b").chunkID, first.chunkID)
-        XCTAssertEqual(db.pendingStoreQueueSnapshot().depth, 3)
+        let other = try queue(project: "one", conversation: "session-a", tags: ["retry", "second"])
+        XCTAssertNotEqual(other.queueID, first.queueID)
+        XCTAssertEqual(try queue(project: "one", conversation: "session-a", tags: ["second", "retry", "retry"]).queueID,
+                       other.queueID)
+        XCTAssertEqual(db.pendingStoreQueueSnapshot().depth, 4)
     }
 
     func testQueuePendingStoreCreatesPrivateQueueFile() throws {

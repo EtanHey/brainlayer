@@ -44,11 +44,11 @@
 	<key>Nice</key>
 	<integer>15</integer>
 	<key>ProcessType</key>
-	<string>Background</string>
+	<string>Standard</string>
 	<key>ExitTimeOut</key>
 	<integer>120</integer>
 	<key>LowPriorityIO</key>
-	<true/>
+	<false/>
 	<key>SoftResourceLimits</key>
 	<dict>
 		<key>NumberOfFiles</key>

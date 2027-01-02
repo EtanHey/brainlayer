@@ -4,7 +4,10 @@ import argparse
 import logging
 import os
 import sys
+from functools import partial
 from pathlib import Path
+
+import numpy as np
 
 # Disable ChromaDB telemetry
 os.environ["ANONYMIZED_TELEMETRY"] = "false"
@@ -19,8 +22,7 @@ except ImportError:
 
 from .embeddings import embedding_input, get_embedding_model
 from .runtime_store import OfflineMigrator, ReadonlyStore, resolve_offline_database_path
-
-logger = logging.getLogger(__name__)
+from .vector_repair import embed_each, matches_model
 
 # Paths
 CHROMADB_PATH = Path.home() / ".local" / "share" / "brainlayer" / "chromadb.backup"
@@ -58,8 +60,9 @@ def migrate_from_chromadb(sqlite_path: Path) -> bool:
         vector_store = OfflineMigrator(sqlite_path)
 
         # Lazy-load embedding model only if needed
-        embedding_model = None
+        encode = None
         grand_total = 0
+        without_vector = 0
 
         for collection in collections:
             total_count = collection.count()
@@ -87,7 +90,7 @@ def migrate_from_chromadb(sqlite_path: Path) -> bool:
                 for i, chunk_id in enumerate(batch_data["ids"]):
                     document = batch_data["documents"][i]
                     metadata = batch_data["metadatas"][i] or {}
-                    embedding = batch_data["embeddings"][i] if batch_data["embeddings"] else None
+                    embedding = batch_data["embeddings"][i] if batch_data["embeddings"] is not None else None
 
                     chunk_data = {
                         "id": chunk_id,
@@ -112,7 +115,8 @@ def migrate_from_chromadb(sqlite_path: Path) -> bool:
                     }
                     chunks.append(chunk_data)
 
-                    if embedding and len(embedding) == 1024:
+                    # Another model's vectors can have the same length.
+                    if embedding is not None and matches_model(embedding):
                         embeddings_batch.append(embedding)
                     else:
                         embeddings_batch.append(None)
@@ -121,23 +125,20 @@ def migrate_from_chromadb(sqlite_path: Path) -> bool:
                 # Re-embed chunks with wrong/missing dimensions
                 if need_reembed:
                     need_reembed_total += len(need_reembed)
-                    if embedding_model is None:
+                    if encode is None:
                         print("Loading bge-large-en-v1.5 for re-embedding...")
-                        embedding_model = get_embedding_model()
+                        encode = partial(
+                            get_embedding_model()._load_model().encode, convert_to_numpy=True, show_progress_bar=False
+                        )
 
                     for rb_start in range(0, len(need_reembed), 32):
                         rb_indices = need_reembed[rb_start : rb_start + 32]
                         rb_texts = [embedding_input(chunks[idx]["content"]) for idx in rb_indices]
-                        try:
-                            rb_embs = embedding_model._load_model().encode(
-                                rb_texts, convert_to_numpy=True, show_progress_bar=False
-                            )
-                            for j, idx in enumerate(rb_indices):
-                                embeddings_batch[idx] = rb_embs[j].tolist()
-                        except Exception as e:
-                            logger.error(f"Failed to re-embed batch: {e}")
-                            for idx in rb_indices:
-                                embeddings_batch[idx] = [0.0] * 1024
+                        for idx, vector in zip(rb_indices, embed_each(encode, rb_texts), strict=True):
+                            if vector is None:
+                                without_vector += 1  # the note is kept; an all-zero vector would only hide the gap
+                            else:
+                                embeddings_batch[idx] = np.frombuffer(vector, np.float32).tolist()
 
                 # Insert this batch into sqlite-vec
                 INSERT_BATCH = 1000
@@ -147,12 +148,12 @@ def migrate_from_chromadb(sqlite_path: Path) -> bool:
                     vector_store.upsert_chunks(ins_chunks, ins_embs)
 
                 migrated += len(chunks)
-                reembed_note = f" ({len(need_reembed)} re-embedded)" if need_reembed else ""
+                reembed_note = f" ({len(need_reembed)} to re-embed)" if need_reembed else ""
                 print(f"  {migrated}/{total_count} chunks{reembed_note}")
 
             grand_total += migrated
             if need_reembed_total:
-                print(f"  ({need_reembed_total} total re-embedded in this collection)")
+                print(f"  ({need_reembed_total} to re-embed in this collection)")
 
         vector_store.close()
 
@@ -161,39 +162,55 @@ def migrate_from_chromadb(sqlite_path: Path) -> bool:
         final_count = vector_store.count()
         vector_store.close()
 
+        if without_vector:
+            print(
+                f"\n{without_vector} chunks could not be embedded and have no vector; run `brainlayer reembed-backfill`"
+            )
         print(f"\nMigration complete: {final_count} chunks in sqlite-vec (from {total_all} in ChromaDB)")
 
         return True
 
     except Exception as e:
-        logger.error(f"Migration failed: {e}")
-        print(f"Migration failed: {e}")
+        print(f"Migration failed: {e}", file=sys.stderr)
         return False
+
+
+def unused_migration_target(path: Path) -> Path:
+    """Require a fresh offline destination before either CLI starts importing."""
+    target = resolve_offline_database_path(path)
+    for candidate in (
+        path.expanduser(),
+        target,
+        target.with_name(target.name + "-shm"),
+        target.with_name(target.name + "-wal"),
+        target.with_name(target.name + "-journal"),
+    ):
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
+            continue
+        raise FileExistsError(f"{candidate} already exists. Choose an unused offline database path.")
+    return target
+
+
+def report_partial_database(path: Path) -> None:
+    if path.exists():
+        print(f"A partial database may remain at {path}. Choose another unused offline database path.")
 
 
 def main():
     """Main migration entry point."""
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("sqlite_path", type=Path, help="Explicit offline sqlite-vec copy target")
+    parser.add_argument("sqlite_path", type=Path, help="Unused offline sqlite-vec database path")
     args = parser.parse_args()
-    sqlite_path = resolve_offline_database_path(args.sqlite_path)
+    try:
+        sqlite_path = unused_migration_target(args.sqlite_path)
+    except (FileExistsError, PermissionError) as error:
+        parser.exit(1, f"{error}\n")
 
     print("זיכרון - Migration Tool")
     print("=" * 50)
-
-    if sqlite_path.exists():
-        response = input(f"sqlite-vec database already exists at {sqlite_path}. Overwrite? (y/N): ")
-        if response.lower() != "y":
-            print("Migration cancelled")
-            return
-
-        # Remove existing database and WAL/SHM files
-        sqlite_path.unlink()
-        for suffix in ["-shm", "-wal"]:
-            p = sqlite_path.parent / (sqlite_path.name + suffix)
-            if p.exists():
-                p.unlink()
 
     success = migrate_from_chromadb(sqlite_path)
 
@@ -203,6 +220,7 @@ def main():
         print("  brainlayer search 'your query'")
     else:
         print("\nMigration failed or skipped")
+        report_partial_database(sqlite_path)
         sys.exit(1)
 
 

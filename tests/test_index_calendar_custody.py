@@ -16,6 +16,7 @@ import brainlayer.index_new as adapter
 import brainlayer.index_watchdog as watchdog_module
 import brainlayer.maintenance_calendar as calendar
 from brainlayer.vector_store import IndexDeadlineExceeded
+from tests._clock import patch_clock
 from tests.test_cli_index_calendar import prepare
 from tests.test_index_checkpoint_boundary import synthetic_vectors
 from tests.test_index_completion import calendar_fixture as calendar_fixture
@@ -112,6 +113,7 @@ def test_backlog_publication_failure_cannot_report_success(calendar_fixture, mon
 
 
 def test_calendar_receipt_records_encoder_and_writer_timings(calendar_fixture, monkeypatch):
+    from brainlayer import embeddings
     from brainlayer.embeddings import EmbeddingModel
     from brainlayer.vector_store import VectorStore
     from tests.test_index_completion import Vector
@@ -139,7 +141,8 @@ def test_calendar_receipt_records_encoder_and_writer_timings(calendar_fixture, m
     monkeypatch.setattr(model, "_load_model", load)
     monkeypatch.setattr(adapter, "embed_chunks", model.embed_chunks)
     monkeypatch.setattr(VectorStore, "upsert_chunks", upsert)
-    monkeypatch.setattr(cli.time, "perf_counter", lambda: clock[0])
+    for module in (cli, adapter, embeddings):
+        patch_clock(monkeypatch, module, perf_counter=lambda: clock[0])
     result = CliRunner().invoke(cli.app, ["index", str(source)])
     assert result.exit_code == 0, result.output
     receipt = json.loads(next(db.parent.glob("index-backlog-*.json")).read_text())

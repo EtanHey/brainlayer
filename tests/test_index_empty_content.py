@@ -53,6 +53,7 @@ def test_index_pass_survives_trailing_empty_paragraph(tmp_path, monkeypatch, syn
     with VectorStore(db):
         pass
     monkeypatch.setattr(cli, "get_db_path", lambda: db)
+    monkeypatch.setenv("BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD", "100000")
     monkeypatch.setenv("BRAINLAYER_LAUNCHD_SERVICE", "index" if calendar else "interactive")
     monkeypatch.setattr(cli, "_calendar_index_budget_s", lambda: 120)
     result = CliRunner().invoke(cli.app, ["index", str(source)])
@@ -77,7 +78,9 @@ def test_adapter_filters_after_scrub_without_renumbering(tmp_path, monkeypatch, 
         monkeypatch.setattr(
             adapter,
             "scrub_for_storage",
-            lambda text, metadata: ("", metadata) if text == empty else real_scrub(text, metadata),
+            lambda text, metadata, **options: (
+                ("", metadata) if text == empty else real_scrub(text, metadata, **options)
+            ),
         )
     bodies = ["First synthetic survivor is retained.", empty, "Last synthetic survivor is retained."]
     chunks = [Chunk(s, ContentType.USER_MESSAGE, ContentValue.HIGH, {"allow_duplicate": True}, len(s)) for s in bodies]

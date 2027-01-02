@@ -159,7 +159,10 @@ import SwiftUI
 
     func testBusyWaitAndCancellationDoNotLaunch() async throws {
         var launches = 0
-        let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", defaults: try preferences(), feed: { "2.0.0" }, launch: { _, _, _, _ in launches += 1 })
+        // Cancelling takes the updater's lock: never the one of the BrainBar installed on this Mac.
+        let state = brainBarTestTemporaryDirectory().appendingPathComponent("brainbar-busy-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: state) }
+        let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", stateRoot: state, defaults: try preferences(), feed: { "2.0.0" }, launch: { _, _, _, _ in launches += 1 })
         model.busy = { "backup" }
         await model.check()
         model.install()

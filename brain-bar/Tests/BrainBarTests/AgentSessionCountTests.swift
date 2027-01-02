@@ -485,11 +485,11 @@ final class AgentSessionCountTests: XCTestCase {
         let activity = Self.parseBusyMachine()
 
         XCTAssertEqual(activity.summaryText, "6 agent sessions live")
-        XCTAssertEqual(activity.breakdownText, "2 Claude · 2 Codex · 1 Gemini · 1 Cursor")
-        XCTAssertEqual(activity.runtimeRowText, "6 sessions · 2 Claude · 2 Codex · 1 Gemini · 1 Cursor")
+        XCTAssertEqual(activity.breakdownText, "2 Claude · 2 Codex · 1 Gemini · 1 Grok Build")
+        XCTAssertEqual(activity.runtimeRowText, "6 sessions · 2 Claude · 2 Codex · 1 Gemini · 1 Grok Build")
         XCTAssertEqual(
             AgentActivitySnapshot.countingDefinition,
-            "Agents = per CLI, the larger of its top-level Claude, Codex, Gemini or Cursor sessions in ps and its sessions with a transcript written in the last 10 minutes (Codex threads inside app-server have no process of their own; Antigravity is counted from ps only); app helpers, MCP bridges, sub-agents and each session's child processes are not counted."
+            "Agents = per CLI, the larger of its top-level Claude, Codex, Gemini or Grok Build sessions in ps and its sessions with a transcript written in the last 10 minutes (Codex threads inside app-server have no process of their own; Antigravity is counted from ps only); app helpers, MCP bridges, sub-agents and each session's child processes are not counted."
         )
     }
 

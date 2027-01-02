@@ -23,6 +23,11 @@ def main():
     guard_end = source.index("state preflight\n", guard_start)
     mutations = [
         (
+            "fail-on-update-lock",
+            source.replace('if [ "$rc" -eq 1 ] && grep -Fxq', "if false && grep -Fxq"),
+            "test_brew_update_lock_waits_then_retries",
+        ),
+        (
             "second-preflight",
             source.replace("  pin\n  preflight\n  OLD_KEG_ID", "  pin\n  OLD_KEG_ID"),
             "test_second_preflight_catches_work_started_during_update",

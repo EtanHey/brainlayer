@@ -91,6 +91,7 @@ def retry(tmp_path, monkeypatch):
     plan = replace(
         calendar.calendar_steps(sys.executable, "/unused", tmp_path, dt.date(2026, 10, 29)),
         nightly_start=dt.time(3, 15),
+        schedule_lib_dir=None,
     )
     result = {}
 

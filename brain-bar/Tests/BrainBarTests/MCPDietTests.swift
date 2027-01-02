@@ -43,7 +43,7 @@ final class MCPDietTests: XCTestCase {
     func testCompactIdentifiersRoundTripAndKeepMetadata() throws {
         let path = NSTemporaryDirectory() + "diet-\(UUID().uuidString).db"
         let db = BrainDatabase(path: path)
-        defer { db.close(); try? FileManager.default.removeItem(atPath: path) }
+        defer { db.close(); removeBrainBarTestDatabase(path) }
         let ids = ["rt-rollout--" + String(repeating: "a", count: 64),
                    "rt-rollout--" + String(repeating: "b", count: 64)]
         for (index, id) in ids.enumerated() {
@@ -84,7 +84,7 @@ final class MCPDietTests: XCTestCase {
     func testScopedCompactOmitsOnlyTheImpliedProject() throws {
         let path = NSTemporaryDirectory() + "diet-scope-\(UUID().uuidString).db"
         let db = BrainDatabase(path: path)
-        defer { db.close(); try? FileManager.default.removeItem(atPath: path) }
+        defer { db.close(); removeBrainBarTestDatabase(path) }
         try db.insertChunk(id: "scope-id", content: "scopeprobe content", sessionId: "s",
                            project: "fixture", contentType: "assistant_text", importance: 5)
         let local = MCPRouter(profile: "full")
@@ -159,7 +159,7 @@ final class MCPDietTests: XCTestCase {
     func testRecallDefaultsToEightAndOverrideKeepsIDs() throws {
         let path = NSTemporaryDirectory() + "diet-recall-\(UUID().uuidString).db"
         let db = BrainDatabase(path: path)
-        defer { db.close(); try? FileManager.default.removeItem(atPath: path) }
+        defer { db.close(); removeBrainBarTestDatabase(path) }
         for index in 0..<12 {
             let id = "recall-diet-\(index)"
             try db.insertChunk(id: id, content: "recall fixture body \(index)", sessionId: "diet-session",

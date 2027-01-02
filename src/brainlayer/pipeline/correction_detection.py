@@ -17,6 +17,31 @@ _STANDING_RULE_LIVE_CORRECTION = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+# T3 emits these headers in the user role. Match the full opening so a
+# correction discussing or quoting a notification still reaches the detector.
+_T3_ID = r'"[^"\s]+"'
+_PR_REF = r"#[0-9]+ \(https?://[^\s)]+\)"
+_AGENT_HEADER = (
+    rf"\[T3 Code: the agent in T3 thread {_T3_ID}(?: on linked environment {_T3_ID})? sent this message, not the user\.\]"
+    r"|\[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat\.\]"
+)
+_MACHINE_HEADER = re.compile(
+    rf"(?:{_AGENT_HEADER})\r?$"
+    rf"|\[T3 Code: scheduled task {_T3_ID} sent this prompt, not the user typing in this chat\.\]\r?$"
+    r'|Delegated task (?:"[^\r\n]+" )?\[(?:completed|failed|cancelled|interrupted)\]'
+    r"(?: in child thread [\w:.-]+(?= \(…[\w:.-]{1,4}\)[.:]|\r?$)| \(…[\w:.-]{1,4}\)[.:])"
+    r"|Delegated task [\w:.-]+ reached a terminal state(?=\. Use task_status with taskId |\r?$)"
+    rf"|Update on pull request {_PR_REF}, which T3 Code is watching for you:"
+    rf"|Pull request {_PR_REF} was (?:merged into [^\r\n]+|closed without merging), so T3 Code stopped watching it\."
+    rf"|T3 Code stopped watching pull request {_PR_REF} because "
+    r"(?:it failed to read it from the host [0-9]+ times in a row\.|the T3 Code server cannot use the host:)",
+    re.MULTILINE,
+)
+_SYSTEM_NOTICE = "[SYSTEM NOTIFICATION - NOT USER INPUT]"
+_WRAPPED_NOTICE = re.compile(r"<system-reminder>\s*" + re.escape(_SYSTEM_NOTICE))
+_REMINDER_END = "</system-reminder>"
+_BARE_NOTICE = re.compile(re.escape(_SYSTEM_NOTICE) + r"\r?$", re.MULTILINE)
+
 _HARNESS_MARKERS = (
     "<system-reminder>",
     "userpromptsubmit hook additional context",
@@ -73,7 +98,7 @@ _STANDING_RULE_TERMS = (
 )
 
 _LIVE_CORRECTION_CUES = re.compile(
-    r"^\s*(no\b|stop\b|wait\b|why\b|what\b|are you\b)|"
+    r"^[^\S\n]*(no\b|stop\b|wait\b|why\b|what\b|are you\b)|"
     r"\b(i told you|as i said|we spoke about|this is live)\b",
     re.IGNORECASE | re.MULTILINE,
 )
@@ -158,7 +183,64 @@ def is_wrapped_task_notification(prompt: str) -> bool:
     )
 
 
+def _blank_reminders(prompt: str) -> str:
+    """Keep source offsets and hide sender markers inside closed reminders."""
+    parts = []
+    start = 0
+    while (opening := prompt.find("<system-reminder>", start)) >= 0:
+        end = prompt.find(_REMINDER_END, opening)
+        if end < 0:
+            # An unclosed system notice is a sender boundary. Leave it visible
+            # to the sender pass so a later marked user reply still works.
+            break
+        parts.append(prompt[start:opening])
+        start = end + len(_REMINDER_END)
+        parts.append(" " * (start - opening))
+    if not parts:
+        return prompt
+    parts.append(prompt[start:])
+    return "".join(parts)
+
+
+def owner_projection(prompt: str) -> str:
+    """Blank machine ranges while preserving source offsets for chunk slicing."""
+    if os.environ.get("BRAINLAYER_CORRECTION_STAGE_A_DISABLED") == "1":
+        return prompt
+    prompt = _blank_reminders(prompt)
+    notice = _WRAPPED_NOTICE.search(prompt)
+    parts = []
+    offset = 0
+    in_machine = False
+    paragraph_start = True
+    for line in prompt.split("\n"):
+        stripped = line.strip()
+        if in_machine and line.rstrip("\r") == "User message:":
+            in_machine = False
+            parts.append(" " * len(line))
+        else:
+            if paragraph_start and (_MACHINE_HEADER.match(stripped) or _BARE_NOTICE.match(stripped)):
+                in_machine = True
+            if in_machine:
+                parts.append(" " * len(line))
+            elif notice and offset <= notice.start() < offset + len(line):
+                parts.append(line[: notice.start() - offset] + " " * (offset + len(line) - notice.start()))
+                in_machine = True
+            else:
+                parts.append(line)
+        # T3 can join a scheduled prompt straight under its own marker.
+        paragraph_start = not stripped or line.rstrip("\r") == "User message:"
+        offset += len(line) + 1
+    return "\n".join(parts)
+
+
 def should_suppress_correction_detection(prompt: str) -> tuple[bool, str]:
+    prepared = owner_projection(prompt)
+    if prepared != prompt and not prepared.strip():
+        return (True, "machine notification")
+    return _suppress_user_text(prepared)
+
+
+def _suppress_user_text(prompt: str) -> tuple[bool, str]:
     """Return (suppress, reason) for prompts that are confidently non-user payloads.
 
     The gate is intentionally conservative: relay, harness, cron, and dispatch
@@ -212,10 +294,14 @@ def should_suppress_correction_detection(prompt: str) -> tuple[bool, str]:
 
 def detect_correction(prompt: str) -> str | None:
     """Detect whether text looks like a user correction and return its category."""
-    stripped = prompt.strip()
+    return _detect_owner_correction(owner_projection(prompt))
+
+
+def _detect_owner_correction(text: str) -> str | None:
+    stripped = text.strip()
     if len(stripped) < 5:
         return None
-    suppress, _reason = should_suppress_correction_detection(stripped)
+    suppress, _reason = _suppress_user_text(stripped)
     if suppress:
         return None
     for pattern, category in CORRECTION_PATTERNS:
@@ -224,9 +310,9 @@ def detect_correction(prompt: str) -> str | None:
     return None
 
 
-def build_correction_tags(content: str) -> list[str]:
+def build_correction_tags(content: str, *, owner_only: bool = False) -> list[str]:
     """Return canonical correction tags for auto-tagging persisted chunks."""
-    category = detect_correction(content)
+    category = _detect_owner_correction(content) if owner_only else detect_correction(content)
     if not category:
         return []
     return ["correction", f"correction:{category}", "auto-detected"]

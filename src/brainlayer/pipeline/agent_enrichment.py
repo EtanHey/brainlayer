@@ -15,6 +15,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from ..number_mask import mask_metadata_for_storage, mask_value_for_storage
+
 logger = logging.getLogger(__name__)
 
 REGISTRY_PATH = Path(__file__).parent.parent / "data" / "agents_registry.yaml"
@@ -92,8 +94,8 @@ def _process_agent(
         "model": data.get("model"),
         "capabilities": data.get("capabilities", []),
     }
-    metadata_json = json.dumps(metadata)
-    description = data.get("description", "")
+    metadata_json = json.dumps(mask_metadata_for_storage(metadata))
+    description = mask_value_for_storage(data.get("description", ""))
     importance = 7.0  # Agents are high-importance entities
 
     if row:
@@ -157,7 +159,7 @@ def _add_relation(
         return
 
     rel_id = f"rel-{uuid.uuid4().hex[:12]}"
-    props = json.dumps({"description": description, "source": "agents_registry"})
+    props = json.dumps(mask_metadata_for_storage({"description": description, "source": "agents_registry"}))
 
     if not dry_run:
         conn.execute(

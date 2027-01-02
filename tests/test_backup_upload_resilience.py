@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from brainlayer import backup_daily as backup
+from tests._clock import patch_clock
 from tests.test_backup_daily import _DriveResponse, _stub_backup_for_drive_upload
 
 URL = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=test"
@@ -97,8 +98,12 @@ def test_only_admitted_body_carries_invocation_and_retry_replaces_old_identity(l
         monkeypatch.setenv(backup.BACKUP_INVOCATION_ENV, "b" * 32)
         clock = [0.0]
         with monkeypatch.context() as admission:
-            admission.setattr(backup.time, "monotonic", lambda: clock[0])
-            admission.setattr(backup.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+            patch_clock(
+                admission,
+                backup,
+                monotonic=lambda: clock[0],
+                sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            )
             with pytest.raises(backup.BackupAlreadyRunningError):
                 lane.run()
     loser = _last_run_receipt(lane.log, snapshot=False)
@@ -112,7 +117,7 @@ def test_six_minute_dns_outage_recovers_within_default_budget(lane, monkeypatch)
     monkeypatch.delenv("BRAINLAYER_DRIVE_UPLOAD_STALL_MAX_ATTEMPTS")
     clock = [0.0]
     sleeps = []
-    monkeypatch.setattr(backup.time, "monotonic", lambda: clock[0])
+    patch_clock(monkeypatch, backup, monotonic=lambda: clock[0])
 
     def sleep(seconds):
         sleeps.append(seconds)
@@ -495,7 +500,7 @@ def test_r1_recovery_budget_reserves_receipt_time_before_run_deadline(lane, monk
     monkeypatch.delenv("BRAINLAYER_DRIVE_UPLOAD_STALL_MAX_ATTEMPTS")
     monkeypatch.setenv("BRAINLAYER_BACKUP_TIMEOUT_SECONDS", "20")
     clock = [100.0]
-    monkeypatch.setattr(backup.time, "monotonic", lambda: clock[0])
+    patch_clock(monkeypatch, backup, monotonic=lambda: clock[0])
     sleeps = []
 
     def sleep(seconds):

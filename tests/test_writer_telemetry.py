@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -118,6 +119,52 @@ def test_writer_span_emits_start_end_metrics_and_clears_heartbeat(tmp_path, monk
     assert "chunks_fts" in finished["fts_segments"]
     assert any(statement["normalized_sql"].startswith("INSERT INTO chunks") for statement in finished["statements"])
     assert all(statement["max_duration_ms"] >= 0 for statement in finished["statements"])
+
+
+def kernel_says_store_is_open(db_path) -> bool:
+    """Ask the kernel, from another process, for the lock SQLite holds on an open store.
+
+    What follows from a lost lock depends on the SQLite version; the lock itself does not.
+    """
+    code = (
+        "import fcntl, os, struct, sys\n"
+        "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+        "mac = sys.platform == 'darwin'\n"
+        "layout, kind = ('qqihh', 3) if mac else ('hhqqi4x', 0)\n"
+        "shared = (0x40000002, 510)\n"  # SQLite's SHARED range
+        "want = (*shared, 0, fcntl.F_WRLCK, 0) if mac else (fcntl.F_WRLCK, 0, *shared, 0)\n"
+        "answer = struct.unpack(layout, fcntl.fcntl(fd, fcntl.F_GETLK, struct.pack(layout, *want)))\n"
+        "print('free' if answer[kind] == fcntl.F_UNLCK else 'held')\n"
+    )
+    asked = subprocess.run([sys.executable, "-c", code, str(db_path)], capture_output=True, text=True, check=True)
+    return asked.stdout.strip() == "held"
+
+
+def test_measuring_the_wal_keeps_the_open_transaction_exclusive(tmp_path):
+    """Closing any descriptor on the database file drops SQLite's own locks on it."""
+    from brainlayer.writer_telemetry import _wal_metrics
+
+    db_path = tmp_path / "store.db"
+    conn = apsw.Connection(str(db_path))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE t(a)")
+    assert kernel_says_store_is_open(db_path)
+    size, frames = _wal_metrics(db_path)
+    page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+    assert frames > 0 and size == 32 + frames * (page_size + 24)
+    assert kernel_says_store_is_open(db_path)
+
+    conn.execute("BEGIN IMMEDIATE")
+    write = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1], timeout=0); c.execute('INSERT INTO t VALUES(1)'); c.commit()"
+    # The first outsider is refused either way, but on leaving it would delete the live WAL.
+    for _ in range(2):
+        command = [sys.executable, "-c", write, str(db_path)]
+        outsider = subprocess.run(command, capture_output=True, text=True, check=False)
+        assert "database is locked" in outsider.stderr
+    conn.execute("COMMIT")
+    assert conn.execute("SELECT count(*) FROM t").fetchone() == (0,)
+    conn.close()
+    assert not kernel_says_store_is_open(db_path)  # the question can be answered with no
 
 
 def test_finishing_span_wins_race_with_stale_heartbeat_flush(tmp_path, monkeypatch):
@@ -684,3 +731,146 @@ def test_preappend_serialization_failure_still_reports_no_receipt(tmp_path, monk
     log, _ = _configure_paths(monkeypatch, tmp_path)
     assert append_event({"event": object()}) is False
     assert not log.exists()
+
+
+def test_fingerprint_cache_bounds_and_immutable_results():
+    from brainlayer import writer_telemetry as telemetry
+
+    cache = telemetry._cached_fingerprint
+    cache.cache_clear()
+    for index in range(300):
+        telemetry.fingerprint_sql(f"SELECT {index}")
+    assert cache.cache_info().currsize == 256
+    before = cache.cache_info()
+    sql = "SELECT '" + "x" * 4096 + "'"
+    assert telemetry.fingerprint_sql(sql).normalized == "SELECT ?"
+    assert cache.cache_info() == before
+
+    result = telemetry.fingerprint_sql("SELECT 299")
+    with pytest.raises(AttributeError):
+        result.normalized = "changed"
+    assert not hasattr(result, "__dict__")
+    assert telemetry.fingerprint_sql("SELECT 299").normalized == "SELECT ?"
+
+
+def test_cached_and_uncached_trace_log_rows_match(tmp_path, monkeypatch):
+    from brainlayer import writer_telemetry as telemetry
+
+    log_path, _ = _configure_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(telemetry, "_utc_now", lambda: "2026-12-25T00:00:00+00:00")
+    monkeypatch.setattr(telemetry, "_MONOTONIC", lambda: 42.0)
+    monkeypatch.setattr(telemetry.uuid, "uuid4", lambda: telemetry.uuid.UUID(int=1))
+    conn = apsw.Connection(":memory:")
+    telemetry._cached_fingerprint.cache_clear()
+    for fingerprint in (telemetry._compute_fingerprint, telemetry.fingerprint_sql):
+        monkeypatch.setattr(telemetry, "fingerprint_sql", fingerprint)
+        with telemetry.writer_span(
+            conn, db_path=tmp_path / "test.db", producer="test", lane="test", operation="save", sample_fts=False
+        ) as span:
+            for sql in ("SELECT 'first', 42 /* comment */", "SELECT 'second', 12 -- comment") * 2:
+                span._trace({"code": apsw.SQLITE_TRACE_STMT, "id": 1, "sql": sql})
+                span._trace({"code": apsw.SQLITE_TRACE_PROFILE, "id": 1, "sql": sql, "nanoseconds": 1234})
+    conn.close()
+    first, second = [row for row in _events(log_path) if row["event"] == "txn_finished"]
+    assert first["statements"][0]["count"] == 4
+    assert first == second
+
+
+def _test_span(conn, tmp_path, operation="save", *, sample_fts=False):
+    from brainlayer.writer_telemetry import writer_span
+
+    return writer_span(
+        conn, db_path=tmp_path / "test.db", producer="test", lane="test", operation=operation, sample_fts=sample_fts
+    )
+
+
+def test_finished_listeners_stop_on_reused_connection(tmp_path, monkeypatch):
+    from brainlayer import writer_telemetry as telemetry
+
+    log_path, _ = _configure_paths(monkeypatch, tmp_path)
+    calls = []
+    trace = telemetry._WriterSpan._trace
+
+    def counted(self, event):
+        calls.append(event["code"])
+        trace(self, event)
+
+    monkeypatch.setattr(telemetry._WriterSpan, "_trace", counted)
+    conn = apsw.Connection(":memory:")
+    after = {}
+    for index in range(1, 51):
+        with _test_span(conn, tmp_path, sample_fts=True):
+            conn.execute("SELECT 1").fetchall()
+        if index in (1, 5, 50):
+            calls.clear()
+            conn.execute("SELECT 2").fetchall()
+            after[index] = len(calls)
+    conn.close()
+    finished = [row for row in _events(log_path) if row["event"] == "txn_finished"]
+    assert len(finished) == 50
+    for row in finished:
+        # With zero TTL the final FTS schema probe has always counted alongside the user query.
+        assert sorted(s["count"] for s in row["statements"]) == [1, 1]
+    assert after == {1: 0, 5: 0, 50: 0}
+
+
+@pytest.mark.parametrize("outer_first", [False, True])
+def test_only_finishing_trace_is_removed(tmp_path, monkeypatch, outer_first):
+    log_path, _ = _configure_paths(monkeypatch, tmp_path)
+    conn = apsw.Connection(":memory:")
+    external = []
+    conn.trace_v2(apsw.SQLITE_TRACE_STMT, lambda event: external.append(event["sql"]), id="other")
+    with _test_span(conn, tmp_path, "outer") as outer:
+        conn.execute("SELECT 1").fetchall()
+        with _test_span(conn, tmp_path, "inner") as inner:
+            conn.execute("SELECT 2").fetchall()
+            (outer if outer_first else inner).finish("completed")
+            conn.execute("SELECT 3").fetchall()
+    conn.execute("SELECT 4").fetchall()
+    conn.close()
+    assert external == ["SELECT 1", "SELECT 2", "SELECT 3", "SELECT 4"]
+    rows = [row for row in _events(log_path) if row["event"] == "txn_finished"]
+    assert len(rows) == 2
+    assert {row["operation"]: row["statements"][0]["count"] for row in rows} == (
+        {"outer": 2, "inner": 2} if outer_first else {"outer": 3, "inner": 1}
+    )
+
+
+def test_trace_cleanup_on_exception_and_closed_connection(tmp_path, monkeypatch, caplog):
+    from brainlayer import writer_telemetry as telemetry
+
+    log_path, _ = _configure_paths(monkeypatch, tmp_path)
+    telemetry._warn_trace_removal_failed.cache_clear()
+    conn = apsw.Connection(":memory:")
+    with pytest.raises(RuntimeError, match="aborted"), _test_span(conn, tmp_path) as span:
+        conn.execute("SELECT 1").fetchall()
+        raise RuntimeError("aborted")
+    conn.execute("SELECT 2").fetchall()
+    assert [s["count"] for s in span._statements.values()] == [1]
+    with _test_span(conn, tmp_path):
+        conn.close()
+    assert [row["outcome"] for row in _events(log_path) if row["event"] == "txn_finished"] == ["error", "completed"]
+    # A normal close must not use up the one warning about a real failure.
+    assert "Writer trace removal failed" not in caplog.text
+
+
+def test_trace_removal_failure_warns_once_and_preserves_writer_result(tmp_path, monkeypatch, caplog):
+    from brainlayer import writer_telemetry as telemetry
+
+    class BrokenRemoval(apsw.Connection):
+        def trace_v2(self, mask, callback, *, id):
+            if callback is None:
+                raise ValueError("private detail")
+            super().trace_v2(mask, callback, id=id)
+
+    log_path, _ = _configure_paths(monkeypatch, tmp_path)
+    telemetry._warn_trace_removal_failed.cache_clear()
+    conn = BrokenRemoval(":memory:")
+    for _ in range(2):
+        with _test_span(conn, tmp_path):
+            conn.execute("SELECT 1").fetchall()
+    conn.close()
+    telemetry._warn_trace_removal_failed.cache_clear()
+    assert caplog.text.count("Writer trace removal failed") == 1
+    assert "private detail" not in caplog.text
+    assert [row["outcome"] for row in _events(log_path) if row["event"] == "txn_finished"] == ["completed"] * 2

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .chunk_origin_wipe import AUX_COUNT_TABLES, assert_not_live_db
+from .chunk_origin_wipe import _aux_counts, assert_not_live_db
 from .chunk_origin_wipe import live_canonical_db_path as live_canonical_db_path
 
 PREIMAGE_TABLE = "timestamp_iso_preimage"
@@ -165,19 +165,6 @@ def _validate_git_sha(git_sha: str) -> str:
     if not _SHA_RE.fullmatch(git_sha):
         raise ValueError("git_sha must be an exact 40-character hexadecimal commit SHA")
     return git_sha.lower()
-
-
-def _aux_counts(conn: sqlite3.Connection) -> dict[str, int]:
-    existing = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    counts: dict[str, int] = {}
-    for table in AUX_COUNT_TABLES:
-        if table not in existing:
-            continue
-        try:
-            counts[table] = int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
-        except sqlite3.OperationalError:
-            continue
-    return counts
 
 
 def _checkpoint(conn: sqlite3.Connection) -> None:

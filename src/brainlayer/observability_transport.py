@@ -28,6 +28,9 @@ COUNTS = (
 )
 IDENTITY_REASON = "no stable client identity on the socket (fd reuse; proxy pid)"
 WINDOW_SECONDS = 900
+# Peer closes include cancellations. Reserve the slow-service diagnosis for a
+# measured half-minute wait. This is a wording threshold, not a client deadline.
+SLOW_PEER_WAIT_MS = 30_000
 FUTURE_SKEW_SECONDS = 2  # Bound wall-clock skew/whole-second producer timestamps; never waive staleness.
 MAXIMUM_BASELINE_AGE_SECONDS = 300  # Five grace periods, including KeepAlive relaunch.
 DISCARD_REASONS = (
@@ -81,11 +84,13 @@ class TransportSection(dict[str, Any]):
         incident: dict | None = None,
         incident_unknown: bool = False,
         reconnect: dict | None = None,
+        wait_ms: int | None = None,
     ):
         super().__init__(value)
         self.incident = incident
         self.incident_unknown = incident_unknown
         self.reconnect = reconnect
+        self.wait_ms = wait_ms
 
 
 def _time(value: str) -> datetime:
@@ -169,6 +174,30 @@ def _reconnect_frame(frame: dict, *, parent: dict, db: Path, now: datetime) -> d
     return {k: frame[k] for k in keys}
 
 
+def _churn(counts: dict) -> bool:
+    return (
+        counts["connections_accepted"] >= 50
+        and counts["connections_closed"] >= 50
+        and counts["requests_answered"] < counts["connections_closed"]
+    )
+
+
+def _peer_wait(frame: dict) -> int | None:
+    detail = frame.get("drop_detail")
+    if not isinstance(detail, dict) or set(detail) != {"peer", "server", "longest_ms"}:
+        return None
+    if any(type(v) is not int or not 0 <= v <= 2**63 - 1 for v in detail.values()):
+        return None
+    counts = frame["counts"]
+    # A lost reply can also register a socket error. Keep the full diagnosis
+    # when the totals suggest another fault alongside the hang-ups.
+    if counts["accept_errors"] or _churn(counts) or counts["read_errors"] + counts["write_errors"] > detail["peer"]:
+        return None
+    if detail["server"] == 0 and detail["peer"] == counts["requests_dropped"] >= 3:
+        return detail["longest_ms"]
+    return None
+
+
 def build_transport_section(
     *, env: Mapping[str, str], now: datetime | None = None, record_input: InputRecorder
 ) -> dict[str, Any]:
@@ -208,6 +237,7 @@ def build_transport_section(
             {"state": "unmeasurable", "reason": reason, "inputs": [item]},
             incident=incident,
             incident_unknown=uncertain,
+            wait_ms=_peer_wait(data["incident"]) if incident else None,
             reconnect=reconnect,
         )
 
@@ -254,18 +284,14 @@ def build_transport_section(
             "per_client_reconnects": {"state": "unmeasurable", "reason": IDENTITY_REASON, "inputs": [item]},
         },
         incident=incident,
+        wait_ms=_peer_wait(data["incident"] if incident else data),
         reconnect=reconnect,
     )
 
 
 def _failing(counts: dict) -> bool:
     errors = sum(counts[k] for k in ("accept_errors", "read_errors", "write_errors"))
-    churn = (
-        counts["connections_accepted"] >= 50
-        and counts["connections_closed"] >= 50
-        and counts["requests_answered"] < counts["connections_closed"]
-    )
-    return counts["requests_dropped"] >= 3 or errors >= 5 or churn
+    return counts["requests_dropped"] >= 3 or errors >= 5 or _churn(counts)
 
 
 def report_transport_alert(section: dict[str, Any], *, env: Mapping[str, str]) -> None:
@@ -278,6 +304,7 @@ def report_transport_alert(section: dict[str, Any], *, env: Mapping[str, str]) -
             "mcp-transport",
             "BrainBar MCP transport: event buffer overflow; storm counts unmeasurable",
             path=alert_path(env=env, db_path=db),
+            replace_reason=True,
         )
         return
     incident = getattr(section, "incident", None)
@@ -296,6 +323,7 @@ def report_transport_alert(section: dict[str, Any], *, env: Mapping[str, str]) -
                 "mcp-transport",
                 f"BrainBar MCP transport: {deficit} persistent connections did not recover after restart",
                 path=alert_path(env=env, db_path=db),
+                replace_reason=True,
             )
             return
     if getattr(section, "incident_unknown", False) or (incident is None and section["state"] != "measured"):
@@ -305,21 +333,26 @@ def report_transport_alert(section: dict[str, Any], *, env: Mapping[str, str]) -
     # R6's failed-call cluster peaked at 11 in five minutes. Three lost answers
     # is a conservative tripwire, not a claim that all client failures are visible here.
     # Churn is an operational tripwire: suppress normal short-lived answered clients.
-    churn = (
-        counts["connections_accepted"] >= 50
-        and counts["connections_closed"] >= 50
-        and counts["requests_answered"] < counts["connections_closed"]
-    )
     reason = None
-    if incident or counts["requests_dropped"] >= 3 or hard_errors >= 5 or churn:
+    if incident or counts["requests_dropped"] >= 3 or hard_errors >= 5 or _churn(counts):
         reason = f"BrainBar MCP transport: {counts['requests_dropped']} dropped requests, {hard_errors} I/O errors, {counts['connections_closed']} closed connections in {WINDOW_SECONDS}s"
+        if (wait := getattr(section, "wait_ms", None)) is not None:
+            duration = f"{wait // 1000} s" if wait >= 1000 else f"{wait} ms"
+            description = (
+                "BrainBar answered too slowly. Callers gave up on"
+                if wait >= SLOW_PEER_WAIT_MS
+                else "Callers disconnected before BrainBar replied to"
+            )
+            reason = f"{description} {counts['requests_dropped']} requests in 15 minutes (longest wait {duration})"
     elif section["observed_seconds"] < WINDOW_SECONDS or counts["requests_dropped"] > 0 or hard_errors > 0:
         return
     if incident:
-        reason = f"historical transport episode at {incident['generated_at']}: {reason}"
+        history = f"historical transport episode at {incident['generated_at']}"
+        reason = f"{reason} ({history})" if getattr(section, "wait_ms", None) is not None else f"{history}: {reason}"
     if reason is None and reconnect and reconnect["observed_seconds"] < 60:
         return
     from .job_alerts import alert_path, report
 
     db = Path(env["BRAINLAYER_DB"]).expanduser().resolve() if env.get("BRAINLAYER_DB") else get_db_path()
-    report("mcp-transport", reason, path=alert_path(env=env, db_path=db))
+    # A later loss can change the diagnosis without closing the episode.
+    report("mcp-transport", reason, path=alert_path(env=env, db_path=db), replace_reason=True)

@@ -13,6 +13,8 @@ import logging
 import sys
 from pathlib import Path
 
+import apsw
+
 # Add src to path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -162,11 +164,16 @@ def main():
 
     db_path = get_db_path()
     logger.info("Using DB: %s", db_path)
-    store = VectorStore(db_path)
+    store = VectorStore(db_path, readonly=args.stats)
 
     if args.stats:
-        print_kg_stats(store)
-        store.close()
+        try:
+            print_kg_stats(store)
+        except apsw.SQLError as exc:
+            print(f"KG stats incomplete: {exc}", file=sys.stderr)
+            sys.exit(1)
+        finally:
+            store.close()
         return
 
     if not args.tier1:

@@ -8,9 +8,10 @@ import sys
 
 import pytest
 
-from brainlayer import alarm, t3_linkage_alarm
+from brainlayer import alarm, t3_linkage_alarm, t3_provenance
 from brainlayer.alarm import BrainLayerAlarm
 from brainlayer.t3_provenance import t3_app_codex_session_ids
+from tests._clock import patch_clock
 
 SESSION = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 SENTINEL = "RAW-CURSOR-SENTINEL-do-not-log"
@@ -41,7 +42,8 @@ def runtime(tmp_path, monkeypatch):
     events = []
     monkeypatch.setattr(alarm, "emit_alarm", events.append)
     clock = [10000.0]
-    monkeypatch.setattr("time.time", lambda: clock[0])
+    for module in (t3_linkage_alarm, t3_provenance):
+        patch_clock(monkeypatch, module, time=lambda: clock[0])
     state = tmp_path / "state.sqlite"
 
     def poll(times=1):

@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 
 from brainlayer.cli import app
 from brainlayer.vector_store import VectorStore
+from tests._clock import patch_clock, service_exit_clock
 
 TOKENS = {
     "google_oauth_access": "ya29." + "0" * 24,
@@ -441,6 +442,8 @@ def test_live_failure_resumes_services_and_quiesce_failure_never_writes(db, live
     from brainlayer import maintenance
     from brainlayer.scrub_at_rest import ScrubAtRestError, scrub_at_rest
 
+    elapsed = service_exit_clock(monkeypatch, maintenance)
+
     def fail_stop(service):
         live_guard.events.append(("stop", service))
         if service == "drain":
@@ -452,6 +455,8 @@ def test_live_failure_resumes_services_and_quiesce_failure_never_writes(db, live
     with pytest.raises(ScrubAtRestError):
         scrub_at_rest(db.db_path, allow_live_db=True, expect_rows=live_guard.total)
     assert db.conn.execute("SELECT content FROM chunks").fetchone()[0] == TOKENS["google_oauth_access"]
+    assert elapsed() == 45
+    assert ("resume", "drain") not in live_guard.events
     assert any(e == ("resume", "brainbar-daemon") for e in live_guard.events)
 
 
@@ -517,7 +522,8 @@ def test_live_cli_accepts_verified_backup_older_than_six_hours(db, live_guard):
     assert all(token not in result.output for token in TOKENS.values())
 
 
-def test_resume_failure_is_value_free_and_other_services_still_resume(db, live_guard, monkeypatch):
+@pytest.mark.parametrize("cli", [False, True])
+def test_resume_failure_is_value_free_and_other_services_still_resume(db, live_guard, monkeypatch, cli):
     from brainlayer import maintenance
     from brainlayer import scrub_at_rest as module
 
@@ -529,10 +535,22 @@ def test_resume_failure_is_value_free_and_other_services_still_resume(db, live_g
         resume(root, service)
 
     monkeypatch.setattr(maintenance, "_resume_service", fail_one)
-    with pytest.raises(module.ScrubAtRestError) as error:
-        module.scrub_at_rest(db.db_path, allow_live_db=True, expect_rows=live_guard.total)
-    assert error.value.reason == "resume-failed"
-    assert TOKENS["google_client_secret"] not in str(error.value)
+    if cli:
+        result = CliRunner().invoke(
+            app, ["scrub-at-rest", "--db", str(db.db_path), "--allow-live-db", "--expect-rows", str(live_guard.total)]
+        )
+        assert result.exit_code == 1
+        payload = json.loads(result.stdout)
+        assert payload["reason"] == "resume-failed"
+        assert payload["resume_failed"] == ["com.brainlayer.drain"]
+        assert TOKENS["google_client_secret"] not in result.output
+    else:
+        with pytest.raises(module.ScrubAtRestError) as error:
+            module.scrub_at_rest(db.db_path, allow_live_db=True, expect_rows=live_guard.total)
+        assert error.value.reason == "resume-failed"
+        assert error.value.outcome == {"resume_failed": ["com.brainlayer.drain"]}
+        assert "com.brainlayer.drain" in str(error.value)
+        assert TOKENS["google_client_secret"] not in str(error.value)
     assert ("resume", "brainbar-daemon") in live_guard.events
 
 
@@ -854,6 +872,36 @@ def test_exa_cli_survey_and_apply_preserve_example_join_key(db):
         assert db.conn.execute("SELECT * FROM chunks_fts WHERE chunk_id='join-key'").fetchone() == fts_before
 
 
+def _slow_ps(monkeypatch, maintenance, *, always=False):
+    # Force the ps fallback even on Linux, where our own PID has a /proc entry.
+    lookup = maintenance._pid_start_time
+    monkeypatch.setattr(maintenance, "_pid_start_time", lambda pid: lookup(99999999))
+    run = subprocess.run
+    attempts = []
+
+    def slow(args, **kwargs):
+        if args != ["ps", "-o", "lstart=", "-p", "99999999"]:
+            return run(args, **kwargs)
+        attempts.append(kwargs["timeout"])
+        if always or len(attempts) == 1:
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        return subprocess.CompletedProcess(args, 0, "Sun Dec  6 01:02:03 2026\n")
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    return attempts
+
+
+def test_watchdog_owner_stays_unknown_after_repeated_timeout(db, live_guard, monkeypatch):
+    from brainlayer import maintenance
+
+    attempts = _slow_ps(monkeypatch, maintenance, always=True)
+    with pytest.raises(maintenance.MaintenanceAbort, match="watchdog owner unknown"):
+        maintenance._quiesce_services(("watch",), {})
+    assert len(attempts) == 2
+    assert sum(attempts) <= 4
+    assert not live_guard.events
+
+
 @pytest.mark.parametrize("mode", ["google_oauth", "context7", "exa_labeled"])
 @pytest.mark.parametrize("failure", ["quiesce", "apply"])
 def test_cli_refusal_and_failure_exit_nonzero_with_value_free_detail(db, live_guard, monkeypatch, mode, failure):
@@ -861,6 +909,8 @@ def test_cli_refusal_and_failure_exit_nonzero_with_value_free_detail(db, live_gu
     from brainlayer import scrub_at_rest as module
 
     if failure == "quiesce":
+        elapsed = service_exit_clock(monkeypatch, maintenance)
+        attempts = _slow_ps(monkeypatch, maintenance)
 
         def fail_stop(service):
             if service == "drain":
@@ -886,6 +936,10 @@ def test_cli_refusal_and_failure_exit_nonzero_with_value_free_detail(db, live_gu
     assert "private-diagnostic" not in result.output
     payload = json.loads(result.stdout)
     assert payload["detail"] == expected_detail
+    if failure == "quiesce":
+        assert elapsed() == 45
+        assert ("resume", "drain") not in live_guard.events
+        assert len(attempts) == 2
     assert payload["reason"] == ("quiesce-failed" if failure == "quiesce" else "scrub-failed")
 
 
@@ -931,6 +985,7 @@ def test_remaining_brainbar_process_names_gate(monkeypatch, name):
     with pytest.raises(module.ScrubAtRestError) as error:
         module._check_no_brainbar_processes()
     assert error.value.detail == "process:" + name
+    assert "development builds" in error.value.outcome["hint"]
 
 
 def test_unknown_launchd_state_names_service(db, live_guard, monkeypatch):
@@ -957,9 +1012,9 @@ def test_async_brainbar_exit_settles_before_gate_without_weakening_gate(monkeypa
             raise module.ScrubAtRestError("still exiting", reason="quiesce-failed", detail="process:BrainBar")
 
     monkeypatch.setattr(module, "_check_no_brainbar_processes", check)
-    monkeypatch.setattr(module.time, "monotonic", lambda: 0)
+    patch_clock(monkeypatch, module, monotonic=lambda: 0)
     waits = []
-    monkeypatch.setattr(module.time, "sleep", waits.append)
+    patch_clock(monkeypatch, module, sleep=waits.append)
     module._wait_for_brainbar_exit()
     assert len(checks) == 3
     assert len(waits) == 2
@@ -973,8 +1028,12 @@ def test_brainbar_exit_timeout_refuses_and_retains_process_detail(monkeypatch):
 
     monkeypatch.setattr(module, "_check_no_brainbar_processes", check)
     ticks = iter([0, 31])
-    monkeypatch.setattr(module.time, "monotonic", lambda: _fixture_next(ticks))
-    monkeypatch.setattr(module.time, "sleep", lambda _: pytest.fail("slept beyond deadline"))
+    patch_clock(
+        monkeypatch,
+        module,
+        monotonic=lambda: _fixture_next(ticks),
+        sleep=lambda _: pytest.fail("slept beyond deadline"),
+    )
     with pytest.raises(module.ScrubAtRestError) as error:
         module._wait_for_brainbar_exit()
     assert error.value.detail == "process:BrainBarDaemon"
@@ -997,6 +1056,8 @@ def test_daemon_cannot_revive_ui_during_bootout(db, live_guard, monkeypatch):
     assert result["tables"]["chunks"]["rows"] == 1
     stops = [event[1] for event in live_guard.events if isinstance(event, tuple) and event[0] == "stop"]
     assert stops.index("brainbar-daemon") < stops.index("brainbar")
+    resumes = [event[1] for event in live_guard.events if isinstance(event, tuple) and event[0] == "resume"]
+    assert resumes.index("brainbar") < resumes.index("brainbar-daemon")
 
 
 @pytest.mark.parametrize("code", [0, 1, 75])
@@ -1069,7 +1130,7 @@ def test_process_probe_failure_refuses_without_waiting_or_values(monkeypatch):
         raise OSError("private-probe-value")
 
     monkeypatch.setattr(maintenance, "run_command", fail)
-    monkeypatch.setattr(module.time, "sleep", lambda _: pytest.fail("probe failure retried"))
+    patch_clock(monkeypatch, module, sleep=lambda _: pytest.fail("probe failure retried"))
     with pytest.raises(module.ScrubAtRestError) as error:
         module._wait_for_brainbar_exit()
     assert error.value.detail == "brainbar-process-probe"

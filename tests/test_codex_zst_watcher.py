@@ -3,8 +3,10 @@ import os
 
 import pytest
 
+from brainlayer import watcher as watcher_module
 from brainlayer.watcher import JSONLWatcher, WatchRoot
 from brainlayer.watcher_bridge import FlushWatermarks
+from tests._clock import patch_clock
 from tests.test_codex_zstd_stream import compress as _compress
 from tests.test_codex_zstd_stream import rollout
 
@@ -38,7 +40,7 @@ def test_off_is_plain_only_with_unchanged_entries(compress, tmp_path, monkeypatc
     records = [json.loads(line) for line in rollout().splitlines()]
     records[1]["timestamp"] = "2026-01-01T00:00:00Z"
     plain.write_bytes(b"".join((json.dumps(line) + "\n").encode() for line in records))
-    monkeypatch.setattr("brainlayer.watcher.time.time", lambda: 123.0)
+    patch_clock(monkeypatch, watcher_module, time=lambda: 123.0)
     compress("hidden.jsonl.zst", rollout())
     instance, entries = watcher(tmp_path, monkeypatch, enabled=False)
     assert instance._discover_jsonl_files() == [str(plain)]

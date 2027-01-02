@@ -2,15 +2,19 @@
 
 import logging
 import time
-from dataclasses import replace
+from collections import deque
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, List, Optional
 
 import apsw
 
-from .agent_provenance import resolve_source_class
+from .agent_provenance import is_hidden_source_class, resolve_source_class
 from .claude_paths import extract_claude_conversation_id as _extract_claude_conversation_id
+from .dedupe import find_duplicate, normalized_exact_hash
 from .embeddings import EmbeddedChunk, embed_chunks
+from .hotlane_budget import BACKLOG_MAX_WAIT_S, backlog_yield_reason
+from .number_mask import masked_fields
 from .pipeline.chunk import Chunk
 from .pipeline.secret_scrub import scrub_for_storage
 from .runtime_store import ReadonlyStore, open_writer_store
@@ -22,11 +26,90 @@ logger = logging.getLogger(__name__)
 from .paths import get_db_path
 
 
-def _scrubbed_chunk(chunk: Chunk) -> Chunk:
-    content, metadata = scrub_for_storage(chunk.content, chunk.metadata)
+def _scrubbed_chunk(chunk: Chunk, *, numbers: bool = True) -> Chunk:
+    content, metadata = scrub_for_storage(chunk.content, chunk.metadata, numbers=numbers)
     if content == chunk.content and metadata == chunk.metadata:
         return chunk
     return replace(chunk, content=content, metadata=metadata, char_count=len(content))
+
+
+_sleep = time.sleep
+
+
+class IndexLoadDeferred(Exception):
+    """Leave this batch unconsumed without counting a file failure."""
+
+
+@dataclass
+class CalendarEmbeddings:
+    db_path: Path
+    max_load: float
+    checked: int = 0
+    current: int = 0
+    watcher: int = 0
+    next_turn: float = field(default_factory=lambda: time.monotonic() + BACKLOG_MAX_WAIT_S)
+    pending: deque = field(default_factory=deque)
+
+    def yield_reason(self):
+        reason = backlog_yield_reason(self.db_path, self.max_load)
+        if reason == "high load" and time.monotonic() >= self.next_turn:
+            return ""
+        return reason
+
+    def files(self, paths, deadline):
+        # Scan every file once. Only reparse a deferred file when a batch can run.
+        yield from enumerate(paths)
+        while self.pending:
+            reason = self.yield_reason()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise IndexLoadDeferred(reason or "work deadline")
+            if reason:
+                _sleep(min(30, remaining))
+            else:
+                yield self.pending.popleft()
+
+    def needs_vector(self, store: VectorStore, row: dict) -> bool:
+        # This is only a hint. Never skip an upsert or carry a canonical id
+        # across BEGIN IMMEDIATE. A lost hit leaves hotlane a vectorless row.
+        self.checked += 1
+        conn = store.conn
+        target = row["id"]
+        # Avoid running the near-match search twice on new text. The runtime
+        # schema guarantees this index. Hash equality alone is insufficient
+        # (normalization drops stop words, and aliases can take precedence).
+        if (
+            not row["allow_duplicate"]
+            and conn.execute(
+                "SELECT 1 FROM chunks INDEXED BY idx_chunks_dedupe_hash WHERE dedupe_hash=? LIMIT 1",
+                (normalized_exact_hash(row["content"]),),
+            ).fetchone()
+        ):
+            hit, _ = find_duplicate(
+                conn,
+                chunk_id=target,
+                content=row["content"],
+                created_at=row["created_at"],
+                project=row["project"],
+                alias_project=row.get("alias_project"),
+                content_type=row["content_type"],
+                hidden=is_hidden_source_class(row["source_class"]),
+                exclude_sources=("t3",),
+                exact_only=True,
+            )
+            if hit is not None:
+                target = hit.canonical_chunk_id
+        current = conn.execute(
+            """SELECT c.source FROM chunks c JOIN chunk_vectors_rowids r ON r.id=c.id
+               WHERE c.id=? AND c.content=? AND c.archived_at IS NULL
+               AND c.superseded_by IS NULL AND c.aggregated_into IS NULL""",
+            (target, row["content"]),
+        ).fetchone()
+        if current is None:
+            return True
+        self.current += 1
+        self.watcher += int(current[0] == "realtime_watcher")
+        return False
 
 
 def index_chunks_to_sqlite(
@@ -45,8 +128,14 @@ def index_chunks_to_sqlite(
     on_busy: Callable[[BaseException], None] | None = None,
     on_timing: Callable[[str, float], None] | None = None,
     on_phase: Callable[[str], None] | None = None,
+    numbers_masked: bool = False,
+    calendar_embeddings: CalendarEmbeddings | None = None,
+    alias_project: str | None = None,
+    codex_resume: Callable[[list[dict]], set[str]] | None = None,
 ) -> int:
     """Index chunks to sqlite-vec database.
+
+    ``numbers_masked`` says the caller already ran ``_scrubbed_chunk`` on them.
 
     ``on_busy`` admits a busy rollback: it waits and returns to retry the same
     upsert with the embeddings already computed, or raises to end the attempt.
@@ -75,7 +164,7 @@ def index_chunks_to_sqlite(
 
     # Scrub before embedding, so the vector, the stored row, its FTS copy and
     # its content hash are all computed from the same scrubbed text.
-    filtered_chunks = [_scrubbed_chunk(chunk) for chunk in filtered_chunks]
+    filtered_chunks = [_scrubbed_chunk(chunk, numbers=not numbers_masked) for chunk in filtered_chunks]
     # Keep positions in the original admission list: calendar checkpoints count
     # consumed inputs, including empty chunks, rather than only surviving rows.
     positions = [i for i, chunk in enumerate(filtered_chunks, start=start_position) if chunk.content.strip()]
@@ -121,24 +210,6 @@ def index_chunks_to_sqlite(
         if on_progress is not None:
             on_progress(completed, total)
 
-    if defer_embedding:
-        embedded_chunks = [EmbeddedChunk(chunk, None) for chunk in filtered_chunks]
-    elif precomputed_embeddings is None:
-        embedded_chunks = embed_chunks(
-            filtered_chunks,
-            on_progress=embedding_progress if deadline_monotonic is not None else on_progress,
-            **({"on_timing": on_timing, "on_phase": on_phase} if on_timing or on_phase else {}),
-        )
-    else:
-        embedded_chunks = precomputed_embeddings
-
-    # Both generated and precomputed results must cover the exact ordered admission
-    # list. Count alone cannot establish positions after a missing/reordered input.
-    if len(embedded_chunks) != len(filtered_chunks) or any(
-        ec.chunk != chunk for ec, chunk in zip(embedded_chunks, filtered_chunks)
-    ):
-        raise ValueError("embeddings do not match admitted scrubbed chunks completely and in order")
-
     # Try to get timestamp from a text source (first JSONL message). SQLite
     # adapters already put timestamps in chunk metadata; opening a live DB as
     # JSONL would wastefully read binary data and can block on a large file.
@@ -170,10 +241,8 @@ def index_chunks_to_sqlite(
 
     # Prepare data for vector store
     chunk_data = []
-    embeddings = []
 
-    for i, ec in zip(positions, embedded_chunks):
-        chunk = ec.chunk
+    for i, chunk in zip(positions, filtered_chunks):
         metadata = dict(chunk.metadata)
 
         chunk_id = metadata.get("chunk_id") or f"{source_file}:{i}"
@@ -188,6 +257,7 @@ def index_chunks_to_sqlite(
                 "metadata": metadata,
                 "source_file": source_file,
                 "project": metadata.get("project") or project,
+                **({"alias_project": alias_project} if alias_project and not metadata.get("project") else {}),
                 "content_type": chunk.content_type.value,
                 "value_type": chunk.value.value,
                 "char_count": chunk.char_count,
@@ -205,10 +275,59 @@ def index_chunks_to_sqlite(
                 ),
                 "source_uri": metadata.get("source_uri"),
                 "allow_duplicate": metadata.get("allow_duplicate", False),
+                **masked_fields("content"),
             }
         )
 
-        embeddings.append(ec.embedding)
+    # Only directory imports opt in. Compare the complete admitted batch after
+    # scrubbing and ID assignment, before embedding even the first missing row.
+    if codex_resume is not None:
+        existing = codex_resume(chunk_data)
+        keep = [i for i, row in enumerate(chunk_data) if row["id"] not in existing]
+        if not keep:
+            return 0
+        chunk_data = [chunk_data[i] for i in keep]
+        filtered_chunks = [filtered_chunks[i] for i in keep]
+
+    indices = list(range(len(filtered_chunks)))
+    if defer_embedding:
+        indices = []
+    elif calendar_embeddings is not None:
+        if store is None or precomputed_embeddings is not None:
+            raise ValueError("calendar embedding requires the shared store and no precomputed vectors")
+        indices = []
+        for i, row in enumerate(chunk_data):
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise IndexDeadlineExceeded(processed_count=0)
+            if calendar_embeddings.needs_vector(store, row):
+                indices.append(i)
+        if indices:
+            reason = calendar_embeddings.yield_reason()
+            # The last lookup can itself use up the remaining work budget.
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise IndexDeadlineExceeded(processed_count=0)
+            if reason:
+                raise IndexLoadDeferred(reason)
+            calendar_embeddings.next_turn = time.monotonic() + BACKLOG_MAX_WAIT_S
+
+    pending = [filtered_chunks[i] for i in indices]
+    embedded_chunks = precomputed_embeddings
+    if embedded_chunks is None:
+        embedded_chunks = (
+            embed_chunks(
+                pending,
+                on_progress=embedding_progress if deadline_monotonic is not None else on_progress,
+                **({"on_timing": on_timing, "on_phase": on_phase} if on_timing or on_phase else {}),
+            )
+            if pending
+            else []
+        )
+    # Validate the complete ordered subset before restoring the input positions.
+    if len(embedded_chunks) != len(pending) or any(ec.chunk != chunk for ec, chunk in zip(embedded_chunks, pending)):
+        raise ValueError("embeddings do not match admitted scrubbed chunks completely and in order")
+    embeddings = [None] * len(filtered_chunks)
+    for i, ec in zip(indices, embedded_chunks):
+        embeddings[i] = ec.embedding
 
     # A complete CLI index run injects one shared runtime store. Standalone
     # callers still get one bounded runtime open for this adapter invocation.

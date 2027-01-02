@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..chunk_write import insert_canonical_chunk
+from ..note_project import repository_project
 from ..queue_io import enqueue_hook_chunk, get_queue_dir
 
 logger = logging.getLogger(__name__)
@@ -181,10 +182,12 @@ class RealtimeIndexer:
         next_index = row[0] if row else 0
 
         try:
+            from ..number_mask import mask_chapter
             from ..pipeline.secret_scrub import scrub_secrets
 
             compact_summary = scrub_secrets(compact_summary).text
             trigger = scrub_secrets(trigger).text
+            compact_summary, trigger = mask_chapter(compact_summary, trigger)
             cursor = self._db.execute(
                 """INSERT INTO chapters (session_id, chapter_index, compact_summary, trigger)
                    VALUES (?, ?, ?, ?)""",
@@ -212,7 +215,7 @@ class RealtimeIndexer:
     @staticmethod
     def _extract_project(cwd: str) -> str:
         """Extract project name from working directory path."""
-        return Path(cwd.rstrip("/")).name
+        return repository_project(cwd) or Path(cwd.rstrip("/")).name
 
     def _chunk_columns(self) -> set[str]:
         if not self._db:

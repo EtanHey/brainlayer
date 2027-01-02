@@ -30,6 +30,7 @@ from typing import Any
 
 from .alarm import BrainLayerAlarm, raise_alarm
 from .ingest_denylist import MEMORY_READER_ATTRIBUTIONS
+from .sqlite_uri import readonly_uri
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +72,7 @@ def read_conversation_agent(source_file: str | Path) -> tuple[bool, str | None]:
     if cached is not None and cached[0] == tuple(signature):
         return True, cached[1].get(conversation)
     try:
-        conn = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=1.0)
+        conn = sqlite3.connect(readonly_uri(store), uri=True, timeout=1.0)
         try:
             agents = {
                 str(row_id): str(agent or "")

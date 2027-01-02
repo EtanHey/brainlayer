@@ -1,3 +1,4 @@
+import BrainBarLifecycle
 import Darwin
 import Foundation
 
@@ -7,11 +8,17 @@ protocol BrainBusEventSource: Sendable {
 
 final class BrainBusClient: BrainBusEventSource, @unchecked Sendable {
     private let socketPath: String
+    private let peer: SocketPeer
     private let reconnectDelay: TimeInterval
     private let queue = DispatchQueue(label: "com.brainlayer.brainbar.brain-bus-client")
 
-    init(socketPath: String = BrainBarServer.defaultSocketPath(), reconnectDelay: TimeInterval = 1.0) {
+    init(
+        socketPath: String = BrainBarServer.defaultSocketPath(),
+        reconnectDelay: TimeInterval = 1.0,
+        peer: SocketPeer = .system
+    ) {
         self.socketPath = socketPath
+        self.peer = peer
         self.reconnectDelay = reconnectDelay
     }
 
@@ -20,6 +27,7 @@ final class BrainBusClient: BrainBusEventSource, @unchecked Sendable {
             let run = BrainBusClientRun(
                 socketPath: socketPath,
                 reconnectDelay: reconnectDelay,
+                peer: peer,
                 continuation: continuation
             )
             continuation.onTermination = { @Sendable _ in
@@ -34,6 +42,7 @@ final class BrainBusClient: BrainBusEventSource, @unchecked Sendable {
 
 private final class BrainBusClientRun: @unchecked Sendable {
     private let socketPath: String
+    private let peer: SocketPeer
     private let reconnectDelay: TimeInterval
     private let continuation: AsyncStream<BrainBusEvent>.Continuation
     private let lock = NSLock()
@@ -43,9 +52,11 @@ private final class BrainBusClientRun: @unchecked Sendable {
     init(
         socketPath: String,
         reconnectDelay: TimeInterval,
+        peer: SocketPeer,
         continuation: AsyncStream<BrainBusEvent>.Continuation
     ) {
         self.socketPath = socketPath
+        self.peer = peer
         self.reconnectDelay = reconnectDelay
         self.continuation = continuation
     }
@@ -120,6 +131,10 @@ private final class BrainBusClientRun: @unchecked Sendable {
             close(fd)
             throw BrainBusClientError.connect(code)
         }
+        guard peer.matchesUser(fd: fd, path: socketPath) else {
+            close(fd)
+            throw BrainBusClientError.connect(ECONNREFUSED)
+        }
         return fd
     }
 
@@ -148,16 +163,23 @@ private final class BrainBusClientRun: @unchecked Sendable {
         }
     }
 
+    /// One connection lives for days, and BrainBar's own bus sends a health tick every 5 s. Foundation's JSON
+    /// round trip in `drainLines` autoreleases its reader, writer and a 4 KB buffer per line, so each read gets
+    /// its own pool: the pool in `start()` only drains when the connection ends (memory audit, 10 Dec 2026:
+    /// 23,729 lines, ~110 MB, held by the M4 BrainBar after 33 h).
     private func readEvents(fd: Int32) {
         var buffer = Data()
         var readBuffer = [UInt8](repeating: 0, count: 8192)
-        while !isCancelled {
-            let count = read(fd, &readBuffer, readBuffer.count)
-            if count > 0 {
-                buffer.append(contentsOf: readBuffer[0..<count])
-                drainLines(from: &buffer)
-            } else {
-                break
+        var open = true
+        while open, !isCancelled {
+            autoreleasepool {
+                let count = read(fd, &readBuffer, readBuffer.count)
+                if count > 0 {
+                    buffer.append(contentsOf: readBuffer[0..<count])
+                    drainLines(from: &buffer)
+                } else {
+                    open = false
+                }
             }
         }
     }

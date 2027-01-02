@@ -1,6 +1,7 @@
 """Exercise the shipped shell with an invented keg and command recorder, never brew."""
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -117,21 +118,43 @@ def install(tmp_path):
     command(
         commands / "brew",
         """
+change_node() {
+  case "${TEST_NODE_CHANGE:-}" in
+    broken) /bin/ln -sfn "$TEST_PREFIX/Cellar/llhttp/9.5" "$TEST_PREFIX/opt/llhttp" ;;
+    repaired) /bin/ln -sfn "$TEST_PREFIX/Cellar/llhttp/9.4" "$TEST_PREFIX/opt/llhttp" ;;
+    lost) rm "${TEST_PREFIX:?}/bin/node" ;;
+    unmeasured) touch "$TEST_PREFIX/probe-unavailable" ;;
+  esac
+}
 echo "brew $*" >> "$TEST_LOG"
 if [ "$*" = "upgrade --formula etanhey/layers/brainlayer" ]; then
   echo "formula-ppid $PPID" >> "$TEST_LOG"
   if app_alive; then echo ALIVE_AT_FORMULA >> "$TEST_LOG"; fi
+  if [ "${TEST_NODE_PHASE:-}" = formula ]; then change_node; fi
 fi
 if [ "$1" = info ]; then
   if [ "$3" = --formula ]; then echo '{"formulae":[{"versions":{"stable":"2.0.0"}}]}'
   elif [ "$FAIL_STEP" = mismatch ]; then echo '{"casks":[{"version":"1.9.9"}]}'
   else echo '{"casks":[{"version":"2.0.0"}]}' ; fi
 elif [ "$1" = update ]; then
+  if [ "$FAIL_STEP" = update-locked ]; then
+    echo 'Error: Another `brew update` process is already running.' >&2
+    echo 'Please wait for it to finish or terminate it to continue.' >&2
+    exit 1
+  fi
+  if [ "$FAIL_STEP" = update-error ]; then
+    echo 'Error: Cannot create a lock for `brew update` in locks.' >&2
+    exit 1
+  fi
   if [ "$FAIL_STEP" = late-busy ]; then touch "$TEST_PREFIX/busy"; fi
   exit 0
-elif [ "$1" = --prefix ]; then echo "$TEST_PREFIX"
+elif [ "$1" = --prefix ]; then
+  [ ! -f "$TEST_PREFIX/probe-unavailable" ] || exit 1
+  echo "$TEST_PREFIX"
+elif [ "$*" = "--cellar brainlayer" ]; then echo "$TEST_PREFIX/Cellar/brainlayer"
 elif [ "$2" = --cask ]; then
   if [ "$1" = upgrade ] && [ -f "$TEST_PREFIX/cask-recorded" ]; then exit 0; fi
+  if [ "${TEST_NODE_PHASE:-}" = cask ]; then change_node; fi
   touch "$TEST_PREFIX/cask-recorded"
   # Homebrew's uninstall: unload both labels, try an AppleScript quit (which a launchd job is
   # never allowed to send), trash both plists, then install and let postflight rewrite them.
@@ -157,7 +180,7 @@ fi
     )
     command(
         commands / "pgrep",
-        'if [ "$FAIL_STEP" = busy ] || [ -f "$TEST_PREFIX/busy" ]; then echo "123 backup_daily"; fi; exit 0\n',
+        'if [ "$FAIL_STEP" = busy ] || [ -f "$TEST_PREFIX/busy" ]; then echo "123 backup_daily"; for ((i = 0; i < ${MORE_LINES:-0}; i++)); do printf "124 backup_daily %079d\\n" 0; done; fi; exit 0\n',
     )
     command(
         commands / "plist",
@@ -229,6 +252,7 @@ else echo com.apple.quarantine; fi
     command(
         keg / "release-verify-signatures.sh",
         """
+if [ "$1" = --homebrew-node ]; then echo 'Homebrew Node: absent'; exit 0; fi
 echo signatures >> "$TEST_LOG"
 echo "signatures-ppid $PPID" >> "$TEST_LOG"
 if ! /usr/bin/ruby -e 'exit(File.open(ARGV[0]).flock(File::LOCK_EX | File::LOCK_NB) ? 1 : 0)' "$BRAINBAR_UPDATE_ROOT/update-custody.lock"; then
@@ -248,12 +272,22 @@ case "$1" in
       kill -KILL "$PPID"
       exit 1
     fi
+    if [ "$2" = "${TEST_UNKNOWN_PATH:-}" ]; then
+      printf 'failed to unregister %s: -10814\n' "$2" >&2
+      exit 1
+    fi
     if [ "$2" = "${TEST_FAIL_UNREGISTER_PATH:-}" ]; then
       printf 'failed unregister %s\n' "$2" >> "$TEST_LOG"
       exit 1
     fi
     printf 'unregister %s %s\n' "$(sed -n '2p' "$BRAINBAR_UPDATE_ROOT/update-state")" "$2" >> "$TEST_LOG"
     if [ ! -e "$2" ]; then printf 'unregister absent %s\n' "$2" >> "$TEST_LOG"; fi
+    ;;
+  -dump)
+    printf 'dumped\n' >> "$TEST_LOG"
+    printf 'bundle id: 1\npath: %s (0x123)\nidentifier: com.brainlayer.brainbar\n' "${TEST_DUMP:-$BRAINBAR_UPDATE_APP}"
+    # A dump that breaks off after a good line must not count as "not registered".
+    [ "${TEST_DUMP:-}" != failed ] || exit 1
     ;;
   -f)
     [ "$2" = "$BRAINBAR_UPDATE_APP" ] && [ "$(cat "$2/identity")" = old ] || exit 1
@@ -322,6 +356,117 @@ fi
         return result, log.read_text() if log.exists() else "", root, app
 
     return run
+
+
+@pytest.mark.parametrize(
+    ("before", "phase", "change", "legacy", "gate_failure", "outcome", "detail"),
+    [
+        pytest.param("9.4", "formula", "broken", False, "", "failed", "stopped working", id="formula-break"),
+        pytest.param("9.4", "cask", "broken", False, "", "failed", "stopped working", id="cask-break"),
+        pytest.param("9.4", "formula", "lost", False, "", "failed", "disappeared", id="formula-loss"),
+        pytest.param("9.4", "cask", "lost", False, "", "failed", "disappeared", id="cask-loss"),
+        pytest.param("9.5", "formula", "lost", False, "", "failed", "disappeared", id="already-broken-then-lost"),
+        pytest.param("9.5", "", "", False, "", "success", "already failed", id="already-broken"),
+        pytest.param("9.5", "formula", "repaired", False, "", "success", "now works", id="already-broken-then-fixed"),
+        pytest.param(
+            "9.5", "", "", True, "", "success", "unmeasured. After the update: broken", id="first-rollout-broken"
+        ),
+        pytest.param(
+            "9.4", "", "", True, "", "success", "unmeasured. After the update: healthy", id="first-rollout-healthy"
+        ),
+        pytest.param("9.4", "", "", False, "", "success", "After the update: healthy", id="healthy"),
+        pytest.param(None, "", "", False, "", "success", "After the update: absent", id="absent"),
+        pytest.param("9.4", "cask", "unmeasured", False, "", "failed", "could not verify", id="unmeasured-final"),
+        pytest.param(
+            "9.4",
+            "formula",
+            "broken",
+            False,
+            "signatures",
+            "recovery-required",
+            "Step signatures failed",
+            id="signature-failure",
+        ),
+        pytest.param(
+            "9.4",
+            "formula",
+            "broken",
+            False,
+            "consolidate",
+            "recovery-required",
+            "Step consolidate failed",
+            id="consolidation-failure",
+        ),
+        pytest.param(
+            "9.4", "formula", "broken", False, "activate", "failed", "Step activate failed", id="activation-failure"
+        ),
+    ],
+)
+def test_homebrew_node_health_gates_update(
+    install, tmp_path, before, phase, change, legacy, gate_failure, outcome, detail
+):
+    from tests.test_release_verify_signatures import SCRIPT as VERIFIER
+    from tests.test_release_verify_signatures import _loadable_stdlib_extension, _write_fake_codesign
+
+    verifier, helper = VERIFIER.read_bytes(), SCRIPT.read_bytes()
+    if wheel := os.environ.get("BRAINBAR_UPDATE_WHEEL"):
+        with zipfile.ZipFile(wheel) as archive:
+            verifier = archive.read("brainlayer/launchd/release-verify-signatures.sh")
+            helper = archive.read("brainlayer/launchd/brainbar-update.sh")
+    versions = ("2.0.0",) if legacy else ("1.0.0", "2.0.0")
+    for version in versions:
+        keg = tmp_path / "Cellar/brainlayer" / version
+        venv = keg / "libexec/venv"
+        (venv / "bin").mkdir(parents=True)
+        (venv / "bin/python").symlink_to(sys.executable)
+        shutil.copy(_loadable_stdlib_extension(), venv / "fixture.so")
+        (keg / "lib/brainlayer/launchd/release-verify-signatures.sh").write_bytes(verifier)
+    # Use the packaged helper's handoff path to verify that the current observation survives the exec.
+    next_script = tmp_path / "Cellar/brainlayer/2.0.0/lib/brainlayer/launchd/brainbar-update.sh"
+    next_script.write_bytes(helper if helper != SCRIPT.read_bytes() else helper + b"\n# fixture handoff\n")
+
+    node = tmp_path / "bin/node"
+    if before is not None:
+        for revision in ("9.4", "9.5"):
+            library = tmp_path / "Cellar/llhttp" / revision / "lib" / f"libllhttp.{revision}.dylib"
+            library.parent.mkdir(parents=True)
+            library.touch()
+        (tmp_path / "opt/llhttp").symlink_to(tmp_path / "Cellar/llhttp" / before)
+        node.write_text(
+            "#!/bin/bash\n"
+            '[[ "$#" = 1 && "$1" = --version ]] || exit 2\n'
+            'if [[ ! -f "$TEST_PREFIX/opt/llhttp/lib/libllhttp.9.4.dylib" ]]; then\n'
+            '  echo "dyld: Library not loaded: libllhttp.9.4.dylib" >&2; exit 134\n'
+            "fi\n"
+            "echo v26.14.0\n"
+        )
+        node.chmod(0o755)
+
+    codesign = _write_fake_codesign(
+        tmp_path / "fake-codesign", "fixture.so" if gate_failure == "signatures" else "none"
+    )
+    result, log, root, app = install(
+        gate_failure, TEST_NODE_PHASE=phase, TEST_NODE_CHANGE=change, BRAINLAYER_CODESIGN_BIN=str(codesign)
+    )
+
+    state = (root / "update-state").read_text()
+    assert state.splitlines()[1] == outcome, result.stdout + result.stderr + state
+    assert detail in state
+    assert (result.returncode == 0) == (outcome == "success")
+    assert (app / "identity").read_text().strip() == ("old" if gate_failure else "new")
+    if gate_failure:
+        assert "Homebrew Node" not in state
+        assert ("reinstall --cask" in log) == (gate_failure == "activate")
+        return
+    assert log.index("upgrade --formula") < log.index("consolidate") < log.index("reinstall --cask")
+    assert log.splitlines().count("activate") == 1
+    assert "invalid: 0" in result.stdout
+    assert (root / "last-backup").is_file()
+    assert not (root / "last-failed").exists()
+    if before is None:
+        assert "Homebrew Node: absent" in result.stdout
+    elif change == "broken" or before == "9.5":
+        assert "Library not loaded: libllhttp.9.4.dylib" in result.stderr
 
 
 @pytest.mark.parametrize("step", ["formula", "formula-missing-plists"])
@@ -444,6 +589,44 @@ def test_prunes_and_unregisters_legacy_backup(install, on_disk):
     assert not previous.exists()
 
 
+@pytest.mark.parametrize("dump", ["absent", "registered", "failed"])
+def test_retention_backlog(install, dump):
+    _, _, root, _ = install("busy")
+    backups = root / "Backups.noindex"
+    previous = backups / "BrainBar.backup-old copy.app"
+    record = root / "last-backup"
+    record.write_text(str(previous))
+    queue = root / "last-backup.new"
+    latest = backups / "BrainBar.backup-1.0.0-test-operation.zip"
+    outside = root / "BrainBar.backup-outside.zip"
+    entries = [backups / f"BrainBar.backup-old {i}.zip" for i in range(13)]
+    for path in [outside, *entries[2:]]:
+        path.write_text("sentinel")
+    # A replayed operation can already be named in the queue.
+    pending = [*entries[:6], latest, outside, *entries[6:]]
+    queue.write_text("".join(f"{path}\n" for path in pending))
+
+    result, _, _, _ = install(
+        TEST_UNKNOWN_PATH=str(previous), TEST_DUMP=str(previous) if dump == "registered" else dump
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert latest.is_file()
+    assert outside.read_text() == "sentinel"
+    if dump == "absent":
+        assert "Could not finish retention" not in result.stderr
+        assert "Could not unregister" not in result.stderr
+        assert "-10814" not in result.stderr
+        assert not queue.exists()
+        assert record.read_text().strip() == str(latest)
+        assert list(backups.glob("BrainBar.backup-*.zip")) == [latest]
+    else:
+        assert "Could not finish retention" in result.stderr
+        assert record.read_text().strip() == str(previous)
+        assert queue.read_text().splitlines() == [str(path) for path in [*pending, latest]]
+        assert all(path.is_file() for path in entries[2:])
+
+
 def test_interrupted_unregister_preserves_both_backup_records(install):
     _, _, root, _ = install("busy")
     backup_dir = root / "Backups.noindex"
@@ -461,10 +644,10 @@ def test_interrupted_unregister_preserves_both_backup_records(install):
     assert pending.is_file()
     assert (root / "last-backup.new").read_text().strip() == str(pending)
 
-    result, log, _, _ = install(operation="retry", TEST_INTERRUPT_UNREGISTER_PATH="")
+    result, _, _, _ = install(operation="retry", TEST_INTERRUPT_UNREGISTER_PATH="", TEST_UNKNOWN_PATH=str(previous))
 
     assert result.returncode == 0, result.stderr
-    assert f"unregister absent {previous}\n" in log
+    assert "Could not finish retention" not in result.stderr
     assert not pending.exists()
     assert record.read_text().strip() == str(backup_dir / "BrainBar.backup-2.0.0-retry.zip")
     assert not (root / "last-backup.new").exists()
@@ -555,8 +738,32 @@ def test_prunes_and_unregisters_previous_staged_backup(install):
     assert not previous.exists()
 
 
-def test_busy_never_mutates(install):
-    result, log, root, _ = install("busy")
+def test_brew_update_lock_waits_then_retries(install, tmp_path):
+    result, log, root, app = install("update-locked")
+    assert result.returncode == 0, result.stderr
+    assert (root / "update-state").read_text().splitlines()[:2] == ["test-operation", "waiting"]
+    assert not (root / "update.lock").exists()
+    assert log.splitlines() == ["brew update"]
+    assert (app / "identity").read_text() == "old"
+    for label in ("brainbar", "brainbar-daemon"):
+        assert (tmp_path / f"loaded-com.brainlayer.{label}").exists()
+    result, _, _, _ = install()
+    assert result.returncode == 0, result.stderr
+    assert (root / "update-state").read_text().splitlines()[:2] == ["test-operation", "success"]
+    assert (app / "identity").read_text().strip() == "new"
+
+
+def test_brew_update_lock_creation_error_fails(install):
+    result, log, root, _ = install("update-error")
+    assert result.returncode == 1 and "Cannot create a lock" in result.stderr
+    assert (root / "update-state").read_text().splitlines()[1] == "failed"
+    assert log.splitlines() == ["brew update"]
+
+
+# The fake prints the lines itself: Linux starts no program with 240 KB in one environment value.
+@pytest.mark.parametrize("more", ["0", "2500"])
+def test_busy_never_mutates(install, more):
+    result, log, root, _ = install("busy", MORE_LINES=more)
     assert result.returncode == 0
     assert "upgrade" not in log
     assert "waiting" in (root / "update-state").read_text()
@@ -729,6 +936,18 @@ def test_dead_owner_with_settled_state_can_retry(install):
     result, _, _, app = install()
     assert result.returncode == 0, result.stderr
     assert (app / "identity").read_text().strip() == "new"
+
+
+def test_restore_does_not_wait_for_a_launchservices_dump(install):
+    _, _, root, _ = install("busy")
+    staged = root / "Backups.noindex/.BrainBar.backup-1.0.0-test-operation.pending/bundle"
+
+    result, log, _, app = install("cask", TEST_UNKNOWN_PATH=str(staged))
+
+    assert result.returncode != 0
+    assert (app / "identity").read_text() == "old"
+    # BrainBar is stopped here, so nothing may ask for the whole registration list first.
+    assert "dumped" not in log[: log.index(f"register restored {app}\n")]
 
 
 def test_prune_failure_does_not_prevent_restore(install):

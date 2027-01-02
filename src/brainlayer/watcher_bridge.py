@@ -37,22 +37,36 @@ from .agent_provenance import (
 from .agy_attribution import STATE_FILE_NAME, AgyAttributionGate
 from .alarm import BrainLayerAlarm
 from .chunk_origin import detect_chunk_origin
-from .chunk_write import insert_canonical_chunk
+from .chunk_write import insert_canonical_chunk, sqlite_text
 from .claude_paths import extract_claude_conversation_id as _extract_claude_conversation_id
 from .content_class import classify_content_class
 from .dedupe import (
+    TurnSession,
     find_duplicate,
     merge_duplicate_chunk,
     merge_existing_chunk_seen,
     normalized_exact_hash,
+    resolve_watcher_id,
 )
 from .ingest_guard import recursive_mcp_output_reason
+from .note_project import encoded_project, folder_epoch, repository_project, session_folder
+from .number_mask import mask_for_storage, masked_fields
 from .paths import get_db_path
-from .pipeline.chunk import chunk_content
-from .pipeline.classify import classify_content, classify_thinking
-from .pipeline.correction_detection import build_correction_tags
+from .pipeline.chunk import Chunk, chunk_content, line_spans
+from .pipeline.classify import (
+    ClassifiedContent,
+    ContentType,
+    ContentValue,
+    _extract_entry_metadata,
+    _extract_task_notification_result,
+    _should_keep_assistant_text,
+    classify_content,
+    classify_thinking,
+)
+from .pipeline.correction_detection import build_correction_tags, owner_projection
 from .pipeline.secret_scrub import scrub_secrets
 from .queue_io import (
+    ArchiveCheckpointHeldError,
     PublishedQueueSyncError,
     WatcherQueuePublishError,
     confirm_watcher_publication,
@@ -134,12 +148,14 @@ class FlushWatermarks(dict[str, int]):
         *args: Any,
         inserted: int = 0,
         skipped: int = 0,
+        fallbacks: int = 0,
         deferred_entries: list[dict[str, Any]] | None = None,
         **kwargs: Any,
     ):
         super().__init__(*args, **kwargs)
         self.inserted = inserted
         self.skipped = skipped
+        self.fallbacks = fallbacks
         self.deferred_entries = list(deferred_entries or [])
 
     def __eq__(self, other: object) -> bool:
@@ -196,29 +212,54 @@ def _extract_raw_text(entry: dict) -> str:
     entry_type = entry.get("type", "")
     if entry_type == "queue-operation":
         return queued_user_text(entry) or ""
-    if entry_type == "user":
-        msg = entry.get("message")
-        raw = msg if isinstance(msg, str) else (msg.get("content", "") if isinstance(msg, dict) else "")
-        if isinstance(raw, str):
-            return raw
-        if isinstance(raw, list):
-            parts = []
-            for block in raw:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    parts.append(block.get("text", ""))
-            return " ".join(parts)
+    if entry_type not in ("user", "assistant"):
         return ""
-    if entry_type == "assistant":
-        msg = entry.get("message")
-        blocks = msg if isinstance(msg, str) else (msg.get("content", []) if isinstance(msg, dict) else [])
-        if isinstance(blocks, str):
-            return blocks
-        parts = []
-        for block in blocks:
-            if isinstance(block, dict) and block.get("type") == "text":
-                parts.append(block.get("text", ""))
-        return " ".join(parts)
-    return ""
+    msg = entry.get("message")
+    raw = msg if isinstance(msg, str) else (msg.get("content") if isinstance(msg, dict) else None)
+    if isinstance(raw, str):
+        return raw
+    if not isinstance(raw, list):
+        return ""
+    return " ".join(
+        block["text"]
+        for block in raw
+        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+    )
+
+
+def _plain_turn(entry: dict) -> ClassifiedContent | None:
+    """Recover visible text only. Tool payloads and private reasoning stay separate."""
+    text = _extract_raw_text(entry)
+    if not text.strip():
+        return None
+    metadata = _extract_entry_metadata(entry)
+    if entry["type"] == "queue-operation":
+        metadata.update(sender="user", queued=True, entry_type="queue-operation")
+    assistant = entry["type"] == "assistant"
+    if text.lstrip().startswith("<task-notification"):
+        result = _extract_task_notification_result(text)
+        if not result or not _should_keep_assistant_text(result):
+            return None
+        text = result
+        assistant = True
+        metadata.update(sender="assistant", role_source="task_notification_result")
+    return ClassifiedContent(
+        text,
+        ContentType.ASSISTANT_TEXT if assistant else ContentType.USER_MESSAGE,
+        ContentValue.MEDIUM if assistant else ContentValue.HIGH,
+        metadata,
+    )
+
+
+def _plain_chunks(item: ClassifiedContent | None, stage: str, error: Exception) -> list[Chunk]:
+    if item is None:
+        return []
+    reason = {"stage": stage, "error_type": type(error).__name__}
+    metadata = {**item.metadata, "plain_text_fallback": reason}
+    return [
+        Chunk(item.content[left:right], item.content_type, item.value, metadata, right - left, (left, right))
+        for left, right in line_spans(item.content)
+    ]
 
 
 def should_skip_entry(entry: dict, *, source_file: str | None = None) -> str | None:
@@ -256,11 +297,12 @@ def should_skip_chunk_content(
     *,
     chunk_id: str | None = None,
     source_file: str | None = None,
+    joined_correction: bool = False,
 ) -> str | None:
     """Post-chunk filter. Returns skip reason or None to keep."""
     # Strip system-reminders from the final content
     cleaned = _strip_system_reminders(content)
-    if len(cleaned.strip()) < MIN_RAW_CONTENT_LENGTH:
+    if not joined_correction and len(cleaned.strip()) < MIN_RAW_CONTENT_LENGTH:
         return "system_reminder_residue"
 
     if recursive_mcp_output_reason(cleaned, chunk_id=chunk_id, source_file=source_file, reject_precompact=True):
@@ -303,8 +345,8 @@ def _normalize_project_name(raw: str) -> str:
     return name
 
 
-def _extract_workspace_project(entry: dict[str, Any] | None) -> str | None:
-    """Return a project name from explicit session workspace metadata only."""
+def workspace_folder(entry: dict[str, Any] | None) -> tuple[str, str] | None:
+    """Select the explicit workspace path and legacy label in watcher priority order."""
     if not isinstance(entry, dict):
         return None
 
@@ -320,7 +362,14 @@ def _extract_workspace_project(entry: dict[str, Any] | None) -> str | None:
                 continue
             name = _normalize_project_name(Path(value).name)
             if name and not name.isdigit():
-                return name
+                return value, name
+    return None
+
+
+def _workspace_projects(entry: dict[str, Any] | None) -> tuple[str, str] | None:
+    if workspace := workspace_folder(entry):
+        value, name = workspace
+        return repository_project(value) or name, name
     return None
 
 
@@ -339,27 +388,44 @@ def _extract_project_from_source(source_file: str, entry: dict[str, Any] | None 
             project = _normalize_project_name(parts[project_index])
             if not project.isdigit():
                 return project
-    return _extract_workspace_project(entry)
+    projects = _workspace_projects(entry)
+    return projects[0] if projects else None
 
 
-def _extract_project_from_session_file(source_file: str) -> str | None:
-    """Derive a project from the source file's durable session metadata."""
-    project = _extract_project_from_source(source_file)
-    if project is not None:
-        return project
+def _session_projects(source_file: str) -> tuple[str, str] | None:
+    """Return the write scope and the original ID scope in one metadata pass."""
+    legacy = _extract_project_from_source(source_file)
+    if legacy:
+        parts = Path(source_file).parts
+        folder = parts[parts.index("projects") + 1]
+        if not folder.startswith(("-", "Users-", "home-")):
+            return legacy, legacy
     try:
-        with Path(source_file).open(encoding="utf-8") as handle:
+        with Path(source_file).open(encoding="utf-8", errors="replace") as handle:
             for line in handle:
+                if legacy and '"cwd"' not in line:
+                    continue
                 try:
                     entry = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                project = _extract_project_from_source(source_file, entry)
-                if project is not None:
-                    return project
+                if legacy:
+                    start = session_folder(folder, entry.get("cwd")) if isinstance(entry, dict) else None
+                    if start:
+                        return repository_project(start) or legacy, legacy
+                elif projects := _workspace_projects(entry):
+                    return projects
     except OSError:
-        return None
+        pass
+    if legacy:
+        return encoded_project(folder) or legacy, legacy
     return None
+
+
+def _extract_project_from_session_file(source_file: str) -> str | None:
+    """String interface for the numeric-project repair script."""
+    projects = _session_projects(source_file)
+    return projects[0] if projects else None
 
 
 def _session_file_stem(source_file: str) -> str:
@@ -400,13 +466,38 @@ def _content_class_for_visibility(base_content_class: str, visibility: str) -> s
     return "cold"
 
 
-def _archive_reconciliation_stored(db_path, chunk_id, content, created_at, project, content_type, *, hidden=None):
-    """A reread of acknowledged archive bytes is not another sighting."""
-    import sqlite3
-    from contextlib import closing
+def _archive_reconciliation_stored(
+    db_path,
+    chunk_id,
+    content,
+    created_at,
+    project,
+    content_type,
+    *,
+    hidden=None,
+    held_conn=None,
+    alias_project=None,
+    turn_session=None,
+):
+    """A reread of acknowledged archive bytes is not another sighting.
 
+    ``held_conn`` is the caller's own open connection to ``db_path``, if it has one. It must be
+    used then: ``sqlite3`` and ``apsw`` are two SQLite libraries that do not know of each other's
+    locks, so closing a ``sqlite3`` connection here would drop the ``apsw`` writer's. A connection
+    left in a transaction also shows its own uncommitted rows, so nothing is looked up through it.
+    """
+    import sqlite3
+    from contextlib import closing, nullcontext
+
+    if held_conn is not None and held_conn.in_transaction:
+        raise ArchiveCheckpointHeldError("archive reconciliation found an unfinished transaction; checkpoint held")
     try:
-        with closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        with (
+            nullcontext(held_conn)
+            if held_conn is not None
+            else closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True))
+        ) as db:
+            chunk_id = resolve_watcher_id(db, chunk_id, content, readonly=True)
             if db.execute("SELECT 1 FROM chunks WHERE id = ?", (chunk_id,)).fetchone():
                 return True
             return (
@@ -418,12 +509,14 @@ def _archive_reconciliation_stored(db_path, chunk_id, content, created_at, proje
                     project=project,
                     content_type=content_type,
                     hidden=hidden,
+                    alias_project=alias_project,
+                    turn_session=turn_session,
                     exclude_sources=("t3",),
                 )[0]
                 is not None
             )
-    except sqlite3.Error as error:
-        raise OSError("archive reconciliation lookup failed; checkpoint held") from error
+    except (sqlite3.Error, apsw.Error) as error:
+        raise ArchiveCheckpointHeldError("archive reconciliation lookup failed; checkpoint held") from error
 
 
 # ── Flush callback ───────────────────────────────────────────────────────────
@@ -443,7 +536,8 @@ def create_flush_callback(
         arbitrated = os.environ.get("BRAINLAYER_ARBITRATED") == "1"
     store = None if arbitrated else VectorStore(db_path or get_db_path())
     liveness_schema_ready = False
-    source_projects: dict[str, str] = {}
+    source_projects: dict[str, tuple[str, str]] = {}
+    project_epoch = folder_epoch()
     resolved_source_identities: dict[str, tuple[int, int, int]] = {}
     unresolved_source_versions: dict[str, tuple[int, int] | None] = {}
     agy_gate = AgyAttributionGate(Path(db_path or get_db_path()).expanduser().parent / STATE_FILE_NAME)
@@ -493,7 +587,12 @@ def create_flush_callback(
         """Process raw JSONL entries through pipeline and insert into DB."""
         import time as _time
 
-        nonlocal pending_publication
+        nonlocal pending_publication, project_epoch
+        if project_epoch != (current_epoch := folder_epoch()):
+            # A previously unknown encoded folder may now have a unique local match.
+            source_projects.clear()
+            resolved_source_identities.clear()
+            project_epoch = current_epoch
         flush_start = _time.monotonic()
         metrics = IngestMetrics("watcher", "realtime", entries)
         if pending_publication is not None:
@@ -521,6 +620,7 @@ def create_flush_callback(
         cursor = None if store is None else store.conn.cursor()
         inserted = 0
         skipped = 0
+        fallbacks = 0
         deferred_entries: list[dict[str, Any]] = []
         queued_chunks: list[dict[str, Any]] = []
         source_files_seen: set[str] = set()
@@ -571,7 +671,10 @@ def create_flush_callback(
                 content_class=content_class,
                 provenance_class=provenance_class,
                 source_class=source_class,
+                **masked_fields("content"),
             )
+            if id_project != project:
+                row["alias_project"] = id_project
             if preview_chunks is not None:
                 preview_chunks.append(row)
             elif arbitrated:
@@ -632,80 +735,86 @@ def create_flush_callback(
                 provenance_decision = ProvenanceDecision(
                     T3_UNLINKED, "KEEP", "T3-origin Codex session never linked within the hold window", "cli-agent"
                 )
-            project = source_projects.get(source_file)
-            if project is None and entry.get("_compressed_archive"):
-                project = _extract_workspace_project(entry)
+            projects = source_projects.get(source_file)
+            if projects is None and entry.get("_compressed_archive"):
+                projects = _workspace_projects(entry)
             source_identity = _source_file_identity(source_file)
             cached_identity = resolved_source_identities.get(source_file)
-            if project is not None and source_identity is not None and cached_identity is not None:
+            if projects is not None and source_identity is not None and cached_identity is not None:
                 if source_identity[:2] != cached_identity[:2] or source_identity[2] < cached_identity[2]:
                     source_projects.pop(source_file, None)
                     resolved_source_identities.pop(source_file, None)
-                    project = None
+                    projects = None
                 else:
                     resolved_source_identities[source_file] = source_identity
-            if project is None:
+            if projects is None:
                 source_version = _source_file_fingerprint(source_file)
                 if (
                     source_file not in unresolved_source_versions
                     or unresolved_source_versions[source_file] != source_version
                 ):
-                    project = metrics.run("provenance", _extract_project_from_session_file, source_file)
-                    if project is not None:
-                        source_projects[source_file] = project
+                    projects = metrics.run("provenance", _session_projects, source_file)
+                    if projects is not None:
+                        source_projects[source_file] = projects
                         if source_identity is not None:
                             resolved_source_identities[source_file] = source_identity
                         unresolved_source_versions.pop(source_file, None)
                     else:
                         unresolved_source_versions[source_file] = source_version
+            project, id_project = projects or (None, None)
             claude_conversation_id = metrics.run("provenance", _extract_claude_conversation_id, source_file)
 
-            # Thinking blocks: their own classifier, so layers 1-2 below stay text-only.
-            try:
-                thinking = metrics.run("classify", classify_thinking, entry)
-            except Exception:
-                logger.exception("Thinking classification failed for watcher entry from %s", source_file)
-                thinking = None
-
-            # Layer 1: Pre-classify filter
-            skip_reason = should_skip_entry(entry, source_file=source_file)
-
-            # Layer 2: Pipeline classify
+            # Never flatten private reasoning into the visible turn. If its classifier
+            # fails we cannot establish that boundary, so retain the entry for retry.
+            thinking = metrics.run("classify", classify_thinking, entry)
             classified = None
-            if not skip_reason:
+            chunks = []
+            if not should_skip_entry(entry, source_file=source_file):
                 try:
                     classified = metrics.run("classify", classify_content, entry)
-                except Exception:
-                    logger.exception("Classification failed for watcher entry from %s", source_file)
+                except Exception as exc:
+                    classified = _plain_turn(entry)
+                    chunks.extend(_plain_chunks(classified, "classify", exc))
 
             if classified is None and thinking is None:
                 skipped += 1
                 confirm_entry(entry, source_file)
                 continue
 
-            # Layer 3: Pipeline chunk
-            try:
-                chunks = [
-                    chunk
-                    for item in (classified, thinking)
-                    if item is not None
-                    for chunk in metrics.run("chunk", chunk_content, item)
-                ]
-            except Exception:
-                logger.exception("Chunking failed for watcher entry from %s", source_file)
-                skipped += 1
-                confirm_entry(entry, source_file)
-                continue
+            # A failed classification already supplied the visible pieces.
+            for item in (None if chunks else classified, thinking):
+                if item is None:
+                    continue
+                try:
+                    pieces = list(metrics.run("chunk", chunk_content, item))
+                except Exception as exc:
+                    plain = item if item is thinking else _plain_turn(entry)
+                    if item is classified:
+                        classified = plain
+                    pieces = _plain_chunks(plain, "chunk", exc)
+                chunks.extend(pieces)
 
             entry_confirmed = True
 
+            owner = None
+            joined_reply = False
+            if classified is not None and classified.content_type == ContentType.USER_MESSAGE:
+                projected = owner_projection(classified.content)
+                if projected != classified.content:
+                    owner = projected
+                    # A real sender switch disappears in the projection. A quoted
+                    # marker in user prose or a reminder must not relax the limit.
+                    marker = "User message:"
+                    if marker in classified.content:
+                        joined_reply = _strip_system_reminders(classified.content).count(marker) > owner.count(marker)
             for chunk in chunks:
                 clean_content = _strip_system_reminders(chunk.content)
                 secret_scrub_result = metrics.run("scrub", scrub_secrets, clean_content)
-                clean_content = secret_scrub_result.text
+                # Before the hash that names the row, so a masked re-read is the same row.
+                clean_content = sqlite_text(mask_for_storage(secret_scrub_result.text))
                 content_hash = normalized_exact_hash(clean_content)[:16]
                 file_stem = _session_file_stem(source_file)
-                chunk_id = _realtime_chunk_id(file_stem, project, content_hash)
+                chunk_id = _realtime_chunk_id(file_stem, id_project, content_hash)
                 # Distinct origin IDs let the existing exact dedupe retain an alias in
                 # either arrival order, while the canonical content stays a single row.
                 # queued=true means first seen in the queue, not never delivered:
@@ -714,8 +823,27 @@ def create_flush_callback(
                 if chunk.metadata.get("queued"):
                     chunk_id += "-queued"
 
+                # A joined reply can occupy a whole short piece ("User message:\nStop.").
+                # Only a correction in the owner's part can exempt it from the length check.
+                tags = None
+                if chunk.content_type == ContentType.USER_MESSAGE:
+                    correction_text = clean_content
+                    if owner is not None:
+                        # Slice before cleaning. Redactions and sentence joins change length.
+                        left, right = chunk.source_span or (0, len(owner))
+                        visible = _strip_system_reminders(owner[left:right])
+                        correction_text = sqlite_text(mask_for_storage(scrub_secrets(visible).text)) if visible else ""
+                    correction_tags = build_correction_tags(correction_text, owner_only=owner is not None)
+                    if correction_tags:
+                        tags = json.dumps(correction_tags)
+
                 # Layer 4: Post-chunk content filter
-                skip_reason = should_skip_chunk_content(clean_content, chunk_id=chunk_id, source_file=source_file)
+                skip_reason = should_skip_chunk_content(
+                    clean_content,
+                    chunk_id=chunk_id,
+                    source_file=source_file,
+                    joined_correction=joined_reply and tags is not None,
+                )
                 if skip_reason:
                     skipped += 1
                     continue
@@ -745,11 +873,6 @@ def create_flush_callback(
                     metadata["secret_scrub_quarantine_count"] = len(secret_scrub_result.quarantine)
                 if claude_conversation_id:
                     metadata["claude_conversation_id"] = claude_conversation_id
-                tags = None
-                if chunk.content_type.value == "user_message":
-                    correction_tags = build_correction_tags(clean_content)
-                    if correction_tags:
-                        tags = json.dumps(correction_tags)
                 chunk_origin = detect_chunk_origin(clean_content)
                 base_content_class = classify_content_class(
                     clean_content,
@@ -776,17 +899,27 @@ def create_flush_callback(
                 metadata["source_class"] = source_class
 
                 if entry.get("_archive_reconciliation") and preview_chunks is None:
-                    if _archive_reconciliation_stored(
-                        db_path or get_db_path(),
-                        chunk_id,
-                        clean_content,
-                        created_at,
-                        project,
-                        chunk.content_type.value,
-                        hidden=is_hidden_source_class(source_class),
-                    ):
+                    try:
+                        already_stored = _archive_reconciliation_stored(
+                            db_path or get_db_path(),
+                            chunk_id,
+                            clean_content,
+                            created_at,
+                            project,
+                            chunk.content_type.value,
+                            hidden=is_hidden_source_class(source_class),
+                            alias_project=id_project,
+                            turn_session=TurnSession(conversation_id, metadata.get("codex_native_session_id")),
+                            held_conn=store.conn if store is not None else None,
+                        )
+                    except ArchiveCheckpointHeldError as error:
+                        error.source_file = source_file
+                        raise
+                    if already_stored:
                         skipped += 1
                         continue
+                if "plain_text_fallback" in metadata:
+                    fallbacks += 1
                 if arbitrated:
                     try:
                         enqueue_chunk(
@@ -827,6 +960,7 @@ def create_flush_callback(
                             metrics.run("begin", cursor.execute, "BEGIN IMMEDIATE")
                             transaction_started = True
                             ensure_direct_liveness_schema()
+                            chunk_id = resolve_watcher_id(store.conn, chunk_id, clean_content)
                             duplicate, dedupe_fields = find_duplicate(
                                 store.conn,
                                 chunk_id=chunk_id,
@@ -835,6 +969,7 @@ def create_flush_callback(
                                 project=project,
                                 content_type=chunk.content_type.value,
                                 hidden=is_hidden_source_class(source_class),
+                                alias_project=id_project,
                                 exclude_sources=("t3",),
                             )
                             if duplicate is not None:
@@ -912,6 +1047,7 @@ def create_flush_callback(
                                     "content_class": content_class,
                                     "provenance_class": provenance_class,
                                     **({"source_class": source_class} if has_source_class else {}),
+                                    **masked_fields("content"),
                                 },
                                 on_conflict="ignore",
                             )
@@ -973,7 +1109,11 @@ def create_flush_callback(
                 confirm_entry(entry, source_file)
 
         watermarks = FlushWatermarks(
-            confirmed_offsets, inserted=inserted, skipped=skipped, deferred_entries=deferred_entries
+            confirmed_offsets,
+            inserted=inserted,
+            skipped=skipped,
+            fallbacks=fallbacks,
+            deferred_entries=deferred_entries,
         )
         if preview_chunks is not None:
             return watermarks

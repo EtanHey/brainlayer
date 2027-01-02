@@ -43,6 +43,36 @@ def _run(script: Path, *args: str, env: dict[str, str]) -> subprocess.CompletedP
     )
 
 
+@pytest.mark.parametrize("brew_available", [True, False])
+def test_homebrew_node_uses_prefix_separate_from_cellar(tmp_path: Path, brew_available: bool) -> None:
+    prefix = tmp_path / "prefix"
+    keg = tmp_path / "repository/Cellar/brainlayer/2.0.0"
+    venv_bin = keg / "libexec/venv/bin"
+    venv_bin.mkdir(parents=True)
+    (venv_bin / "python").symlink_to(sys.executable)
+    commands = prefix / "bin"
+    commands.mkdir(parents=True)
+    node = commands / "node"
+    node.write_text("#!/bin/sh\necho v22.1.0\n")
+    node.chmod(0o755)
+    if brew_available:
+        brew = commands / "brew"
+        brew.write_text(
+            "#!/bin/sh\n"
+            f'case "$*" in\n--prefix) echo "{prefix}";;\n'
+            f'"--cellar brainlayer") echo "{keg.parent}";;\n*) exit 1;;\nesac\n'
+        )
+        brew.chmod(0o755)
+
+    result = _run(SCRIPT, "--homebrew-node", str(keg), env={"PATH": f"{commands}:/usr/bin:/bin"})
+    if brew_available:
+        assert result.returncode == 0
+        assert f"{node} v22.1.0" in result.stdout
+    else:
+        assert result.returncode == 2
+        assert "Homebrew prefix" in result.stderr
+
+
 def test_reports_invalid_native_signature_and_fails(tmp_path: Path) -> None:
     venv = tmp_path / "keg" / "libexec" / "venv"
     (venv / "bin").mkdir(parents=True)

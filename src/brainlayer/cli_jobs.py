@@ -1,8 +1,8 @@
 """Explicit consolidated launcher and component CLI commands."""
 
-import asyncio
 import datetime as dt
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -16,14 +16,18 @@ def register(app, jobs_app):
         scheduled_date: str | None = typer.Option(None, "--date"),
         state_dir: Path | None = typer.Option(None, "--state-dir"),
         logs_dir: Path = typer.Option(Path.home() / "Library/Logs/brainlayer", "--logs-dir"),
+        dispatch_schedules: bool = typer.Option(False, "--dispatch-schedules", hidden=True),
         recover_transcripts: bool = typer.Option(False, "--recover-transcripts"),
         recover_upload: bool = typer.Option(False, "--recover-upload"),
+        recover_snapshot: bool = typer.Option(False, "--recover-snapshot", hidden=True),
         recover_failed: bool = typer.Option(False, "--recover-failed"),
         status: bool = typer.Option(
             False, "--status", help="Check failed-step recovery admission without running steps"
         ),
     ):
         """Run BrainLayer Maintenance for one scheduled date."""
+        import asyncio
+
         from .maintenance_calendar import calendar_steps, run_calendar
         from .paths import supervisor_socket_path
 
@@ -31,16 +35,33 @@ def register(app, jobs_app):
             date = dt.date.fromisoformat(scheduled_date) if scheduled_date else dt.date.today()
         except ValueError as exc:
             raise typer.BadParameter("date must be ISO YYYY-MM-DD") from exc
-        if sum((recover_failed, recover_transcripts, recover_upload)) > 1:
-            raise typer.BadParameter("Choose --recover-failed or --recover-transcripts")
+        if sum((recover_failed, recover_transcripts, recover_upload, recover_snapshot)) > 1:
+            raise typer.BadParameter("Choose only one recovery mode")
         if status and not recover_failed:
             raise typer.BadParameter("--status requires --recover-failed")
-        if recover_failed and scheduled_date:
-            raise typer.BadParameter("Failed-step recovery uses the latest scheduled night; omit --date")
+        if (recover_failed or recover_snapshot) and scheduled_date:
+            raise typer.BadParameter("Recovery selects its own scheduled date; omit --date")
         result = {}
         directory = state_dir or supervisor_socket_path().parent / "calendar"
         if directory.resolve() == supervisor_socket_path().parent.resolve():
             raise typer.BadParameter("calendar custody directory must differ from resident supervisor")
+        from .job_schedules import directory_for, installation_uses_dispatch
+
+        home = Path.home()
+        per_job = dispatch_schedules or (
+            directory.resolve() == directory_for(home).resolve() and installation_uses_dispatch(home)
+        )
+        if per_job and scheduled_date:
+            raise typer.BadParameter("The installed dispatcher selects the due occurrence; omit --date.")
+        scheduled = not scheduled_date and not (recover_failed or recover_transcripts or recover_upload)
+        snapshot_options = {}
+        if scheduled and (per_job or recover_snapshot or os.environ.get("BRAINLAYER_LAUNCHD_SERVICE") == "maintenance"):
+            from .backup_heavy_gate import _host
+
+            if _host() == "m4":
+                snapshot_options = {"snapshot_recovery" if recover_snapshot else "snapshot_schedule": True}
+            elif recover_snapshot:
+                raise typer.Exit(0)
         try:
             plan = calendar_steps(sys.executable, str(Path(sys.executable).with_name("brainlayer")), lib_dir, date)
             code = asyncio.run(
@@ -50,6 +71,8 @@ def register(app, jobs_app):
                     logs_dir,
                     install_signals=True,
                     transcript_recovery=recover_transcripts,
+                    **snapshot_options,
+                    **({"per_job": True} if per_job else {}),
                     **(dict(upload_recovery=True) if recover_upload else {}),
                     **(
                         dict(failed_recovery=True, recovery_status=status, recovery_result=result)

@@ -364,9 +364,8 @@ class TestSessionsIntegration:
         from brainlayer.engine import sessions
 
         result = sessions(store, days=90, limit=10)
-        if len(result) >= 2:
-            # Most recent first
-            assert result[0].started_at >= result[1].started_at
+        starts = [session.started_at for session in result]
+        assert starts == sorted(starts, reverse=True)
 
     def test_sessions_project_filter(self, store):
         """Project filter limits results."""

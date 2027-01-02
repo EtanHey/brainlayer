@@ -65,6 +65,7 @@ def _create_legacy_db(db_path: Path, *, rows: int) -> None:
             PRIMARY KEY (chunk_id, tag)
         )
     """)
+    cursor.execute("BEGIN")
     for index in range(rows):
         chunk_id = f"legacy-{index:05d}"
         content = f"legacy content {index:05d}"
@@ -103,6 +104,7 @@ def _create_legacy_db(db_path: Path, *, rows: int) -> None:
             (content, chunk_id),
         )
         cursor.execute("INSERT INTO chunk_tags(chunk_id, tag) VALUES (?, ?)", (chunk_id, f"tag-{index % 3}"))
+    cursor.execute("COMMIT")
     conn.close()
 
 

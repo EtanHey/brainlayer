@@ -1,0 +1,42 @@
+======================================================================
+Python [93070]: 64-bit    Footprint: 2778 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+2057 MB        0 B          0 B         35    IOAccelerator (graphics)
+ 486 MB        0 B          0 B        190    Malloc Small
+ 191 MB        0 B          0 B        205    Untagged
+  16 MB        0 B          0 B          4    Malloc Large
+8928 KB      64 KB          0 B        575    __DATA_CONST
+8266 KB        0 B          0 B        605    __DATA
+3824 KB        0 B          0 B         16    Malloc Metadata
+2736 KB        0 B          0 B         31    Dyld Private Memory
+2131 KB        0 B          0 B          1    page table
+ 621 KB        0 B          0 B        298    __DATA_DIRTY
+ 432 KB        0 B          0 B         42    Stack
+ 256 KB        0 B          0 B          1    Malloc Tiny
+ 244 KB        0 B          0 B       1020    unused dyld shared cache area
+ 134 KB        0 B          0 B        178    __AUTH
+ 128 KB        0 B          0 B          4    __TPRO_CONST
+  64 KB        0 B          0 B          1    Deferred Reclaim
+  64 KB        0 B          0 B          2    IOAccelerator
+  64 KB        0 B          0 B          4    IOKit
+  48 KB        0 B          0 B          1    Activity Tracing
+  48 KB        0 B          0 B          2    Malloc Nano
+  47 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          2    OS Alloc Once
+    0 B      14 MB          0 B        643    __TEXT
+    0 B     128 KB          0 B         31    mapped file
+    0 B        0 B          0 B          1    __CTF
+    0 B        0 B          0 B        340    __AUTH_CONST
+    0 B        0 B          0 B          1    __FONT_DATA
+    0 B        0 B          0 B          1    __OBJC_RO
+    0 B        0 B          0 B        240    __LINKEDIT
+    ---        ---          ---        ---    ---
+2778 MB      14 MB          0 B       4477    TOTAL
+
+Auxiliary data:
+    phys_footprint: 2778 MB
+    phys_footprint_peak: 3140 MB
+

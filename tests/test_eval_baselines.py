@@ -26,6 +26,9 @@ Test cases cover:
 """
 
 import json
+import os
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -184,24 +187,25 @@ class TestRecency:
         reason="hybrid_search lacks temporal 'today' awareness; _brain_search router handles this via _current_context"
     )
     def test_today_returns_recent_chunks(self, live_store, live_model):
-        """'what happened today' should return chunks from 2026-03-09 or 2026-03-10.
+        """'what happened today' should return a chunk from the query's UTC day.
 
         Gap: hybrid_search scores by relevance+recency but doesn't boost 'today=24h'.
         Fix: route 'today' queries through _brain_search → _current_context.
         """
-        ids, docs = _search(live_store, live_model, "what happened today current work progress", n=5)
+        asked_on = datetime.now(timezone.utc).date()
+        ids, _ = _search(live_store, live_model, "what happened today current work progress", n=5)
         cursor = live_store.conn.cursor()
         recent_found = False
         for cid in ids[:5]:
             rows = list(cursor.execute("SELECT created_at FROM chunks WHERE id = ?", (cid,)))
             if rows and rows[0][0]:
-                date_str = str(rows[0][0])
-                if "2026-03-09" in date_str or "2026-03-10" in date_str:
+                created = datetime.fromisoformat(str(rows[0][0]).replace("Z", "+00:00"))
+                if created.tzinfo is None:  # SQLite CURRENT_TIMESTAMP is UTC.
+                    created = created.replace(tzinfo=timezone.utc)
+                if created.astimezone(timezone.utc).date() == asked_on:
                     recent_found = True
                     break
-        assert recent_found, (
-            f"Expected at least one chunk from 2026-03-09/10 in top 5 for 'today' query. Got chunk_ids: {ids[:5]}"
-        )
+        assert recent_found, f"Expected a chunk from {asked_on} UTC in top 5. Got chunk_ids: {ids[:5]}"
 
     def test_recent_milestone_findable(self, live_store, live_model):
         """Recent brain_store milestone should appear for relevant query."""
@@ -445,21 +449,21 @@ class TestTagFilterExpanded:
 
     def test_project_plus_tag_scoped(self, live_store, live_model):
         """Combining project and tag filters narrows results correctly."""
-        all_results_ids, _ = _search(
-            live_store,
-            live_model,
-            "configuration settings",
-            n=10,
-        )
+        project, tag = "brainlayer", "testing"
         scoped_ids, _ = _search(
             live_store,
             live_model,
             "configuration settings",
             n=10,
-            project="brainlayer",
+            project=project,
+            tag=tag,
         )
-        # Scoped should be subset or equal, not larger
-        assert len(scoped_ids) <= len(all_results_ids) or len(scoped_ids) <= 10
+        assert 1 <= len(scoped_ids) <= 10
+        for chunk_id in scoped_ids:
+            row = live_store.conn.execute("SELECT project, tags FROM chunks WHERE id = ?", (chunk_id,)).fetchone()
+            assert row is not None
+            assert row[0] in (project, None)
+            assert tag in json.loads(row[1] or "[]")
 
 
 # ── Temporal Query Tests (C6) ──────────────────────────────────────────────
@@ -522,8 +526,44 @@ class TestTemporalQueries:
 # ── Hook Latency Tests (C6) ────────────────────────────────────────────────
 
 
+def _hook_env() -> dict[str, str]:
+    child = os.environ.copy()
+    child.pop("BRAINLAYER_HOOKS_DISABLED", None)
+    child.pop("CLAUDE_NON_INTERACTIVE", None)
+    return child
+
+
+def _require_entity_cards() -> None:
+    override = os.environ.get("BRAINLAYER_ENTITY_CARDS")
+    if override in {"on", "off"}:
+        enabled = override == "on"
+    else:
+        try:
+            enabled = not os.path.exists(os.path.expanduser("~/.config/brainlayer/entity-cards-off"))
+        except (OSError, ValueError):
+            enabled = True
+    if not enabled:
+        pytest.skip("Entity cards are disabled")
+
+
+def _assert_person_header(output: str, name: str) -> None:
+    expected = f"[Entity: {name} -- person]".casefold()
+    assert expected in {line.strip().casefold() for line in output.splitlines()}, f"Missing {expected}"
+
+
+def _assert_search_output(output: str) -> None:
+    lines = output.splitlines()
+    header = "BrainLayer memory available -- use brain_search before answering domain questions."
+    assert header in lines
+    assert any(line.startswith("- [") and line.partition("] ")[2].strip() for line in lines[lines.index(header) + 1 :])
+
+
+def _check_latency(elapsed: float, budget: int) -> None:
+    if elapsed >= budget:
+        pytest.xfail(f"Runner-dependent hook latency {elapsed:.0f}ms exceeded the {budget}ms budget")
+
+
 @pytest.mark.live
-@pytest.mark.xfail(reason="Flaky on CI runners — subprocess latency depends on runner speed, not code")
 class TestHookLatency:
     """Prompt hook must respond within budget (<500ms)."""
 
@@ -539,34 +579,42 @@ class TestHookLatency:
 
         start = time.monotonic()
         result = subprocess.run(
-            ["python3", str(self.HOOK_PATH)],
+            [sys.executable, str(self.HOOK_PATH)],
+            env=_hook_env(),
             input=json.dumps({"prompt": prompt}),
             capture_output=True,
             text=True,
             timeout=5,
+            check=True,
         )
         elapsed_ms = (time.monotonic() - start) * 1000
         return result.stdout, elapsed_ms
 
     def test_simple_query_under_500ms(self):
         """Simple prompt should complete in under 500ms."""
-        _, elapsed = self._timed_hook_call("How does authentication work in the brainlayer codebase?")
-        assert elapsed < 500, f"Hook took {elapsed:.0f}ms (budget: 500ms)"
+        # "brainlayer" itself triggers deep mode.
+        output, elapsed = self._timed_hook_call("How does authentication work in the codebase?")
+        _assert_search_output(output)
+        _check_latency(elapsed, 500)
 
     def test_deep_mode_under_500ms(self):
         """Deep mode (memory trigger) should still complete under 500ms."""
-        _, elapsed = self._timed_hook_call("Remember when we discussed the brainlayer architecture decisions?")
-        assert elapsed < 500, f"Deep mode hook took {elapsed:.0f}ms (budget: 500ms)"
+        output, elapsed = self._timed_hook_call("Remember when we discussed the brainlayer architecture decisions?")
+        _assert_search_output(output)
+        _check_latency(elapsed, 500)
 
     def test_entity_query_under_500ms(self):
         """Entity detection + FTS should complete under 500ms."""
-        _, elapsed = self._timed_hook_call("What did Rina Vale say about the scheduling platform?")
-        assert elapsed < 500, f"Entity hook took {elapsed:.0f}ms (budget: 500ms)"
+        _require_entity_cards()
+        output, elapsed = self._timed_hook_call("What did Rina Vale say about the scheduling platform?")
+        _assert_person_header(output, "Rina Vale")
+        _check_latency(elapsed, 500)
 
     def test_short_prompt_skipped_fast(self):
         """Short prompts (<15 chars) should be skipped near-instantly."""
-        _, elapsed = self._timed_hook_call("hi there")
-        assert elapsed < 200, f"Short prompt skip took {elapsed:.0f}ms (expected <200ms)"
+        output, elapsed = self._timed_hook_call("hi there")
+        assert not output.strip()
+        _check_latency(elapsed, 200)
 
 
 # ── Mined Gap Queries (C6 — from C7 mining) ────────────────────────────────
@@ -937,7 +985,8 @@ class TestPromptHookEntityInjection:
             pytest.skip("Production DB not found — hook tests require a live DB")
 
         result = subprocess.run(
-            ["python3", str(self.HOOK_PATH)],
+            [sys.executable, str(self.HOOK_PATH)],
+            env=_hook_env(),
             input=json.dumps({"prompt": prompt}),
             capture_output=True,
             text=True,
@@ -947,17 +996,9 @@ class TestPromptHookEntityInjection:
 
     def test_entity_detected_rina_vale(self):
         """Hook should detect 'Rina Vale' as a known entity and inject entity label."""
+        _require_entity_cards()
         output = self._call_hook("What are Rina Vale's meeting preferences?")
-        # After Phase A: output should mention entity type or entity header
-        assert (
-            "[entity:" in output.lower()
-            or "entity: Rina Vale" in output.lower()
-            or ("Rina Vale" in output.lower() and "person" in output.lower())
-        ), (
-            f"Expected entity injection for 'Rina Vale' in hook output. "
-            f"This is the Phase A gap (baseline = FAIL).\n"
-            f"Actual output: {output[:300]!r}"
-        )
+        _assert_person_header(output, "Rina Vale")
 
     def test_entity_detected_fedor(self):
         """Hook should detect 'Fedor' as a known entity and inject entity label."""

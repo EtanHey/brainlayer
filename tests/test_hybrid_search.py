@@ -93,6 +93,207 @@ def _chunk_vector_count(store: VectorStore, table: str) -> int:
     return cursor.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
 
+@pytest.fixture
+def entity_search(store):
+    for cid, content in [("plain", "AsterProject"), ("linked", "AsterProject project notes")]:
+        _insert_chunk(store, chunk_id=cid, content=content, embedding=_embed(content))
+    store.conn.execute(
+        "INSERT INTO kg_entities (id, name, entity_type, canonical_name) VALUES ('e', 'AsterProject', 'project', 'asterproject')"
+    )
+    store.conn.execute(
+        "INSERT INTO kg_entity_chunks (entity_id, chunk_id, mention_type) VALUES ('e', 'linked', 'direct')"
+    )
+    return dict(query_embedding=None, query_text="AsterProject", n_results=2, kg_boost=True)
+
+
+@pytest.mark.parametrize("error", [apsw.BusyError, apsw.InterruptError, apsw.IOError, apsw.SQLError])
+def test_hybrid_cache_retries_failed_entity_lookup(store, entity_search, monkeypatch, error, caplog):
+    caplog.set_level("DEBUG", logger=search_repo.__name__)
+    lookup = search_repo._kg_linked_chunk_ids_for_query
+
+    def fail_once(*args):
+        monkeypatch.setattr(search_repo, "_kg_linked_chunk_ids_for_query", lookup)
+        raise error("AsterProject")
+
+    monkeypatch.setattr(search_repo, "_kg_linked_chunk_ids_for_query", fail_once)
+    with search_repo.search_profile.collect() as diagnostics:
+        assert store.hybrid_search(**entity_search)["ids"] == [["plain", "linked"]]
+    assert "primaryFtsIncomplete" not in diagnostics
+    assert store.hybrid_search(**entity_search)["ids"] == [["linked", "plain"]]
+    assert caplog.text.count("Skipping hybrid search cache") == 1
+    assert "AsterProject" not in caplog.text
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_hybrid_cache_entity_tables(store, entity_search, missing):
+    if missing:
+        store.conn.execute("DROP TABLE kg_entity_chunks")
+    reader = store._read_cursor().get_connection()
+    statements = []
+
+    def record_statement(cursor, sql, bindings):
+        statements.append(sql)
+        return True
+
+    reader.set_exec_trace(record_statement)
+    try:
+        first = store.hybrid_search(**entity_search)
+        if not missing:
+            assert len(statements) == 8  # Same reader statements as before the cache guard.
+        assert first["ids"] == ([["plain", "linked"]] if missing else [["linked", "plain"]])
+        statements.clear()
+        assert store.hybrid_search(**entity_search) == first
+        assert statements == ["PRAGMA data_version"]
+    finally:
+        reader.set_exec_trace(None)
+
+
+@pytest.mark.parametrize("field", ["tags", "created_at", "profile_json", "profile_shape"])
+def test_hybrid_cache_reuses_result_with_invalid_stored_value(store, entity_search, field):
+    if field in ("tags", "created_at"):
+        store.conn.execute(f"UPDATE chunks SET {field} = 'invalid' WHERE id = 'plain'")
+    else:
+        store.conn.execute(
+            "INSERT INTO agent_profiles (agent_id, profile_json, updated_at) VALUES ('fixture', ?, 0)",
+            ("invalid" if field == "profile_json" else "[]",),
+        )
+    args = dict(entity_search, recency_rerank=True, agent_id="fixture")
+    first = store.hybrid_search(**args)
+    assert "plain" in first["ids"][0]
+    with search_repo.search_profile.collect() as cached:
+        assert store.hybrid_search(**args) == first
+    assert cached == {"c": 1}
+
+
+def test_hybrid_cache_skips_interrupted_schema_check(store, entity_search):
+    store.conn.execute("DROP TABLE kg_entity_chunks")
+    reader = store._read_cursor().get_connection()
+
+    def interrupt_schema_check(cursor, sql, bindings):
+        if "FROM sqlite_schema" in sql:
+            raise apsw.InterruptError()
+        return True
+
+    reader.set_exec_trace(interrupt_schema_check)
+    try:
+        first = store.hybrid_search(**entity_search)
+    finally:
+        reader.set_exec_trace(None)
+    assert not _hybrid_cache
+    assert store.hybrid_search(**entity_search) == first
+    assert _hybrid_cache
+
+
+@pytest.mark.parametrize("error", [apsw.IOError, apsw.InterruptError])
+def test_hybrid_cache_retries_failed_profile_read(store, entity_search, error):
+    reader = store._read_cursor().get_connection()
+
+    def fail_profile(cursor, sql, bindings):
+        if "FROM agent_profiles" in sql:
+            raise error()
+        return True
+
+    reader.set_exec_trace(fail_profile)
+    try:
+        assert store.hybrid_search(**entity_search, agent_id="fixture")["ids"][0]
+    finally:
+        reader.set_exec_trace(None)
+    assert not _hybrid_cache
+    assert store.hybrid_search(**entity_search, agent_id="fixture")["ids"] == [["linked", "plain"]]
+    assert _hybrid_cache
+
+
+def _fill_binary_vectors(store):
+    rows = list(store.conn.execute("SELECT chunk_id, embedding FROM chunk_vectors"))
+    store.conn.executemany(
+        "INSERT INTO chunk_vectors_binary (chunk_id, embedding) VALUES (?, vec_quantize_binary(?))", rows
+    )
+
+
+def test_hybrid_cache_zero_vector_count(store):
+    args = dict(query_embedding=_embed("empty"), query_text="empty", warm_rrf=True)
+    assert store.hybrid_search(**args)["ids"] == [[]]
+    with search_repo.search_profile.collect() as cached:
+        assert store.hybrid_search(**args)["ids"] == [[]]
+    assert cached == {"c": 1}
+
+
+@pytest.mark.parametrize("binary", [True, False])
+@pytest.mark.parametrize(
+    "count, error",
+    [
+        ("checkpoint", apsw.IOError),
+        ("audit", apsw.BusyError),
+        ("source", apsw.InterruptError),
+    ],
+)
+def test_hybrid_cache_retries_failed_vector_count(store, monkeypatch, binary, count, error):
+    monkeypatch.setattr(search_repo, "_sleep", lambda _: None)
+    near = [0.5] * 1024
+    with store.conn:
+        for i in range(80):
+            _insert_chunk(store, chunk_id=f"old{i}", content="retired", embedding=near)
+        if count == "source":
+            store.conn.execute("UPDATE chunks SET source_class = 'desktop'")
+        else:
+            store.conn.execute("UPDATE chunks SET archived_at = '2026-01-01'")
+        for i in range(3):
+            _insert_chunk(store, chunk_id=f"live{i}", content="live", embedding=[-0.5] * 1024)
+        if binary:
+            _fill_binary_vectors(store)
+        else:
+            store.conn.execute("DROP TABLE chunk_vectors_binary")
+            store._binary_index_available = False
+
+    args = dict(
+        query_embedding=near,
+        query_text="zzzz",
+        n_results=5,
+        warm_rrf=True,
+        include_checkpoints=count != "checkpoint",
+        include_audit=count != "audit",
+    )
+    target = "FROM chunks WHERE source_class IN" if count == "source" else "SELECT 1 FROM chunks LIMIT"
+    reader = store._read_cursor().get_connection()
+
+    def fail_count(cursor, sql, bindings):
+        if target in sql:
+            raise error()
+        return True
+
+    reader.set_exec_trace(fail_count)
+    try:
+        assert store.hybrid_search(**args)["ids"] == [[]]
+    finally:
+        reader.set_exec_trace(None)
+    assert set(store.hybrid_search(**args)["ids"][0]) == {"live0", "live1", "live2"}
+    with search_repo.search_profile.collect() as cached:
+        store.hybrid_search(**args)
+    assert cached == {"c": 1}
+
+
+def test_hybrid_cache_vector_count_statement_budget(store, entity_search):
+    _fill_binary_vectors(store)
+    store.conn.execute("INSERT INTO agent_profiles (agent_id, profile_json, updated_at) VALUES ('fixture', '{}', 0)")
+    args = dict(entity_search, query_embedding=_embed("AsterProject"), agent_id="fixture", warm_rrf=True)
+    reader = store._read_cursor().get_connection()
+    statements = []
+
+    def record(cursor, sql, bindings):
+        statements.append(sql)
+        return True
+
+    reader.set_exec_trace(record)
+    try:
+        first = store.hybrid_search(**args)
+        assert len(statements) == 20
+        statements.clear()
+        assert store.hybrid_search(**args) == first
+        assert statements == ["PRAGMA data_version"]
+    finally:
+        reader.set_exec_trace(None)
+
+
 def test_hybrid_cache_rejects_result_after_cross_connection_source_class_change(store):
     embedding = _embed("cross connection source class cache")
     _insert_chunk(
@@ -521,7 +722,7 @@ class TestHybridSearch:
         )
         captured: list[tuple] = []
 
-        def capture_ranked(scored, *, n_results):
+        def capture_ranked(scored, **_kwargs):
             captured.extend(scored)
             return scored
 
@@ -562,7 +763,7 @@ class TestHybridSearch:
         monkeypatch.setattr(store, "_trigram_fts_available", False)
         captured_scores: dict[str, float] = {}
 
-        def capture_scores(scored, *, n_results):
+        def capture_scores(scored, **_kwargs):
             captured_scores.update({chunk_id: score for score, chunk_id, *_rest in scored})
             return scored
 
@@ -601,7 +802,7 @@ class TestHybridSearch:
         monkeypatch.setattr(store, "_trigram_fts_available", False)
         captured_scores: dict[str, float] = {}
 
-        def capture_scores(scored, *, n_results):
+        def capture_scores(scored, **_kwargs):
             captured_scores.update({chunk_id: score for score, chunk_id, *_rest in scored})
             return scored
 
@@ -642,7 +843,7 @@ class TestHybridSearch:
         monkeypatch.setattr(store, "_trigram_fts_available", False)
         captured_scores: dict[str, float] = {}
 
-        def capture_scores(scored, *, n_results):
+        def capture_scores(scored, **_kwargs):
             captured_scores.update({chunk_id: score for score, chunk_id, *_rest in scored})
             return scored
 
@@ -705,7 +906,7 @@ class TestHybridSearch:
         monkeypatch.setattr(store, "_trigram_fts_available", False)
         captured_scores: dict[str, float] = {}
 
-        def capture_scores(scored, *, n_results):
+        def capture_scores(scored, **_kwargs):
             captured_scores.update({chunk_id: score for score, chunk_id, *_rest in scored})
             return scored
 
@@ -851,6 +1052,32 @@ class TestHybridSearch:
         )
 
         assert results["ids"][0] == []
+
+    def test_project_plus_tag_scoped(self, store):
+        query = "configuration settings"
+        embedding = _embed(query)
+        for chunk_id, project, tag in (
+            ("match", "atlas", "testing"),
+            ("wrong-project", "beacon", "testing"),
+            ("wrong-tag", "atlas", "testing-tools"),
+        ):
+            _insert_chunk(
+                store,
+                chunk_id=chunk_id,
+                content=f"{query} {chunk_id}",
+                embedding=embedding,
+                project=project,
+                tags=[tag],
+            )
+        store.build_binary_index()
+        results = store.hybrid_search(
+            query_embedding=embedding,
+            query_text=query,
+            n_results=10,
+            project_filter="atlas",
+            tag_filter="testing",
+        )
+        assert results["ids"][0] == ["match"]
 
     def test_hybrid_search_vec_only(self, store):
         query_embedding = _embed("vector only query")
@@ -1240,7 +1467,7 @@ class TestHybridSearch:
         monkeypatch.setattr(store, "_trigram_fts_available", False)
         captured_scores: dict[str, float] = {}
 
-        def capture_scores(scored, *, n_results):
+        def capture_scores(scored, **_kwargs):
             captured_scores.update({chunk_id: score for score, chunk_id, *_rest in scored})
             return scored
 
@@ -1377,3 +1604,21 @@ class TestHybridSearch:
 
         assert ids[0] == "lexical-only", ids
         assert "dup-secondary" not in ids, ids
+
+
+def test_profile_preserves_order_and_does_not_cache_timings(store):
+    from brainlayer import search_profile
+
+    embedding = _embed("fixture")
+    for i in range(3):
+        _insert_chunk(store, chunk_id=f"row-{i}", content=f"fixture {i}", embedding=embedding)
+    args = dict(query_embedding=embedding, query_text="fixture", n_results=3)
+    expected = store.hybrid_search(**args)
+    assert len(expected["ids"][0]) == 3
+    _hybrid_cache.clear()
+    with search_profile.collect() as cold:
+        assert store.hybrid_search(**args) == expected
+    with search_profile.collect() as cached:
+        assert store.hybrid_search(**args) == expected
+    assert {"k", "f", "r"} <= cold.keys()
+    assert cached == {"c": 1}

@@ -9,6 +9,7 @@ Usage:
 
 import argparse
 
+from brainlayer._helpers import escape_like
 from brainlayer.paths import DEFAULT_DB_PATH
 from brainlayer.vector_store import VectorStore
 
@@ -29,8 +30,8 @@ def main():
         where.append("project = ?")
         params.append(args.project)
     if args.phase:
-        where.append("phase_name LIKE ?")
-        params.append(f"%{args.phase}%")
+        where.append("phase_name LIKE ? ESCAPE '\\'")
+        params.append(f"%{escape_like(args.phase)}%")
 
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
 

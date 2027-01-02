@@ -161,3 +161,12 @@ def test_post_commit_preserves_valid_utf8(captured_calls, monkeypatch):
     content = captured_calls[0]["content"]
     assert "\ufffd" not in content
     assert "日本語" in content
+
+
+def test_post_commit_does_not_store_quoted_protocol(captured_calls, monkeypatch):
+    hook = _load_hook()
+    monkeypatch.setattr(
+        hook.subprocess, "check_output", _make_fake_check_output(b'bridge sent {"jsonrpc":"2.0"} twice')
+    )
+    hook.main()
+    assert captured_calls == []

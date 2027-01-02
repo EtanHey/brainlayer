@@ -250,6 +250,7 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
         window.onClose = { [weak self] in
             guard let self else { return }
             self.activationPolicy?.windowClosed(self.window)
+            self.scheduleContentRelease()
         }
         BrainBarSettingsActions.installOpenHandler { [weak self] in
             self?.showSettings()
@@ -257,13 +258,17 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
         installWindowContent()
     }
 
-    /// Installs the app's only window content once. Old design preferences are ignored.
+    /// Installs the window's content: at launch, and again on the first show after a close released it. Old design
+    /// preferences are ignored. Everything that must survive a close (page, shown page, tabs) lives in `NDStore`.
     private func installWindowContent() {
         guard newContent == nil else { return }
-        let content = NSHostingController(rootView: NDWindowRoot(store: newDesignStore))
+        let content = NSHostingController(rootView: NDWindowRoot(store: newDesignStore, page: newDesignStore.shownPage))
         content.sizingOptions = []
+        // The same size as the content it replaces, so assigning it never resizes the window.
+        content.view.frame = NSRect(origin: .zero, size: window.contentRect(forFrameRect: window.frame).size)
         newContent = content
         window.contentViewController = content
+        guard window.toolbar == nil else { return }
         // One unified 52 pt row: traffic lights, the centred pages control and the count (review fix 1). The toolbar
         // first, then the minimums. With the unified toolbar AppKit holds the frame minimum up to 20 pt above
         // 560 pt (measured 780 × 580 in a headless test); the page scrolls under the toolbar below its content.
@@ -286,12 +291,35 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
             }
             // L57: inputs can change Jobs and Backups without changing the headline or model.
             // Coalesce willSet publications; measure only after the complete store update.
-            pageFitObserver = NDPageFitObserver(store: newDesignStore) { [weak self] in
-                guard let self else { return }
-                self.fitPage(self.newDesignStore.page)
-            }
+            pageFitObserver = NDPageFitObserver(store: newDesignStore) { [weak self] in self?.refitPage() }
         }
         if window.isVisible { newDesignStore.setWindowActive(true) }
+    }
+
+    /// Memory audit 10 Dec 2026: the window is kept across closes (`isReleasedWhenClosed = false`), and so was its
+    /// SwiftUI tree with its layers, IOSurfaces and visible-only observers. After a close, the tree is swapped for a
+    /// same-size empty view; `show()` rebuilds it before the window is ordered front, so no empty frame is ever drawn
+    /// (open to first layout, optimized test build: ~85 ms rebuilt vs ~45 ms for the kept tree). The swap runs on a later
+    /// main-actor turn, never inside AppKit's close sequence (or under the control whose action closed the window), and
+    /// a window reopened by then keeps its tree.
+    private func scheduleContentRelease() {
+        // A main-actor task, so `self` is never sent across isolation (Swift 6.2 on CI rejects the dispatch closure).
+        Task { @MainActor [weak self] in self?.releaseWindowContent() }
+    }
+
+    private func releaseWindowContent() {
+        guard !window.isVisible, let content = newContent else { return }
+        finishPageResizeNow()
+        // A station panel left open at close is a child window of this one, owned by the chart's `NDPanelPresenter`,
+        // which goes with the tree; detached here, it can never come back on the next open with nothing driving it.
+        for child in window.childWindows ?? [] {
+            window.removeChildWindow(child)
+            child.orderOut(nil)
+        }
+        let placeholder = NSViewController()
+        placeholder.view = NSView(frame: NSRect(origin: .zero, size: content.view.frame.size))
+        newContent = nil
+        window.contentViewController = placeholder
     }
 
     private var currentMinSize: NSSize { NDGrid.windowMinimum }
@@ -345,6 +373,34 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
     /// never advances AppKit's animation, so a test steps the frames itself through this seam.
     var pageFrameAnimatorForTesting: ((NSRect, Double, CAMediaTimingFunction, @escaping () -> Void) -> Void)?
 
+    /// The pages' heights, measured again only when a fact that decides them changed.
+    private let pageHeights = NDPageHeights()
+    /// Tests can hold one measurement interval open while the real observer and refit task run.
+    var pageFitTimeForTesting: TimeInterval?
+    var pageFitSleepForTesting: (@MainActor (TimeInterval) async -> Void)?
+    /// The refit waiting for its turn in a stream of changes. (Read by tests.)
+    private(set) var streamedPageFit: Task<Void, Never>?
+
+    /// Something was published (or the window changed screens). Only a changed fact is measured, and a stream of them only
+    /// every `NDPageHeights.interval`. Seen or not, the window is fitted: a hidden one while hidden, at the latest a
+    /// quarter of a second after the last change. Uncovered before that, it can show its old height until then.
+    private func refitPage() { fitPage(newDesignStore.page, streamed: true) }
+
+    /// The last change always counts: this runs after the interval and measures what the store holds then.
+    private func refitPage(after wait: TimeInterval) {
+        guard streamedPageFit == nil else { return }
+        streamedPageFit = Task { @MainActor [weak self] in
+            if let sleep = self?.pageFitSleepForTesting {
+                await sleep(wait)
+            } else {
+                try? await Task.sleep(for: .seconds(wait))
+            }
+            guard let self else { return }
+            self.streamedPageFit = nil
+            self.refitPage()
+        }
+    }
+
     /// A refit asked for while the tabs moved.
     private var pageFitHeld = false
     /// The running resize: its target, and its completion (run once, by AppKit or by `finishPageResizeNow`).
@@ -354,7 +410,7 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
     private func runHeldPageFit() {
         guard pageFitHeld else { return }
         pageFitHeld = false
-        fitPage(newDesignStore.page)
+        refitPage()
     }
 
     /// The tabs started to move during a resize: land the window on the resize's target now, so its height never
@@ -373,7 +429,9 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
         running.finish()
     }
 
-    func fitPage(_ page: NDPage) {
+    /// `streamed`: a publication asked, so a changed fact may wait its turn. A direct fit (a page switch, an opening
+    /// window) skips that timer, but still respects moving tabs and a running resize.
+    func fitPage(_ page: NDPage, streamed: Bool = false) {
         // Tab-swipe spec 4: the height never moves while the pill and pages are between tabs; it waits for the rest.
         guard newDesignStore.tabs.phase == .resting else {
             pageFitHeld = true
@@ -388,9 +446,13 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
             }
             return
         }
+        let facts = NDPageHeights.facts(newDesignStore, pages: NDPageHeight.pages(for: page))
+        if streamed, let wait = pageHeights.wait(for: facts, now: pageFitTimeForTesting ?? CACurrentMediaTime()) {
+            return refitPage(after: wait)
+        }
         let size = NSSize(width: NDGrid.windowWidth,
-                          height: NDPageHeight.fitted(newDesignStore, page: page, screen: fitScreenHeight,
-                                                      titleBarHeight: fitTitleBarHeight))
+                          height: NDPageHeight.fitted(pageHeights.contents(newDesignStore, facts: facts, nowForTesting: pageFitTimeForTesting),
+                                                      screen: fitScreenHeight, titleBarHeight: fitTitleBarHeight))
         let frameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: size)).size
         let target = NDPageHeight.frame(size: frameSize, keeping: window.frame, visibleFrame: fitVisibleFrame)
         // A publication that changes only words or wave samples needs no window resize.
@@ -434,7 +496,7 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
                 self.window.contentMaxSize = size
                 if self.pageFitPending {
                     self.pageFitPending = false
-                    self.fitPage(self.newDesignStore.page)
+                    self.refitPage()
                 }
             }
         }
@@ -465,6 +527,8 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
 
     func show(anchoredTo anchorView: NSView? = nil) {
         Task { [driveAuth] in await driveAuth.refreshIfStale() }
+        // A close released the content; rebuild it before anything is laid out or ordered front.
+        installWindowContent()
         newDesignStore.setWindowActive(true)
         if panelState.selectedTab == .settings { panelState.settingsActivationRevision += 1 }
         if !hasPlacedWindow || isClosingWindow {

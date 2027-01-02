@@ -25,8 +25,8 @@ import XCTest
     }
 
     /// The last-known clock a not-confirmed line carries on the day of the last check (`NDR1.clockOn`: "12:58").
-    /// Known gap, not covered here: from an earlier day it reads "Wed 12:58", and "3 kept, newest Wed 12:58" with "last
-    /// upload Wed 12:58" sit 8.5 pt apart and 8.5 pt from the frame (rule: 16 and 12). The words do not touch; the
+    /// Known gap, not covered here: from an earlier day it reads "Wed 12:58", and "3 kept, newest Wed 12:58" sat 8.5 pt
+    /// from the frame and from Drive's line (rule: 12 and 16; Drive's "database Wed 12:58" is shorter than the line measured then). The words do not touch; the
     /// fix (shorter last-known words, or a wider frame) is its own change, recorded as a follow-up in the PR.
     static let lastKnownClocks = ["12:58"]
 
@@ -34,8 +34,8 @@ import XCTest
         let clocks = try Self.clocks(), known = Self.lastKnownClocks
         let ages = [27, 30, 99].map { NDFormat.ageText(Double($0) * 3600) }
         let drive = Self.half(.drive,
-            semibold: ages.map(Say.lastUpload) + [Say.signedOut, Say.stationWaiting],
-            regular: ages.map(Say.lastUpload) + known.map(Say.lastUploadClock) + clocks.map(Say.driveStalledAt)
+            semibold: ages.map(Say.databaseAgo) + ages.map(Say.sessionsAgo) + [Say.sessionsIncomplete, Say.sessionsUnconfirmed, Say.signedOut, Say.stationWaiting],
+            regular: ages.map(Say.databaseAgo) + known.map(Say.databaseClock) + clocks.map(Say.driveStalledAt)
                 + [Say.driveUploadingPercent(100), Say.backupUploadingShort, Say.backupVerifyingShort],
             other: [NDPipelineChart.progressFrame(.calm).width])
         let mac = Self.half(.mac,

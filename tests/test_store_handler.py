@@ -3,21 +3,26 @@
 import asyncio
 import json
 import os
+import select
 import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import apsw
 import pytest
 
+from tests._clock import patch_clock
 
-def _locked_writer_pidfile_process(pidfile, db_path, *, lock_seconds: float = 0.45, live_seconds: float = 1.0):
+
+@contextmanager
+def _locked_writer_pidfile_process(pidfile, db_path):
     script = """
 import fcntl
 import os
-import time
+import sys
 from pathlib import Path
 
 pidfile = Path(os.environ["PIDFILE"])
@@ -28,10 +33,8 @@ fcntl.flock(fd, fcntl.LOCK_EX)
 os.ftruncate(fd, 0)
 os.write(fd, f"{os.getpid()}\\ndb_path={db_path}\\n".encode("utf-8"))
 print("LOCKED", flush=True)
-time.sleep(float(os.environ["LOCK_SECONDS"]))
-fcntl.flock(fd, fcntl.LOCK_UN)
-print("UNLOCKED", flush=True)
-time.sleep(float(os.environ["LIVE_SECONDS"]))
+# Hold until the parent closes stdin after the response (or exits).
+sys.stdin.read()
 os.close(fd)
 """
     proc = subprocess.Popen(
@@ -40,25 +43,24 @@ os.close(fd)
             **os.environ,
             "PIDFILE": str(pidfile),
             "DB_PATH": str(db_path),
-            "LOCK_SECONDS": str(lock_seconds),
-            "LIVE_SECONDS": str(live_seconds),
         },
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
-    assert proc.stdout is not None
     try:
+        assert proc.stdout is not None
+        assert select.select([proc.stdout], [], [], 3)[0], "writer did not acquire the lock"
         assert proc.stdout.readline().strip() == "LOCKED"
-        return proc
-    except Exception:
-        proc.terminate()
+        yield
+        assert proc.poll() is None, "writer exited before the store response"
+    finally:
         try:
             proc.communicate(timeout=2)
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.communicate(timeout=2)
-        raise
+            proc.communicate()
 
 
 def test_default_store_busy_budget_is_sub_500ms(monkeypatch):
@@ -236,7 +238,7 @@ async def test_store_queues_fast_when_background_queue_is_present(tmp_path, monk
 async def test_store_queues_within_bound_when_writer_pidfile_is_locked(tmp_path, monkeypatch):
     """A drain-held writer pidfile lock must not block interactive brain_store."""
     from brainlayer.mcp import _shared
-    from brainlayer.mcp.store_handler import _store
+    from brainlayer.mcp.store_handler import _store, _validate_store_request
     from brainlayer.vector_store import VectorStore
 
     db_path = tmp_path / "brainlayer.db"
@@ -251,20 +253,18 @@ async def test_store_queues_within_bound_when_writer_pidfile_is_locked(tmp_path,
     monkeypatch.setattr(_shared, "_vector_store", None)
     monkeypatch.setattr("brainlayer.paths.get_db_path", lambda: db_path)
 
-    proc = _locked_writer_pidfile_process(probe._writer_pidfile_path(), db_path)
-    try:
+    _validate_store_request("warm validation imports", "note")
+    with _locked_writer_pidfile_process(probe._writer_pidfile_path(), db_path):
+        started = time.monotonic()
         texts, structured = await _store(
             content="interactive store must not wait for drain-held writer pidfile",
             memory_type="note",
             project="brainlayer",
         )
-    finally:
-        proc.terminate()
-        try:
-            proc.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate(timeout=2)
+        elapsed = time.monotonic() - started
+
+    # Allow scheduling and queue I/O beyond the 80 ms SQLite busy budget.
+    assert elapsed < 0.75
 
     queued_files = list(queue_dir.glob("mcp-*.jsonl"))
     assert structured["status"] == "DEFERRED"
@@ -725,8 +725,8 @@ def test_store_busy_budget_refreshes_cold_init_timeout_between_statements(tmp_pa
                     raise apsw.ExecTraceAbort("exec trace aborted")
             executed.append(sql)
             seen_timeouts.append(self.conn.timeout_ms)
-            fake_clock["now"] += 0.04
-            if len(seen_timeouts) == 5:
+            fake_clock["now"] += 0.02
+            if "sqlite_schema" in sql:
                 raise StopInit
             return self
 
@@ -768,10 +768,11 @@ def test_store_busy_budget_refreshes_cold_init_timeout_between_statements(tmp_pa
 
     monkeypatch.setattr(vector_store_module.apsw, "Connection", FakeConnection)
     monkeypatch.setattr(vector_store_module.sqlite_vec, "loadable_path", lambda: "sqlite-vec")
-    monkeypatch.setattr(vector_store_module.time, "monotonic", lambda: fake_clock["now"])
+    patch_clock(monkeypatch, vector_store_module, monotonic=lambda: fake_clock["now"])
 
     store = object.__new__(VectorStore)
     store.db_path = tmp_path / "cold-init-deadline.db"
+    store._create = True  # the constructor's default; this test starts below it
 
     with temporary_write_busy_timeout_ms(200, deadline=0.2), pytest.raises(StopInit):
         store._init_db_with_retry()
@@ -781,13 +782,16 @@ def test_store_busy_budget_refreshes_cold_init_timeout_between_statements(tmp_pa
     with writer_telemetry._ACTIVE_LOCK:
         assert heartbeat_path not in writer_telemetry._ACTIVE_SPANS
     assert not heartbeat_path.exists()
-    # executed[1] is the #618 runtime-DDL audit's prior sqlite_schema snapshot.
-    assert executed[1].startswith("SELECT name, type, tbl_name, sql FROM sqlite_schema")
-    assert executed[3:5] == [
+    # The log's mode and limits come first; the schema is looked at and changed only after them.
+    assert executed[1:] == [
+        "PRAGMA journal_mode = WAL",
         "PRAGMA journal_size_limit = 256000000",
         "PRAGMA wal_autocheckpoint = 10000",
+        "PRAGMA journal_mode",
+        "PRAGMA synchronous = FULL",
+        "SELECT 1 FROM sqlite_schema WHERE name='chunks'",
     ]
-    assert len(seen_timeouts) == 5
+    assert len(seen_timeouts) == 7
     assert seen_timeouts[1] < seen_timeouts[0]
     assert all(later < earlier for earlier, later in zip(seen_timeouts, seen_timeouts[1:]))
 
@@ -830,7 +834,7 @@ def test_vector_store_init_trace_allows_expired_rollback_cleanup(monkeypatch):
             return FakeCursor(self)
 
     conn = FakeConn()
-    monkeypatch.setattr(vector_store_module.time, "monotonic", lambda: fake_clock["now"])
+    patch_clock(monkeypatch, vector_store_module, monotonic=lambda: fake_clock["now"])
 
     with temporary_write_busy_timeout_ms(100, deadline=0.1):
         vector_store_module._install_write_busy_deadline_trace(conn)
@@ -945,47 +949,25 @@ async def test_store_busy_budget_disables_store_memory_internal_busy_sleep(monke
 
 
 @pytest.mark.asyncio
-async def test_store_busy_budget_bounds_supersede_update(tmp_path, monkeypatch):
-    """The same store budget must bound the post-store supersede write."""
+async def test_store_busy_budget_bounds_supersede_update(tmp_path, monkeypatch, request):
+    """A busy retirement rolls back the new row before deferring both under one budget."""
     from brainlayer.mcp.store_handler import _store
+    from brainlayer.store import store_memory
+    from brainlayer.vector_store import VectorStore
 
     pending_path = tmp_path / "pending-stores.jsonl"
     supersede_timeouts = []
+    store = VectorStore(tmp_path / "test.db")
+    request.addfinalizer(store.close)
+    store_memory(store, None, "original choice", "decision", chunk_id="manual-old")
+    store.conn.setbusytimeout(250)
 
-    class FakeCursor:
-        def __init__(self, conn):
-            self.conn = conn
-
-        def execute(self, sql):
-            assert sql == "PRAGMA busy_timeout"
-            return self
-
-        def fetchone(self):
-            return (self.conn.timeout_ms,)
-
-    class FakeConn:
-        def __init__(self):
-            self.timeout_ms = 250
-            self.timeout_history = []
-
-        def cursor(self):
-            return FakeCursor(self)
-
-        def setbusytimeout(self, timeout_ms):
-            self.timeout_ms = timeout_ms
-            self.timeout_history.append(timeout_ms)
-
-    store = MagicMock()
-    store.conn = FakeConn()
-
-    def successful_store_memory(**kwargs):
-        return {"id": kwargs["chunk_id"], "related": []}
-
-    def locked_supersede(_old_chunk_id, _new_chunk_id):
-        supersede_timeouts.append(store.conn.timeout_ms)
+    def locked_supersede(old, new):
+        assert old == "manual-old"
+        assert store.conn.txn_state("main") == apsw.SQLITE_TXN_WRITE
+        assert store.conn.execute("SELECT 1 FROM chunks WHERE id=?", (new,)).fetchone()
+        supersede_timeouts.append(store.conn.pragma("busy_timeout"))
         raise apsw.BusyError("database is locked")
-
-    store.supersede_chunk.side_effect = locked_supersede
 
     monkeypatch.setenv("BRAINLAYER_STORE_BUSY_BUDGET_MS", "80")
 
@@ -994,7 +976,7 @@ async def test_store_busy_budget_bounds_supersede_update(tmp_path, monkeypatch):
         patch("brainlayer.mcp.store_handler._normalize_project_name", return_value="test"),
         patch("brainlayer.queue_io.enqueue_store", side_effect=RuntimeError("force legacy pending queue")),
         patch("brainlayer.mcp.store_handler._get_pending_store_path", return_value=pending_path),
-        patch("brainlayer.store.store_memory", side_effect=successful_store_memory),
+        patch.object(store, "supersede_chunk", side_effect=locked_supersede),
     ):
         _texts, structured = await _store(
             content="supersede update must respect busy budget",
@@ -1003,12 +985,10 @@ async def test_store_busy_budget_bounds_supersede_update(tmp_path, monkeypatch):
             supersedes="manual-old",
         )
 
-    clamped_timeouts = [timeout_ms for timeout_ms in store.conn.timeout_history if timeout_ms != 250]
-    assert clamped_timeouts
-    assert max(clamped_timeouts) <= 80
     assert supersede_timeouts
     assert max(supersede_timeouts) <= 80
-    assert store.conn.timeout_ms == 250
+    assert store.conn.pragma("busy_timeout") == 250
+    assert list(store.conn.execute("SELECT id,superseded_by FROM chunks")) == [("manual-old", None)]
     assert structured["status"] == "DEFERRED"
     assert structured["deferred"]["action"] == "queued_for_replay"
     assert json.loads(pending_path.read_text())["supersedes"] == "manual-old"
@@ -1062,7 +1042,7 @@ def test_store_busy_budget_refreshes_supersede_timeout_between_statements(monkey
             self.exec_trace = trace
 
     conn = FakeConn()
-    monkeypatch.setattr(store_handler.time, "monotonic", lambda: fake_clock["now"])
+    patch_clock(monkeypatch, store_handler, monotonic=lambda: fake_clock["now"])
 
     with store_handler._temporary_store_busy_timeout(conn, 0.2):
         cursor = conn.cursor()
@@ -1123,7 +1103,7 @@ def test_store_busy_budget_allows_expired_rollback_cleanup(monkeypatch):
             self.exec_trace = trace
 
     conn = FakeConn()
-    monkeypatch.setattr(store_handler.time, "monotonic", lambda: fake_clock["now"])
+    patch_clock(monkeypatch, store_handler, monotonic=lambda: fake_clock["now"])
 
     with store_handler._temporary_store_busy_timeout(conn, 0.1):
         cursor = conn.cursor()

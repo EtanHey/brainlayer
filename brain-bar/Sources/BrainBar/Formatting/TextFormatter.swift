@@ -69,7 +69,8 @@ enum TextFormatter {
         lines.append("")
         lines.append("### KG Facts")
         for fact in facts.prefix(20) {
-            var line = "- \(fact.relationType): \(fact.relatedEntity)"
+            var line = relationFact(name: entity, type: fact.relationType, target: fact.relatedEntity,
+                                    direction: fact.direction)
             line += relationTemporalSuffix(validUntil: fact.validUntil, expiredAt: fact.expiredAt, now: now)
             lines.append(line)
         }
@@ -89,8 +90,9 @@ enum TextFormatter {
         return lines.joined(separator: "\n")
     }
 
-    static func formatEntitySimple(_ entity: EntityCard, now: Date = Date()) -> String {
-        var lines = ["## Entity: \(entity.name)"]
+    static func formatEntitySimple(_ entity: EntityCard, archived: Bool = false, now: Date = Date()) -> String {
+        let suffix = archived ? " (archived)" : ""
+        var lines = ["## Entity: \(entity.name)\(suffix)"]
 
         if !entity.description.isEmpty {
             lines.append("")
@@ -160,10 +162,12 @@ enum TextFormatter {
     }
 
     static func formatStats(_ stats: StatsResult) -> String {
-        [
+        let shown = stats.projects.prefix(12)
+        let count = stats.totalProjects > shown.count ? " (\(shown.count) of \(stats.totalProjects))" : ""
+        return [
             "┌─ BrainLayer Stats",
             "│ Chunks: \(formatNumber(stats.totalChunks))",
-            "│ Projects: \(stats.projects.prefix(12).joined(separator: ", "))\(stats.projects.count > 12 ? "..." : "")",
+            "│ Projects: \(shown.joined(separator: ", "))\(count)",
             "│ Types: \(stats.contentTypes.joined(separator: ", "))",
             "└─"
         ].joined(separator: "\n")
@@ -245,8 +249,13 @@ enum TextFormatter {
         return formatter.string(from: date)
     }
 
-    private static func relationLine(_ relation: EntityCard.Relation, now: Date) -> String {
-        var line = "- \(relation.relationType): \(relation.targetName)"
+    static func relationFact(name: String, type: String, target: String, direction: String?) -> String {
+        direction == "incoming" ? "- \(target) \(type) \(name)" : "- \(type): \(target)"
+    }
+
+    private static func relationLine(_ relation: EntityCard.Relation, name: String, now: Date) -> String {
+        var line = relationFact(name: name, type: relation.relationType, target: relation.targetName,
+                                direction: relation.direction)
         line += relationTemporalSuffix(validUntil: relation.validUntil, expiredAt: relation.expiredAt, now: now)
         return line
     }
@@ -275,7 +284,7 @@ enum TextFormatter {
             lines.append("")
             lines.append("### KG Facts")
             for relation in entity.relations.prefix(20) {
-                lines.append(relationLine(relation, now: now))
+                lines.append(relationLine(relation, name: entity.name, now: now))
             }
         }
         let memoryLines = entity.memories.map(\.content) + entity.chunks

@@ -1,10 +1,65 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 import XCTest
 @testable import BrainBar
 
 @MainActor
 final class BrainBarNativeTabSelectionTests: XCTestCase {
+    func testNativeDragReleaseOnTargetDoesNotStartAnotherSelectionAnimation() throws {
+        for (path, press, target) in [([1], 0, 1), ([1, 2], 0, 2), ([2, 1], 1, 1)] {
+            try checkPointerRelease(path: path, press: press, target: target) { control, pager in
+                XCTAssertFalse(pager.needsFrames, "AppKit is already animating the release")
+                XCTAssertNil(visibleLens(in: control), "Only the native highlight is visible after mouse-up")
+            }
+        }
+    }
+
+    func testNativeDragReleasePastEitherEndSelectsTheNearestTab() throws {
+        try checkPointerRelease(path: [1, 2, 3], target: 2) { _, _ in }
+        try checkPointerRelease(path: [1, 0, -1], start: 2, target: 0) { _, _ in }
+    }
+
+    func testHoverAfterNativeDragKeepsOnlyTheNativeSelection() throws {
+        try checkPointerRelease(path: [1], target: 1) { control, pager in
+            let point = try pointerPoint(for: 2, in: control)
+            control.mouseMoved(with: try pointerEvent(.mouseMoved, point: point, in: control))
+            XCTAssertNil(visibleLens(in: control), "Hover cannot reveal the pager's swipe lens")
+            XCTAssertEqual(control.selectedSegment, 1)
+            XCTAssertEqual(pager.shownSelection, 1)
+        }
+    }
+
+    func testToolbarRebuildDoesNotRestoreAnUnselectedTabRollover() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("Requires the system glass toolbar") }
+        let (window, toolbar) = TabInk.makeWindow(store: fixture(), appearance: .darkAqua, content: false)
+        defer { window.close(); withExtendedLifetime(toolbar) {} }
+        let titlebar = try XCTUnwrap(window.contentView?.superview)
+        BrainBarPageTabInkTests.applyUpdates(titlebar)
+        let toolbarTabs = try XCTUnwrap(toolbar.toolbar.items.first { $0.itemIdentifier == NDToolbar.pages }?.view)
+        let control = try control(in: toolbarTabs, named: "Pages")
+
+        control.updateTrackingAreas()
+
+        XCTAssertTrue(control.trackingAreas.allSatisfy { $0.userInfo?["item"] == nil },
+                      "A titlebar rebuild cannot create a second pill on an unselected tab")
+    }
+
+    func testNativeClickStillUsesThePagerSpring() throws {
+        guard #available(macOS 27.0, *) else { throw XCTSkip("Requires AppKit's glass press tracking") }
+        let store = fixture()
+        let host = HiddenHost(NDPageTabs(store: store), size: NSSize(width: 390, height: 80))
+        defer { host.window.close() }
+        let control = try control(in: host.view, named: "Pages")
+        store.tabs.isLive = { true }
+
+        try trackPointer(on: control, press: 1, path: [], release: 1)
+
+        XCTAssertEqual(store.tabs.selection, 1)
+        XCTAssertEqual(store.tabs.phase, .settling)
+        XCTAssertNotNil(visibleLens(in: control))
+    }
+
     func testNativeSelectionThroughSwipesAndActions() throws {
         let store = fixture()
         let attached = HiddenHost(NDPageTabs(store: store), size: NSSize(width: 390, height: 80))
@@ -18,9 +73,10 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
         for (control, pager, host) in [(installed, store.tabs, attached), (standalone, barePager, bare)] {
             func check(_ step: String) {
                 host.layout()
-                XCTAssertTrue((0..<control.segmentCount).contains(control.selectedSegment), step)
-                XCTAssertEqual((0..<control.segmentCount).count { control.isSelected(forSegment: $0) }, 1, step)
-                XCTAssertEqual(control.selectedSegment, pager.shownSelection, step)
+                let moving = pager.phase != .resting
+                XCTAssertEqual(visibleLens(in: control) != nil, moving, step)
+                XCTAssertEqual((0..<control.segmentCount).count { control.isSelected(forSegment: $0) }, moving ? 0 : 1, step)
+                XCTAssertEqual(control.selectedSegment, moving ? -1 : pager.shownSelection, step)
             }
 
             check("Rest")
@@ -37,7 +93,7 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
                 pager.drag(by: 0.05, at: 1 + Double(step) * 0.025)
                 check("Slow swipe, step \(step)")
                 if step != 10 {
-                    XCTAssertEqual(control.selectedSegment, step < 10 ? 0 : 1, "Slow swipe, step \(step)")
+                    XCTAssertEqual(pager.shownSelection, step < 10 ? 0 : 1, "Slow swipe, step \(step)")
                 }
             }
             pager.release(at: 1.75)
@@ -62,7 +118,7 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
         }
     }
 
-    func testPageTabsHaveNoSecondSelectionView() throws {
+    func testRestingPageTabsHaveOneNativeSelection() throws {
         let store = fixture()
         let (toolbarWindow, toolbar) = TabInk.makeWindow(store: store, appearance: .darkAqua, content: false)
         defer { toolbarWindow.close(); withExtendedLifetime(toolbar) {} }
@@ -79,14 +135,14 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
             _ = try control(in: root, named: label)
             let tree = views(in: root)
             XCTAssertEqual(tree.compactMap { $0 as? NSSegmentedControl }.count, 1, label)
-            XCTAssertFalse(tree.contains { $0.responds(to: NSSelectorFromString("indicatorFrameValue")) }, label)
+            XCTAssertFalse(tree.contains { $0.identifier?.rawValue == "GlassTabMotionLens" }, label)
             if #available(macOS 26.0, *) {
                 XCTAssertFalse(tree.contains { $0 is NSGlassEffectView || $0 is NSGlassEffectContainerView }, label)
             }
         }
     }
 
-    func testMidpointWobbleChangesTheNativeSelectionOnlyOnce() throws {
+    func testMidpointWobbleChangesTheShownPageOnlyOnce() throws {
         let store = fixture()
         let host = HiddenHost(NDPageTabs(store: store), size: NSSize(width: 390, height: 80))
         defer { host.window.close() }
@@ -101,13 +157,14 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
             pager.drag(by: position - previous, at: 1 + Double(index) * 0.05)
             previous = position
             host.layout()
-            selected.append(control.selectedSegment)
+            XCTAssertNotNil(visibleLens(in: control))
+            selected.append(pager.shownSelection)
         }
         XCTAssertEqual(Array(selected.prefix(3)), [0, 0, 0])
         XCTAssertEqual(Array(selected.dropFirst(3)), Array(repeating: 1, count: positions.count - 3))
         pager.drag(by: -0.06, at: 3)
         host.layout()
-        XCTAssertEqual(control.selectedSegment, 0, "Crossing the return threshold switches it back")
+        XCTAssertEqual(pager.shownSelection, 0, "Crossing the return threshold switches it back")
     }
 
     func testLongHeldSwipeKeepsBackupsSelectedThroughRelease() throws {
@@ -122,10 +179,11 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
         for step in 1...16 {
             pager.drag(by: 0.1, at: 1 + Double(step) * 0.05)
             host.layout()
-            XCTAssertEqual(control.selectedSegment, step < 5 ? 0 : 1, "Held at step \(step)")
+            XCTAssertNotNil(visibleLens(in: control))
+            XCTAssertEqual(pager.shownSelection, step < 5 ? 0 : 1, "Held at step \(step)")
         }
         host.layout(turn: 0.06)
-        XCTAssertEqual(control.selectedSegment, 1, "Backups while paused")
+        XCTAssertEqual(pager.shownSelection, 1, "Backups while paused")
         let picker = NDPageTabs(store: store).bar.accessibilitySelection
         XCTAssertEqual(picker.wrappedValue, 0, "VoiceOver still reports Overview during the hold")
         pager.release(at: 2.1)
@@ -148,15 +206,17 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
 
         pager.grab(at: 1.02)
         host.layout()
-        XCTAssertEqual(control.selectedSegment, 1, "Backups is the nearest tab reachable from Jobs")
+        XCTAssertEqual(pager.shownSelection, 1, "Backups is the nearest tab reachable from Jobs")
+        XCTAssertNotNil(visibleLens(in: control))
         pager.release(at: 1.3)
         host.layout()
-        XCTAssertEqual(control.selectedSegment, 1, "Lifting settles on Backups")
+        XCTAssertEqual(pager.selection, 1, "Lifting settles on Backups")
+        XCTAssertNotNil(visibleLens(in: control))
     }
 
     // Offscreen, Core Animation can return a presentation layer that never advances (observed on macOS 15 CI).
-    // This pins the pager's offset and the native index; presented page travel needs a visible window.
-    func testSwipeEventDeltaUpdatesPagerOffsetAndNativeSelectionOffscreen() throws {
+    // This pins the pager's offset and the lens frame; presented page travel needs a visible window.
+    func testSwipeEventDeltaUpdatesPagerOffsetAndLensOffscreen() throws {
         let store = fixture()
         let width: CGFloat = 400
         let host = HiddenHost(NDPageTabs(store: store), size: NSSize(width: width, height: 80))
@@ -167,7 +227,7 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
         host.layout()
         let before = store.tabs.progress
         XCTAssertEqual(before, 0.48, accuracy: 0.001)
-        XCTAssertEqual(tabs.selectedSegment, 0, "Native Overview selection before the flip")
+        let beforeLens = try XCTUnwrap(visibleLens(in: tabs)).frame
 
         let delta: CGFloat = -16
         store.drivePages(.move(delta), at: 1.05, width: width)
@@ -175,10 +235,11 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
         let after = store.tabs.progress
         XCTAssertEqual(after - before, 0.04, accuracy: 0.001)
         XCTAssertEqual(store.tabs.phase, .tracking)
-        XCTAssertEqual(tabs.selectedSegment, 1, "Native Backups selection after the flip")
+        let afterLens = try XCTUnwrap(visibleLens(in: tabs)).frame
+        XCTAssertGreaterThan(afterLens.midX, beforeLens.midX)
         host.layout(turn: 0.06)
         XCTAssertEqual(store.tabs.progress, after, accuracy: 0.001)
-        XCTAssertEqual(tabs.selectedSegment, 1, "Backups stays selected while held")
+        XCTAssertEqual(visibleLens(in: tabs)?.frame, afterLens, "The lens holds with the pages")
     }
 
     func testRangeAndPageTabsHaveTheSameRestGeometry() throws {
@@ -220,6 +281,13 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
         let rangePill = try firstSegmentSelectionRows(selected: rangeSelected, other: snapshot(range))
         XCTAssertEqual(Double(pagePill.lowerBound), Double(rangePill.lowerBound), accuracy: 2, "Top inset in 2× pixels")
         XCTAssertEqual(Double(pagePill.upperBound), Double(rangePill.upperBound), accuracy: 2, "Bottom inset in 2× pixels")
+
+        pager.grab(at: 1)
+        pager.drag(to: 1.5, at: 1.1)
+        host.layout()
+        XCTAssertNotNil(visibleLens(in: pages))
+        XCTAssertFalse(range.subviews.contains { $0.identifier?.rawValue == "GlassTabMotionLens" })
+        XCTAssertEqual(range.selectedSegment, 1, "The range switch keeps its native selection during a page swipe")
     }
 
     func testIntrinsicWidthUpdatesBeforeExternalLayout() {
@@ -352,6 +420,77 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
         try XCTUnwrap(views(in: root).compactMap { $0 as? NSSegmentedControl }.first { control in
             control.accessibilityLabel() == label && control.segmentCount == 3
         }, "Missing \(label) control")
+    }
+
+    private func visibleLens(in control: NSSegmentedControl) -> NSView? {
+        control.subviews.first { $0.identifier?.rawValue == "GlassTabMotionLens" && !$0.isHidden }
+    }
+
+    private func checkPointerRelease(path: [Int], start: Int = 0, press: Int? = nil, target: Int,
+                                     check: (NSSegmentedControl, GlassTabPager) throws -> Void) throws {
+        guard #available(macOS 27.0, *) else { throw XCTSkip("Requires AppKit's glass press-and-drag tracking") }
+        let store = fixture()
+        store.tabs.jump(to: start)
+        let host = HiddenHost(NDPageTabs(store: store), size: NSSize(width: 390, height: 80))
+        defer { host.window.close() }
+        let control = try control(in: host.view, named: "Pages")
+        let pager = store.tabs
+        pager.isLive = { true }
+        XCTAssertEqual(control.selectedSegment, start)
+
+        var nativeSelections: [Int] = []
+        var requestedFrames = 0
+        pager.onNeedsFrames = { if $0 { requestedFrames += 1 } }
+        let releaseFrames = pager.presentationChanges.sink { nativeSelections.append(control.selectedSegment) }
+        defer { releaseFrames.cancel() }
+
+        try trackPointer(on: control, press: press ?? start, path: path, release: XCTUnwrap(path.last))
+        try check(control, pager)
+        XCTAssertEqual(pager.selection, target)
+        XCTAssertEqual(pager.progress, Double(target), "The page adopts the native release immediately")
+        XCTAssertEqual(control.selectedSegment, target, "The native selection stays on the release tab")
+        let release = CACurrentMediaTime()
+        for frame in 1...60 {
+            pager.tick(at: release + Double(frame) / 120)
+            nativeSelections.append(control.selectedSegment)
+        }
+        host.layout()
+        XCTAssertEqual(requestedFrames, 0, "No pager spring after native mouse-up")
+        XCTAssertEqual(Set(nativeSelections), [target], "Every frame keeps the native release selection")
+        XCTAssertEqual(control.selectedSegment, target, "A SwiftUI update preserves the release selection")
+        XCTAssertNil(visibleLens(in: control))
+    }
+
+    private func trackPointer(on control: NSSegmentedControl, press: Int, path: [Int], release: Int) throws {
+        let down = try pointerEvent(.leftMouseDown, point: pointerPoint(for: press, in: control), in: control)
+        let drags = try path.map { index in
+            try pointerEvent(.leftMouseDragged, point: pointerPoint(for: index, in: control), in: control)
+        }
+        let up = try pointerEvent(.leftMouseUp, point: pointerPoint(for: release, in: control), in: control)
+        // Feed AppKit's own cell tracking loop without posting anything to the desktop session.
+        for event in drags + [up] { NSApplication.shared.postEvent(event, atStart: false) }
+        control.mouseDown(with: down)
+        XCTAssertEqual(control.window?.currentEvent?.type, .leftMouseUp, "AppKit consumed the queued release")
+        XCTAssertEqual(control.window?.currentEvent?.locationInWindow, up.locationInWindow,
+                       "AppKit consumed this gesture's mouse-up")
+    }
+
+    private func pointerPoint(for index: Int, in control: NSSegmentedControl) throws -> NSPoint {
+        let window = try XCTUnwrap(control.window)
+        let children = try XCTUnwrap(control.cell?.accessibilityChildren() as? [NSAccessibilityElement])
+        let frames = children.map { window.convertFromScreen($0.accessibilityFrame()) }
+        XCTAssertEqual(frames.count, control.segmentCount)
+        if frames.indices.contains(index) { return NSPoint(x: frames[index].midX, y: frames[index].midY) }
+        let bounds = control.convert(control.bounds, to: nil)
+        return NSPoint(x: index < 0 ? bounds.minX - 12 : bounds.maxX + 12, y: bounds.midY)
+    }
+
+    private func pointerEvent(_ type: NSEvent.EventType, point: NSPoint, in control: NSSegmentedControl) throws -> NSEvent {
+        let window = try XCTUnwrap(control.window)
+        return try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                               timestamp: CACurrentMediaTime(), windowNumber: window.windowNumber,
+                                               context: nil, eventNumber: 0, clickCount: 1,
+                                               pressure: type == .leftMouseUp ? 0 : 1))
     }
 
     private func simulatePointerTracking(_ control: NSSegmentedControl, check: (String) -> Void) throws {

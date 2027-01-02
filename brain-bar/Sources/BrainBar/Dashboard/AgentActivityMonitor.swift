@@ -14,7 +14,7 @@ enum AgentFamily: String, CaseIterable, Sendable {
         case .codex:
             return "Codex"
         case .cursor:
-            return "Cursor"
+            return "Grok Build"
         case .gemini:
             return "Gemini"
         }
@@ -184,7 +184,7 @@ struct AgentActivitySnapshot: Sendable, Equatable {
     static let breakdownOrder: [AgentFamily] = [.claude, .codex, .gemini, .cursor]
 
     static let countingDefinition =
-        "Agents = per CLI, the larger of its top-level Claude, Codex, Gemini or Cursor sessions in ps and its sessions with a transcript written in the last 10 minutes (Codex threads inside app-server have no process of their own; Antigravity is counted from ps only); app helpers, MCP bridges, sub-agents and each session's child processes are not counted."
+        "Agents = per CLI, the larger of its top-level Claude, Codex, Gemini or \(AgentFamily.cursor.label) sessions in ps and its sessions with a transcript written in the last 10 minutes (Codex threads inside app-server have no process of their own; Antigravity is counted from ps only); app helpers, MCP bridges, sub-agents and each session's child processes are not counted."
 }
 
 final class AgentActivityMonitor: Sendable {
@@ -276,13 +276,17 @@ final class AgentActivityMonitor: Sendable {
         argv: ((Int32) -> [String]?)? = nil,
         processStatus: (Int32) -> ProcessStatus = { _ in .sameUser }
     ) -> AgentActivitySnapshot {
-        let rows = snapshot.split(whereSeparator: \.isNewline).compactMap(parseRow)
         var parentByPID: [Int32: Int32] = [:]
         var candidates: [Int32: AgentFamily] = [:]
         var harnesses: [Int32: AgentHarness] = [:]
         var running = AgentRunning()
-        for var row in rows {
-            parentByPID[row.pid] = row.parentPID
+        for line in snapshot.split(whereSeparator: \.isNewline) {
+            let possibleAgent = mayMentionAgent(line)
+            // A shell between two agents still connects them in the process tree.
+            guard let (pid, parentPID, fields) = processFields(line) else { continue }
+            parentByPID[pid] = parentPID
+            guard possibleAgent else { continue }
+            var row = parseRow(pid: pid, parentPID: parentPID, fields: fields)
             guard mentionsAnAgent(row) else { continue }
             // The kernel path is resolved BEFORE classification (#1019 R1): it marks where a
             // spaced argv[0] ends, so the binary, its role and its flags are read correctly.
@@ -357,21 +361,48 @@ final class AgentActivityMonitor: Sendable {
         var binary: String { argv0.split(separator: "/").last.map(String.init) ?? argv0 }
     }
 
+    // A rolling suffix of up to six ASCII bytes. Fold capitals with bit 5.
+    // Let the original field check decide Unicode case mapping and grapheme boundaries.
+    private static let claude = packed("claude")
+    private static let codex = packed("codex")
+    private static let gemini = packed("gemini")
+    private static let cursor = packed("cursor")
+    private static let agy = packed("agy")
+
+    private static func packed(_ name: String) -> UInt64 {
+        name.utf8.reduce(0) { ($0 << 8) | UInt64($1) }
+    }
+
+    static func mayMentionAgent(_ line: Substring) -> Bool {
+        var suffix: UInt64 = 0
+        for byte in line.utf8 {
+            if byte >= 128 { return true }
+            suffix = ((suffix << 8) | UInt64(byte | 0x20)) & 0xffff_ffff_ffff
+            if suffix == claude || suffix == gemini || suffix == cursor
+                || suffix & 0xff_ffff_ffff == codex || suffix & 0xff_ffff == agy {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Only rows that name an agent CLI somewhere are classified, and only those pay for a
     /// kernel path lookup.
     private static func mentionsAnAgent(_ row: ProcessRow) -> Bool {
         ["claude", "codex", "gemini", "cursor", "agy"].contains { row.command.contains($0) || row.executable.contains($0) }
     }
 
-    static func parseRow(_ rawLine: Substring) -> ProcessRow? {
+    static func processFields(_ rawLine: Substring) -> (Int32, Int32, Substring)? {
         var rest = rawLine.drop(while: \.isWhitespace)
         guard let pidEnd = rest.firstIndex(where: \.isWhitespace),
               let pid = Int32(rest[..<pidEnd]) else { return nil }
         rest = rest[pidEnd...].drop(while: \.isWhitespace)
         guard let parentEnd = rest.firstIndex(where: \.isWhitespace),
               let parentPID = Int32(rest[..<parentEnd]) else { return nil }
-        rest = rest[rest.index(after: parentEnd)...]
+        return (pid, parentPID, rest[rest.index(after: parentEnd)...])
+    }
 
+    static func parseRow(pid: Int32, parentPID: Int32, fields rest: Substring) -> ProcessRow {
         let executable: Substring
         let command: Substring
         if rest.count > ucommColumnWidth,

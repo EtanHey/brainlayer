@@ -62,13 +62,17 @@ def test_session_start_returns_repo_results(workspace, monkeypatch, capsys):
     db = worktree.parent / "hook.db"
     with sqlite3.connect(db) as conn:
         conn.execute(
-            "CREATE TABLE chunks(id TEXT, content TEXT, importance REAL, created_at TEXT, content_type TEXT, project TEXT)"
+            "CREATE TABLE chunks(id TEXT, content TEXT, importance REAL, created_at TEXT, content_type TEXT, project TEXT, source TEXT)"
         )
         conn.execute("CREATE VIRTUAL TABLE chunks_fts USING fts5(chunk_id UNINDEXED, content, tags)")
         for project in ("repo-a", "repo-b"):
             content = f"repo-a decision sentinel for {project}"
-            conn.execute("INSERT INTO chunks VALUES (?, ?, 8, '2026-11-09', 'text', ?)", (project, content, project))
+            conn.execute(
+                "INSERT INTO chunks VALUES (?, ?, 8, datetime('now'), 'text', ?, 'manual')", (project, content, project)
+            )
             conn.execute("INSERT INTO chunks_fts VALUES (?, ?, '')", (project, content))
+    worktree = worktree / "src"
+    worktree.mkdir()
     canonical_calls = []
 
     def canonicalize(cwd, **kwargs):

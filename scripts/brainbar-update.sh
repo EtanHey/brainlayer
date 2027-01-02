@@ -79,7 +79,7 @@ elif ! mkdir "$LOCK" 2>/dev/null; then
     owner=$(cat "$LOCK/pid")
     if [[ "$owner" =~ ^[0-9]+$ ]] && ! kill -0 "$owner" 2>/dev/null; then
       # Reap only our known lock files. Durable unsettled state below still blocks retries.
-      rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/formula.json" "$LOCK/cask.json" "$LOCK/verified-keg" "$LOCK/verified-keg.new"
+      rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/update.err" "$LOCK/formula.json" "$LOCK/cask.json" "$LOCK/verified-keg" "$LOCK/verified-keg.new"
       if ! rmdir "$LOCK"; then
         rmdir "$ROOT/update-reaper.lock"
         echo 'Unknown lock contents; inspect update.lock before recovery.' >&2
@@ -107,12 +107,28 @@ CONSOLIDATED=0
 UNKNOWN=0
 FAILURE=""
 state() { printf '%s\n%s\n%s\n' "$OP" "$1" "${2:-}" > "$ROOT/update-state.new"; mv "$ROOT/update-state.new" "$ROOT/update-state"; }
-cleanup() { rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/formula.json" "$LOCK/cask.json" "$LOCK/verified-keg" "$LOCK/verified-keg.new"; rmdir "$LOCK"; }
+cleanup() { rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/update.err" "$LOCK/formula.json" "$LOCK/cask.json" "$LOCK/verified-keg" "$LOCK/verified-keg.new"; rmdir "$LOCK"; }
 unregister_copy() {
-  "$LSREGISTER" -u "$1" || {
-    echo "Could not unregister $1 from LaunchServices (it may already be absent)" >&2
-    return 1
-  }
+  local answer
+  if answer=$(exec "$LSREGISTER" -u "$1" 2>&1); then return 0; fi
+  # -10814 can mean there was nothing to unregister. A stale bundle path
+  # still fails the one-app check, so require a readable dump without it.
+  if [ ! -e "$1" ] && [ ! -L "$1" ] && [[ "$answer" =~ (^|[^0-9])-10814([^0-9]|$) ]] &&
+     "$LSREGISTER" -dump | awk '
+       BEGIN { target = ARGV[1]; ARGC = 1 }
+       /^path:[[:space:]]/ {
+         sub(/^path:[[:space:]]+/, "")
+         sub(/[[:space:]]+\(0x[[:xdigit:]]+\)[[:space:]]*$/, "")
+         if (length) seen = 1
+         if ($0 == target) found = 1
+       }
+       END { exit (!seen || found) }
+     ' "$1"; then
+    return 0
+  fi
+  [ -z "$answer" ] || printf '%s\n' "$answer" >&2
+  echo "Could not unregister $1 from LaunchServices (still registered, or that could not be checked)" >&2
+  return 1
 }
 stage_copy() {
   local destination=$1 directory=${1%/*}
@@ -145,9 +161,10 @@ prune_bundle_copy() {
   fi
 }
 publish_copy_record() {
-  local record=$1 kind=$2 keep=$3 previous="" name
+  local record=$1 kind=$2 keep=$3 newest=$4 previous="" name
   if [ -f "$record" ]; then previous=$(cat "$record") || return 1; fi
-  if [ "$previous" != "$keep" ] && [ "${previous%/*}" = "$BACKUPS" ]; then
+  # A retried operation may already have its newest copy in the backlog.
+  if [ "$previous" != "$newest" ] && [ "$previous" != "$keep" ] && [ "${previous%/*}" = "$BACKUPS" ]; then
     name=${previous##*/}
     case "$name" in
       BrainBar."$kind"-*.app)
@@ -173,7 +190,7 @@ retain_copy() {
   } > "$record.next" && mv -f "$record.next" "$record.new" || return 1
   while IFS= read -r candidate < "$record.new"; do
     # Publish first. A retry can safely replay the same candidate if interrupted here.
-    publish_copy_record "$record" "$kind" "$candidate" || return 1
+    publish_copy_record "$record" "$kind" "$candidate" "$keep" || return 1
     sed '1d' "$record.new" > "$record.next" || return 1
     if [ ! -s "$record.next" ]; then
       rm -f "$record.next" "$record.new"
@@ -294,7 +311,8 @@ drain_supervisor() {
       [directory, endpoint].all? { |info| info.uid == Process.uid && (info.mode & 077) == 0 }
     Timeout.timeout(120) do
       UNIXSocket.open(path) do |socket|
-        abort "Supervisor peer uid differs" unless socket.getpeereid.first == Process.uid
+        peer = socket.getpeereid.first rescue nil
+        abort "Socket peer refused path=#{path.inspect} uid=#{Process.uid} peer_uid=#{peer || "unknown"}" unless peer == Process.uid
         socket.puts(JSON.generate(action: "drain-for-update", owner: pid))
         reply = JSON.parse(socket.gets(65537))
         abort reply.fetch("error", "Unknown supervisor reply") unless reply["components"].is_a?(Hash)
@@ -306,11 +324,22 @@ keg_identity() {
   /usr/bin/ruby -e 'path=File.realpath(ARGV.fetch(0)); info=File.stat(path); puts [path,info.dev,info.ino].join("\n")' "$1"
 }
 verify_unchanged_keg() {
-  local current verifier
+  local current
   [ "$STEP" = formula ] && [ -n "${OLD_KEG_ID:-}" ] || return 1
   current=$(keg_identity "$PREFIX/opt/brainlayer") && [ "$current" = "$OLD_KEG_ID" ] || return 1
-  verifier=$(find "$OLD_KEG" -path '*/brainlayer/launchd/release-verify-signatures.sh' -print -quit) || return 1
-  [ -f "$verifier" ] && bash "$verifier" "$OLD_KEG"
+  [ -f "$OLD_VERIFIER" ] && bash "$OLD_VERIFIER" "$OLD_KEG"
+}
+sample_homebrew_node() {
+  local phase=$1 verifier=$2 keg=$3 output rc=0
+  output=$(bash "$verifier" --homebrew-node "$keg") || rc=$?
+  case "$rc:$output" in
+    '0:Homebrew Node: absent') NODE_SAMPLE=absent ;;
+    '0:Homebrew Node: '*) NODE_SAMPLE=healthy ;;
+    1:*) NODE_SAMPLE=broken ;;
+    *) NODE_SAMPLE=unmeasured ;;
+  esac
+  if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+  printf 'Homebrew Node %s the update: %s\n' "$phase" "$NODE_SAMPLE"
 }
 # A failed plist restore cannot be fixed by re-activation; say exactly how to put them back.
 restore_or_recover() {
@@ -372,7 +401,8 @@ finish() {
       fi
       mv "$BACKUP" "$APP" || { state recovery-required "$BACKUP"; exit 1; }
       rmdir "${BACKUP%/*}" || echo "Could not prune ${BACKUP%/*}" >&2
-      unregister_copy "$BACKUP" || true
+      # Best effort. Asking whether the empty path is still known would keep BrainBar down for a whole dump.
+      "$LSREGISTER" -u "$BACKUP" >/dev/null 2>&1 || true
       "$LSREGISTER" -f "$APP" || echo "Could not register $APP with LaunchServices" >&2
       restore_or_recover
       if ! "$CLI" brainbar activate --verify --timeout 90; then
@@ -433,14 +463,25 @@ busy() {
   if [ -n "${BRAINBAR_UPDATE_JOBS:-}" ]; then
     ruby -rjson -e 's=JSON.parse(File.read(ARGV[0])); exit 1 unless Time.now.to_f-s.fetch("at") < 10 && s.fetch("busy").empty?' "$BRAINBAR_UPDATE_JOBS" || return 0
   fi
-  pgrep -fl 'maintenance-calendar|maintenance_calendar|backup_daily|backup-daily' | grep -vE 'pytest|\.worktrees/|/t3/worktrees/' | grep -q .
+  # No `grep -q` at the end: it stops at its first hit, and pipefail would then read "busy" as "idle".
+  [ -n "$(pgrep -fl 'maintenance-calendar|maintenance_calendar|backup_daily|backup-daily' | grep -vE 'pytest|\.worktrees/|/t3/worktrees/')" ]
 }
 preflight() {
   if busy; then state waiting 'Will update when background jobs finish'; exit 0; fi
   if [ -e "$ROOT/cancel-$OP" ]; then rm -f "$ROOT/cancel-$OP"; state cancelled; exit 0; fi
 }
 # Homebrew release/tap metadata fetch; no model call.
-fetch() { brew update </dev/null; }
+fetch() {
+  local rc=0
+  brew update </dev/null 2>"$LOCK/update.err" || rc=$?
+  cat "$LOCK/update.err" >&2
+  # Homebrew utils/lock.sh calls odie with this message only for contention.
+  if [ "$rc" -eq 1 ] && grep -Fxq 'Error: Another `brew update` process is already running.' "$LOCK/update.err"; then
+    state waiting 'Will update when Homebrew finishes'
+    exit 0
+  fi
+  return "$rc"
+}
 pin() {
   brew info --json=v2 --formula etanhey/layers/brainlayer > "$LOCK/formula.json"
   brew info --json=v2 --cask etanhey/layers/brainbar > "$LOCK/cask.json"
@@ -454,15 +495,26 @@ if [ "$HANDOFF" = 0 ]; then
 fi
 PREFIX=$(brew --prefix)
 CLI="$PREFIX/bin/brainlayer"
-K="$PREFIX/Cellar/brainlayer/$V"
+CELLAR=$(brew --cellar brainlayer)
+[[ "$CELLAR" = /* && -d "$CELLAR" ]]
+CELLAR=$(cd "$CELLAR" && pwd -P)
+K="$CELLAR/$V"
+NODE_BEFORE=unmeasured
 if [ "$HANDOFF" = 0 ]; then
   [ -w "$(dirname "$APP")" ] || { FAILURE="Homebrew needs permission. Run: brew upgrade --formula etanhey/layers/brainlayer; brew reinstall --cask etanhey/layers/brainbar"; echo "$FAILURE" >&2; exit 1; }
   pin
   preflight
   OLD_KEG_ID=$(keg_identity "$PREFIX/opt/brainlayer") || exit 1
   OLD_KEG=${OLD_KEG_ID%%$'\n'*}
-  CELLAR=$(cd "$PREFIX/Cellar/brainlayer" && pwd -P)
   case "$OLD_KEG" in "$CELLAR/"*) ;; *) exit 1 ;; esac
+  OLD_VERIFIER=$(find "$OLD_KEG" -path '*/brainlayer/launchd/release-verify-signatures.sh' -print -quit)
+  if [ -n "$OLD_VERIFIER" ] && grep -qx '# brainlayer-homebrew-node-check: 1' "$OLD_VERIFIER"; then
+    sample_homebrew_node before "$OLD_VERIFIER" "$OLD_KEG"
+    NODE_BEFORE=$NODE_SAMPLE
+    preflight
+  else
+    echo 'Homebrew Node before the update: unmeasured (current keg has no Node probe).'
+  fi
   # Capture the old plists before stopping jobs or letting Homebrew mutate them.
   mkdir -p "$FORMULA_SAVED"
   for label in $LABELS; do
@@ -483,6 +535,9 @@ if [ "$HANDOFF" = 0 ]; then
   brew upgrade --formula etanhey/layers/brainlayer </dev/null
 else
   STOPPED=${BRAINBAR_UPDATE_QUIESCED:-0}
+  case "${BRAINBAR_UPDATE_NODE_BEFORE:-}" in
+    absent|broken|healthy) NODE_BEFORE=$BRAINBAR_UPDATE_NODE_BEFORE ;;
+  esac
   if [ -d "$FORMULA_SAVED" ]; then SAVED="$FORMULA_SAVED"; fi
   STEP=formula
   MUTATED=1
@@ -492,6 +547,7 @@ INSTALL=$(find "$K" -path '*/brainlayer/launchd/install.sh' -print -quit)
 # The app copied its helper from the OLD keg; the rest of the update runs the new release's steps.
 NEXT="$(dirname "$INSTALL")/brainbar-update.sh"
 if [ "$HANDOFF" = 0 ] && [ -f "$NEXT" ] && ! cmp -s "$NEXT" "$0" && grep -qx '# brainbar-update-handoff: 1' "$NEXT"; then
+  export BRAINBAR_UPDATE_NODE_BEFORE="$NODE_BEFORE"
   exec /bin/bash "$NEXT" --custody-held --handoff "$V" "$OP"
 fi
 STEP=signatures
@@ -543,14 +599,33 @@ state "$STEP" "$ROLLBACK_DETAIL"
 # Activation and version checks passed. Retention failures must leave the new app running.
 BACKUP=""
 STOPPED=0
+# Both Homebrew steps are finished and the new app is healthy. A Node regression
+# can withhold release success without triggering the BrainBar rollback.
+sample_homebrew_node after "$(dirname "$INSTALL")/release-verify-signatures.sh" "$K"
+NODE_DETAIL="Homebrew Node before the update: $NODE_BEFORE. After the update: $NODE_SAMPLE."
+case "$NODE_BEFORE:$NODE_SAMPLE" in
+  healthy:broken)
+    FAILURE="BrainBar is running. Homebrew Node stopped working during the update. Restore a compatible Homebrew Node. See update.log." ;;
+  healthy:unmeasured)
+    FAILURE="BrainBar is running. The release check could not verify the previously working Homebrew Node. Repeat the installed Node probe before accepting the release. See update.log." ;;
+  healthy:absent|broken:absent)
+    FAILURE="BrainBar is running. Homebrew Node disappeared during the update. Restore the previous Homebrew Node installation. See update.log." ;;
+  broken:broken)
+    NODE_DETAIL="Homebrew Node already failed before the update and still fails. See update.log." ;;
+  broken:healthy)
+    NODE_DETAIL="Homebrew Node already failed before the update and now works." ;;
+  unmeasured:*)
+    NODE_DETAIL="The Homebrew Node baseline was unmeasured. After the update: $NODE_SAMPLE. See update.log." ;;
+esac
 RETAINED="$ARCHIVE"
 if ! archive_copy "$STAGED" "$ARCHIVE"; then
   RETAINED="${STAGED%/*}"
   echo "Could not archive $STAGED; retained the staged copy" >&2
 fi
-state success
+if [ -z "$FAILURE" ]; then state success "$NODE_DETAIL"; fi
 retain_copy "$ROOT/last-backup" backup "$RETAINED" || echo "Could not finish retention for $RETAINED" >&2
 if [ "$RETAINED" = "$ARCHIVE" ]; then
   prune_bundle_copy "${STAGED%/*}" "$STAGED" || true
 fi
 rm -f "$SAVED"/*.plist && rmdir "$SAVED" || echo "Could not prune $SAVED" >&2
+[ -z "$FAILURE" ]

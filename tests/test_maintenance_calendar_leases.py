@@ -6,10 +6,13 @@ import signal
 import subprocess
 import sys
 import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 
-from brainlayer.maintenance_calendar import Step, run_calendar
+from brainlayer import maintenance_calendar, maintenance_control
+from brainlayer.maintenance_calendar import Step, _probe_calendar_custody, run_calendar
 from brainlayer.supervisor_guard import start_time
 from tests.calendar_watch_readiness import wait_for_calendar_watch
 from tests.test_maintenance_control import control, native  # noqa: F401
@@ -30,12 +33,45 @@ def test_nested_lease_verified_and_timeout_reaps_descendants_before_next_step(ru
     (path / "fixture.env").write_text("")
     monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(path / "fixture.env"))
     marker = path / "calendar-descendant"
-    leaf = "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(60)"
-    source = f"import subprocess,sys,time; from pathlib import Path; from brainlayer.maintenance_control import MaintenanceHold\nwith MaintenanceHold():\n c=subprocess.Popen((sys.executable,'-c',{leaf!r})); Path({str(marker)!r}).write_text(str(c.pid)); time.sleep(60)"
+    # Only the leaf can say when it has installed its TERM handler.
+    leaf = (
+        "import os,signal,time; from pathlib import Path; signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+        f"Path({str(marker)!r}).write_text(str(os.getpid())); time.sleep(60)"
+    )
+    scope = "with MaintenanceHold():" if step_name == "maintenance-nightly" else "if True:"
+    source = f"""
+import subprocess,sys,time
+from brainlayer.maintenance_control import MaintenanceHold
+{scope}
+    subprocess.Popen((sys.executable, "-c", {leaf!r}))
+    time.sleep(60)
+"""
+
+    # Held steps use hold_clock, online steps use the calendar's monotonic clock.
+    # Keep asyncio and the independent supervisor on their real clocks.
+    def after_ready(clock):
+        origin = clock()
+        ready = None
+
+        def read():
+            nonlocal ready
+            now = clock()
+            if ready is None:
+                if marker.exists() and marker.read_text():
+                    ready = now
+                elif now - origin >= 30:
+                    ready = now  # Keep cleanup clocks moving even on failed startup.
+                return origin
+            return origin + (now - ready)
+
+        return read
+
     if step_name == "index":
-        # Online index has no maintenance pause; do not spend its synthetic cap
-        # waiting for resident writers to acknowledge a nested maintenance hold.
-        source = source.replace("with MaintenanceHold():", "if True:")
+        monkeypatch.setattr(
+            maintenance_calendar, "time", SimpleNamespace(time=time.time, monotonic=after_ready(time.monotonic))
+        )
+    else:
+        monkeypatch.setattr(maintenance_control, "hold_clock", after_ready(maintenance_control.hold_clock))
     next_step = f"import os; from pathlib import Path; pid=int(Path({str(marker)!r}).read_text());\ntry: os.kill(pid,0)\nexcept ProcessLookupError: pass\nelse: raise SystemExit(99)"
     steps = [
         Step(step_name, (sys.executable, "-c", source), 2 if step_name == "index" else 0.5),
@@ -113,9 +149,12 @@ raise SystemExit(asyncio.run(run_calendar([Step('maintenance-nightly',(sys.execu
         if death == "both":
             eventually(lambda: start_time(guard_record["guard"]) is None, timeout=30)
             os.kill(step, 0)
-            # Cleanup still reaps the writer, but a killed run must be reported as failed.
-            assert asyncio.run(run_calendar([], path / "calendar", path / "logs")) == 1
+            # The guard inherited the custody lock. A missing process identity alone
+            # does not establish that cleanup can acquire it; a busy invocation returns 0.
+            eventually(lambda: _probe_calendar_custody(path / "calendar"), timeout=30)
+            result = asyncio.run(run_calendar([], path / "calendar", path / "logs"))
             recovered = [json.loads(line) for line in (path / "calendar" / "runs.jsonl").read_text().splitlines()]
+            assert result == 1, recovered
             assert len([row for row in recovered if row["event"] == "abandoned"]) == 1
             assert recovered[-1]["failed"] == 1
 

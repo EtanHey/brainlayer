@@ -151,8 +151,7 @@ def confirm_pending(store, claim_id: str) -> ProvenanceConflictReport:
     chunk_id = str(row[3])
     value = str(row[4])
     _ensure_confirmed_claims_table(conn)
-    conn.execute("SAVEPOINT provenance_confirm_pending")
-    try:
+    with _savepoint(conn, "provenance_confirm_pending"):
         conn.execute(
             """
             INSERT OR REPLACE INTO provenance_confirmed_claims
@@ -171,12 +170,9 @@ def confirm_pending(store, claim_id: str) -> ProvenanceConflictReport:
         )
         conn.execute("DELETE FROM provenance_pending_user_confirm WHERE id = ?", (pending_id,))
         report = resolve_entity_conflicts(store, entity, dry_run=False, commit=False)
-    except Exception:
-        conn.execute("ROLLBACK TO SAVEPOINT provenance_confirm_pending")
-        conn.execute("RELEASE SAVEPOINT provenance_confirm_pending")
-        raise
-    conn.execute("RELEASE SAVEPOINT provenance_confirm_pending")
-    _commit_if_supported(conn)
+        # Missing and ambiguous entities return a report instead of raising.
+        if not report.entity_ids:
+            conn.execute("ROLLBACK TO SAVEPOINT provenance_confirm_pending")
     return report
 
 
@@ -500,18 +496,6 @@ def _ensure_provenance_resolve_queue(conn) -> None:
 
 def _should_retry_provenance_queue_entity(report: ProvenanceConflictReport) -> bool:
     return any(note.startswith("No kg_entities row matched") for note in report.notes)
-
-
-def _bump_provenance_queue_retry(conn, entity: str) -> None:
-    conn.execute(
-        """
-        UPDATE provenance_resolve_queue
-        SET attempts = attempts + 1,
-            updated_at = ?
-        WHERE entity = ?
-        """,
-        (datetime.now(timezone.utc).isoformat(), entity),
-    )
 
 
 def _claim_provenance_queue_rows(conn, limit: int) -> list[Any]:

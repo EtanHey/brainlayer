@@ -8,12 +8,21 @@ The scheduled LaunchAgent is `scripts/launchd/com.brainlayer.health-check.plist`
 brainlayer health-check --json --heal
 ```
 
+The socket canary defaults to 10 seconds: BrainBar's 6-second hybrid search budget
+plus 4 seconds for fallback and margin. Override with `--socket-timeout` (minimum 0.5 seconds).
+
 ## Checks
 
 - Hotlane BrainBar embedding daemon is running.
 - No running hotlane command line is disabling the embedding backlog with `--backlog-batch 0`.
 - Complete counts of active chunks missing semantic vectors are decreasing across ticks. One unchanged tick is tolerated; the second unchanged tick alarms. Partial windows report a lower bound and cannot trigger backlog healing.
 - BrainBar's served MCP socket can answer a `brain_search` canary successfully, including zero results.
+- The third and each subsequent helper error without a successful helper response
+  reports `brain_search_canary_helper_failed` as critical in the CLI. BrainBar can still answer
+  from its own database, so the helper warning alone makes search amber. It never restarts
+  BrainBar or the helper. Warmup, updates, timeouts and unknown routes preserve the count
+  without showing the helper warning. A response from the helper clears the count.
+  A local search stopped before returning any rows counts as a failed search.
 - The JSONL backup attempt log has a fresh terminal receipt. A verified upload and a
   verified `no-op` are healthy but remain distinct in `jsonl_backup.state`; failed,
   malformed, missing, or older-than-36-hour receipts are critical issues. A
@@ -65,15 +74,19 @@ With `--heal`, the check uses `launchctl kickstart -k` for cheap recovery:
   the comparison. An unavailable current count cannot itself trigger that heal.
 - `com.brainlayer.brainbar-daemon` when the BrainBar MCP canary fails retrieval or transport,
   unless one of these holds:
-  - The canary timed out and the daemon answers `ping`: only the hybrid search helper is
-    recycled (`recycle_helper:<pid>`).
   - `kern.memorystatus_vm_pressure_level` is 2 or more, whether or not the daemon answers `ping`:
-    the check records `heal_backoff:<label>:brain_search_canary_failed:pressure=<n>` (the heal event
-    carries `ping_ok`). A restart under pressure drops every in-flight request and forces a cold
-    helper reload without curing the overload.
+    the check holds both daemon kickstarts and helper recycling, recording
+    `heal_backoff:<label>:brain_search_canary_failed:pressure=<n>` (the heal event carries `ping_ok`).
+    A restart under pressure drops every in-flight request and forces a cold helper reload
+    without curing the overload.
+  - Otherwise, if the canary timed out and the daemon answers `ping`, only the hybrid search
+    helper is recycled (`recycle_helper:<pid>`).
 
   When the level cannot be read, the kickstart runs as before, after a
   `heal_pressure_unavailable:<label>:brain_search_canary_failed:<reason>` action.
+  The same unreadable-level policy permits helper recycling. Local canary-heal action logs
+  include `memory_pressure_level` and `ping_ok`; ping uses the same socket timeout as the canary.
+  The kernel level measures current pressure, so allocated swap alone does not trigger this hold.
 
 Before a kickstart, the check reads the launchd process state. Processes in an
 uninterruptible `U`/`D` state are not kickstarted repeatedly; the check records a

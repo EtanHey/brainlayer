@@ -7,12 +7,15 @@ import plistlib
 import re
 import subprocess
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from brainlayer import backup_daily, jsonl_backup
 from brainlayer.backup_daily import _backup_log_path
+from brainlayer.backup_deferral_alarm import is_alarm_key as is_deferral_alarm_key
 from brainlayer.backup_retention_invariant import inspect_jsonl_retention_invariant
+from brainlayer.backup_schedule import verified_off_receipt
 from brainlayer.health_check import (
     DEFAULT_JSONL_BACKUP_MAX_AGE_SECONDS,
     _jsonl_backup_attempt_time,
@@ -95,21 +98,26 @@ def _coverage(records: list[dict[str, Any]], now: datetime) -> tuple[dict[str, A
     return None, None
 
 
+@lru_cache(maxsize=1)
+def _inspect_retention(source: str, daily: str, inspect: Callable[..., list[str]]) -> str:
+    return "FAIL" if inspect(source, backup_daily_source=daily) else "PASS"
+
+
 def _retention_status() -> str:
     source = Path(jsonl_backup.__file__).resolve()
     sibling = source.with_name("backup_daily.py")
     try:
-        errors = inspect_jsonl_retention_invariant(
+        return _inspect_retention(
             source.read_text(encoding="utf-8"),
-            backup_daily_source=sibling.read_text(encoding="utf-8"),
+            sibling.read_text(encoding="utf-8"),
+            inspect_jsonl_retention_invariant,
         )
     except OSError:
         return "unknown"
-    return "FAIL" if errors else "PASS"
 
 
 RETAINED_STALL_CAPACITY_CODE = "retained_stalled_backup_capacity"
-_SAFE_SNAPSHOT_NAME = re.compile(r"\d{4}-\d{2}-\d{2}\.db\.(?:zst|gz)")
+_SAFE_SNAPSHOT_NAME = re.compile(r"\d{4}-\d{2}-\d{2}\.db\.(?:zst(?:\.age)?|gz)")
 
 
 def _retained_stall_diagnostic(record: Mapping[str, Any]) -> str:
@@ -428,6 +436,7 @@ def build_backups_section(
     launchd_override = env.get("BRAINLAYER_OBSERVABILITY_LAUNCHD_OUTPUT")
     observed_label, extra_inputs = LABEL, []
     launchd_not_loaded = False
+    schedule_off = False
     schedule_error: str | None = None
     command_failure: str | None = None
     if launchd_override:
@@ -487,6 +496,24 @@ def build_backups_section(
             if isinstance(command_stderr, str):
                 command_stderr = command_stderr.encode("utf-8")
             launchd_text = (command_stdout + command_stderr).decode("utf-8", errors="replace")
+            if observed_label == "com.brainlayer.maintenance" and exit_code == 0 and observed_label in launchd_text:
+                from xml.parsers.expat import ExpatError
+
+                from .job_schedules import observed_session_setting
+
+                try:
+                    session = observed_session_setting(Path.home(), launchd_text)
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError, ExpatError):
+                    schedule_error = schedule_error or "maintenance_schedule_unavailable: dispatch record differs"
+                else:
+                    if session is not None:
+                        receipt, enabled = session
+                        schedule_error, schedule_off = None, not enabled
+                        extra_inputs.append(record_input(receipt, status="read", rows_or_bytes=None))
+                    elif schedule_error and (receipt := verified_off_receipt(Path.home(), launchd_text)) is not None:
+                        extra_inputs.append(record_input(receipt, status="read", rows_or_bytes=None))
+                        schedule_off = True
+                        schedule_error = None
             if exit_code == 113 and "Could not find service" in launchd_text:
                 launchd_status, launchd_not_loaded = "read", True
             elif exit_code == 0 and observed_label in launchd_text:
@@ -585,7 +612,16 @@ def build_backups_section(
             for key, reason in job_alerts.items()
         )
         if not (reclaim_failure and generic_db_alerts):
-            error_type = "job_alert:" + next(iter(job_alerts.values()))
+            # A live deferral alarm outranks everything (it is about now); then keep the dated
+            # missed-day explanation, then today's Drive-late warning, on the Backups card when a
+            # transient job alert is also active.
+            alarm = next((job_alerts[key] for key in sorted(job_alerts) if is_deferral_alarm_key(key)), None)
+            error_type = "job_alert:" + (
+                alarm
+                or job_alerts.get("backup-missed-day")
+                or job_alerts.get("backup-drive-late")
+                or next(iter(job_alerts.values()))
+            )
         alert_input = record_input(resolved_alert_path, status="read", rows_or_bytes=None)
         inputs.append(alert_input)
         if alert_input.get("status") == "future":
@@ -647,6 +683,7 @@ def build_backups_section(
         "launchd": {
             "label": LABEL,
             "bootstrapped": bootstrapped,
+            **({"schedule_state": "off"} if schedule_off else {}),
             "disabled_dir_present": disabled_present,
         },
         "db_snapshot": snapshot,

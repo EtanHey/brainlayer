@@ -3,6 +3,7 @@
 import json
 import logging
 import time as _time
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -11,6 +12,12 @@ import apsw
 from ._helpers import _safe_json_loads, source_aware_min_chars
 
 logger = logging.getLogger(__name__)
+
+
+def _file_path_pattern(file_path: str) -> str:
+    """Match a literal substring with SQLite LIKE and a backslash escape."""
+    literal = file_path.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{literal}%"
 
 
 class SessionMixin:
@@ -252,21 +259,25 @@ class SessionMixin:
         Every model-authored field is secret-scrubbed here, at the write, so no
         caller can persist a token an LLM echoed from its prompt.
         """
+        from .number_mask import mask_tags_for_storage, mask_value_for_storage
         from .pipeline.cloud_scrub import scrub_llm_output
 
-        summary = scrub_llm_output(summary)
-        tags = scrub_llm_output(tags)
-        intent = scrub_llm_output(intent)
-        primary_symbols = scrub_llm_output(primary_symbols)
-        resolved_query = scrub_llm_output(resolved_query)
-        key_facts = scrub_llm_output(key_facts)
-        resolved_queries = scrub_llm_output(resolved_queries)
-        epistemic_level = scrub_llm_output(epistemic_level)
-        version_scope = scrub_llm_output(version_scope)
-        debt_impact = scrub_llm_output(debt_impact)
-        external_deps = scrub_llm_output(external_deps)
-        sentiment_label = scrub_llm_output(sentiment_label)
-        sentiment_signals = scrub_llm_output(sentiment_signals)
+        def clean(value):
+            return mask_value_for_storage(scrub_llm_output(value))
+
+        summary = clean(summary)
+        tags = mask_tags_for_storage(scrub_llm_output(tags))
+        intent = clean(intent)
+        primary_symbols = clean(primary_symbols)
+        resolved_query = clean(resolved_query)
+        key_facts = clean(key_facts)
+        resolved_queries = clean(resolved_queries)
+        epistemic_level = clean(epistemic_level)
+        version_scope = clean(version_scope)
+        debt_impact = clean(debt_impact)
+        external_deps = clean(external_deps)
+        sentiment_label = clean(sentiment_label)
+        sentiment_signals = clean(sentiment_signals)
         cursor = self.conn.cursor()
 
         sets = ["enriched_at = ?", "enrich_status = ?"]
@@ -353,9 +364,10 @@ class SessionMixin:
         enrichment_version: Optional[str] = None,
     ) -> None:
         """Persist preview re-enrichment fields without mutating the live summary."""
+        from .number_mask import mask_value_for_storage
         from .pipeline.cloud_scrub import scrub_llm_output
 
-        summary_v2 = scrub_llm_output(summary_v2)
+        summary_v2 = mask_value_for_storage(scrub_llm_output(summary_v2))
         cursor = self.conn.cursor()
 
         sets: list[str] = []
@@ -517,22 +529,45 @@ class SessionMixin:
             count += 1
         return count
 
+    def top_up_file_interactions(self, session_id: str, interactions: List[Dict[str, Any]]) -> int:
+        """Add missing occurrences from one session, keeping old surplus and renamed projects intact."""
+        if not interactions:
+            return 0
+        with self.conn:
+            remaining = Counter(
+                self.conn.execute(
+                    "SELECT file_path, timestamp, action FROM file_interactions WHERE session_id = ?",
+                    (session_id,),
+                )
+            )
+            missing = []
+            for item in interactions:
+                key = (item["file_path"], item["timestamp"], item["action"])
+                if remaining[key]:
+                    remaining[key] -= 1
+                else:
+                    missing.append(item)
+            return self.store_file_interactions(missing)
+
     def get_file_timeline(
         self,
         file_path: str,
         project: Optional[str] = None,
         limit: int = 50,
+        *,
+        exact: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Get ordered timeline of interactions with a file."""
+        """Match a path fragment by default, or a literal full path for exact lookups."""
         cursor = self._read_cursor()
         query = """
             SELECT fi.file_path, fi.timestamp, fi.session_id, fi.action,
                    fi.project, sc.branch, sc.pr_number
             FROM file_interactions fi
             LEFT JOIN session_context sc ON fi.session_id = sc.session_id
-            WHERE fi.file_path LIKE ?
+            WHERE fi.file_path
         """
-        params: list = [f"%{file_path}%"]
+        query += " = ?" if exact else " LIKE ? ESCAPE '\\'"
+        params: list = [file_path if exact else _file_path_pattern(file_path)]
         if project:
             query += " AND fi.project = ?"
             params.append(project)
@@ -702,6 +737,8 @@ class SessionMixin:
         if not operations:
             return 0
         cursor = self.conn.cursor()
+        from .number_mask import mask_value_for_storage
+
         now = datetime.now(timezone.utc).isoformat()
         count = 0
         for op in operations:
@@ -717,8 +754,8 @@ class SessionMixin:
                     op["session_id"],
                     op.get("operation_type"),
                     chunk_ids_json,
-                    op.get("summary"),
-                    op.get("outcome"),
+                    mask_value_for_storage(op.get("summary")),
+                    mask_value_for_storage(op.get("outcome")),
                     op.get("started_at"),
                     op.get("ended_at"),
                     op.get("step_count", 0),
@@ -831,10 +868,10 @@ class SessionMixin:
                FROM topic_chains tc
                LEFT JOIN session_context sa ON tc.session_a = sa.session_id
                LEFT JOIN session_context sb ON tc.session_b = sb.session_id
-               WHERE tc.file_path LIKE ?
+               WHERE tc.file_path LIKE ? ESCAPE '\\'
                ORDER BY tc.time_delta_hours
                LIMIT ?""",
-                (f"%{file_path}%", limit),
+                (_file_path_pattern(file_path), limit),
             )
         )
         return [
@@ -866,9 +903,9 @@ class SessionMixin:
                    sc.branch, sc.pr_number
             FROM file_interactions fi
             LEFT JOIN session_context sc ON fi.session_id = sc.session_id
-            WHERE fi.file_path LIKE ?
+            WHERE fi.file_path LIKE ? ESCAPE '\\'
         """
-        params: list = [f"%{file_path}%"]
+        params: list = [_file_path_pattern(file_path)]
         if project:
             query += " AND fi.project = ?"
             params.append(project)
@@ -954,7 +991,11 @@ class SessionMixin:
         strings is normalized (bounded, fail-closed), so a token hidden behind a
         JSON escape is scrubbed as the value it decodes to.
         """
+        from .number_mask import mask_tags_for_storage, mask_value_for_storage
         from .pipeline.cloud_scrub import normalize_json_strings, scrub_llm_output
+
+        def clean(value, mask=mask_value_for_storage):
+            return mask(scrub_llm_output(value))
 
         cursor = self.conn.cursor()
         enrichment = dict(enrichment)
@@ -980,18 +1021,19 @@ class SessionMixin:
                 continue
             value = enrichment[field]
             if field not in json_fields:
-                enrichment[field] = scrub_llm_output(normalize_json_strings(value))
+                enrichment[field] = clean(normalize_json_strings(value))
                 continue
+            mask = mask_tags_for_storage if field == "topic_tags" else mask_value_for_storage
             depth_used = 0
             if isinstance(value, str):
                 try:
                     value = json.loads(value)
                 except ValueError:
-                    enrichment[field] = scrub_llm_output(value)  # not JSON: stored as the text it is
+                    enrichment[field] = clean(value, mask)  # not JSON: stored as the text it is
                     continue
                 depth_used = 1
             value = normalize_json_strings(value, depth_used=depth_used)
-            enrichment[field] = json.dumps(scrub_llm_output(value))
+            enrichment[field] = json.dumps(clean(value, mask))
 
         cursor.execute(
             """

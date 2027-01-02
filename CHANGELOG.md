@@ -40,6 +40,610 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.55] - 2027-01-02
+
+### Added
+
+- T3 chats go into the session backup weekly; new T3 attachments and Cursor chats go nightly. Only named fields are copied, and the app's own sign-in values are taken out. A store whose sign-in settings cannot be read is held back with a warning.
+- Health checks report the number and size of T3 chat copies beyond the newest four, and how many unfamiliar fields a chat store has. Older copies stay until the owner approves their removal.
+- Daily database backups can be locked with age encryption and are opened once on this Mac before the upload. Off by default. A trial mode also sends a readable copy on Sundays.
+- BrainBar, backup health and restore checks recognize locked backups.
+- Health checks count unusual project names daily. `brainlayer health-check --private` shows them on this Mac.
+- Question sets record an answer that changed, with the day from which the new one holds, and can score a saved run again by that day's answers.
+
+### Changed
+
+- Blind question sheets show dates and keep each question together. A set can be locked only when its answers are settled; an open question can be dropped with a reason.
+- Search scores show current answers, hits by grade only and outdated answers side by side. Older keys keep their scores.
+- Scoring with judgments needs a threshold of at least 2, and a third grading round refuses changes to saved first votes.
+- T3 scratch chats appear together under `t3-scratch`, and new notes get the spelling of the one local repository their folder name fits.
+
+### Fixed
+
+- A damaged copy on Drive is replaced once. A second mismatch raises an alert and keeps the local backup.
+- Text, tag, person, session, correction and git searches take percent signs and underscores literally, so unrelated notes no longer crowd out the wanted ones.
+- The prompt hook's fallback skips archived, replaced and merged notes.
+- Hooks and backup counts open a database whose path contains `#`, `?` or `%`.
+- Previews of five maintenance scripts leave a missing or older database as it is and say why they cannot run.
+
+## [1.6.54] - 2027-01-02
+
+### Added
+
+- For a question of five words or more, search adds "No strong match" and `weak_match: true` when the reranker scores every note shown as a poor answer. It is a hint and can be wrong. Searches that were cut short, an exact opening and cards with stored facts get no such line. The notes and their order stay the same.
+
+### Fixed
+
+- BrainBar starts a new search helper by itself when the old one is lost, instead of leaving that to the next search. Until the new one is ready, searches still use the simpler search. After five short runs in a row it stops and starts one only when a search asks.
+
+## [1.6.53] - 2027-01-01
+
+### Added
+
+- Create blind packets from pooled search results and adjudicate grading disagreements.
+- Lock balanced sets of 30 and record openings and new grades.
+- Compare search results with paired ranges, missing answers and ungraded hits included.
+- Import an older graded key as a single block while excluding dropped questions.
+- Filtered file questions now show the branch, plan and start time for sessions in the file history.
+- A stalled search helper now logs only the request kind, elapsed time and deadline for every request.
+- The optional question recorder counts every search without a saved question in one group, whatever the reason, and writes it to `without-row.json` on the hour, only in groups of at least five. Status shows the total and how those searches ended, and no longer how many were private. `questions-record status --json` has `without_row` and `notice` in place of `private`, `dropped`, `failed`, `left_out` and `over_limit`. Old counts stay in the total.
+- The recorder keeps its hourly writing after the clock is set back.
+
+### Changed
+
+- Repeated backup checks reuse the retention result while both scripts and the checker stay unchanged.
+- The menu reads recent backup results with less processor time and can show a valid run despite damage elsewhere in the log.
+- `brain_tags` labels index counts after 1.5 seconds for plain lists or 3 seconds for filtered lists and marks incomplete results at 4 seconds.
+- `brain_recall` skips unused counts while showing the same summary.
+- Multiword local searches look up names and aliases together to reduce time spent scanning the store.
+- Reading a moved transcript again no longer adds a second copy of a shared turn to its session.
+- Keep a repeated message with its own session even when another session has a closer near match.
+- Keep the CPU idle check active when BRAINLAYER_FTS_READERS is empty.
+- The watchdog respects pauses renewed just before a restart.
+- Failed quarantine directory syncs leave the original record queued.
+- Narrow local test selections can leave individual parts empty without failing the run.
+- BrainBar waits when another Homebrew update is running and can retry without stopping services.
+- A replayed turn keeps its own id when a similar turn of the same session lies near it.
+- A scheduled store backup that finds too little disk space keeps its try and waits 15 minutes, then an hour each time, before it looks again.
+- The disk forecast and backup gate allow for growth of leftover clones and recent unfinished copies.
+- A tool whose sessions are in no backup is a note the first night and turns the light red from 18 hours later while any of its files stays out, even if the files change daily.
+- Short date and tag searches can find more distant matches, keep wide results if a common tag and broad dates take too long to check together, and drop the incomplete notice when every match was ranked.
+- Mask long hex values under clear secret labels while keeping ordinary IDs and checksums searchable.
+- Recognize eight more key formats without labels and preserve their public prefixes in truncated text.
+- Mask clearly labelled hex keys in stored notes while keeping short commit IDs readable.
+- Search facts now show who acts on whom when a relationship points to the name you searched for.
+- Living entries stay visible when observation dates age or cannot be read. Only readable alias dates limit when an alias works.
+- Repeating the same correction in Python now succeeds after the old note was archived, without changing either note.
+- A refused correction now explains what happened to the old note and names its successor or the note it was folded into when known.
+- Archiving a note with unreadable metadata now explains why a reason cannot be saved. Archiving without a reason still works.
+- An archived name with no current match now shows its own card marked “archived” before any partial match.
+- Looking up a merged name now returns the surviving entry and its links. Current names still take priority.
+- Entity and person cards now show who acts on whom for incoming relationships.
+- Person cards rank literal context matches first, keep other memories, and say how many requested results the preview omits.
+- Project lists show how many names are missing, and long tag lists suggest a narrower query.
+- A stale correction now names the note that already replaced the original. Repeating the same correction still succeeds.
+- Blank notes are refused before storage or queuing, and an existing blank note cannot replace another note.
+- Unsubscribe removes all tags only when you omit the list. An empty list removes none, and invalid subscription and acknowledgement requests leave the agent unchanged.
+- Trigram rebuilds now report read errors and show how many rows they actually processed.
+- BrainBar saves the archive reason with the note and shows it in `brain_expand`. The receipt and saved reason both use the same scrubbed text.
+
+## [1.6.52] - 2027-01-01
+
+### Fixed
+
+- A connection record of the iOS simulator helper no longer turns the session backup check red. A conversation beside it still does.
+
+## [1.6.51] - 2026-12-31
+
+### Added
+
+- Large full-text searches can use up to four readers within the existing deadline when the Mac has idle cores. Set `BRAINLAYER_FTS_READERS=1` to use one.
+
+### Changed
+
+- Preview removal of a project relabel undo file with `--forget-undo --rollback-artifact FILE`. Add `--yes` to remove it after seven full days.
+- Searches in a short date range or a rare tag skip parts of the text index that cannot contain a match.
+- BrainBar asks the running supervisor for job status without starting a command for each check.
+- On a Mac with at least 12 processors, 32 GB of memory and room to spare, the full local check before a push runs its tests in four parts at once and verifies that every selected test ran exactly once.
+- Release checks say why they ran serially and record how many parts ran without changing which results can be reused.
+
+### Fixed
+
+- Before cloning the database, backups now ask macOS to free enough space to keep the Mac’s reserve intact. If space runs short again, they ask once more before compression.
+- The backup warning now includes the space this Mac must keep free and accounts for the next snapshot method and any raw copies left behind.
+- If an interrupted backup leaves two names for one raw copy, the next backup reserves space for it only once.
+- During a backup, the space check shows the age of the last reading and keeps any existing warning. It no longer counts the running backup's own files against the next one.
+- If the Mac cannot check the backup volume type, health uses a labelled reading up to 30 minutes old, just as it does when the check times out.
+- Python saves now warn against retrying when a failed emergency write may still save the note.
+- Python refuses notes containing NUL before writing. Older unreadable notes stay recoverable without keeping the retry worker awake.
+- A fallback search no longer warns about missing results when it found every note with the tag.
+- When you ask about a file, related notes respect your search filters alongside the edit history.
+- File answers again show the branch, plan and start time for up to five editing sessions.
+- A file search still shows related notes when the edit history cannot be read.
+- On Macs with an M1-family chip, a database backup that fails late in the evening gets its last retry while a backup still fits before midnight.
+- On the same Macs, session backups and other long jobs wait if starting them could cost the database backup that last retry. Other Macs keep their own retry times.
+- `brainlayer setup --launchd` now installs all background jobs without a Google API key.
+- `brainlayer mask-at-rest forget-undo` also removes the plan of that masking when it lies beside the undo file. It counts every other file there and leaves it alone.
+- `brainlayer flush` also keeps the refused note and every later one waiting when the store is damaged, is not a database, or changed or was interrupted during the save. If a search vector cannot be made for a waiting note, the note is stored in its turn, and gets its vector later if it is still active then.
+- `install.sh load` no longer stops halfway when macOS gives a very long answer about a job, and the BrainBar updater no longer overlooks a running backup when many processes match.
+- Repeated turns now appear in each session that recorded them. Search shows identical text once and keeps changes such as `<` versus `>` separate.
+- Short corrections such as “Stop.” keep their text and tag when they follow a long agent message.
+- A skipped answer or a submission without text clears its session’s waiting question so a later answer cannot inherit it.
+- Prompt capture now stays off when hooks are disabled or Claude runs non-interactively.
+- A broken Unicode character no longer loses the rest of a question. Stop sees only complete prompts and reports when it included one.
+- Duplicate undo names conflicting notes and keeps a survivor text correction when saved history proves which copy changed.
+- Project label repair opens the database supplied with `--db` without looking up the default store.
+- Undoing a project change keeps later tags and sighting counts. It warns and exits with an error if any notes changed or disappeared.
+- Project relabelling saves only the current batch of undo records and drops an incomplete final line after an interruption.
+- Undoing a search index repair stops if a later edit has changed the indexed words or their location.
+- Deduplication undo stops if a note has disappeared or been replaced, keeping the receipt for retry.
+- Project label undo now records the rows each batch changed and skips notes edited or replaced since then.
+- Project label repair leaves ambiguous folder names alone unless the session or a known repository confirms the spelling.
+- The health check leaves a job down if you pause it while the check is running and retries next time if a pause is in progress.
+- If a resume fails partway through, the next resume skips jobs already confirmed running.
+- The fleet watchdog lets each job's pause expire on time, even when another job stays paused longer.
+- Searches by tag or date no longer reuse a short answer that may have missed matching notes.
+- A search that stopped before checking every note with the requested tag or date now warns you even when it found nothing.
+- Interrupted split release checks now give tests a second to clean up and stop children that started a separate session.
+- When a split release check fails, it keeps the logs and names the last test each part started.
+- Split checks now look for stray build files after all parts have stopped so a sibling's temporary output cannot fail the run.
+- Search now finds new notes when another thread reuses a reader after a write.
+- Graph cleanup keeps path names that own facts, including facts moved during a merge, and shows how many it kept.
+- If Drive cleanup stops partway through, backup coverage no longer counts archives marked for removal.
+- When callers disconnect, alerts show the longest wait and only call BrainBar slow after at least 30 seconds.
+- The plugin saves permanently refused observations in quarantine, shows the file path and continues sending later events.
+- The first-turn smoke check now fails when BrainBar refuses the search, even if it listed the tool.
+- A repeated alert names the file that an acknowledgement belongs in. It said "the primary file", and an acknowledgement written elsewhere did nothing.
+
+## [1.6.50] - 2026-12-30
+
+### Changed
+- For questions of five words or more, local reranking also reads up to ten notes that match the meaning even when the wording differs.
+- For a very long question, local reranking now picks each note's passage by the words of the whole question (its first 16,384 characters), not only its beginning.
+
+### Fixed
+- Local reranking preserves rare exact openings, keeps near copies within their groups and fits more question words into long-note passages.
+- Codex folder imports now pick up new messages after a repeated message was merged with an earlier one.
+- Restoring a Codex transcript with the same size and modification time now triggers a fresh check on the next import.
+- Codex folder imports finish the other files, report how many failed or stayed blocked, and exit with an error if any did.
+- Codex sessions with the numeric ID zero now keep their session context.
+- `brainlayer flush` replays waiting notes in order, so replacements retire the right note, sessions keep their history and separate notes with identical text stay separate. While the store is busy, held by another BrainLayer program or cannot be written, the refused note and every later one stay in the file for the next run.
+- An old waiting note stays in its file if the delivery record belongs to a different reserved ID.
+- If a waiting note moved by `flush --pending-only` matches an existing note, its receipt now works for retries and later replacements.
+- `flush --pending-only` keeps session links and leaves notes that need to stay in order or remain separate for a full flush.
+- File searches now show related notes first when there's no recorded history and give one message when nothing was found.
+- Doctor gives notes imported during startup the usual time to get their search vectors.
+- Searching by note ID with a date and file filter now returns the note only if the file matches.
+- Fan-out searches keep the requested start time even when local midnight falls on a different UTC day.
+- Interrupted topic chain builds leave the previous links intact and can be retried safely.
+- Replacing a YouTube transcript compares the new chapters afresh and preserves links to notes from other sources.
+- Exporting one project to Obsidian leaves other projects' plan notes alone.
+- Obsidian exports report a note with a looping link as failed and continue with the remaining notes.
+- Separate project exports to one Obsidian vault keep distinct histories for files with the same name.
+- Obsidian exports keep session links working after titles stop matching and prevent new plans from taking another plan's note.
+- The nightly backup check no longer flags a session that starts during the check if the next backup will include it.
+- The nightly backup check searches folders down to 256 levels, and calls a search unfinished only after three real nights. Before, a folder 17 levels deep and three runs on one day were enough to turn the menu bar red.
+- `brainlayer code-intel` and the session finish now use the same writer claim as the rest of BrainLayer. Before, one of them and another writer that started at the same moment could both write to the store.
+- A program that is writing to the store keeps its claim when the Mac changes its time zone, or when another program runs in a different zone or language. Before, it could be taken for one that had ended, and a second program could start writing.
+- On a busy Mac the BrainBar updater could overlook a line in the system's answer. It then refused a good app, or took an app you had not yet approved for approved. It now reads the whole answer.
+
+## [1.6.49] - 2026-12-29
+
+### Added
+- BrainBar can put the best matching notes first. After `brainlayer rerank-model --fetch` installs an optional local model, it reads the passage of each of the first 20 results that fits the question, reorders them and moves near copies down. `BRAINLAYER_RERANK=off` in the settings file turns it off at the next search.
+
+### Changed
+- On Apple silicon with supported PyTorch versions, the loaded embedding model uses about 780 MB less graphics memory.
+
+### Fixed
+- `brainlayer doctor` gives old notes time to get a new search vector after a late import or a watcher merge.
+
+## [1.6.48] - 2026-12-29
+
+### Fixed
+- Obsidian export repairs invalid Unicode, preserves YAML controls and links, shortens unsafe or oversized note names and gives sessions with the same title names that stay the same. It reports repairs and write failures, finishes the remaining notes, and exits nonzero if any write failed. Notes under earlier names remain in the vault.
+- Codex folder imports restore missing session context and warn about unchanged conflicting passages without parsing the file again. They retry conflicts after upgrades or number mask changes and count sessions with numeric IDs.
+- Codex folder imports now let SQLite recover interrupted rollback-journal writes before scanning sessions.
+- Codex folder imports skip unchanged session headers and explain how to retry read-only journal recovery.
+- `git-overlay --force` retries busy sessions, finishes the remaining sessions and exits nonzero with an unfinished count if any still need a rerun.
+- BrainBar's daemon exits with the reason when it cannot open its socket: the path is longer than macOS allows, or creating, binding or listening on the socket fails. launchd then starts it again. Before, it logged the failure and stayed up without a socket, so no agent could reach it.
+
+## [1.6.47] - 2026-12-29
+
+### Fixed
+- 2026-12-28 — File history and regression searches now match underscores and percent signs literally so a different file’s successful edit no longer appears in the results.
+- 2026-12-28 — Topic chain searches with `--file` now treat underscores and percent signs literally so unrelated files no longer crowd out matches.
+- 2026-12-28 — Index repair rollback keeps newer notes searchable by stopping if they occupy a row needed to restore a rebuilt, misrouted, duplicate or orphaned entry.
+- 2026-12-28 — YouTube previews leave the database untouched, and single-video `--replace` keeps the old transcript and vectors until the entire replacement succeeds.
+- 2026-12-28 — YouTube `--replace` reports and skips near matches from other sources and keeps the previous video if every passage is skipped.
+- 2026-12-28 — Knowledge graph cleanup now preserves aliases and facts, keeps the target context on relevance ties and previews conflicts caused by earlier retypes and merges in the same run.
+- 2026-12-28 — Searching by content type now finds matches inside a note even when stronger text matches of other types fill the candidate list.
+- 2026-12-28 — The isolation proof now requires a fresh `--db` path for each run and preserves existing files and SQLite sidecars.
+- 2026-12-28 — `brainlayer provenance confirm` now reports a missing or ambiguous entity and keeps the claim pending for retry.
+- 2026-12-28 — The first Stop flush preserves tool observations added while the plugin creates its queue.
+- 2026-12-28 — Stop and manual queue flushes now retry from the first failed observation without resending earlier accepted observations.
+- 2026-12-28 — Stop starts no new sends after three seconds, saves progress in place so older plugins keep their appends, and reports unreadable records and blank prefixes over 64 MiB.
+- 2026-12-28 — T3 provenance rollback now handles artifacts with more IDs than SQLite allows in one query.
+- 2026-12-28 — Codex imports preserve each message’s timestamp so date searches find messages sent after midnight.
+- 2026-12-28 — Codex folder imports pick up appended messages and warn before skipping files whose earlier messages changed.
+- 2026-12-28 — Codex folder imports can again update older databases that lack the chunk alias table.
+- 2026-12-28 — Unchanged Codex folder imports can finish while another writer holds the database claim.
+- 2026-12-28 — Codex imports use the previous valid session time for malformed message timestamps and report how many had no earlier valid time.
+- 2026-12-29 — Retrying an interrupted Codex folder import restores missing session context without reindexing saved messages.
+- 2026-12-28 — Python entity lookups now exclude archived, superseded and merged notes from recent context and refreshed facts while retaining facts supported by active notes.
+- 2026-12-28 — Obsidian exports match histories by exact path and keep links to existing suffixed notes when a conflicting file leaves the top 100.
+- 2026-12-28 — Obsidian exports replace wiki-link punctuation in file note names and preserve the original paths for all 30 files linked from each session.
+- 2026-12-29 — Obsidian exports preserve control characters in YAML paths and replace lone surrogates with U+FFFD so notes can be written as UTF-8.
+- 2026-12-28 — `topic-chains` now builds each project independently and avoids adding a second copy of a global link when rebuilding a project.
+- 2026-12-28 — If replacing BrainBar fails or is interrupted, the build restores the original or reports its location and keeps the new build if the original could not be moved.
+- 2026-12-28 — Python entity lookups now show relationship expiry dates and retain facts from all eligible same-name entities.
+- 2026-12-28 — Decay backfill previews count eligible chunks read-only and report missing databases or required migrations without creating or upgrading a database.
+- 2026-12-28 — Python `brain_search` now respects sentiment filters on topic queries such as “history of migration”.
+- 2026-12-28 — Python `brain_search` now honors content type, intent, source pattern, correction category and content class filters on topic, approach and recent activity queries.
+- 2026-12-28 — `git-overlay --force` adds only missing file actions, preserving repeated edits and leaving earlier duplicates in place.
+- 2026-12-28 — Legacy T3 imports replay when the newest stored chunk is missing after a restore, and previews leave bookmarks untouched.
+- 2026-12-28 — Project relabeling and rollback now exit with code 3 and a retry command after 120 seconds without a commit on a busy store (adjust with `--busy-limit-seconds`).
+- 2026-12-28 — Queued replacements now preserve the original note and its vectors when the replacement's status alone marks it inactive.
+- 2026-12-28 — After a search reaches its log scan limit, the helper resumes at the next idle gap, retries failed blocks later and stays quiet on a fresh store.
+- 2026-12-28 — The helper keeps retrying failed vector blocks but warns only once per block and error type until recovery or a new write-ahead log.
+- 2026-12-28 — KG rebuild stats and backfill dry runs no longer create or migrate databases, and KG previews report missing schema details.
+- 2026-12-28 — Embedding parity, KG cleanup preview, KG flag batches and noise quarantine previews now open the intended read-only database when folder names contain `#`, `?` or `%`.
+- 2026-12-28 — Backups now download and check a replacement Drive copy even after an interrupted weekday upload, and if it also differs, keep the local file and alert once instead of uploading it again.
+- 2026-12-28 — The watcher counts unread Codex archives toward the five-minute lag alert when a full or unreadable queue blocks them and clears that estimate as soon as the shared queue reports room.
+
+## [1.6.46] - 2026-12-28
+
+### Changed
+- Search reads the exact vectors of its best candidates faster. While it is idle, the search helper notes where each vector lies in the store file, and a search then usually reads two pages for a vector it has located, instead of about 470. The rest it reads through SQLite as before, and results stay the same. After each start the helper learns the places in idle moments; with SQLite or APSW older than 3.53 it learns none.
+
+### Fixed
+- Searches stop repeating a long write-ahead log scan. The helper catches up during idle gaps and uses SQLite for exact vectors in the meantime.
+- KG cleanup previews report invalid scopes in one line and label the approved prune count `approved_prune`. Cleanup rejects `--scope` with `--rollback`, and migration reports each import error once.
+- Repeating `brainlayer hooks install` preserves the original hook backup. `brainlayer code-intel` now matches packages only to libraries, so a scan leaves same-named companies unchanged.
+- Local backup rotation now checks retained files before deleting older copies, so same-size corruption cannot displace the last intact local archive. When a kept file cannot be verified, nothing is deleted and the backup alert names it.
+- Restoring a conversation now archives reverted watcher chunks even when a queued batch takes several drain cycles to finish.
+- Watcher health keeps unfinished Codex Zstandard archives in `catch_up.files_behind` and flags `bytes_behind_is_lower_bound` when only decoded backlog is known.
+- When a full check finds that the Drive copy of a backup has other bytes than the local one, the next run uploads the local copy again under a new ID. When a full check ends without an answer, for example after a time limit, the next run repeats the full check. Before, a weekday run could mark such a copy as verified after a quick check.
+- Read-only SQLite checks respect filenames containing `#`, `?` and `%`. Doctor shows both FTS index counts, and rebuilds report 100% drift for orphan rows in an otherwise empty index.
+- Prevent two processes that open the memory store for writing from claiming the same database when one replaces the other's empty startup file.
+- When a fault comes back after a break, the health check counts it as a new one: it again holds a restart back while a backup runs, and reports the fault again if restarts do not help. Before, an earlier fault could switch those checks off for good.
+- BrainBar saves importance and tags together, refuses inactive replacements (a queued note is still saved and both notes stay), preserves trigram class routing during rebuilds, tracks only returned unread notes as delivered, and treats wildcard characters in entity names literally.
+
+## [1.6.45] - 2026-12-28
+
+### Changed
+- `mask-at-rest undo` checks every saved vector against its SHA-256 before it restores any row. An undo file from 1.6.44 or older has no such checksums: undo still works, warns, and answers `vectors_checked: false`. 1.6.44 and older cannot read an undo file made by 1.6.45, so undo a masking before you go back a version.
+- `brainlayer-scrub` gives each masked JSON key in an object its own numbered marker, so every value is still there when the output is parsed.
+- `scrub-at-rest` and `mask-at-rest` refuse to start on the live store when they cannot read the queue folder or a file in it. No service is stopped and nothing is written.
+
+### Fixed
+- One unreadable queue file or queue folder no longer stops the whole nightly calendar. The maintenance step is put off, the backups still run in order, and the alert after several nights names the reason. The older separate maintenance job fails and alerts at once.
+- An error in the progress report no longer makes the drain treat a saved file as failed. The save is counted first, and the error is logged once in each drain pass. If the store is replaced right after a save, that file is counted again when it is replayed.
+- Resuming one chosen backup needs the file's id on Google Drive. Without it, the local copy is uploaded again. If there is no local copy, the run reports an error.
+- Search keeps its ranked results when a session summary cannot be decoded as text. The answer says that the summaries are incomplete.
+- In `kg_dedup.py`, a preview changes nothing. With `--execute`, deleting a listed entity and its case variants requires `--delete type:name` for each choice. Facts block deletion, and conflicting facts roll back the cleanup.
+- The vec0 rebuild script now restores binary embeddings as bit vectors and stops before changing either index if a recovery table remains from an earlier run. The message says how many vectors from it the index still misses.
+- `brainlayer migrate` and `python -m brainlayer.migrate` now require an unused offline path. They refuse to overwrite a database or its `-shm` or `-wal` files.
+- KG cleanup preserves link relevance, context, mention type, relation tier, and weight through merges and rollback, respects zero approved prunes, and rejects missing or inactive merge targets.
+- When Drive keeps one of two same-named JSONL backups, coverage now counts the surviving copy and excludes the trashed one.
+- Repeating a completed dedupe rollback now leaves later chunk and alias edits intact. A fresh apply keeps the previous audit and captures new snapshots. Legacy snapshots with neither a run record nor a migration receipt block both operations. Only after verifying an interrupted apply, use `--rollback --confirm-interrupted-apply` to recover. Roll back a dedupe or a KG cleanup with the BrainLayer version that ran it: 1.6.44 and older do not know the run record or the saved link details.
+- SQLite integrity checks now open paths containing `#`, `?` or `%` correctly. Doctor flags leftover search rows when their content class is empty.
+- ChromaDB migration refuses leftover SQLite journals and identifies partial destinations. KG cleanup now previews scope counts without opening SQLite unless you request execution or rollback.
+- Entity merges preserve active and superseded facts and their sources. When two entities share fact text, cleanup stops and reports their IDs. Case-insensitive lookups skip that pair and continue with other spellings.
+
+## [1.6.44] - 2026-12-28
+
+### Added
+- `scripts/relabel_project_names.py` gives older worktree notes their repository's name. It only shows what it would change until it is run with `--apply`, and `--rollback` takes the change back. It never runs by itself.
+
+### Changed
+- The alarm for lost requests says when callers gave up waiting, how many requests that was and the longest wait. The old sentence with its full counts stays when BrainBar caused a loss, refused a connection, or had more read and write errors than callers who left, and when many connections open and close without answers.
+- An open connection alarm shows its newest cause, also after a buffer overflow or when connections do not come back after a restart. This sends no second message.
+- The command line no longer loads asyncio when it starts, unless the command needs it, so it starts a little sooner.
+
+### Fixed
+- An interrupted open of the memory store no longer leaves a writer counted that is not there. Before, the lock file could stay after the last writer in that process closed (#2063).
+
+## [1.6.43] - 2026-12-28
+
+### Changed
+- The Stop hook puts a finished turn in the queue instead of writing to the database, so a busy database no longer slows the end of a turn. Answers under 30 characters are still left out.
+- New notes from a subfolder or a worktree are filed under their repository when the session names its folder or the folder's name leaves no doubt. This also works after the worktree is gone. Otherwise the old name stays. Folders that differ only in punctuation, such as `site.com` and `site-com`, cannot be told apart. Older notes keep their old project name.
+- BrainLayer now needs apsw 3.49.0 or later.
+
+### Fixed
+- A search limited by a common tag and a common day ranks the few notes that have both instead of missing them. If the match takes too long or finds too many, the search works as before and can still miss some. The answer does not say so, but it is not reused for a repeated search.
+- The queue cleanup checks that the database is still the current one before and after it removes queued notes. If the database was swapped meanwhile, the notes go back for replay. A partly finished queue file needs hard links for this. A replay that keeps failing can delay that session's later notes, and only the drain log shows it. Replaying a retired enrichment update can restore an older summary.
+- A finished turn whose answer quotes a checkpoint marker is saved. A prompt that asks for a checkpoint is still left out.
+- An enrichment replay that is interrupted during a write rolls that write back.
+- BrainBar's Last store shows whether a queued save succeeded, also when its client left before the write finished.
+- An update looks at a stray BrainBar copy again before it asks it to quit, and waits for copies it already asked.
+
+## [1.6.42] - 2026-12-28
+
+### Changed
+- `brainlayer doctor` counts missing vectors and checks their age in one pass per time window.
+- Outbound telemetry uses fixed categories, including index stages, plus measurements and short machine hashes. File names and messages stay local.
+- BrainBar retries search helper warm-up automatically after an update, so the first search no longer has to start it.
+- BrainLayer clients verify that local services run as your user before sending a request.
+- BrainBar answers saves without making callers wait for older queued notes to replay.
+
+### Fixed
+- BrainBar's look at its waiting notes no longer makes an empty folder where the store's folder was moved away. The notes are stored once the folder is back.
+- `brainlayer health-check` reports three search helper failures without a successful helper response even when BrainBar still answers.
+- Maintenance and writer locks retry a timed-out process check once on busy Macs.
+- BrainBar falls back to its database when the search helper fails, rejects negative result counts and treats zero as five.
+- Searches that combine two lookups now say which one failed and return the first error if both fail.
+- BrainBar keeps recognizing the last complete list of names when a database refresh is interrupted.
+- Repeating a search after a failed ranking lookup now retries immediately instead of reusing a weaker result for a minute.
+- `reembed-backfill` skips a note whose vector cannot be written for the rest of the run, finishes the other notes and exits with code 1 so you can retry. It stops after the batch that reaches 200 failures in a row.
+- Health checks now report a folder or an access error at the store path and hold repairs until the store returns.
+- BrainBar keeps answering other clients’ pings and searches while a queued save waits for the file lock.
+
+## [1.6.41] - 2026-12-28
+
+### Changed
+- `brainlayer pause` preserves earlier holds and reports supervisor-owned jobs. Use `resume --label` to lift just one hold.
+- BrainBar’s own search finds file mentions and exact-path edits when the helper is away, busy, too slow or finds nothing.
+
+### Fixed
+- Python saves explain skipped replacements and keep notes that quote JSON-RPC messages, including after a queue retry. Health explains how to recover refused saves, and a refused fallback stays in its original file.
+- When the store is missing, search timeouts no longer restart the helper or trigger a false repeated-repair alarm.
+- Python saves and queue retries keep both notes when replacing a personal note requires confirmation.
+- Search and entity facts now show notes that quote a JSON-RPC message; a note that is nothing but one such message stays hidden.
+- When a known store is missing at startup but its folder and marker remain, BrainBar queues new notes and resumes automatically when the store returns.
+- BrainBar updates clear queued backups when an older copy is already gone from disk and LaunchServices.
+- Supervised job logs are capped again, with a whole-file snapshot before the first cut above 50 MiB and fewer repeated T3 alarm lines.
+
+## [1.6.40] - 2026-12-27
+
+### Added
+- `brain_search` takes `date_from` and `date_to`: a day or a time on this Mac's clock, both ends included. A wrong date is an error, never an empty answer.
+- An optional record of agents' search questions on one Mac, to test search changes on. It is off by default, ends on a day you set and leaves out private questions; see `docs/configuration.md`.
+- New default folders are private to your account when BrainLayer or its hooks create them. Existing ones become private when BrainBar or the drain next starts.
+
+### Changed
+- A search by meaning with a tag or a date range ranks every note that fits, up to 20,000 notes, so matches for a rare tag are no longer cut off.
+- On startup, the drain stores waiting notes first and checks fallback files in the background. Busy markers retry on the next sweep.
+- BrainBar retries if the store changes while opening, explains replacements even when SQLite reports a disk I/O error, and queues affected saves.
+- When an entity search falls back, its logs and telemetry leave out the question and the entity name.
+- The drain waits when a store it has seen goes missing and keeps queued notes if it detects a replacement before cleanup.
+- Other writers can keep saving notes while a healthy store checks tags and search indexes on open.
+- Consolidation updates unchanged helpers from earlier releases and preserves local edits for manual review.
+- Health and doctor flag held notes after a failed origin check. A damaged hold file no longer blocks unrelated notes.
+- BrainBar search and person cards hide ended relationships and facts from hidden or retired notes.
+- Waiting notes keep their identity across retries, replacements save even when the old note is missing or personal, and exact searches follow repeated notes’ receipts.
+- New watcher notes in a batch reach the store sooner when the queue is draining cleanly.
+- The daily T3 audit checks exact text matches once per message before looking for split chunks in each conversation.
+- The drain still checks for work every half second by default and refreshes an unchanged empty queue heartbeat every five seconds.
+- BrainBar refreshes menu activity counts from a shorter read and reuses recent timestamps between writes.
+- BrainBar's window measures its pages again only when something that decides their height changed. A hidden window is fitted while hidden, at the latest a quarter of a second after the last change.
+
+### Fixed
+- The T3 reader skips refused messages and keeps saving later messages and threads.
+- A scheduled prompt that T3 joins under its own marker is no longer read as the owner's words.
+- T3 import and audit now recognize words across scripts. In Hebrew, English and other languages, they also recognize complete sets of session rows when the watcher drops a short closing line or joins prose around code. Existing copies stay in place.
+- Decay now rejects batch sizes below 1 before opening the database.
+- BrainBar keeps answering pings while a backup or another writer delays recording a subscriber notification.
+- The watcher skips closed system reminders and recognized machine paragraphs when tagging corrections, including across long message splits.
+- BrainBar refuses reads and changes against a replaced store, queues new notes, and holds automatic health-check restarts while the file is missing. Restart BrainBar after restoring a different file.
+
+## [1.6.39] - 2026-12-26
+
+### Changed
+- A failed search check leaves BrainBar running during a live backup copy. A new backup can clear a closed, unfinished copy older than an hour before checking disk space. Scheduled backups log each cleanup decision in the gate log. Retries leave the files in place.
+- The watcher pauses reads for deferred files while other sessions keep indexing. Watcher health reports retained entries under `catch_up.deferred` and counts unread bytes paused for T3 linkage separately from lag (#672).
+- Python now scrubs secrets from store content, tags, project and nested metadata before writing either queue, including agent fallback notes. Fallback appends no longer reread the backlog (#695).
+- BrainBar skips unrelated process details and counts the last 24 hours of agent writes in SQLite during dashboard refreshes.
+- BrainBar no longer scans search indexes while saving, archiving, replacing or replaying notes (#697).
+- Daily backups reject snapshots that lose more than 10% of notes and keep older copies for recovery (#681).
+- Tests for concurrent reads, tooltip timing and socket queues now isolate the conditions they check.
+- Nightly maintenance keeps health-check available to restore stopped services after a crash, reports removed jobs once, and preserves an operator’s fleet watchdog pause. Scrub failures name services that could not restart.
+- Scheduled indexing skips model work when matching text already has a vector. On busy Macs it checks later files and computes one batch every five minutes.
+- Failed or interrupted store opens now release their SQLite connections and writer locks before retrying or returning an error.
+- A store that is dropped without being closed now releases its database files, and a closed store its memory, instead of both staying until the program ends.
+- Scheduled M1 snapshots check for a free slot every 15 seconds and recognize an already verified backup from earlier today. Pending copies keep their original machine and Drive folder.
+- Fallback notes from tracked files require the repository folder to be named in `scopes.yaml` and use its mapped project. Replay and status list held notes. The drain saves held lines in separate .held files so other writes can proceed. Status counts those files.
+- BrainBar separates incomplete queue tails, rejects NUL in notes, preserves distinct recipients and deferred lookups, and stores directly during queue contention. If only queueing is possible, a two-second append lock timeout keeps nothing and returns `ERROR`. Replay stops at the first SQLite lock. Python replay preserves Unicode separators, `brainlayer flush` keeps non-object JSON lines and `brainlayer status` counts damaged pending lines.
+- The watcher and Python memory store now keep distinct Hebrew, mixed-language and symbol-only notes separate while recognizing repeats of older notes. Near matching stops for any note with a non-Latin or accented letter, even “café” in an English sentence.
+- Transcript coverage flags missing reports for completed nights and rewritten sessions, checks databases on private copies, and keeps looking for gaps when a tool is inaccessible. Test copies and unrelated private folders no longer trigger the three-night alarm.
+- Transcript backups keep unmarked scratch folders, clear stale upload markers, retry unconfirmed nightly archives even after source rotation, and protect the free-space reserve while packing older sessions.
+- The watcher skips malformed text blocks, drops reverted holds on rewind, alerts on held notes, keeps other sessions catching up, saves scrubbed plain text when classification or chunking fails, and detects same-size rewrites after an interrupted poll.
+- `repair-vectors` checks the repair file before undo, keeps undo available when only a text hash differs, refuses stale copies on resume, checks disk space before each write batch, and counts only successful repairs toward `--limit`.
+- BrainBar limits primary word searches to 600 ms across search, think and recall, and warns when results may be incomplete.
+- Keyword search now reads exact opening matches from the same snapshot as the other hits and retries on the next request if time ran out before that lookup.
+- Search keeps facts from visible merged duplicates and finds visible mentions of hidden or retired IDs. BrainBar filters person memories, listed tags and unread counts by search visibility and preserves exact tag spelling. Python context requests report unsupported filters.
+- BrainBar keeps the last text counts and their time visible during refresh, avoids false gaps when notes arrive, and releases its database read between batches so the write log can reset.
+- Prompt entity cards skip archived, superseded and merged notes. A missing `BRAINLAYER_DB` file now leaves the default database untouched. Paths starting with `~/` resolve under the user’s home folder.
+- Macs without five-minute snapshot recovery retry a failed store snapshot after 15 minutes and then 60 minutes, with at most three attempts per scheduled backup and a last retry by 23:18 local time by default.
+- The search helper now follows a restored database without a restart and refuses to answer while the replacement cannot be opened. BrainBar's own fallback search still needs the restart that the restore steps ask for.
+- `reembed-backfill` now skips notes edited, made ineligible, or given a vector during encoding so an older vector cannot overwrite a newer one.
+- BrainBar's backup notices now say which copy is late, the database or the conversations, name the tools whose files are not in any backup, and show a missing conversations copy beside a signed-out Google Drive.
+- Session backups now include Grok daemon metadata. Coverage reports pending T3 and Cursor files separately from missed sessions.
+- The drain reads end-of-turn notes that a Stop hook leaves in the queue: it keeps their folder, prompt mark and edge spaces, and stores an answer that quotes a JSON-RPC line. No released hook writes them yet.
+
+## [1.6.38] - 2026-12-26
+
+### Changed
+- A new session starts with the notes saved for its repository in the last 14 days, newest first, instead of old lines that share the repository's name. When the store is slow it shows what it found in time.
+- Queue draining checks for duplicates before taking the write lock so other writers spend less time waiting.
+- Masking of keys, tokens and passwords in notes that are already stored can be rehearsed, run in small steps and undone; ID and bank account numbers stay readable. Nothing is masked until somebody starts it (#2048).
+- With the supported local BGE model, the search helper gave its first full answer in a median 1.14 seconds, down from 4.60 seconds on 180,000 invented notes in the #2045 benchmark.
+- `brew upgrade --cask` opens BrainBar again after the upgrade when the cask quits it. That copy blocked `brainlayer brainbar activate`, which then stopped the daemon too, until a person quit the copy. An activation that somebody starts now asks such a copy to quit first. If the copy does not quit, activation names it and leaves the services as they are.
+- Doctor and nightly vector checks skip setup on healthy stores and still repair outdated search triggers. Full startup skips complete tag and search pointer refills.
+- BrainBar reads indexes and rechecks changed notes for its search coverage figures, avoiding repeated scans of every note while idle (#2050).
+- BrainBar recognises its own Drive sign-in updates so a status check no longer starts a loop of new checks (#2040).
+- The session check no longer turns red for source copies, test data and runtime packages that T3, tokenlayer and Codex keep on disk, for skill-creator's test runs, Grok Bot's crash records or FaceTime. Codex's thread history store and the files attached to T3 messages are not backed up yet; the check names them as waiting for a decision. The nightly transcript backup now also takes Antigravity's prompt history and conversation summaries.
+- Scoped Python push tests now include source-wide writer checks, including both names of a renamed file (#2049).
+- An eligible scheduled job (excluding indexing) cut off by a restart is tried again the same day instead of waiting for its next scheduled time, at most twice per run. A backup whose snapshot still verifies for the destination continues with the upload.
+- Macs without five-minute snapshot recovery retry a failed store snapshot after 15 minutes and then 60 minutes, with at most three attempts per scheduled backup and a final cutoff at 23:58 local time.
+- Fast search now fits up to 7,340,032 notes. Doctor and BrainBar warn at 85% of either the note limit or the limit on allocated slots (#2057).
+- Python writes reuse SQL fingerprints and stop tracing finished transactions to avoid growing overhead on reused connections.
+- BrainBar checks for build changes every five seconds without starting Python each time a ready installation is unchanged. It repeats the full check within three minutes.
+- The release check now rejects Homebrew formula drift and requires the exact package-specific reason for an older BrainBar cask.
+- Stop treating T3 agent messages, task results, scheduled prompts, PR watch updates and system notifications as user corrections.
+- Scrub secrets before queueing failed stop-hook writes and emitting alarm text. If scrubbing fails, withhold the text and record the failure.
+- Incremental T3 imports read only new and changed messages of threads they have checked before, also while the session grows.
+
+## [1.6.37] - 2026-12-26
+
+The times below are the middle of repeated runs on an M4 with invented notes, on a busy machine, each pull request measured alone. None of them was measured on an installed Mac.
+
+### Changed
+- The memory look-up before each prompt reads only the names that the words of this prompt can match, instead of all names, and prints the same text. The whole hook went from 78-107 to 36-59 ms. **The package does not contain the two changed hook files. They are copied by hand, and until then an installed Mac keeps its old hook.** The package alone brings one part of the gain, also to the old hook: a library of about 30 ms is loaded only for a prompt with a Hebrew word (#2039).
+- A search reads the nearest notes only until its list is full, reads their vectors once instead of twice, and goes through the known names once instead of once per word. Ids, order and scores stay the same. With 500,000 notes a whole request went from 363 to 244 ms in one run and from 561 to 359 ms in another. A question of common words gains less. The time log names three more stages, and BrainBar must be updated too to show them (#2041).
+- A question that looks like a file name, such as `main.py`, and questions with "history of", "how did i" or "where was i" now use the search helper's in-memory copy of the vectors too. Answers stay the same, except that on a store without SQLite's statistics notes at exactly the same distance can change places. With 509,000 notes a file question went from 820-1,000 to 150-223 ms. These routes still ignore the caller's tag, source, date and importance filters, as before (#2044).
+- A search with a tag starts from the notes that have both the words and the tag, in the search helper and in BrainBar's own search. For up to 1,000 exact tag entries with text index pointers, the helper uses those entries so a tag like `bug` need not score every `bug-report`. A finished search gives the same ids, order and scores. With 500,000 notes the text part of a rare tag with a common word went from about 605 ms, where the time limit cut it off, to 6-9 ms. A common tag with a long question can still be cut at the helper's 600 ms. The answer then carries a mark for that, but only for a client that asked for the timing data; any other client is not told. The older way still runs when more than 200,000 notes have both, for a tag without a letter or digit, and in the search helper for a tag that JSON may hold as something else than text, such as `1` or `1.5`. Search by meaning still looks for the tag only among the nearest notes and can miss some (#2043).
+- The text part of a plain question in the search helper scores only the notes that can reach the list. A finished search gives the same ids and order. With 500,000 notes, 12 plain questions went from 189-214 to 96-119 ms. Questions of two or three words gain little, and a question of only common words can still run out of its 600 ms. When the significant words exceed 500,000 matches together and the rarest has 20,001–180,000, the helper first ranks notes with that word and another significant word. If the clock stops while reading notes, completed batches can still contribute. BrainBar's own search is not changed by this (#2042).
+
+### Fixed
+- The weekly decay job now skips notes archived or replaced while a batch is running, including in dry-run counts.
+
+## [1.6.36] - 2026-12-25
+
+### Changed
+- A search no longer waits for a whole batch of new notes to be embedded. The search helper answers waiting searches between the model's layers, one at a time, and the batch's vectors stay the same. Once searches have held a batch for 5 seconds it runs to its end, so new notes keep advancing, more slowly while searches keep coming. On an M4 with 180,000 invented notes, the middle search during a batch went from 2,582 to 246 ms on the processor and from 530 to 112 ms on the graphics chip. That is a bench, not an installed Mac (#2035).
+- After a write by another program, fast search reads only the chunks of binary vectors that got new notes instead of all of them, and it compares the vectors faster, with up to three threads. Results and their order stay the same. It still reads everything after a rebuild, a vacuum, a full writable open of the store, or when its own check fails. On an M4 with 400,000 invented notes, this one step after a new note went from about 50 to about 4 ms. That is a bench, not an installed Mac (#2036).
+
+### Fixed
+- BrainBar sends subscribed agents the note as it was stored, and `brain_update` answers with the tags as stored. Both used the text the caller sent, so a credential that was scrubbed from the store could still go out. When queued notes with the same text but different tags are replayed together, the subscribers of each now get a push, not only those of the first (#2027).
+- Release checks only, the app is unchanged: the release tests no longer fail when the test run is more than an hour old or because `uname` was missing from their test path, and five source files now select their own tests before a push instead of the full suite (#2030).
+
+## [1.6.35] - 2026-12-25
+
+### Added
+- `BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled` masks labelled ID and bank account numbers when text is stored. It is off by default, and notes already stored stay as they are. `brainlayer doctor` shows the value in effect (#2013).
+- `brainlayer mask-at-rest` (prepare, apply, verify, undo) replaces labelled credentials inside a store and can put them back. `apply` and `undo` are dry runs unless given `--apply` (#2017).
+- `brainlayer repair-vectors` (census, run, check, undo) repairs notes whose stored vector came from another model, which vector search cannot find. `run` and `undo` are dry runs unless given `--apply`, and `brainlayer doctor` warns about such notes. The two old BGE-M3 scripts and `reembed-backfill` now refuse to write another model's vectors into a store, and the offline ChromaDB importer embeds such vectors again and no longer stores zeros for a text it cannot embed (#2018).
+- The nightly transcript backup covers more agent tools, all listed in one table, and leaves out logins it recognizes by name. The health check turns red and names a tool whose sessions are not backed up. T3's own database and the Cursor app's `state.vscdb` are not covered yet (#2021).
+- The optional health relay sends critical alerts on after 5 minutes in plain words, repeats an open alert every 2 hours until someone acknowledges it, and says once when it clears. It can also call a webhook. The relay is installed separately; upgrading BrainLayer does not update it (#2023).
+
+### Changed
+- Fast search compares a query with one in-memory copy of the binary vectors instead of asking sqlite-vec each time, and keeps the same order for equal distances. It falls back to sqlite-vec when that copy cannot be used (#2012).
+- The Python test job in CI has a longer time limit (#2020).
+
+### Fixed
+- Fast search keeps the text matches it has already ranked when its 600 ms run out. A search of only common words can still end with no text matches (#2014).
+- The secret scrubber keeps finding names, and references that only name a setting, readable. It masks chat-bot tokens of the common shape without a label (#2015).
+- One slow `brain_search` no longer holds up other BrainBar clients. The local fallback stops after about 8 seconds and says that the search was cut short instead of answering "No results found" (#2016).
+- Writer telemetry and the watcher's archive check no longer drop SQLite's lock on the store while the same process is using it (#2019).
+- With personal-number masking on, a label and its number are also masked when they sit in neighbouring tags, and a bank word before a site name counts as a bank label (#2022).
+- Jobs that can hold the store's write lock, and the watcher, no longer run as macOS background jobs, which a busy Mac can starve while other writers wait. They give way through `Nice`, and an upgrade changes jobs that are already installed (#2024).
+- A BrainBar search test no longer fails by chance when another thread takes a connection number. The app is unchanged (#2025).
+- The daily backup's load limit follows the Mac's core count and the 5-minute load average. Once the last verified backup is more than 26 hours old (`BRAINLAYER_BACKUP_OVERDUE_HOURS`), a run no longer waits for load or memory pressure, and one alarm stays up until a new backup is verified. Low disk space or another job's lock can still stop it, and the alarm says so. A run that fails while the backup is that old raises the same alarm and says why. Only this Mac's own receipts count. A bad number in a `BRAINLAYER_BACKUP_HEAVY_*` setting logs a warning and uses the default instead of stopping every backup (#2026).
+
+## [1.6.34] - 2026-12-24
+
+### Added
+- The `brainlayer-scrub` command masks personal numbers it recognizes by their format. Stored memories stay unchanged (#2006).
+
+### Fixed
+- Nightly and weekly maintenance let recent writes drain from the queue before pausing other jobs. Deferred runs normally retry after nine minutes (#2009).
+- Fast search now gives full-text matching and the opening-words lookup a shared 600 ms, up from 50 ms (#2010).
+
+## [1.6.33] - 2026-12-24
+
+### Added
+- Create `~/.config/brainlayer/entity-cards-off` to hide entity cards in prompt hooks while keeping ranked notes. Cards are on by default (#2004).
+
+### Fixed
+- Interactive search finds a note by its opening words, including one- to three-word queries and notes saved before embedding, even when shorter partial matches crowd it out (#2002).
+- The secret scrubber catches labelled values in escaped JSON, both Notion token formats, values spanning scan windows, and a second labelled value beside a known token. Short `key` and `stable_key` identifiers stay readable (#2003).
+- The write queue now filters near-duplicate candidates to the incoming note's UTC week before ranking them. In a replay of 500 paired writes, mean and worst-case processing times fell while the median rose, excluding commits and embedding (#2005).
+
+## [1.6.32] - 2026-12-23
+
+### Fixed
+- When a search names a known entity, the notes now come from the normal ranked search instead of a separate entity-only search. The entity card, when requested, is added beside them instead of replacing them. (#2000)
+
+### Changed
+- The [search benchmark](scripts/search_latency_bench.py) distinguishes verified misses from answers found by a local fallback. The [latency guide](docs/search-latency.md) includes the 23 December runs on 1.6.31. (#1999)
+
+## [1.6.31] - 2026-12-22
+
+### Added
+- BrainBar measures each stage of every search. Clients receive timings in `result._meta.ms` only when they set `params._meta["brainlayer/timing"]` to JSON `true`. All other search replies stay unchanged.
+- `initialize` now reports the app's build commit in `serverInfo.gitCommit`.
+- [The search benchmark](scripts/search_latency_bench.py) runs 50 fixed questions through the installed client. See [Measuring BrainBar search latency](docs/search-latency.md) for instructions and how to read the results.
+
+This release measures search latency. It does not make search faster.
+
+## [1.6.30] - 2026-12-22
+
+### Fixed
+- A job that died on December 19 left the first M4 slot locked, so the daily backup deferred on December 20 and 21. On an Apple M4 (or with `BRAINLAYER_BACKUP_HEAVY_HOST=m4`) and the default locks, the backup now tries the second slot when the first is held. It still defers if both are held and never reclaims either lock. BrainBar now says when a stopped job still holds a slot; the backup log names each slot and what is known about its holder (#1994).
+- A queued upload that finds its snapshot already verified on Drive now finishes successfully without reporting “Database backup failed”. CI now runs the backup model check when any pinned backup source changes (#1995).
+
+## [1.6.29] - 2026-12-11
+
+### Keep the search helper on CPU while nobody is at the Mac, and warn when the Drive backup is late
+
+- The BrainBar search helper loads its MPS copy of the embedding model only while someone is using the Mac (#1992). After `BRAINLAYER_HYBRID_MPS_PRESENT_IDLE_S` (default 600 s) with no keyboard or mouse input, or when the idle time cannot be read, queries and batches run on the CPU copy and a loaded MPS copy is released. On an unattended Mac the helper therefore embeds and indexes on CPU (the in-process passage fallback, used only when the helper is unavailable, still encodes on MPS when available): the M1's daily 14:00 index pass commits about 5,000-6,000 chunks instead of about 10,000, so its backlog shrinks more slowly. `BRAINLAYER_HYBRID_MPS_POLICY=always` restores the 1.6.28 behaviour; `never` keeps the helper on CPU.
+- When today's local backup is verified and its Drive copy is still unverified after `BRAINLAYER_BACKUP_DRIVE_LATE_HOURS` (default 6), BrainBar shows one amber `backup-drive-late` notice; it clears when Drive verifies or hands off to the midnight missed-day warning (#1991).
+- Changed from 1.6.28: an unreadable `job-alerts.json` (a read error, invalid JSON, or JSON that is not an object) is no longer replaced at midnight by a file holding only the missed-day alert (which lost every other alert in it). That file is left byte-identical, a warning names it, and the missed day stays queued until a tick finds the file readable (#1991). A valid object with one damaged entry (for example `{"other-job": 1}`) is not protected: the next alert write still drops that entry.
+
+## [1.6.28] - 2026-12-11
+
+### Halve BrainLayer's memory: one embedder per Mac, leak fixes, a memory scoreboard
+
+- Each Mac keeps one embedding model: the BrainBar search helper serves embeddings for the other BrainLayer processes, holds a CPU copy when idle, and releases its MPS copy after `BRAINLAYER_HYBRID_IDLE_UNLOAD_S` (300 s) without use (#1986). A manual `brainlayer reembed-backfill` run still loads its own model while it runs.
+- BrainBar no longer holds every BrainBus line in memory, and frees a closed window's views (#1988).
+- `scripts/memory_scoreboard.py` reports BrainLayer processes' memory, read-only, on either Mac; failed probes mark totals partial instead of reading as zero (#1984).
+- A backup that keeps deferring behind the heavy-work gate raises one alarm (#1987).
+- The calendar index survives a reboot instead of re-embedding everything (#1989). A checkpoint written by an older release still replays once after this upgrade, and a system without file birth times replays when its device identity changes.
+- The retirement guard keeps working when httpx is not installed (#1985).
+
+## [1.6.27] - 2026-12-09
+
+### Keep failed schedule edits and identify BrainLayer to MCP clients
+
+- A failed BrainBar schedule Save keeps the user's edit and shows the error, including when saving an On/Off change (#1979). If another client changed the schedule first, the Save reports the conflict and shows the newer schedule instead of the edit.
+- MCP `initialize` identifies BrainLayer with its title, description, website, purple SVG icon and release version, while preserving the `brainbar` server name and both backup status fields. The registry manifest carries valid package arguments and socket configuration; `brainlayer mcp-stdio-bridge` launches the existing bridge, and the README carries the PyPI ownership marker for a later MCP registry publication (#1981).
+
+## [1.6.26] - 2026-12-07
+
+### Keep slow BrainBar searches alive and admit overdue M4 backups
+
+- The health-check canary and its heal ping use the intended 10-second default, covering the 6-second hybrid search budget plus 4 seconds of margin. Memory pressure holds both helper recycling and daemon restarts, and local heal logs record the pressure level and ping outcome (#1977).
+- Dated M4 backup retries measure their six-hour pressure window from the scheduled due time, so same-day retries past that window can run while disk and lock checks still apply. On macOS, backup admission uses the kernel memory-pressure level instead of retained swap usage; BrainBar describes that wait as “this Mac is busy.” Non-macOS swap gating is unchanged (#1978).
+
+## [1.6.25] - 2026-12-06
+
+### Schedule BrainLayer jobs individually in BrainBar and the CLI
+
+- In BrainBar Jobs, set each scheduled job's time and On/Off state and save it independently. Each row explains what its job does and shows the next run from the saved schedule. Always-running jobs explain why they have no schedule, and Backups describes what it backs up (#1975).
+- Use `brainlayer schedule list --schema 2` and `brainlayer schedule set --schema 2` for per-job schedules, including the weekday for weekly jobs. Every schema 2 save must pass the row's current revision with `--if-revision`; a save without one is refused. The shared schema 1 schedule stays available to older clients until the first schema 2 save; after that it is read-only, even if the job times later match again (#1973).
+
+## [1.6.24] - 2026-12-05
+
+### BrainBar's tabs, Activity chart and agents read cleanly, and scheduled M4 backups run first
+
+- The Activity chart draws saves, session lines and reads on one scale with one labelled axis, so a taller mark always means a bigger number (#1968).
+- On macOS 26 and later, the tab strip's empty padding at both ends is trimmed so it no longer exceeds the gap between tabs (#1969).
+- Pressing on the tab strip, dragging and letting go lands on the tab under the pointer in one motion, including past the end of the strip. Only one highlight shows at a time, and hovering another tab no longer shows a second pill (#1971).
+- The "Your agents" popover shows each provider's logo, as the pipeline strip does, and names the Cursor provider "Grok Build" (#1970).
+- The scheduled M4 database snapshot runs before indexing, and a deferred snapshot is retried the same day (#1965).
+- A Homebrew update that breaks Node no longer stops BrainBar; the update receipt reports the failure while the verified BrainBar keeps running (#1960).
+- Equivalent local pre-push runs share one passing full-suite result, and two timing checks tolerate slow runners (#1964, #1963).
+
+## [1.6.23] - 2026-12-04
+
+### BrainBar tracks swipe progress and BrainLayer makes backup schedules editable
+
+- BrainBar's tab highlight moves with the page during a horizontal swipe. It settles with the page on release and returns with it when the swipe is cancelled (#1955).
+- Use `brainlayer schedule list` and `brainlayer schedule set backup` to choose a maintenance and backup time, turn automatic runs off or on, or restore the default. Schedule changes are recoverable and refuse to run during maintenance. Saved settings survive keg upgrades, and BrainBar shows a verified disabled schedule as Off (#1956).
+- In BrainBar’s Backups and Jobs pages, change the backup time and turn automatic runs off or on. Changes save in the order you make them, and the reason for a failed save stays visible (#1957).
+
+## [1.6.22] - 2026-12-03
+
+### BrainBar uses native tabs and gives each Activity chart its own scale
+
+- A slow horizontal swipe tracks only as far as the neighbouring page and settles on the page the selection shows (#1949).
+- The page tabs and the 1 h / 3 h / 24 h Activity switch use one native segmented control. macOS draws selection, press and focus (#1950).
+- The Diagnostics window uses BrainBar's shared palette and type. Light mode uses the app background, and clipboard failures use the same red as other errors (#1952).
+- Overview → Activity shows saves and reads by agents in the upper chart and session lines in the lower chart. Each chart has its own scale (#1947).
+- CI allows the hosted macOS Swift job to run for up to 45 minutes (#1951).
+
 ## [1.6.21] - 2026-12-03
 
 ### The watcher publishes health snapshots during long polls and `doctor --read-only` skips write probes and alarm emission

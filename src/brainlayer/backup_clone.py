@@ -31,11 +31,10 @@ class CloneIntegrityError(CloneUnavailable):
 
 
 def divergence_allowance_bytes() -> int:
+    from .backup_budget import setting
     from .backup_heavy_gate import _number
 
-    rate = float(os.environ.get("BRAINLAYER_BACKUP_CLONE_WRITE_BYTES_PER_SECOND", DEFAULT_WRITE_BYTES_PER_SECOND))
-    if not math.isfinite(rate) or rate < 0:
-        raise ValueError("BRAINLAYER_BACKUP_CLONE_WRITE_BYTES_PER_SECOND must be finite and nonnegative")
+    rate = setting("BRAINLAYER_BACKUP_CLONE_WRITE_BYTES_PER_SECOND", DEFAULT_WRITE_BYTES_PER_SECOND, zero_ok=True)
     return math.ceil(rate * _number("EXPECTED_SNAPSHOT_SECONDS", 2400))
 
 
@@ -48,12 +47,9 @@ def budget(source: Path) -> dict[str, int]:
 
 
 def host_reserve_bytes() -> int:
-    from .backup_heavy_gate import _host
+    from .backup_heavy_gate import _host, host_free_gib
 
-    reserve = float(os.environ.get("BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB", 40 if _host() == "m4" else 0))
-    if not math.isfinite(reserve) or reserve < 0:
-        raise ValueError("BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB must be finite and nonnegative")
-    return math.ceil(reserve * 1024**3)
+    return math.ceil(host_free_gib(_host()) * 1024**3)
 
 
 class SpaceGuard:
@@ -82,7 +78,8 @@ class SpaceGuard:
             raise CloneUnavailable(f"clone host free-space reserve breached: has {free}, needs {self.minimum_free}")
 
 
-def supported(source: Path, directory: Path) -> bool:
+def supported(source: Path, directory: Path, strict_probe: bool = False) -> bool:
+    """Health can distinguish a failed probe from a known non-APFS volume."""
     method = os.environ.get("BRAINLAYER_BACKUP_SNAPSHOT_METHOD", "auto")
     if method not in {"auto", "vacuum"}:
         raise ValueError("BRAINLAYER_BACKUP_SNAPSHOT_METHOD must be auto or vacuum")
@@ -115,6 +112,8 @@ def supported(source: Path, directory: Path) -> bool:
     except TimeoutError:
         raise
     except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException):
+        if strict_probe:
+            raise
         return False
 
 

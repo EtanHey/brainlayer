@@ -19,6 +19,36 @@ FIXTURES = Path(__file__).parent / "fixtures/observability"
 NOW = datetime(2026, 9, 13, 12, tzinfo=UTC)
 
 
+def test_retention_status_reuses_only_identical_sources(tmp_path, monkeypatch):
+    source = Path(observability_backup.jsonl_backup.__file__)
+    local = tmp_path / source.name
+    local.write_bytes(source.read_bytes())
+    daily = tmp_path / "backup_daily.py"
+    safe = source.with_name(daily.name).read_text(encoding="utf-8")
+    daily.write_text(safe, encoding="utf-8")
+    monkeypatch.setattr(observability_backup.jsonl_backup, "__file__", str(local))
+    inspect = observability_backup.inspect_jsonl_retention_invariant
+    calls = 0
+
+    def counted(source, *, backup_daily_source):
+        nonlocal calls
+        calls += 1
+        return inspect(source, backup_daily_source=backup_daily_source)
+
+    monkeypatch.setattr(observability_backup, "inspect_jsonl_retention_invariant", counted)
+    assert observability_backup._retention_status() == "PASS"
+    assert observability_backup._retention_status() == "PASS"
+    assert calls == 1
+
+    daily.rename(tmp_path / "unavailable.py")
+    assert observability_backup._retention_status() == "unknown"
+    daily.write_text(safe, encoding="utf-8")
+    assert observability_backup._retention_status() == "PASS"
+    daily.write_text(safe.replace("md5Checksum", "missingHash"), encoding="utf-8")
+    assert observability_backup._retention_status() == "FAIL"
+    assert calls == 2
+
+
 def test_chunk_stage_seconds_are_accepted_by_backup_contracts(tmp_path):
     timings = backup_daily._ChunkStageTimings().data
     env, recorder = _two_copy_env(
@@ -341,6 +371,60 @@ def test_active_job_alert_enters_backup_health_surface_from_supplied_env(tmp_pat
         return row
 
     assert build_backups_section(env=env, record_input=future_record, now=NOW)["state"] == "unmeasurable"
+
+
+def test_missed_backup_explanation_remains_visible_with_a_transient_alert(tmp_path):
+    alerts = tmp_path / "alerts.json"
+    missed = "2026-12-04 database backup missed. Snapshot unconfirmed. Drive verification unconfirmed."
+    alerts.write_text(json.dumps({"backup-daily": "Database backup waiting", "backup-missed-day": missed}))
+    env = {**_env("healthy-dev"), "BRAINLAYER_JOB_ALERT_PATH": str(alerts), "BRAINLAYER_DB": str(tmp_path / "db")}
+
+    def record(path, **kwargs):
+        return {"path": str(path), "status": kwargs.get("status", "read")}
+
+    result = build_backups_section(env=env, record_input=record, now=NOW)
+    assert result["error_type"] == "job_alert:" + missed
+
+
+def test_drive_late_warning_outranks_a_transient_alert_but_not_a_missed_day(tmp_path):
+    alerts = tmp_path / "alerts.json"
+    late = (
+        "2026-12-09 database backup: Drive copy late. Snapshot verified (captured 2026-12-09T14:30:00+02:00); "
+        "Drive verification still unconfirmed 6 h later."
+    )
+    missed = "2026-12-08 database backup missed. Snapshot unconfirmed. Drive verification unconfirmed."
+    env = {**_env("healthy-dev"), "BRAINLAYER_JOB_ALERT_PATH": str(alerts), "BRAINLAYER_DB": str(tmp_path / "db")}
+
+    def record(path, **kwargs):
+        return {"path": str(path), "status": kwargs.get("status", "read")}
+
+    alerts.write_text(json.dumps({"backup-daily": "Database backup waiting", "backup-drive-late": late}))
+    assert build_backups_section(env=env, record_input=record, now=NOW)["error_type"] == "job_alert:" + late
+    alerts.write_text(
+        json.dumps({"backup-daily": "Database backup waiting", "backup-drive-late": late, "backup-missed-day": missed})
+    )
+    assert build_backups_section(env=env, record_input=record, now=NOW)["error_type"] == "job_alert:" + missed
+
+
+def test_live_deferral_alarm_outranks_the_waiting_line_and_a_missed_day(tmp_path):
+    alerts = tmp_path / "alerts.json"
+    missed = "2026-12-08 database backup missed. Snapshot unconfirmed. Drive verification unconfirmed."
+    alarm = "Backup alarm: the database snapshot has deferred 72 times over 6.0 h behind the heavy-work gate"
+    alerts.write_text(
+        json.dumps(
+            {
+                "backup-snapshot": "backup waiting behind the heavy-work gate since 2026-12-09T15:20:55+02:00: x",
+                "backup-missed-day": missed,
+                "backup-snapshot-deferral-alarm": alarm,
+            }
+        )
+    )
+    env = {**_env("healthy-dev"), "BRAINLAYER_JOB_ALERT_PATH": str(alerts), "BRAINLAYER_DB": str(tmp_path / "db")}
+
+    def record(path, **kwargs):
+        return {"path": str(path), "status": kwargs.get("status", "read")}
+
+    assert build_backups_section(env=env, record_input=record, now=NOW)["error_type"] == "job_alert:" + alarm
 
 
 def test_usable_expiring_consent_does_not_force_backup_error(tmp_path, monkeypatch):
@@ -777,8 +861,9 @@ def test_nonzero_unrecognized_launchd_exit_is_unmeasurable(monkeypatch: pytest.M
     assert "['launchctl', 'print', 'gui/" in result["reason"]
 
 
-def test_jsonl_writer_override_controls_reader_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_jsonl_writer_override_controls_reader_default(tmp_path: Path) -> None:
     env, recorder = _command_env(tmp_path)
+    env["BRAINLAYER_OBSERVABILITY_LAUNCHD_OUTPUT"] = str(FIXTURES / "launchd/healthy-dev.txt")
     writer_path = tmp_path / "writer-jsonl.log"
     writer_path.write_bytes((FIXTURES / "logs" / "healthy-dev" / "jsonl-backup.log").read_bytes())
     env.pop("BRAINLAYER_OBSERVABILITY_JSONL_BACKUP_LOG")
@@ -846,7 +931,9 @@ def test_subprocess_error_keeps_document_measured_except_for_backups(
 
 def test_empty_jsonl_writer_override_is_unset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     env, recorder = _command_env(tmp_path)
-    env.pop("BRAINLAYER_OBSERVABILITY_JSONL_BACKUP_LOG")
+    env["BRAINLAYER_OBSERVABILITY_LAUNCHD_OUTPUT"] = str(FIXTURES / "launchd/healthy-dev.txt")
+    default_log = Path(env.pop("BRAINLAYER_OBSERVABILITY_JSONL_BACKUP_LOG"))
+    monkeypatch.setattr(observability_backup.jsonl_backup, "DEFAULT_LOG_PATH", default_log)
     env["BRAINLAYER_JSONL_BACKUP_LOG_PATH"] = ""
 
     result = build_backups_section(env=env, record_input=recorder, now=NOW)
@@ -1149,8 +1236,8 @@ def _db_receipt(created_at: str, name: str, **extra: object) -> dict[str, object
     }
 
 
-def _assert_backups_schema(result: dict[str, object]) -> None:
-    for version in ("v1", "v2"):
+def _assert_backups_schema(result: dict[str, object], versions=("v1", "v2")) -> None:
+    for version in versions:
         schema = json.loads((FIXTURES / f"observability-schema.{version}.json").read_text())
         jsonschema.validate(result, {"$defs": schema["$defs"], "$ref": "#/$defs/backups"})
 

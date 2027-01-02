@@ -610,7 +610,7 @@ final class BrainBarDashboardSnapshotTests: XCTestCase {
             AgentPresence(family: .cursor, count: 1),
             AgentPresence(family: .gemini, count: 1),
         ])
-        XCTAssertEqual(activity.runtimeRowText, "15 sessions · 11 Claude · 2 Codex · 1 Gemini · 1 Cursor")
+        XCTAssertEqual(activity.runtimeRowText, "15 sessions · 11 Claude · 2 Codex · 1 Gemini · 1 Grok Build")
         let collector = BrainBarDashboardFixture.makeCollector(.live, agentActivity: activity)
         for width: CGFloat in [760, 960, 1_280] {
             let panelState = BrainBarDashboardPanelState()

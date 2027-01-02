@@ -141,12 +141,32 @@ def test_prompt_hook_fts_paths_never_return_agent_thinking(writer):
     assert fallback == []
 
 
+@pytest.mark.parametrize("name", ["notes.db", "notes#?%20.db"])
+def test_fallback_retired_notes_do_not_take_the_limit(tmp_path, name):
+    path = tmp_path / name
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE chunks(id PRIMARY KEY, content, importance, project, tags, created_at,
+                            archived_at, superseded_by, aggregated_into);
+        CREATE VIRTUAL TABLE chunks_fts USING fts5(chunk_id UNINDEXED, content);
+        INSERT INTO chunks VALUES
+            (1,'needle needle',1,NULL,NULL,NULL,1,NULL,NULL),
+            (2,'needle needle',1,NULL,NULL,NULL,NULL,4,NULL),
+            (3,'needle needle',1,NULL,NULL,NULL,NULL,NULL,4),
+            (4,'needle',1,NULL,NULL,NULL,NULL,NULL,NULL);
+        INSERT INTO chunks_fts SELECT id,content FROM chunks;
+    """)
+    conn.close()
+    hook = _load_hook("brainlayer-prompt-search.py")
+    assert [row["id"] for row in hook.run_fts_search(str(path), ["needle"], 1)] == [4]
+
+
 def _hidden_class_fixture_db() -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     conn.executescript(
         """
         CREATE TABLE chunks (id TEXT, content TEXT, importance REAL, project TEXT, tags TEXT, created_at TEXT,
-            content_type TEXT, superseded_by TEXT, aggregated_into TEXT, archived_at TEXT, source_class TEXT);
+            content_type TEXT, superseded_by TEXT, aggregated_into TEXT, archived_at TEXT, source_class TEXT, source TEXT DEFAULT 'mcp');
         CREATE VIRTUAL TABLE chunks_fts USING fts5(chunk_id UNINDEXED, content, tags);
         CREATE TABLE kg_entity_chunks (entity_id TEXT, chunk_id TEXT, relevance REAL);
         """
@@ -161,7 +181,7 @@ def _hidden_class_fixture_db() -> sqlite3.Connection:
         content = f"brainlayer decision HiddenClassNeedle {chunk_id}"
         conn.execute(
             "INSERT INTO chunks (id, content, project, created_at, source_class) "
-            "VALUES (?, ?, 'brainlayer', '2026-11-17', ?)",
+            "VALUES (?, ?, 'brainlayer', datetime('now'), ?)",
             (chunk_id, content, source_class),
         )
         conn.execute("INSERT INTO chunks_fts VALUES (?, ?, '')", (chunk_id, content))
@@ -172,6 +192,10 @@ def _hidden_class_fixture_db() -> sqlite3.Connection:
 def test_prompt_hook_live_and_entity_queries_hide_every_hidden_class():
     hook = _load_hook("brainlayer-prompt-search.py")
     conn = _hidden_class_fixture_db()
+    conn.execute(
+        "INSERT INTO chunks(id, content, source_class, archived_at) VALUES ('old', 'retired', 'cli-agent', '2026-01-01')"
+    )
+    conn.execute("INSERT INTO kg_entity_chunks VALUES ('entity-1', 'old', 2.0)")
 
     rows = hook.fetch_matching_chunks(conn, '"HiddenClassNeedle"', 10)
     entity_rows = hook.get_entity_chunks("entity-1", conn, limit=10)
@@ -190,6 +214,37 @@ def test_prompt_hook_hybrid_fts_half_uses_the_class_gate_on_the_store_cursor(tmp
         store.close()
 
     assert clause == hidden_source_class_sql("c.source_class")
+
+
+@pytest.mark.parametrize("filename", ["brainlayer-prompt-search.py", "brainlayer-session-start.py"])
+def test_hook_reserved_path(tmp_path, monkeypatch, filename):
+    hook = _load_hook(filename)
+    path = tmp_path / "notes#?%20.db"
+    connect = sqlite3.connect
+    connect(path).close()
+    monkeypatch.setattr(hook, "get_db_path", lambda: str(path))
+    monkeypatch.setattr(hook, "should_activate", lambda *args: (True, False))
+    monkeypatch.setattr(hook, "load_scoped_projects", lambda: {}, raising=False)
+    monkeypatch.setattr(hook, "record_prompt_classification", lambda **kw: None, raising=False)
+    payload = {"cwd": str(tmp_path), "prompt": "How does the retrieval pipeline work?"}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+
+    class Opened(Exception):
+        pass
+
+    def check_open(address, **kwargs):
+        conn = connect(address, **kwargs)
+        try:
+            assert Path(conn.execute("PRAGMA database_list").fetchone()[2]).samefile(path)
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                conn.execute("CREATE TABLE unexpected(id)")
+        finally:
+            conn.close()
+        raise Opened
+
+    monkeypatch.setattr(hook.sqlite3, "connect", check_open)
+    with pytest.raises(Opened):
+        hook.main()
 
 
 def test_session_start_hook_never_injects_a_hidden_class(monkeypatch, capsys):

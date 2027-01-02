@@ -1,0 +1,88 @@
+{
+ "acknowledged_event_ids": [],
+ "epoch": "abababababababababababababababab",
+ "escalation_inbox": "__ESCALATION__",
+ "escalation_outbox": [
+  {
+   "id": "bl-studio-abababababababababababababababab-4-job-alert.backup-daily.esc",
+   "line": "@orc BLOCKED: [BrainLayer Studio] job-alert:backup-daily on host=studio; source=studio:job-alerts.json; event=bl-studio-abababababababababababababababab-4-job-alert.backup-daily.esc",
+   "ts": "2026-12-24T19:02:09+00:00"
+  }
+ ],
+ "hosts": {
+  "studio": {
+   "candidates": [
+    "job-alert:backup-daily",
+    "job-alert:jsonl-backup",
+    "job-alert:mcp-transport"
+   ],
+   "confirmed_issues": [
+    "job-alert:backup-daily",
+    "job-alert:jsonl-backup",
+    "job-alert:mcp-transport"
+   ],
+   "episodes": {
+    "job-alert:backup-daily": {
+     "acknowledged": false,
+     "escalated": true,
+     "event_id": "bl-studio-abababababababababababababababab-4-job-alert.backup-daily",
+     "open": true,
+     "opened_at": 1798138629.879793,
+     "seq": 4
+    },
+    "job-alert:backup-snapshot": {
+     "acknowledged": false,
+     "escalated": false,
+     "event_id": "bl-studio-abababababababababababababababab-1-job-alert.backup-snapshot",
+     "open": false,
+     "opened_at": 1798136829.879793,
+     "seq": 1
+    },
+    "job-alert:jsonl-backup": {
+     "acknowledged": false,
+     "escalated": false,
+     "event_id": "bl-studio-abababababababababababababababab-2-job-alert.jsonl-backup",
+     "open": true,
+     "opened_at": 1798136829.879793,
+     "seq": 2
+    },
+    "job-alert:mcp-transport": {
+     "acknowledged": false,
+     "escalated": true,
+     "event_id": "bl-studio-abababababababababababababababab-3-job-alert.mcp-transport",
+     "open": true,
+     "opened_at": 1798136829.879793,
+     "seq": 3
+    }
+   },
+   "first_seen": 1798136529.879793,
+   "last_observed": 1798139229.879793,
+   "readings": {
+    "job-alert:backup-daily": [
+     true,
+     true,
+     true
+    ],
+    "job-alert:jsonl-backup": [
+     true,
+     true,
+     true
+    ],
+    "job-alert:mcp-transport": [
+     true,
+     true,
+     true
+    ]
+   },
+   "seen": [
+    "job-alerts"
+   ],
+   "seq": 4,
+   "unreach": 0,
+   "warnings": [],
+   "woke": null
+  }
+ },
+ "outbox": [],
+ "version": 4
+}

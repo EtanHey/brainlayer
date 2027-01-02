@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._clock import patch_clock
+
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/reclassify_t3_thinking.py"
 
 
@@ -153,7 +155,7 @@ def test_live_hardlink_refused(migration, db, monkeypatch, tmp_path):
 
 
 def test_busy_transaction_rolls_back_then_retries(migration, db, monkeypatch):
-    monkeypatch.setattr(migration.time, "sleep", lambda _: None)
+    patch_clock(monkeypatch, migration, sleep=lambda _: None)
     attempts = []
     with sqlite3.connect(db, isolation_level=None) as c:
 

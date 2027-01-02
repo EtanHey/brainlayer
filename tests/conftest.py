@@ -12,10 +12,12 @@ for _git_env_key in tuple(os.environ):
 
 import builtins
 import functools
+import gc
 import hashlib
 import importlib
 import io
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -24,6 +26,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 _PROTECTED_TEST_HOME = Path.home().resolve()
 # Read before any fixture swaps HOME: resolving `node` needs the operator's own runtime store.
@@ -173,6 +176,9 @@ def guard_shared_git_state():
 # test env here — the single place every pytest path (pre-push gate, CI, dev shell)
 # flows through — so pass/fail cannot depend on the caller's terminal.
 os.environ["NO_COLOR"] = "1"
+# Storage tests compare exact text, so the machine's own setting must not reach them.
+# The env file beats this value; hide_the_machines_number_mask_setting covers that.
+os.environ["BRAINLAYER_MASK_PERSONAL_NUMBERS"] = "off"
 os.environ.pop("FORCE_COLOR", None)
 os.environ.setdefault("TERM", "dumb")
 
@@ -237,8 +243,16 @@ def pytest_configure(config):
         config.option.basetemp = str(base)
     temp_root.mkdir(parents=True, exist_ok=True)
     os.environ["PYTEST_DEBUG_TEMPROOT"] = str(temp_root)
+    # CI logs are public. Fixture repositories that copy only this conftest have no such file;
+    # test_the_whole_suite_uses_the_plugin fails if the real suite ever runs without it.
+    if Path(__file__).with_name("hidden_environment.py").is_file():
+        from tests import hidden_environment
+
+        if not config.pluginmanager.is_registered(hidden_environment):
+            config.pluginmanager.register(hidden_environment, "hidden-environment")
     _install_db_open_guards()
     _install_runtime_write_guards()
+    _install_sqlite_lock_guard()
     helper = Path(__file__).resolve().parent / "socket_hygiene" / "sitecustomize.py"
     if helper.is_file():
         spec = importlib.util.spec_from_file_location("_brainlayer_test_socket_hygiene", helper)
@@ -260,11 +274,17 @@ def pytest_configure(config):
     )
 
 
+@pytest.hookimpl(trylast=True)  # after an interrupt or -x, pytest tears wide fixtures down in this same hook
 def pytest_sessionfinish(session, exitstatus):
     """Inspect the final artifacts after test/fixture teardown, including failed runs."""
     # Nested sessions can import this plugin from another checkout. Ownership follows rootdir,
     # and a main-checkout run must leave sibling worktrees to their own sessions or a CLI sweep.
-    strays = find_stray_apps(session.config.rootpath, include_worktrees=False)
+    # Local parts share one checkout. The supervisor scans it after every part
+    # has stopped. Standalone, nested and hosted CI sessions still own their scan.
+    local_part = session.config.pluginmanager.hasplugin("scripts.ci.local_collection") and session.config.getoption(
+        "--suite-part", default=None
+    )
+    strays = [] if local_part else find_stray_apps(session.config.rootpath, include_worktrees=False)
     if strays:
         reporter = session.config.pluginmanager.getplugin("terminalreporter")
         if reporter:
@@ -274,6 +294,15 @@ def pytest_sessionfinish(session, exitstatus):
             for path in strays:
                 reporter.write_line(str(path))
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    # The last test's fixture has already run, so nothing else would report a raw open made after it.
+    if _SqliteLockGuard.hits:
+        reporter = session.config.pluginmanager.getplugin("terminalreporter")
+        if reporter:
+            reporter.write_sep("=", "Raw open of a live SQLite file after the last test", red=True)
+            for hit in _SqliteLockGuard.hits:
+                reporter.write_line(hit)
+        if session.exitstatus == pytest.ExitCode.OK:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 def pytest_collection_modifyitems(config, items):
@@ -303,6 +332,17 @@ _SUITE_NICE_GET = os.getpriority  # bound at import, so a test's monkeypatch can
 
 
 @pytest.fixture(autouse=True)
+def hide_the_machines_number_mask_setting(monkeypatch):
+    """No test reads the owner's env file for the number mask unless it names a file itself."""
+    from brainlayer import number_mask
+
+    monkeypatch.setattr(number_mask, "DEFAULT_ENV_FILE", "/nonexistent/brainlayer.env")
+    monkeypatch.delenv("BRAINLAYER_ENV_FILE", raising=False)
+    # Pytest removes the folder of a passed test, so the next one can reuse its path.
+    number_mask._cached_env_file_setting.cache_clear()
+
+
+@pytest.fixture(autouse=True)
 def forbid_suite_process_renice():
     """Fail the test that raises THIS process's nice value.
 
@@ -314,6 +354,66 @@ def forbid_suite_process_renice():
     yield
     after = _SUITE_NICE_GET(os.PRIO_PROCESS, 0)
     assert after == before, f"test reniced the suite process {before} -> {after}; patch os.setpriority"
+
+
+@pytest.fixture(autouse=True)
+def reset_loaded_embedding_model_names():
+    """Give every test a process that has loaded no embedding model yet.
+
+    ``brainlayer.embeddings._loaded_model_names`` makes a process's second load of a model
+    local-cache-only. Left to leak, one test's fake load turned the NEXT test's first load into a
+    ``local_files_only`` reload (#1986 CI, test_embedding_device). Reached through the module
+    attribute, and only when the module is already imported, so this fixture never imports it.
+    A test may swap a stub into ``sys.modules`` (test_eval_framework does), so a module without
+    the set is left alone.
+    """
+
+    def _clear() -> None:
+        loaded = getattr(sys.modules.get("brainlayer.embeddings"), "_loaded_model_names", None)
+        if isinstance(loaded, set):
+            loaded.clear()
+
+    _clear()
+    yield
+    _clear()
+
+
+@pytest.fixture(autouse=True)
+def restore_signal_handlers():
+    """Give every test the signal handlers it had before the previous one.
+
+    ``hotlane.main()`` installs its own SIGINT and SIGTERM handlers and runs in-process in a test. Left
+    behind, a later test's own Ctrl-C was swallowed (test_failed_store_open, push of 1.6.39).
+    """
+    before = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+    yield
+    for number, handler in before.items():
+        if handler is not None and signal.getsignal(number) != handler:
+            signal.signal(number, handler)
+
+
+@pytest.fixture(autouse=True)
+def forget_the_embedding_daemons_position():
+    """Start every test with an embedding daemon that remembers nothing.
+
+    ``scripts.hotlane_brainbar_daemon`` keeps its scan position, carried vectors, failure counts and stop
+    flag in the module. A daemon stopped half way through its scan left a position behind, and the next
+    test's older notes were never looked at (test_calendar_index_embeddings, push of 1.6.39). Reached only
+    when a test already imported the module, so this fixture never imports it.
+    """
+
+    def _forget() -> None:
+        daemon = sys.modules.get("scripts.hotlane_brainbar_daemon")
+        if not hasattr(daemon, "PENDING_CANDIDATE_SCAN_STATE"):
+            return
+        daemon.PENDING_CANDIDATE_SCAN_STATE.reset()
+        daemon.VECTOR_CARRYOVER = daemon.VectorCarryover()
+        daemon.CHUNK_FAILURE_ATTEMPTS = daemon.ChunkFailureAttempts()
+        daemon.STOP = False
+
+    _forget()
+    yield
+    _forget()
 
 
 @pytest.fixture(autouse=True)
@@ -406,6 +506,10 @@ def isolate_backup_daily_log(monkeypatch, tmp_path):
     """Keep backup_daily tests and subprocesses from appending to the production heartbeat log."""
     monkeypatch.setenv("BRAINLAYER_BACKUP_LOG_PATH", str(tmp_path / "pytest-backup-daily.log"))
     monkeypatch.setenv("BRAINLAYER_BACKUP_LOG_PROVENANCE", "pytest")
+    # The deferral alarm appends to orc's real inbox by default; tests never reach it.
+    monkeypatch.setenv("BRAINLAYER_BACKUP_ALARM_INBOX", str(tmp_path / "pytest-orc-inbox.md"))
+    # An inherited state path would let gate tests count into a configured production file.
+    monkeypatch.setenv("BRAINLAYER_BACKUP_DEFERRAL_STATE_PATH", str(tmp_path / "pytest-backup-deferral-state.json"))
 
 
 @pytest.fixture(autouse=True)
@@ -786,6 +890,88 @@ def _install_db_open_guards() -> None:
     apsw.Connection = GuardedConnection
 
 
+class _SqliteLockGuard:
+    """Product code that opened, outside SQLite, a database file this process has open in SQLite."""
+
+    product_roots = tuple(
+        str(Path(__file__).resolve().parents[1] / part) + os.sep for part in ("src", "scripts", "hooks")
+    )
+    tests_root = str(Path(__file__).resolve().parent) + os.sep
+    hits: list[str] = []
+
+
+def _product_caller() -> str | None:
+    """The nearest repo frame, when it is product code; a test may open its own files."""
+    frame = sys._getframe(2)
+    while frame is not None:
+        name = frame.f_code.co_filename
+        if name.startswith(_SqliteLockGuard.product_roots):
+            return f"{name}:{frame.f_lineno}"
+        if name.startswith(_SqliteLockGuard.tests_root) and name != __file__:
+            return None
+        frame = frame.f_back
+    return None
+
+
+def _process_has_open(info: os.stat_result) -> bool:
+    for fd in os.listdir("/dev/fd"):
+        try:
+            if os.path.samestat(os.fstat(int(fd)), info):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _install_sqlite_lock_guard() -> None:
+    """Record every raw open of a live WAL database, or its ``-shm``, by product code.
+
+    Closing such a descriptor drops the POSIX locks SQLite holds for the whole process. An audit
+    hook sees ``open``, ``os.open``, ``Path.read_bytes`` and ``shutil`` alike. It records instead of
+    raising, because fail-open callers swallow exceptions. Not seen: a hard link, ``dir_fd``, a handle
+    opened before SQLite opened the file, a store not in WAL mode, product code in a child process,
+    ``sqlite3`` beside ``apsw`` (both are SQLite), and any system without ``/dev/fd``. The ``-shm``
+    name is a heuristic: a plain file called ``something-shm`` that is already open counts as a hit.
+    """
+
+    def audit(event, args):
+        if event != "open" or not isinstance(args[0], (str, bytes, os.PathLike)):
+            return
+        try:
+            path = os.path.realpath(os.fsdecode(args[0]))
+            shm = path if path.endswith("-shm") else f"{path}-shm"
+            if not os.path.exists(shm):
+                return
+            caller = _product_caller()
+            # SQLite keeps the -shm of a live WAL database open; a file that merely has such a neighbour does not.
+            if not caller or not _process_has_open(os.stat(path)) or not _process_has_open(os.stat(shm)):
+                return
+            # A dropped sqlite3 connection sits in a reference cycle and keeps its file open until the
+            # next collection; that is an earlier test's leftover, not a holder.
+            gc.collect()
+            if _process_has_open(os.stat(path)):
+                _SqliteLockGuard.hits.append(f"{caller} opened {path}")
+        except (OSError, ValueError):
+            return
+
+    if not getattr(sys, "_brainlayer_sqlite_lock_guard", False):
+        sys._brainlayer_sqlite_lock_guard = True
+        sys.addaudithook(audit)
+
+
+@pytest.fixture(autouse=True)
+def forbid_raw_opens_of_a_live_database():
+    # Not cleared first: a hit from collection or a wider fixture is reported by the next test,
+    # or by pytest_sessionfinish when there is none.
+    yield
+    hits, _SqliteLockGuard.hits[:] = list(_SqliteLockGuard.hits), []
+    assert not hits, (
+        "product code opened a live SQLite file outside SQLite, in this test or in setup before it; "
+        "closing it drops SQLite's own locks. "
+        f"Ask the connection, read the -wal header, or use a child process: {hits}"
+    )
+
+
 @pytest.fixture(autouse=True)
 def forbid_embedding_models_and_canonical_db(monkeypatch, request):
     """Fail a test that loads an embedding model or opens the canonical BrainLayer DB."""
@@ -815,6 +1001,11 @@ def _arm_embedding_model_refusal(monkeypatch) -> None:
     # `pipeline/style_embed.py` imports it under a try/except, neither of which loads a model.
     monkeypatch.setenv(FORBID_MODEL_LOAD_ENV, "1")
 
+    # The isolated HOME hides the real model folder from tests that lift the line above to load a
+    # fake. An exported cache folder would walk past it, as an absolute override does for paths.
+    for name in ("SENTENCE_TRANSFORMERS_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
+        monkeypatch.delenv(name, raising=False)
+
     # Second net, for a model class reached without going through a brainlayer load site. Patched
     # only where the package is ALREADY imported (tests/test_semantic_style.py imports it at
     # collection time and then mocks the model) -- importing it here to patch it would be the very
@@ -839,6 +1030,36 @@ def isolate_writer_telemetry(monkeypatch, tmp_path):
 def isolate_t3_runtime_state(monkeypatch, tmp_path):
     """Prevent unit provenance tests from reading the developer's live T3 app DB."""
     monkeypatch.setenv("BRAINLAYER_T3_STATE_DB", str(tmp_path / "missing-t3-state.sqlite"))
+
+
+@pytest.fixture
+def brainbar_copy(tmp_path):
+    """Start a harmless compiled program as `BrainBar.app/Contents/MacOS/BrainBar` in the scratch folder."""
+    executable = tmp_path / "BrainBar.app/Contents/MacOS/BrainBar"
+    children, built = [], set()
+
+    def start(*, path=executable, argv=None, stubborn=False):
+        if path not in built:  # A second run uses the same file, as two copies of one app do.
+            built.add(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            source = tmp_path / f"copy-{len(children)}.c"
+            ignore = "signal(SIGTERM, SIG_IGN);" if stubborn else ""
+            source.write_text(
+                "#include <signal.h>\n#include <unistd.h>\n"
+                f'int main(void) {{ {ignore} write(1, "r", 1); for (;;) pause(); }}\n'
+            )
+            path.unlink(missing_ok=True)  # Replacing a signed binary in place makes macOS kill it.
+            subprocess.check_call(["cc", "-o", str(path), str(source)], timeout=60)
+        child = subprocess.Popen(argv or [str(path)], executable=str(path), stdout=subprocess.PIPE)
+        children.append(child)
+        assert child.stdout.read(1) == b"r"
+        return child
+
+    yield SimpleNamespace(executable=executable, start=start)
+    for child in children:
+        child.kill()
+        child.wait()
+        child.stdout.close()
 
 
 @pytest.fixture

@@ -367,14 +367,18 @@ def test_git_shellout_tests_scrub_inherited_git_env():
         "test_crash_sweep_gate.py",  # Registered with _clean_git_env; validated below.
         "test_doctor.py",
         "test_drive_archive.py",  # live-reference test: a repo with tracked files; scrubs GIT_*
+        "test_full_suite_receipt.py",
         "test_git_env_containment.py",
         "test_git_learning.py",
         "test_golems_approve_release.py",  # Registered with _clean_git_env; validated below.
         "test_health_relay.py",
         "test_kg_judge.py",
+        "test_local_suite.py",
         "test_maintenance_code_freshness.py",
+        "test_mask_at_rest.py",
         "test_release_tag_contains.py",
         "test_release_worktree.py",
+        "test_released_helpers.py",
         "test_retirement_artifact.py",
         "test_retirement_dependency.py",
         "test_root_scratch_hygiene.py",

@@ -86,11 +86,16 @@ def test_real_writer_paths(store, tmp_path, monkeypatch, token, writer):
         monkeypatch.delenv("BRAINLAYER_HOOKS_DISABLED", raising=False)
         monkeypatch.delenv("CLAUDE_NON_INTERACTIVE", raising=False)
         monkeypatch.setattr(hook, "PENDING_DIR", tmp_path / "pending")
-        monkeypatch.setattr(hook, "QUEUE_DIR", tmp_path / "queue")
+        queue = tmp_path / "queue"
+        monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
         monkeypatch.setattr(
             hook.sys, "stdin", io.StringIO(json.dumps({"session_id": "synthetic", "last_assistant_message": content}))
         )
-        hook.main()
+        assert hook.main() is None
+        (note,) = queue.glob("*.jsonl")
+        event = json.loads(note.read_text())
+        assert token not in note.read_text()
+        _apply_hook(store.conn, event)
         assert store.conn.execute("SELECT count(*) FROM chunks").fetchone()[0] == 1
     elif writer == "prompt":
         store.conn.execute("CREATE TABLE injection_events(session_id, query, chunk_ids, token_count)")

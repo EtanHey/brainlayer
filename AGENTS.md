@@ -123,6 +123,8 @@ Call `expand_palette` or set `BRAINLAYER_MCP_PROFILE=full` for the rest.
 ## Known Issues
 - Historical enrichment writer contention is retired; keep SQLite write/lock safety.
 - WAL can grow to 4.7GB.
+- The fast vector scan (`flat_binary.py`) takes at most 7,340,032 rows. From 85% on, `brainlayer doctor` and the
+  health check's note `fast_search_limit` say so; past it every search uses sqlite-vec's own scan, which takes seconds.
 
 <!-- IDENTITY: brainlayer, owner=EtanHey, purpose=the fleet's memory — see the letter at the top of this file -->
 ## BrainBar Native Tools
@@ -295,6 +297,7 @@ brainlayer search "how did I implement authentication"
   pattern broader than it. Deployment-scoped patterns naming one project or repo are not reported as
   overreach. Etan rules on that env file; agents do not edit it.
 - Go-forward secret scrubbing runs in `src/brainlayer/pipeline/secret_scrub.py` from `src/brainlayer/watcher_bridge.py` before chunk persistence. Provider-prefixed and labeled high-entropy secrets are redacted; unlabeled high-entropy tokens are recorded in quarantine metadata.
+- `BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled` (off by default; the owner decides when to turn it on; the env file beats the process environment) masks labelled ID and bank account numbers in new stored text. `src/brainlayer/number_mask.py` holds the rule and the metadata fields it keeps; BrainBar's `PersonalNumberMask.swift` is a port, so change both and the fixtures in `tests/fixtures/personal_numbers/` together. A new writer masks once, before hashing, and lists what it masked under `numbers_masked`; a new INSERT or UPDATE needs a decision in `writers.json` there. A failing mask never stores the raw text: it raises, queues the turn, or withholds a chapter's summary.
 - `brainlayer-scrub --index` builds the local hash index and exits. Filter mode reads stdin with the same patterns and automatically uses the index when present; `--strict` requires a usable index.
 - **LLM enrichment producers are retired.** Existing parsed metadata, local replay, and output
   scrubbing remain compatibility contracts. Keep fail-closed credential/output scrubbing and
@@ -383,14 +386,16 @@ brainlayer search "how did I implement authentication"
   ingest as before. Skipped copies are neutral lines and do not count toward `max_lines_per_file`
   (up to 25,000 per read). Health: `fork_copies_skipped_total`, `fork_copy_files` (with the
   parent's confirmed offset and size). Only Claude has a per-entry fork marker; Codex's is header-level.
+- The watcher pauses reads from a deferred source until a retry releases it and reports file
+  count, entry count and oldest entry age under `catch_up.deferred`.
 - **A T3 session T3 never links is held for a bounded window, then indexed.** A T3-origin Codex
   session (`originator: "T3 Code"`) that the T3 projection does not link is held unconfirmed only
   while its own UUIDv7 start is within `BRAINLAYER_T3_LINKAGE_HOLD_S` (default 24 h). Past it, the
   flush indexes it with `provenance_class = 't3-unlinked'` and confirms it normally. Evidence for
   the window (2026-11-19): 0 of 87 M4 sessions that ever raised `t3_runtime_linkage_pending` were
-  linked later, and no linked session ever raised it. Inside the window, the READ held bytes are
-  `catch_up.held_for_linkage {files, bytes, oldest_age_s, window_s}` in `watcher-health.json`,
-  never lag. Unread bytes and holds past the window stay lag (`offset_lag`, red as before). A late
+  linked later, and no linked session ever raised it. Inside the window, `catch_up.held_for_linkage`
+  in `watcher-health.json` counts read bytes in `bytes` and the unread tail in `unread_bytes`
+  only while this linkage hold pauses reading. Other unread bytes and expired holds stay lag. A late
   link: new entries are `t3-app-session` at once; already-indexed rows are relabelled in place by
   `scripts/retag_t3_app_provenance.py --apply` (reversible, lead-run). `tests/test_t3_linkage_hold.py`.
 - **A finished file's no-entry tail is confirmed once the entries before it are.** Bytes after a
@@ -407,7 +412,10 @@ brainlayer search "how did I implement authentication"
 - Default search excludes lifecycle-managed chunks; `include_archived=True` shows history
 - `brain_supersede`: safety gate for personal data (journals, notes, health/finance)
 - `brain_archive`: soft-delete with timestamp
-- `brain_store` gains `supersedes` param for atomic store-and-replace
+- Python library `brain_store` accepts `supersedes`. BrainBar’s `brain_store` does not. In BrainBar, store the replacement, then call `brain_supersede` with `old_chunk_id` and `new_chunk_id`. If the second call fails or asks for confirmation, both notes remain visible.
+- A writer that supersedes or merges a chunk must set `status = 'superseded'` in the same write
+  (`tests/test_supersede_sets_status.py`). BrainBar's searchable share (`SignalCoverageCounter.swift`) sees a changed
+  status, an archiving and an un-archiving at its next round; any other lifecycle edit waits for its daily full count.
 
 <!-- HOOKS: SessionStart writes injected chunk_ids to /tmp/brainlayer_session_{id}.json; UserPromptSubmit skips already-injected; module: hooks/dedup_coordination.py -->
 ## Session Dedup Coordination
@@ -452,6 +460,15 @@ brainlayer search "how did I implement authentication"
 
 <!-- PATHS: DB=~/.local/share/brainlayer/brainlayer.db | offsets=~/.local/share/brainlayer/offsets.json | logs=~/Library/Logs/brainlayer/watch.{out,err}.log | socket=/tmp/brainbar.sock | lock=/tmp/brainlayer-enrichment.lock -->
 ## Data & Locks
+- **Never open the live database or its `-shm` outside SQLite in a process that has it open.** Closing
+  any descriptor on a file drops all POSIX locks the process holds on it, SQLite's included. `stat`,
+  reading the `-wal`, and a child process (`cp -c`) are safe. `sqlite3` and `apsw` are two SQLite
+  libraries that do not see each other's locks, so do not open one while the process holds the other
+  on the same file. SQLite 3.51+ only softens the database-file case. `tests/conftest.py` fails a
+  test in which `src/`, `scripts/` or `hooks/` code opens a live WAL database or its `-shm` by path,
+  symlinks included. It does not see: hard links, `dir_fd`, a handle opened before SQLite opened the
+  file, a store not in WAL mode, product code in a child process, the two-library case, or anything
+  on a system without `/dev/fd`. `tests/test_sqlite_lock_safety.py` reads the locks from the kernel.
 - Disk-space truth: use only `brainlayer disk --json` (`--path P` selects a volume).
   On macOS, `df` free is NOT Available: Available includes purgeable capacity; backup allocation
   still requires measured free-now bytes and preserves the 2 GiB raw floor. Probe fallback is
@@ -460,6 +477,20 @@ brainlayer search "how did I implement authentication"
 - Database backup retention and its configuration are defined in [Backup Strategy](docs/backup-strategy.md); keep the policy numbers there.
 - Run `brainlayer backup auth` to authorize in the browser; BrainBar uses `brainlayer backup auth --status --json` and `brainlayer backup auth --json`.
 - `BRAINLAYER_DRIVE_TOKEN_PATH` and `BRAINLAYER_DRIVE_CLIENT_PATH` override the token and read-only OAuth client paths; never delete a token after refresh failure.
+- Transcript backup sources live in ONE table, `src/brainlayer/backup_sources.py`; the job and the coverage
+  check both read it. Add a tool by appending a row (row position is `source-N` in every old archive).
+  Rows 1 to 12 archive raw files. Later rows archive a clean private copy of each SQLite store
+  (`session_stores.py`): never open another tool's store with SQLite, empty its login tables but never
+  drop them, and leave one bad file or store out alone, by tool name. T3's database and Cursor's state file
+  go by an allow-list (`store_rules.py`): only named tables, kinds, columns and JSON fields are copied, into tables of our own description. One chat
+  that cannot be read leaves the whole store out, red. T3's goes up weekly, counted from its last good
+  upload (`is_resting`). Files count as backed up only through `backup_sources.archive_holds`.
+  Old files of an added source go up after the nightly run in bounded parts, logged in
+  `jsonl-backup-backlog.log`, never in `jsonl-backup.log`, whose last line must stay the nightly row.
+- Session coverage: the job writes `session-coverage.json` beside its state after every run; the health
+  sweep reads it and `brainlayer health-check` prints per tool the files on disk and in the backup. An
+  agent tool the table does not match turns the transcripts check red by name. A `CoverageException`
+  needs a reason. Rules and limits: [Backup Strategy](docs/backup-strategy.md).
 - Backup log: real runs append JSONL to `~/.local/share/brainlayer/logs/backup-daily.log` with
   `backup_log_provenance=real`; pytest sets `BRAINLAYER_BACKUP_LOG_PATH` and
   `BRAINLAYER_BACKUP_LOG_PROVENANCE=pytest` so tests cannot refresh the production heartbeat log.

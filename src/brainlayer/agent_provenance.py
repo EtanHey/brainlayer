@@ -17,6 +17,7 @@ from typing import Literal, cast
 from .agy_attribution import agy_conversation, read_conversation_agent
 from .content_class import normalize_content_class
 from .ingest_denylist import MEMORY_READER_ATTRIBUTIONS, is_denylisted, memory_reader_attribution
+from .note_project import FLEET_REPOS
 from .source_visibility import (  # noqa: F401  (re-exported: the shared visibility list)
     ALWAYS_HIDDEN_SOURCE_CLASSES,
     DEFAULT_HIDDEN_SOURCE_CLASSES,
@@ -75,19 +76,6 @@ RECON_AGENT_SIGNATURES = (
     RECON_BRAIN_WORKER_RE,
     RECON_WEAVE_RE,
     RECON_SESSION_MINER_RE,
-)
-
-FLEET_REPOS = frozenset(
-    {
-        "orchestrator",
-        "golems",
-        "skill-creator",
-        "brainlayer",
-        "voicelayer",
-        "cmuxlayer",
-        "dashboard",
-        "cmux",
-    }
 )
 
 

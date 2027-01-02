@@ -13,6 +13,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests._clock import patch_clock
+
 # Add scripts to path
 SCRIPTS_DIR = Path(__file__).parent.parent / "scripts"
 HOOKS_DIR = Path(__file__).parent.parent / "hooks"
@@ -154,17 +156,21 @@ class TestWalCheckpoint:
 
         # Open a second connection to keep WAL alive while first closes
         conn2 = sqlite3.connect(db_path)
-        conn2.execute("SELECT * FROM t LIMIT 1").fetchone()
-        conn.close()
+        try:
+            conn2.execute("SELECT * FROM t LIMIT 1").fetchone()
+            conn.close()
 
-        wal_path = db_path + "-wal"
+            from wal_checkpoint import checkpoint
 
-        from wal_checkpoint import checkpoint
-
-        busy, log_pages, checkpointed = checkpoint(db_path)
-        conn2.close()
-        # After checkpoint, should succeed
-        assert checkpointed >= 0
+            wal_path = Path(db_path + "-wal")
+            assert wal_path.stat().st_size > 0
+            busy, _, checkpointed = checkpoint(db_path)
+            assert busy == 0
+            assert checkpointed >= 0
+            # Closing the last connection can itself checkpoint and remove the WAL.
+            assert wal_path.stat().st_size == 0
+        finally:
+            conn2.close()
 
     def test_format_size(self):
         from wal_checkpoint import format_size
@@ -265,7 +271,7 @@ class TestVectorMaintenanceScripts:
     def test_purge_orphaned_vectors_raises_when_delete_errors_occur(self, monkeypatch):
         import purge_orphaned_vectors
 
-        monkeypatch.setattr(purge_orphaned_vectors.time, "time", lambda: 1_000_000.0)
+        patch_clock(monkeypatch, purge_orphaned_vectors, time=lambda: 1_000_000.0)
 
         class _CountResult:
             def fetchone(self):

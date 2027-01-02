@@ -103,6 +103,7 @@ struct BrainBarBackupSources: Sendable {
     let readFile: @Sendable (URL) -> Data?
     let listDirectory: @Sendable (URL) -> [String]
     let isRegularFile: @Sendable (URL) -> Bool
+    var logTail: BackupLogTail? = nil
     /// A maintenance job's stdout tail and its mtime, from one stable snapshot (#1039 R2 B1).
     var readStdoutTail: @Sendable (URL) -> BrainBarStableRead = {
         BrainBarStableFileReader.readTail($0, maxBytes: 64 * 1024)
@@ -126,7 +127,8 @@ struct BrainBarBackupSources: Sendable {
             paths: .live(databasePath: databasePath),
             readFile: { FileManager.default.contents(atPath: $0.path) },
             listDirectory: { (try? FileManager.default.contentsOfDirectory(atPath: $0.path)) ?? [] },
-            isRegularFile: { isRegularFile($0) }
+            isRegularFile: { isRegularFile($0) },
+            logTail: BackupLogTail()
         )
     }
 
@@ -157,7 +159,12 @@ struct BrainBarBackupSources: Sendable {
     }
 
     private func weeklyCompletion() -> BrainLayerMaintenanceEvidence.WeeklyCompletion {
-        // Unreadable, not UTF-8, or no parseable row: that is not "no completed pass" (N1).
+        if let logTail {
+            let summary = logTail.read(paths.maintenanceLog, kind: .weeklyMaintenance)
+            guard summary.readable else { return .unread }
+            return summary.run.map { .completed($0.at) } ?? .noneRecorded
+        }
+        // Injected whole-file readers also distinguish unreadable from no completed pass (N1).
         guard let data = readFile(paths.maintenanceLog), let text = String(data: data, encoding: .utf8),
               text.split(whereSeparator: \.isNewline).contains(where: {
                   (try? JSONSerialization.jsonObject(with: Data($0.utf8))) is [String: Any]
@@ -215,14 +222,17 @@ struct BrainBarBackupSources: Sendable {
     ) -> BrainBarBackupScheduleRow {
         let plist = paths.launchAgents.appendingPathComponent("\(job.launchdLabel).plist")
         let schedule = BackupScheduleRead.parse(plist: readFile(plist), path: plist.path)
-        let logData = readFile(log)
-        let completed = BackupLogReader.lastRun(kind, log: logData).map { receipt in
+        let logData = logTail == nil ? readFile(log) : nil
+        let summary = logTail?.read(log, kind: kind)
+        let run = summary?.run ?? BackupLogReader.lastRun(kind, log: logData)
+        let incomplete = summary?.incomplete ?? BackupLogReader.lastIncompleteAttempt(kind, log: logData)
+        let completed = run.map { receipt in
             let verification = receipt.verified.map { $0 ? " · verified" : " · NOT verified" } ?? ""
             let event = kind == .weeklyMaintenance ? "Last run" : "Last attempt"
             return "\(event) \(formatDate(receipt.at))\(verification) · \(log.lastPathComponent)"
         } ?? "No run recorded in \(log.lastPathComponent)"
         // An aborted pass never becomes the last run; a newer one is shown beside it.
-        let lastRun = BackupLogReader.lastIncompleteAttempt(kind, log: logData).map { attempt in
+        let lastRun = incomplete.map { attempt in
             "\(completed) · last attempt \(formatDate(attempt.at)) not completed: \(attempt.reason)"
         } ?? completed
         let nextRun = schedule.nextRun(after: now, calendar: calendar).map { "Next run \(formatDate($0))" } ?? "Next run unknown"

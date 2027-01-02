@@ -269,8 +269,8 @@ def test_search_store_checkout_deserializes_slow_reads(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAINLAYER_DB", str(db_path))
     monkeypatch.setenv("BRAINLAYER_READ_POOL_SIZE", "3")
 
-    start_gate = threading.Barrier(4)
-    release_gate = threading.Event()
+    # All three readers must hold their handles when the test joins the barrier.
+    overlap = threading.Barrier(4, timeout=30)
     seen_store_ids: set[int] = set()
     lock = threading.Lock()
 
@@ -278,20 +278,15 @@ def test_search_store_checkout_deserializes_slow_reads(tmp_path, monkeypatch):
         with _shared._search_store_checkout() as store:
             with lock:
                 seen_store_ids.add(id(store))
-            start_gate.wait(timeout=1.0)
-            assert release_gate.wait(timeout=1.0)
+            overlap.wait()
 
-    started = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
         futures = [executor.submit(slow_read) for _ in range(3)]
-        start_gate.wait(timeout=1.0)
-        elapsed_before_release = time.perf_counter() - started
-        release_gate.set()
+        overlap.wait()
         for future in futures:
-            future.result(timeout=1.0)
+            future.result(timeout=30)
 
     assert len(seen_store_ids) == 3
-    assert elapsed_before_release < 0.5
 
 
 def test_search_handler_uses_distinct_pool_handles_for_concurrent_slow_reads(tmp_path, monkeypatch):
@@ -302,20 +297,19 @@ def test_search_handler_uses_distinct_pool_handles_for_concurrent_slow_reads(tmp
     monkeypatch.setattr(search_handler, "_get_embedding_model", lambda: FakeEmbeddingModel())
 
     _shared._get_search_vector_store()
-    start_gate = threading.Barrier(4)
-    release_gate = threading.Event()
+    # All three readers must hold their handles when the test joins the barrier.
+    overlap = threading.Barrier(4, timeout=30)
     seen_store_ids: set[int] = set()
     lock = threading.Lock()
 
     for handle in _shared._search_vector_store_pool_handles:
-        handle.count = lambda: 1
+        handle.has_chunks = lambda: True
         handle.enrich_results_with_session_context = lambda results: results
 
         def slow_search(*, _handle=handle, **_kwargs):
             with lock:
                 seen_store_ids.add(id(_handle))
-            start_gate.wait(timeout=1.0)
-            assert release_gate.wait(timeout=1.0)
+            overlap.wait()
             return _minimal_search_results(f"chunk-{id(_handle)}")
 
         handle.hybrid_search = slow_search
@@ -325,17 +319,13 @@ def test_search_handler_uses_distinct_pool_handles_for_concurrent_slow_reads(tmp
 
         asyncio.run(search_handler._search(query="pooled handler search"))
 
-    started = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
         futures = [executor.submit(run_search) for _ in range(3)]
-        start_gate.wait(timeout=1.0)
-        elapsed_before_release = time.perf_counter() - started
-        release_gate.set()
+        overlap.wait()
         for future in futures:
-            future.result(timeout=1.0)
+            future.result(timeout=30)
 
     assert len(seen_store_ids) == 3
-    assert elapsed_before_release < 0.5
 
 
 def test_search_store_checkout_beyond_pool_blocks_then_raises(tmp_path, monkeypatch):
@@ -403,3 +393,70 @@ def test_writer_completes_while_read_pool_handles_are_checked_out(tmp_path, monk
 
     assert count == 1
     assert elapsed < 1.0
+
+
+@pytest.mark.parametrize("next_query", ["synthetic", "restored"])
+def test_pooled_search_follows_restore_before_cache_lookup(tmp_path, monkeypatch, next_query):
+    import asyncio
+
+    from brainlayer import search_profile
+
+    path = tmp_path / "original.db"
+    replacement = tmp_path / "restored.db"
+    for target in (path, replacement):
+        with VectorStore(target) as store:
+            _insert_chunk(
+                store,
+                chunk_id=target.stem,
+                content=f"synthetic {target.stem}",
+                embedding=_embed("pooled handler search"),
+            )
+            store.build_binary_index()
+    monkeypatch.setenv("BRAINLAYER_DB", str(path))
+    monkeypatch.setenv("BRAINLAYER_READ_POOL_SIZE", "1")
+    monkeypatch.setattr(search_handler, "_get_embedding_model", lambda: FakeEmbeddingModel())
+
+    def search(query):
+        _, result = asyncio.run(search_handler._search(query=query, brainbar_helper_fast_profile=True))
+        return [row["chunk_id"] for row in result["results"]]
+
+    assert search("synthetic") == ["original"]
+    with search_profile.collect() as stages:
+        assert search("synthetic") == ["original"]
+    assert stages.get("c") == 1
+    for suffix in ("-wal", "-shm"):
+        sidecar = tmp_path / f"original.db{suffix}"
+        if sidecar.exists():
+            sidecar.rename(tmp_path / f"old.db{suffix}")
+    replacement.replace(path)
+    assert search(next_query) == ["restored"]
+
+
+def test_restore_refuses_invalid_file_then_recovers_without_closing_borrower(tmp_path, monkeypatch):
+    path = tmp_path / "pool.db"
+    _create_vector_db(path)
+    replacement = tmp_path / "replacement.db"
+    _create_vector_db(replacement)
+    monkeypatch.setenv("BRAINLAYER_DB", str(path))
+    monkeypatch.setenv("BRAINLAYER_READ_POOL_SIZE", "2")
+    with _shared._search_store_checkout() as held:
+        held.conn.execute("SELECT count(*) FROM chunks").fetchone()
+        for suffix in ("", "-wal", "-shm"):
+            source = tmp_path / f"pool.db{suffix}"
+            if source.exists():
+                source.rename(tmp_path / f"old.db{suffix}")
+        with pytest.raises(FileNotFoundError), _shared._search_store_checkout():
+            pytest.fail("served a missing database")
+        path.touch()
+        with (
+            pytest.raises(RuntimeError, match="Cannot reopen replaced search database"),
+            _shared._search_store_checkout(),
+        ):
+            pytest.fail("served an invalid database")
+        replacement.replace(path)
+        with _shared._search_store_checkout() as fresh:
+            assert fresh.conn.execute("SELECT count(*) FROM chunks").fetchone() == (0,)
+        assert held.conn.execute("SELECT count(*) FROM chunks").fetchone() == (0,)
+    with _shared._search_store_checkout(), _shared._search_store_checkout() as refreshed:
+        assert refreshed is not held
+        assert _shared._get_search_vector_store() is refreshed

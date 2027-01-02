@@ -198,13 +198,17 @@ enum Formatters {
             let idSuffix = chunkId.isEmpty ? "" : " \u{2192} \(id)"
             let reasonLabel: String
             switch queuedReason {
+            case "STORE_CHANGED": reasonLabel = BrainDatabase.storeChangedMessage
             case "DB_BUSY": reasonLabel = "DB busy"
             case "BACKUP_SNAPSHOT": reasonLabel = "backup snapshot in progress"
             default: reasonLabel = queuedReason
             }
-            let timing = queuedReason == "BACKUP_SNAPSHOT"
-                ? "it will be saved when the backup finishes"
-                : "the drain persists it automatically"
+            let timing: String
+            switch queuedReason {
+            case "BACKUP_SNAPSHOT": timing = "it will be saved when the backup finishes"
+            case "STORE_CHANGED": timing = "it will be saved after BrainBar restarts"
+            default: timing = "the drain persists it automatically"
+            }
             return "\u{2502} \u{2714} STORED (deferred): \(reasonLabel)\(idSuffix) \u{2500} durably queued; "
                 + "\(timing) \u{2500} it WILL be stored under exactly this "
                 + "chunk_id. Do NOT re-store, do NOT retry, and do NOT save a fallback copy."
@@ -259,7 +263,8 @@ enum Formatters {
     static func formatEntityCard(entity: [String: Any], useColor: Bool = true) -> String {
         let name = entity["name"] as? String ?? "Unknown"
 
-        var lines: [String] = ["## Entity: \(name)"]
+        let suffix = entity["archived"] as? Bool == true ? " (archived)" : ""
+        var lines: [String] = ["## Entity: \(name)\(suffix)"]
         if let description = entity["description"] as? String, !description.isEmpty {
             lines.append("")
             lines.append(truncate(description, maxLen: 200))
@@ -280,7 +285,8 @@ enum Formatters {
             lines.append("### KG Facts")
             for rel in relations.prefix(8) {
                 let rtype = rel["relation_type"] as? String ?? ""
-                var line = "- \(rtype): \(relationTarget(rel))"
+                var line = TextFormatter.relationFact(name: name, type: rtype, target: relationTarget(rel),
+                                                      direction: rel["direction"] as? String)
                 if let expired = expiredDate(rel) {
                     line += " (expired \(expired))"
                 }
@@ -291,12 +297,16 @@ enum Formatters {
         if let memories = entity["memories"] as? [[String: Any]], !memories.isEmpty {
             lines.append("")
             lines.append("### Recent context")
-            for mem in memories.prefix(5) {
+            let shown = memories.prefix(5)
+            for mem in shown {
                 let mcontent = truncate(
                     (mem["content"] as? String) ?? (mem["summary"] as? String),
                     maxLen: 150
                 )
                 lines.append("- \(mcontent)")
+            }
+            if memories.count > shown.count {
+                lines.append("\(memories.count - shown.count) more in this result. Use context to rank them.")
             }
         }
 
@@ -327,7 +337,8 @@ enum Formatters {
             lines.append("### KG Facts")
             for rel in relations.prefix(8) {
                 let rtype = rel["relation_type"] as? String ?? "related_to"
-                var line = "- \(rtype): \(relationTarget(rel))"
+                var line = TextFormatter.relationFact(name: name, type: rtype, target: relationTarget(rel),
+                                                      direction: rel["direction"] as? String)
                 if let expired = expiredDate(rel) {
                     line += " (expired \(expired))"
                 }

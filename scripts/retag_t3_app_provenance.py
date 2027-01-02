@@ -164,19 +164,17 @@ def rollback_t3_app_chunks(
     connection = sqlite3.connect(Path(db_path).expanduser(), timeout=1.0)
     try:
         connection.execute("PRAGMA busy_timeout = 30000")
-        current_values = (
-            {
-                chunk_id: provenance_class
-                for chunk_id, provenance_class in connection.execute(
-                    "SELECT id, provenance_class FROM chunks WHERE id IN ({})".format(
-                        ", ".join("?" for _ in candidates)
-                    ),
-                    [chunk_id for chunk_id, _ in candidates],
+        lookup_size = min(batch_size, connection.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
+        current_values: dict[str, str | None] = {}
+        # Keep the original single SELECT's snapshot across reads, ending it before artifact I/O or writes.
+        with connection:
+            connection.execute("BEGIN")
+            for start in range(0, len(candidates), lookup_size):
+                ids = [chunk_id for chunk_id, _ in candidates[start : start + lookup_size]]
+                placeholders = ", ".join("?" for _ in ids)
+                current_values.update(
+                    connection.execute(f"SELECT id, provenance_class FROM chunks WHERE id IN ({placeholders})", ids)
                 )
-            }
-            if candidates
-            else {}
-        )
         missing_chunks = sum(chunk_id not in current_values for chunk_id, _ in candidates)
         matched_candidates = [
             (chunk_id, provenance_class)

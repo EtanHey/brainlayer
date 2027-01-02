@@ -81,7 +81,7 @@ lines of TLC's output (F-TLA1-FLAKE).
 
 ## Coverage record
 
-- Sources and sync: `coverage.json`, every source at main 5882de81.
+- Sources and sync: `coverage.json`; each source's `sha` field says what its last pin re-read.
 - Checker: `check.py` (`CASES` is the table), `replay.py` (real-code replay), `test_check.py` (probes).
-- Bounds: 2 snapshots, 5 receipts, 6 logical hours (backups); 7 hours, one check per run (pipes);
+- Bounds: 2 snapshots, 5 receipts, 6 logical hours (backups); 7 hours, one check per run (pipes, transcripts);
   5 classes, unbounded (dot).

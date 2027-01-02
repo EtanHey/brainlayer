@@ -58,10 +58,13 @@ def test_refresh_refuses_unsafe_or_absent_copy(inputs, monkeypatch, kind):
     elif kind == "owner":
         copy.write_bytes(b"stale\n")
         original = os.fstat
+        # Identity captured once: the patch is process-wide until monkeypatch undoes it, and
+        # teardown (HOME removal, finalizers, other threads) calls os.fstat after the copy is gone.
+        copied = copy.lstat()
 
         def foreign(fd):
             info = original(fd)
-            if info.st_ino == copy.lstat().st_ino:
+            if (info.st_dev, info.st_ino) == (copied.st_dev, copied.st_ino):
                 values = list(info)
                 values[4] = os.getuid() + 1
                 return os.stat_result(values)
@@ -76,6 +79,10 @@ def test_refresh_refuses_unsafe_or_absent_copy(inputs, monkeypatch, kind):
         assert not copy.exists()
     elif kind == "owner":
         assert copy.read_bytes() == b"stale\n"
+        # The patched fstat must survive the copy's removal, as it does during teardown.
+        copy.unlink()
+        with open(target, "rb") as handle:
+            assert os.fstat(handle.fileno()).st_size == len(b"do not change\n")
 
 
 def test_mapping_comes_from_installers_literal_destinations(inputs):

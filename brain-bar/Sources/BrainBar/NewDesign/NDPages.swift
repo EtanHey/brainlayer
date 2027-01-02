@@ -165,6 +165,11 @@ struct NDBackupsPage: View {
                                 if let lane = Self.displayedLane(lane, progress: store.inputs.backupProgress) {
                                     NDBackupLaneView(lane: lane, waiting: lane.id == "backup_offsite" && store.inputs.backupWaiting != nil)
                                 }
+                                if let schedule = editor(for: lane.id) {
+                                    NDScheduleRowDetails(model: store.schedule, row: schedule)
+                                        .padding(.leading, Self.symbolColumn)
+                                        .background(schedule.error == nil ? Color.clear : ND.card)
+                                }
                                 if lane.id == "backup_offsite" {
                                     if let sentence = store.inputs.backupWaitingSentence {
                                         Text(sentence).font(NDType.body).foregroundStyle(ND.orangeText)
@@ -183,10 +188,20 @@ struct NDBackupsPage: View {
                     }
                     .padding(.top, 4)
                     .background(alignment: .topLeading) { limitLine }
+
+                    NDScheduleStatus(model: store.schedule, capture: store.inputs.capture)
                 }
             }
             .padding(.top, fault == nil ? 20 : 18)
             details(m).padding(.top, 14).padding(.horizontal, 2)
+        }
+    }
+
+    private func editor(for lane: String) -> BrainBarScheduleModel.Row? {
+        switch lane {
+        case "backup_local": store.schedule.row(id: .backupDaily)
+        case "transcripts": store.schedule.row(id: .jsonlBackup)
+        default: nil
         }
     }
 
@@ -199,6 +214,12 @@ struct NDBackupsPage: View {
         if lanes.contains(where: { $0.stalledFrom != nil }) { words.append(Say.notUploadingSince) }
         if lanes.contains(where: { $0.unknown }) { words.append(Say.unreadRecord) }
         return words
+    }
+
+    /// A lane whose log could not be read: the legend gains its own row for it.
+    static func hasUnreadRecord(_ history: NDBackupHistory) -> Bool {
+        guard case let .read(lanes) = history else { return true }
+        return [lanes.local, lanes.drive, lanes.conversations, lanes.integrity].contains { $0 == nil }
     }
 
     /// "a copy older than this line is late": one line through every lane, at the amber threshold.
@@ -264,6 +285,7 @@ struct NDBackupsPage: View {
         var number: NDModel.Number
         var strong: Bool
         var accessibility: String
+        var scheduledNextText: String?
     }
 
     static func displayedLane(_ lane: Lane, progress: BrainBarBackupProgress?) -> Lane? {
@@ -275,48 +297,29 @@ struct NDBackupsPage: View {
         let rows = m.areas.first { $0.thing == .safe }?.rows ?? []
         let lanes: NDBackupLanes? = if case let .read(l) = store.inputs.backupHistory { l } else { nil }
         let jobs = store.inputs.jobs ?? []
-        let databaseNext = jobs.first { $0.job == .backupDaily }?.nextRun ?? store.inputs.capture.backupDailyNextRunAt
-        let conversationsNext = jobs.first { $0.job == .jsonlBackup }?.nextRun
+        let databaseSchedule = store.scheduleForLane(.backupDaily)
+        let conversationsSchedule = store.scheduleForLane(.jsonlBackup)
+        let observedDatabaseNext = jobs.first { $0.job == .backupDaily }?.nextRun ?? store.inputs.capture.backupDailyNextRunAt
+        let databaseNext = store.schedule.readsSchedules ? nil : observedDatabaseNext
+        let conversationsNext = store.schedule.readsSchedules ? nil : jobs.first { $0.job == .jsonlBackup }?.nextRun
         let waitingOnLateCopy = store.r1.pipeline.backupWaitingOnLateCopy
         let driveDown = m.faults.contains { $0.concerns.contains("drive_auth") }
-        func lane(_ id: String, _ name: String, _ attempts: [NDAttempt]?, next: Date?, stalls: Bool) -> Lane {
+        func lane(_ id: String, _ name: String, _ attempts: [NDAttempt]?, fallbackNext: Date?,
+                  schedule: BrainBarScheduleModel.Row?, stalls: Bool) -> Lane {
             let row = rows.first { $0.id == id }
-            // R1.2 change 13: a failed attempt followed by a success within the same night (12 h) is one hollow red
-            // ring ("failed, then copied on retry"); a failure with no later success that night stays a filled red dot.
-            let sorted = (attempts ?? []).sorted { $0.at < $1.at }
-            let lastRunHours = sorted.lazy.filter { !$0.isErrorEvent }
-                .map { $0.at.timeIntervalSince(now) / 3600 }.filter { $0 >= -Self.past }.max()
-            var events: [NDRail.Event] = []
-            var retryHelp: [String] = []
-            var skip: Set<Int> = []
-            for (index, attempt) in sorted.enumerated() where !skip.contains(index) {
-                let hours = attempt.at.timeIntervalSince(now) / 3600
-                if !attempt.ok, !attempt.isErrorEvent, let retry = sorted.indices.first(where: { $0 > index && sorted[$0].ok
-                        && sorted[$0].at.timeIntervalSince(attempt.at) <= 12 * 3600 }) {
-                    skip.insert(retry)
-                    events.append(.init(hours: hours, kind: .retried))
-                    retryHelp.append(Say.uploadFailedRetried(NDR1.hhmm(attempt.at, store.inputs.capture),
-                                                             NDR1.hhmm(sorted[retry].at, store.inputs.capture)))
-                } else {
-                    events.append(.init(hours: hours, kind: attempt.ok ? .ok : .fail))
-                }
-            }
-            events = events.filter { $0.hours >= -Self.past }
+            let history = Self.attemptEvents(attempts, capture: store.inputs.capture)
+            var events = history.events
             let waiting = id == "backup_offsite" && store.inputs.backupWaiting != nil
             let waitingLate = waiting && waitingOnLateCopy
             let strong = row?.strong == true && !waitingLate
             let stalled = stalls && (driveDown || (id == "backup_offsite" && strong && store.inputs.backupProgress?.isStalled == true))
+            let (next, scheduleDetail, scheduledNextText) = Self.scheduleTerms(
+                schedule, fallbackNext: fallbackNext, capture: store.inputs.capture
+            )
             if let next, !stalled {
                 events.append(.init(hours: next.timeIntervalSince(now) / 3600, kind: .next,
                                     help: Say.nextRunAt(NDR1.hhmm(next, store.inputs.capture))))
             }
-            let runs = attempts?.filter { !$0.isErrorEvent } ?? []
-            let count = runs.count, failed = runs.filter { !$0.ok }.count
-            let retentionErrors = attempts?.filter(\.isErrorEvent).count ?? 0
-            let errors = retentionErrors > 0 ? ", \(retentionErrors) retention \(retentionErrors == 1 ? "error" : "errors")" : ""
-            let spoken = attempts == nil ? "\(name): the record could not be read"
-                : "\(name): \(count) \(count == 1 ? "attempt" : "attempts") this week, \(failed) failed" + errors
-            let newest = row.map { ", newest " + ($0.number.value == "—" ? "not known" : $0.number.text) } ?? ""
             var number = strong ? faultNumber(row?.number) : row?.number ?? .unknown
             if waitingLate, number.value != NDModel.Number.unknown.value { number.tone = .warn }
             // Review N1: when the newest cell is unknown, the attempts keep their places (the log is the app's own read,
@@ -328,22 +331,83 @@ struct NDBackupsPage: View {
                 unconfirmedFrom = events.filter { $0.kind != .next }.map(\.hours).min()
             }
             let waitingDetail = waiting ? store.inputs.backupWaitingSentence : nil
-            let accessibility = [spoken + newest, waitingDetail].compactMap { $0 }.joined(separator: ". ")
+            // A stalled lane draws no next-run marker, so neither its Next cell nor VoiceOver names a time; Off stays Off.
+            let hidesNext = stalled && next != nil
+            let accessibility = Self.laneAccessibility(name, attempts: attempts, row: row,
+                                                       scheduleDetail: hidesNext ? nil : scheduleDetail,
+                                                       waitingDetail: waitingDetail)
             return Lane(id: id, name: name, events: events, unknown: attempts == nil,
-                        stalledFrom: stalled ? (lastRunHours ?? -Self.past) : nil, unconfirmedFrom: unconfirmedFrom,
-                        help: retryHelp.isEmpty ? nil : retryHelp.joined(separator: " "),
-                        number: number, strong: strong, accessibility: accessibility)
+                        stalledFrom: stalled ? (history.lastRunHours ?? -Self.past) : nil, unconfirmedFrom: unconfirmedFrom,
+                        help: history.retryHelp,
+                        number: number, strong: strong, accessibility: accessibility,
+                        scheduledNextText: hidesNext ? nil : scheduledNextText)
         }
         // R1.12 (§ C, E1): one name per thing, from the deck: the Drive copies by what they hold, and the check by what it
         // checks (the local copy, not memory itself: its help tag says which is which).
-        var check = lane("integrity", Say.laneCheck, lanes?.integrity, next: databaseNext, stalls: false)
+        var check = lane("integrity", Say.laneCheck, lanes?.integrity, fallbackNext: databaseNext,
+                         schedule: databaseSchedule, stalls: false)
         check.help = [Say.laneCheckHelp, check.help].compactMap { $0 }.joined(separator: " ")
         return [
-            lane("backup_local", NDPipelineLayout.name(.mac), lanes?.local, next: databaseNext, stalls: false),  // R1.10.5: one name
-            lane("backup_offsite", Say.laneDrive, lanes?.drive, next: databaseNext, stalls: true),
-            lane("transcripts", Say.laneConversations, lanes?.conversations, next: conversationsNext, stalls: true),
+            lane("backup_local", NDPipelineLayout.name(.mac), lanes?.local, fallbackNext: databaseNext,
+                 schedule: databaseSchedule, stalls: false),
+            lane("backup_offsite", Say.laneDrive, lanes?.drive, fallbackNext: databaseNext,
+                 schedule: databaseSchedule, stalls: true),
+            lane("transcripts", Say.laneConversations, lanes?.conversations, fallbackNext: conversationsNext,
+                 schedule: conversationsSchedule, stalls: true),
             check,
         ]
+    }
+
+    private static func attemptEvents(
+        _ attempts: [NDAttempt]?, capture: BrainBarMenuCapture
+    ) -> (events: [NDRail.Event], lastRunHours: Double?, retryHelp: String?) {
+        let now = capture.now
+        // R1.2 change 13: a failed attempt followed by a success within the same night (12 h) is one hollow red
+        // ring ("failed, then copied on retry"); a failure with no later success that night stays a filled red dot.
+        let sorted = (attempts ?? []).sorted { $0.at < $1.at }
+        let lastRunHours = sorted.lazy.filter { !$0.isErrorEvent }
+            .map { $0.at.timeIntervalSince(now) / 3600 }.filter { $0 >= -Self.past }.max()
+        var events: [NDRail.Event] = []
+        var retryHelp: [String] = []
+        var skip: Set<Int> = []
+        for (index, attempt) in sorted.enumerated() where !skip.contains(index) {
+            let hours = attempt.at.timeIntervalSince(now) / 3600
+            if !attempt.ok, !attempt.isErrorEvent, let retry = sorted.indices.first(where: { $0 > index && sorted[$0].ok
+                    && sorted[$0].at.timeIntervalSince(attempt.at) <= 12 * 3600 }) {
+                skip.insert(retry)
+                events.append(.init(hours: hours, kind: .retried))
+                retryHelp.append(Say.uploadFailedRetried(NDR1.hhmm(attempt.at, capture),
+                                                         NDR1.hhmm(sorted[retry].at, capture)))
+            } else {
+                events.append(.init(hours: hours, kind: attempt.ok ? .ok : .fail))
+            }
+        }
+        events = events.filter { $0.hours >= -Self.past }
+        return (events, lastRunHours, retryHelp.isEmpty ? nil : retryHelp.joined(separator: " "))
+    }
+
+    private static func laneAccessibility(
+        _ name: String, attempts: [NDAttempt]?, row: NDModel.Row?, scheduleDetail: String?, waitingDetail: String?
+    ) -> String {
+        let runs = attempts?.filter { !$0.isErrorEvent } ?? []
+        let count = runs.count, failed = runs.filter { !$0.ok }.count
+        let retentionErrors = attempts?.filter(\.isErrorEvent).count ?? 0
+        let errors = retentionErrors > 0 ? ", \(retentionErrors) retention \(retentionErrors == 1 ? "error" : "errors")" : ""
+        let spoken = attempts == nil ? "\(name): the record could not be read"
+            : "\(name): \(count) \(count == 1 ? "attempt" : "attempts") this week, \(failed) failed" + errors
+        let newest = row.map { ", newest " + ($0.number.value == "—" ? "not known" : $0.number.text) } ?? ""
+        return [spoken + newest, scheduleDetail, waitingDetail].compactMap { $0 }.joined(separator: ". ")
+    }
+
+    private static func scheduleTerms(
+        _ schedule: BrainBarScheduleModel.Row?, fallbackNext: Date?, capture: BrainBarMenuCapture
+    ) -> (next: Date?, detail: String?, nextText: String?) {
+        guard let schedule else { return (fallbackNext, nil, nil) }
+        let next = schedule.nextRun
+        let detail = schedule.isSaving ? nil : schedule.job.enabled == false ? Say.off : next.map { date in
+            Say.nextRunAt(NDR1.hhmm(date, capture))
+        }
+        return (next, detail, NDScheduleText.nextRun(schedule, now: capture.now, timeZone: capture.timeZone))
     }
 
     /// On this page a concerned copy's age is the fault itself (comp 12): Fault Semibold.
@@ -372,6 +436,8 @@ struct NDBackupLaneView: View {
 
     var body: some View {
         let next = lane.events.first { $0.kind == .next }
+        let nextText = lane.scheduledNextText ?? next.map { Say.inAge(NDFormat.ageText($0.hours * 3600)) }
+            ?? NDModel.Number.unknown.value
         let newest: String = {
             if lane.number.value == NDModel.Number.unknown.value || lane.number.unit.isEmpty { return lane.number.value }
             return Say.ago(lane.number.text)
@@ -386,7 +452,7 @@ struct NDBackupLaneView: View {
             Text(newest).font(lane.strong ? NDType.numberStrong : NDType.number)
                 .foregroundStyle(lane.strong ? ND.redText : waiting && lane.number.tone == .warn ? ND.orangeText : ND.t2)
                 .frame(width: NDBackupsPage.valueColumn, alignment: .trailing)
-            Text(next.map { Say.inAge(NDFormat.ageText($0.hours * 3600)) } ?? NDModel.Number.unknown.value).font(NDType.number)
+            Text(nextText).font(NDType.number)
                 .foregroundStyle(ND.t2)
                 .frame(width: NDBackupsPage.valueColumn, alignment: .trailing)
         }
@@ -432,10 +498,17 @@ struct NDJobsPage: View {
     static let ahead: Double = 12
     static let nameColumn: CGFloat = 220
     static let valueColumn: CGFloat = 84
-    static let switchColumn: CGFloat = 44
+    static let nextColumn: CGFloat = 102
+
+    static func headerItem(_ items: [NDR1.Item]) -> NDR1.Item? {
+        items.first { item in ["nightly", "weekly"].contains { item.id == $0 || item.concerns.contains($0) } }
+    }
+
     var body: some View {
         let r1 = store.r1
-        let fault = r1.items.first { item in ["nightly", "weekly"].contains { item.id == $0 || item.concerns.contains($0) } }
+        let fault = Self.headerItem(r1.items)
+        let lanes = lanes(store.model)
+        let heads = [(Say.lastRun, Self.valueColumn), (Say.nextRunHead, Self.nextColumn)]
         VStack(alignment: .leading, spacing: 0) {
             NDPageTop(title: Say.jobs, detail: fault == nil ? Say.jobsDetail : nil)
             if let fault { NDPageFault(store: store, item: fault).padding(.top, 14) }
@@ -457,12 +530,13 @@ struct NDJobsPage: View {
                     NDRailAxis(ticks: [(Say.hoursAgoAxis(36), -36), (Say.hoursAgoAxis(24), -24), (Say.hoursAgoAxis(12), -12), (Say.now, 0),
                                        (Say.inHoursAxis(12), 12)],
                                past: Self.past, ahead: Self.ahead, leading: Self.nameColumn,
-                               heads: [(Say.lastRun, Self.valueColumn), (Say.nextRunHead, Self.valueColumn), (BrainBarMenuPresenter.SurfaceSay.onHeader, Self.switchColumn)])
+                               heads: heads)
                         .padding(.top, 12)
                     VStack(spacing: 0) {
-                        ForEach(lanes(store.model)) { NDJobLaneView(store: store, lane: $0) }
+                        ForEach(lanes) { NDJobLaneView(store: store, lane: $0) }
                     }
                     .padding(.top, 4)
+                    NDScheduleStatus(model: store.schedule, capture: store.inputs.capture)
                 }
             }
             .padding(.top, fault == nil ? 20 : 18)
@@ -490,12 +564,17 @@ struct NDJobsPage: View {
         let alerted = Set(m.faults.flatMap(\.jobs))
         guard let jobs = store.inputs.jobs else {
             return NDStore.jobOrder.map { job in
-                Lane(job: job, name: Say.jobNames[job.rawValue] ?? job.title, enabled: nil, band: false, events: [], olderLabel: nil,
-                     unknown: true, number: .unknown, streak: nil, fault: false, accessibility: "\(Say.jobNames[job.rawValue] ?? job.title), not known")
+                let name = store.scheduleForLane(job)?.job.title ?? Say.jobNames[job.rawValue] ?? job.title
+                return Lane(job: job, name: name, enabled: nil, band: false, events: [], olderLabel: nil,
+                            unknown: true, number: .unknown, streak: nil, fault: false, accessibility: "\(name), not known")
             }
         }
         return jobs.map { j in
-            let name = Say.jobNames[j.job.rawValue] ?? j.job.title
+            let schedule = store.scheduleForLane(j.job)
+            let observed = !store.schedule.readsSchedules
+            let enabled = j.job.isContinuous || observed ? j.enabled : schedule?.job.enabled
+            let nextRun = observed ? j.nextRun : schedule?.nextRun
+            let name = schedule?.job.title ?? Say.jobNames[j.job.rawValue] ?? j.job.title
             let streak = j.job == .maintenanceNightly ? failing : nil
             let fault = streak != nil || alerted.contains(j.job)
             var events: [NDRail.Event] = []
@@ -521,72 +600,109 @@ struct NDJobsPage: View {
                     }
                 }
             }
-            if !j.continuous, let next = j.nextRun, j.enabled != false {
+            if !j.continuous, let next = nextRun, enabled != false {
                 events.append(.init(hours: next.timeIntervalSince(now) / 3600, kind: .next,
                                     help: Say.nextRunAt(NDR1.hhmm(next, store.inputs.capture))))
             }
             let number: NDModel.Number
             if let streak {
                 number = NDModel.Number(value: String(streak), unit: "nights", tone: .fault, strong: true)  // comp 13
-            } else if j.enabled == false {
+            } else if enabled == false {
                 number = NDModel.Number(value: BrainBarMenuPresenter.SurfaceSay.off, secondary: true)  // fix 10: Ink 2
             } else if j.continuous {
                 number = j.loaded == false ? .unknown : NDModel.Number(value: BrainBarMenuPresenter.SurfaceSay.running, secondary: true)
-            } else if let next = j.nextRun, j.enabled != false {
+            } else if let schedule, schedule.job.isWeekly {
+                number = NDModel.Number(value: NDScheduleText.nextRun(schedule, now: now, timeZone: store.inputs.capture.timeZone))
+            } else if let next = nextRun, enabled != false {
                 let a = NDFormat.age(max(0, next.timeIntervalSince(now)))
                 number = NDModel.Number(value: "in " + a.value, unit: a.unit)
             } else {
                 number = NDModel.Number(value: "")
             }
-            let spoken = [name, j.enabled == false ? "off" : nil,
+            let spoken = [name, enabled == false ? "off" : nil,
                           streak.map { BrainBarMenuPresenter.SurfaceSay.failedNights($0) },  // R1.12 (§ C): one wording
                           j.continuous ? (j.loaded == false ? "not running" : BrainBarMenuPresenter.SurfaceSay.running) : nil,
                           j.lastRun.map { "last ran \(NDFormat.age(now.timeIntervalSince($0)).spoken) ago" + Self.outcomeWords(j.lastOutcome) },
-                          j.nextRun.map { "next run in \(NDFormat.age(max(0, $0.timeIntervalSince(now))).spoken)" }]
+                          nextRun.map { at in
+                              if let schedule {
+                                  return "next run \(NDScheduleText.nextRun(schedule, now: now, timeZone: store.inputs.capture.timeZone))"
+                              }
+                              return "next run in \(NDFormat.age(max(0, at.timeIntervalSince(now))).spoken)"
+                          }]
                 .compactMap { $0 }.joined(separator: ", ")
-            return Lane(job: j.job, name: name, enabled: j.enabled, band: j.continuous && j.loaded != false && j.enabled != false,
+            return Lane(job: j.job, name: name, enabled: enabled, band: j.continuous && j.loaded != false && enabled != false,
                         events: events, olderLabel: older, unknown: j.continuous && j.loaded == nil,
                         number: number, streak: streak, fault: fault, accessibility: spoken)
         }
     }
 }
 
-/// One job at 24 pt: `220 name | rail | 84 Last run | 84 Next run | 44 On`. The name carries its help tag (§ 4.5).
+/// A job's timeline and its schedule controls when the CLI lists this job directly.
 struct NDJobLaneView: View {
     @ObservedObject var store: NDStore
     let lane: NDJobsPage.Lane
 
     var body: some View {
+        let schedule = store.scheduleForLane(lane.job)
         let input = store.inputs.jobs?.first { $0.job == lane.job }
-        let now = store.inputs.capture.now
-        let frequent = input?.runsFrequently ?? false
+        let capture = store.inputs.capture
+        let now = capture.now
+        let frequent = (lane.job.isContinuous || !store.schedule.readsSchedules) && input?.runsFrequently == true
         let last: (String, NDModel.Tone) = {
             if lane.streak != nil { return (Say.failed, .fault) }
-            if input?.continuous == true { return input?.loaded == false ? (NDModel.Number.unknown.value, .fine) : (Say.running, .fine) }
+            if lane.job.isContinuous, schedule?.job.isResident == true {
+                switch input?.loaded {
+                case true?: return (Say.running, .fine)
+                case false?: return ("Stopped", .fine)
+                case nil: return (NDScheduleText.unknown, .fine)
+                }
+            }
+            if input?.continuous == true { return input?.loaded == false ? (NDScheduleText.unknown, .fine) : (Say.running, .fine) }
             if let at = input?.lastRun { return (Say.ago(NDFormat.ageText(max(0, now.timeIntervalSince(at)))), .fine) }
-            return (NDModel.Number.unknown.value, .fine)
+            return (NDScheduleText.unknown, .fine)
         }()
         let next: String = {
+            if lane.job.isContinuous { return NDScheduleText.unknown }
+            if let schedule { return NDScheduleText.nextRun(schedule, now: now, timeZone: capture.timeZone) }
             if lane.number.value == Say.off { return Say.off }
-            if input?.continuous == true { return NDModel.Number.unknown.value }
-            guard let at = input?.nextRun, input?.enabled != false else { return NDModel.Number.unknown.value }
+            guard !store.schedule.readsSchedules, input?.continuous != true,
+                  let at = input?.nextRun, input?.enabled != false else { return NDScheduleText.unknown }
             return Say.inAge(NDFormat.ageText(max(0, at.timeIntervalSince(now))))
         }()
+        let purpose = Say.jobHelp[lane.job.rawValue]
+        VStack(alignment: .leading, spacing: 0) {
+            timeline(frequent: frequent, last: last, next: next,
+                     help: store.schedule.readsSchedules ? purpose ?? "" : Self.jobHelp(input, job: lane.job, capture: capture))
+            if let schedule {
+                NDScheduleRowDetails(model: store.schedule, row: schedule, purpose: purpose,
+                                     safeguard: lane.job == .walCheckpoint ? store.schedule.safeguard : nil)
+            } else if lane.job.isContinuous {
+                Text(["Always running", purpose].compactMap { $0 }.joined(separator: " · "))
+                    .font(NDType.caption).foregroundStyle(ND.t2)
+                    .padding(.bottom, 6)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(lane.accessibility)
+    }
+
+    private func timeline(frequent: Bool, last: (String, NDModel.Tone), next: String,
+                          help: String) -> some View {
         HStack(spacing: 0) {
             Text(lane.name).font(lane.fault ? NDType.bodyStrong : NDType.body).foregroundStyle(ND.t1)
                 .frame(width: NDJobsPage.nameColumn, alignment: .leading)
-                .help(Self.jobHelp(input, job: lane.job, capture: store.inputs.capture))
+                .help(help)
             NDRail(past: NDJobsPage.past, ahead: NDJobsPage.ahead, events: frequent ? [] : lane.events, band: lane.band,
                    dotted: frequent && lane.enabled != false, unknown: lane.unknown, olderLabel: lane.olderLabel)
             Text(last.0).font(last.1 == .fault ? NDType.numberStrong : NDType.number)
                 .foregroundStyle(last.1 == .fault ? ND.redText : ND.t2)
                 .frame(width: NDJobsPage.valueColumn, alignment: .trailing)
-            Text(next).font(NDType.number).foregroundStyle(ND.t2).frame(width: NDJobsPage.valueColumn, alignment: .trailing)
-            toggle.frame(width: NDJobsPage.switchColumn, alignment: .trailing)
+            Text(next).font(NDType.number).foregroundStyle(ND.t2)
+                .frame(width: NDJobsPage.nextColumn, alignment: .trailing)
+                .accessibilityLabel("Next run")
+                .accessibilityValue(next)
         }
         .frame(height: NDGrid.row)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(lane.accessibility)
     }
 
     static func jobHelp(_ input: NDJobInput?, job: BrainLayerLaunchdJob, capture: BrainBarMenuCapture) -> String {
@@ -609,17 +725,7 @@ struct NDJobLaneView: View {
         return purpose + " " + cadence
     }
 
-    /// The system switch, mini, in the system accent when on (R1.6 item 12); its help says what a click does.
-    @ViewBuilder private var toggle: some View {
-        if let enabled = lane.enabled {
-            Toggle(lane.name, isOn: Binding(get: { enabled }, set: { store.setJob(lane.job, enabled: $0) }))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .tint(ND.switchOn)
-                .help(enabled ? Say.turnOff(lane.name) : Say.turnOn(lane.name))
-        }
-    }
+
 }
 
 extension NDJobsPage {

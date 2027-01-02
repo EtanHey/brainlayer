@@ -56,7 +56,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .chunk_origin_wipe import AUX_COUNT_TABLES, assert_not_live_db
+from .chunk_origin_wipe import _aux_counts, assert_not_live_db
 from .chunk_origin_wipe import live_canonical_db_path as live_canonical_db_path
 
 PREIMAGE_TABLE = "dedupe_merge_preimage"
@@ -197,19 +197,6 @@ def group_is_eligible(members: list[dict]) -> tuple[bool, str]:
     return True, ""
 
 
-def _aux_counts(conn: sqlite3.Connection) -> dict[str, int]:
-    existing = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    counts: dict[str, int] = {}
-    for table in AUX_COUNT_TABLES:
-        if table not in existing:
-            continue
-        try:
-            counts[table] = int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
-        except sqlite3.OperationalError:
-            continue
-    return counts
-
-
 def _checkpoint(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA wal_checkpoint(FULL)")
 
@@ -239,7 +226,55 @@ def _ensure_preimage(conn: sqlite3.Connection, columns: list[str]) -> None:
     types = _column_types(conn)
     column_defs = ", ".join(["id TEXT PRIMARY KEY", *(f"{column} {types.get(column, 'TEXT')}" for column in columns)])
     conn.execute(f"CREATE TABLE {PREIMAGE_TABLE} ({column_defs})")
-    conn.commit()
+
+
+class AmbiguousLegacySnapshots(RuntimeError):
+    """Unmarked snapshots cannot distinguish an interrupted apply from a completed rollback."""
+
+
+def _generation(conn: sqlite3.Connection, *, confirm_interrupted_apply: bool = False) -> tuple[int, bool]:
+    """Check legacy evidence under BEGIN IMMEDIATE before creating any state."""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "dedupe_merge_runs" in tables:
+        row = conn.execute(
+            "SELECT generation, rolled_back_at FROM dedupe_merge_runs ORDER BY generation DESC LIMIT 1"
+        ).fetchone()
+        if row is not None:
+            return row[0], row[1] is not None
+
+    if {PREIMAGE_TABLE, ALIAS_PREIMAGE_TABLE} & tables and not confirm_interrupted_apply:
+        receipt = (
+            "schema_migrations" in tables
+            and conn.execute("SELECT 1 FROM schema_migrations WHERE name = ?", (MIGRATION_NAME,)).fetchone()
+        )
+        if not receipt:
+            raise AmbiguousLegacySnapshots(
+                "Legacy dedupe snapshots have no receipt. Either an old rollback completed or apply was interrupted. "
+                "Check the migration history. Leave the database unchanged if rollback completed or you are unsure. "
+                "Only for a verified interruption, run --rollback --confirm-interrupted-apply to restore snapshots. "
+                "This can overwrite later edits."
+            )
+    conn.execute("CREATE TABLE IF NOT EXISTS dedupe_merge_runs (generation INTEGER PRIMARY KEY, rolled_back_at TEXT)")
+    conn.execute("INSERT INTO dedupe_merge_runs(generation) VALUES (1)")
+    return 1, False
+
+
+def _begin_apply(conn: sqlite3.Connection) -> int:
+    generation, completed = _generation(conn)
+    if completed:
+        # First-write-wins snapshots belong to exactly one run. Keep the old
+        # audit intact while freeing both names for the new preimages.
+        for table in (PREIMAGE_TABLE, ALIAS_PREIMAGE_TABLE):
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                conn.execute(f"ALTER TABLE {table} RENAME TO {table}_run_{generation}")
+        generation += 1
+        conn.execute("INSERT INTO dedupe_merge_runs(generation) VALUES (?)", (generation,))
+    return generation
+
+
+def _require_active(conn: sqlite3.Connection, generation: int) -> None:
+    if _generation(conn) != (generation, False):
+        raise RuntimeError("dedupe run was rolled back during apply")
 
 
 def _ensure_alias_table(conn: sqlite3.Connection) -> bool:
@@ -287,6 +322,8 @@ def merge_duplicates(
             alias_sources = frozenset(str(row[0]) for row in conn.execute("SELECT old_chunk_id FROM chunk_id_alias"))
         result.aux_counts_before = _aux_counts(conn)
         if apply:
+            conn.execute("BEGIN IMMEDIATE")
+            generation = _begin_apply(conn)
             _ensure_preimage(conn, written)
             if has_alias:
                 conn.execute(
@@ -299,7 +336,7 @@ def merge_duplicates(
                     )
                     """
                 )
-                conn.commit()
+            conn.commit()
             _checkpoint(conn)
             result.checkpoints += 1
 
@@ -384,6 +421,7 @@ def merge_duplicates(
             result.batches += 1
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                _require_active(conn, generation)
                 for survivor, losers in batch:
                     survivor_row = conn.execute(
                         f"SELECT {', '.join(sorted(set(written) | {'id'}))} FROM chunks WHERE id = ?",
@@ -524,6 +562,8 @@ def merge_duplicates(
                 f"{result.aux_counts_before} -> {result.aux_counts_after}"
             )
 
+        conn.execute("BEGIN IMMEDIATE")
+        _require_active(conn, generation)
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -745,6 +785,92 @@ def _spot_check(conn: sqlite3.Connection, samples: list[str], written: list[str]
     return checks
 
 
+def _survivor_text_edited(conn: sqlite3.Connection, loser: str, survivor: str) -> bool:
+    """Use existing history only when it can identify which copy changed."""
+    required = {"id", "content", "source_file", "created_at", "conversation_id", "aggregated_into", "archived_at"}
+    history = {row[1] for row in conn.execute("PRAGMA table_info(_chunks_history)")}
+    present = _column_types(conn).keys()
+    written = set(WRITTEN_COLUMNS).intersection(present)
+    if not required <= present or not (required | written) <= history:
+        return False
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='chunks_bitemporal_update'"
+    ).fetchone():
+        return False
+
+    # The UPDATE trigger saves the prior row. The loser's last update
+    # must be its archive, followed by the survivor's correction.
+    def previous(note_id):
+        return conn.execute(
+            "SELECT rowid, * FROM _chunks_history WHERE id=? ORDER BY rowid DESC LIMIT 1", (note_id,)
+        ).fetchone()
+
+    archived, edited = previous(loser), previous(survivor)
+    if archived is None or edited is None or edited["rowid"] <= archived["rowid"]:
+        return False
+    if not _blank(archived["aggregated_into"]) or not _blank(archived["archived_at"]):
+        return False
+    for prior in (archived, edited):
+        current = conn.execute("SELECT * FROM chunks WHERE id=?", (prior["id"],)).fetchone()
+        if any(prior[k] != current[k] for k in ("source_file", "created_at", "conversation_id")):
+            return False
+        if prior is archived and prior["content"] != current["content"]:
+            return False
+        # DELETE also leaves history. Never overwrite a replacement's
+        # count or other saved values just because its old text matched.
+        if prior is edited and any(prior[k] != current[k] for k in written):
+            return False
+    return content_key(archived["content"]) == content_key(edited["content"])
+
+
+def _check_rollback_targets(conn: sqlite3.Connection) -> None:
+    """Recheck the merge evidence before restoring any values, including for old snapshots.
+
+    Position ids can be reused. Each freshly archived duplicate must still
+    match its survivor by the merge key and conversation at apply time.
+    An older inbound link need not share their text. It must still lead to
+    the destination of the loser it used to point at.
+    """
+    survivors = set()
+    destinations = set()
+    for row in conn.execute(
+        f"""
+        SELECT p.id AS saved_id, p.aggregated_into AS original_target, c.id, c.aggregated_into AS target,
+               c.archived_at, c.content, c.conversation_id, s.content AS survivor_content,
+               s.conversation_id AS survivor_conversation, prior.aggregated_into AS redirected_to
+        FROM {PREIMAGE_TABLE} p
+        LEFT JOIN chunks c ON c.id = p.id
+        LEFT JOIN chunks s ON s.id = c.aggregated_into
+        LEFT JOIN chunks prior ON prior.id = p.aggregated_into
+        """
+    ):
+        if row["id"] is None:
+            raise RuntimeError(f"Cannot undo deduplication: saved note {row['saved_id']!r} is missing.")
+        target = row["target"]
+        if not _blank(row["original_target"]):
+            if _blank(target) or target != row["redirected_to"]:
+                raise RuntimeError(f"Cannot undo deduplication: redirected note {row['id']!r} changed.")
+        elif _blank(target):
+            survivors.add(row["id"])
+        elif (
+            _blank(row["archived_at"])
+            or _blank(row["conversation_id"])
+            or row["conversation_id"] != row["survivor_conversation"]
+            or _blank(row["content"])
+            or (
+                content_key(row["content"]) != content_key(row["survivor_content"])
+                and not _survivor_text_edited(conn, row["id"], target)
+            )
+        ):
+            raise RuntimeError(f"Cannot undo deduplication: duplicate {row['id']!r} or survivor {target!r} changed.")
+        else:
+            destinations.add(target)
+    # A replaced loser may now look like an ordinary active row. Every
+    # survivor we wrote must have at least one archived counterpart.
+    if missing := survivors - destinations:
+        raise RuntimeError(f"Cannot undo deduplication: merge destination changed for {sorted(missing)!r}.")
+
+
 def _assert_rollback_restored_values(conn: sqlite3.Connection, tables: set[str]) -> dict[str, int]:
     """Compare restored VALUES against the earliest preimage. Counts are not enough.
 
@@ -760,10 +886,12 @@ def _assert_rollback_restored_values(conn: sqlite3.Connection, tables: set[str])
 
     columns = [r[1] for r in conn.execute(f"PRAGMA table_info({PREIMAGE_TABLE})") if r[1] != "id"]
     for row in conn.execute(
-        f"SELECT p.id, {', '.join(f'p.{c} AS pre_{c}' for c in columns)}, "
+        f"SELECT p.id, c.id AS restored_id, {', '.join(f'p.{c} AS pre_{c}' for c in columns)}, "
         f"{', '.join(f'c.{c} AS now_{c}' for c in columns)} "
-        f"FROM {PREIMAGE_TABLE} p JOIN chunks c ON c.id = p.id"
+        f"FROM {PREIMAGE_TABLE} p LEFT JOIN chunks c ON c.id = p.id"
     ):
+        if row["restored_id"] is None:
+            raise RuntimeError(f"Cannot certify rollback: restored note {row['id']!r} is missing.")
         audited["chunks_checked"] += 1
         for column in columns:
             if row[f"pre_{column}"] != row[f"now_{column}"]:
@@ -805,7 +933,9 @@ def _assert_rollback_restored_values(conn: sqlite3.Connection, tables: set[str])
     return audited
 
 
-def rollback_migration(db_path: Path, *, allow_live: bool = False) -> dict[str, Any]:
+def rollback_migration(
+    db_path: Path, *, allow_live: bool = False, confirm_interrupted_apply: bool = False
+) -> dict[str, Any]:
     """Restore every row this migration wrote, from its preimages.
 
     Reversibility has to be a command, not a runbook snippet: a hand-written
@@ -829,18 +959,25 @@ def rollback_migration(db_path: Path, *, allow_live: bool = False) -> dict[str, 
     }
     try:
         conn.execute("PRAGMA busy_timeout=30000")
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if PREIMAGE_TABLE not in tables:
-            raise RuntimeError(f"{PREIMAGE_TABLE} is absent; nothing to roll back")
         conn.execute("BEGIN IMMEDIATE")
         try:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if PREIMAGE_TABLE not in tables:
+                raise RuntimeError(f"{PREIMAGE_TABLE} is absent; nothing to roll back")
+            generation, completed = _generation(conn, confirm_interrupted_apply=confirm_interrupted_apply)
+            if completed:
+                conn.rollback()
+                return {**out, "status": "already_rolled_back"}
+            _check_rollback_targets(conn)
             columns = [r[1] for r in conn.execute(f"PRAGMA table_info({PREIMAGE_TABLE})") if r[1] != "id"]
             rows = conn.execute(f"SELECT id, {', '.join(columns)} FROM {PREIMAGE_TABLE}").fetchall()
-            conn.executemany(
+            restored = conn.executemany(
                 f"UPDATE chunks SET {', '.join(f'{c} = ?' for c in columns)} WHERE id = ?",
                 [[row[c] for c in columns] + [row["id"]] for row in rows],
             )
-            out["chunks_restored"] = len(rows)
+            if restored.rowcount != len(rows):
+                raise RuntimeError("Cannot certify rollback: the number of restored notes changed.")
+            out["chunks_restored"] = restored.rowcount
 
             if ALIAS_PREIMAGE_TABLE in tables and "chunk_id_alias" in tables:
                 # EARLIEST preimage per old_chunk_id wins. One alias row can be
@@ -874,13 +1011,16 @@ def rollback_migration(db_path: Path, *, allow_live: bool = False) -> dict[str, 
                         [(r["old_chunk_id"], r["canonical_chunk_id"], r["deprecated_at"]) for r in restore],
                     )
                     out["aliases_restored"] = len(restore)
-            conn.execute("DELETE FROM schema_migrations WHERE name = ?", (MIGRATION_NAME,))
+            # A batch can commit before even the receipt table exists.
+            if "schema_migrations" in tables:
+                conn.execute("DELETE FROM schema_migrations WHERE name = ?", (MIGRATION_NAME,))
+            out["value_audit"] = _assert_rollback_restored_values(conn, tables)
+            conn.execute("UPDATE dedupe_merge_runs SET rolled_back_at=? WHERE generation=?", (_now_iso(), generation))
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
             raise
         _checkpoint(conn)
-        out["value_audit"] = _assert_rollback_restored_values(conn, tables)
         return out
     finally:
         conn.close()
@@ -961,9 +1101,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-union-fill", action="store_true", help="Lineage only; never touch the survivor")
     parser.add_argument("--actor", default="repair-e")
     parser.add_argument("--rollback", action="store_true", help="Restore every row this migration wrote")
+    parser.add_argument(
+        "--confirm-interrupted-apply",
+        action="store_true",
+        help="Only with --rollback, affirm that an unmarked legacy apply was interrupted before its receipt",
+    )
     args = parser.parse_args(argv)
+    if args.confirm_interrupted_apply and (args.apply or not args.rollback):
+        parser.error("--confirm-interrupted-apply requires --rollback and cannot be used with --apply")
+    try:
+        return _dispatch(args, parser)
+    except AmbiguousLegacySnapshots as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
+def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.rollback:
-        print(json.dumps(rollback_migration(args.db.expanduser(), allow_live=args.allow_live), sort_keys=True))
+        restored = rollback_migration(
+            args.db.expanduser(), allow_live=args.allow_live, confirm_interrupted_apply=args.confirm_interrupted_apply
+        )
+        print(json.dumps(restored, sort_keys=True))
         return 0
     git_sha = args.git_sha or _detect_git_sha()
     if not git_sha:

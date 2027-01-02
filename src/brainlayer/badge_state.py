@@ -26,6 +26,7 @@ DATA_LOSS_CODES = frozenset(
         "jsonl_backup_attempt_invalid",
         "jsonl_backup_attempt_missing",
         "jsonl_backup_attempt_stale",
+        "session_coverage_gap",
     }
 )
 
@@ -56,7 +57,10 @@ def _iso_utc(value: str) -> str:
 
 
 def _issue_payload(issue: HealthIssue) -> dict[str, str]:
-    return {"code": issue.code, "severity": issue.severity, "message": issue.message}
+    # The coverage issue names folders, and this file is read into a menu and a report people send on.
+    private = issue.code == "session_coverage_gap"
+    message = "it could not be confirmed that every session is backed up" if private else issue.message
+    return {"code": issue.code, "severity": issue.severity, "message": message}
 
 
 def _episode_time(value: str) -> datetime:

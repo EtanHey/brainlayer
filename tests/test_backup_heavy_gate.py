@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,7 +16,7 @@ import pytest
 
 from brainlayer import backup_daily as backup
 from brainlayer import backup_heavy_gate as gate
-from brainlayer import job_alerts
+from brainlayer import backup_overdue, job_alerts
 
 REAL_DISK_REASON = gate._disk_reason
 REAL_EXPECTED_PHASE_SECONDS = gate.expected_phase_seconds
@@ -39,20 +40,26 @@ def admission(monkeypatch):
         monkeypatch.delenv(backup.BACKUP_SUPERVISED_CHILD_ENV, raising=False)
         monkeypatch.delenv("BRAINLAYER_BACKUP_PHASE", raising=False)
         monkeypatch.delenv("BRAINLAYER_BACKUP_UPLOAD_SNAPSHOT", raising=False)
+        monkeypatch.delenv(gate.priority.OCCURRENCE_ENV, raising=False)
+        monkeypatch.delenv(gate.priority.RECOVERY_ENV, raising=False)
+        monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_PRESSURE_LEVEL", raising=False)
         monkeypatch.setenv("BRAINLAYER_BACKUP_LOG_PATH", str(path / "journal.log"))
         monkeypatch.setenv("BRAINLAYER_BACKUP_STAGING_DIR", str(path))
         clock = [0.0]
         # Keep simulated lane time out of stdlib time: background uploader/library
         # threads may sleep while this fixture is active (including Linux CI).
         lane_time = SimpleNamespace(
+            time=lambda: clock[0],
             monotonic=lambda: clock[0],
             sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
         )
         monkeypatch.setattr(gate, "time", lane_time)
         monkeypatch.setattr(backup, "time", lane_time)
+        fresh = backup_overdue.Age(datetime.now().astimezone(), None, 26 * 3600)
+        monkeypatch.setattr(backup_overdue, "read_age", lambda **kwargs: fresh)  # See test_backup_overdue.
         monkeypatch.setattr(gate, "_pressure_reason", lambda *args: None)
         monkeypatch.setattr(gate, "_disk_reason", lambda host, failed_proofs=None, **kwargs: None)
-        monkeypatch.setattr(gate, "expected_phase_seconds", lambda: 60)
+        monkeypatch.setattr(gate, "expected_phase_seconds", lambda phase=None: 60)
         monkeypatch.setattr(backup, "_configured_backup_timeout_seconds", lambda: 3600)
         yield path, clock
 
@@ -199,17 +206,96 @@ def test_snapshot_deadline_bounds_admission(admission, monkeypatch):
 
 
 @pytest.mark.parametrize(("swap", "load", "closed"), [(8.9, 11.9, False), (9, 1, True), (1, 12, True)])
-def test_pressure_thresholds_are_strict(monkeypatch, swap, load, closed):
-    monkeypatch.setattr(gate.sys, "platform", "darwin")
-    monkeypatch.setattr(gate, "_sysctl", lambda key: f"total = 16000M used = {swap * 1024}M free = 1M")
-    monkeypatch.setattr(gate.os, "getloadavg", lambda: (load, 0, 0))
+@pytest.mark.parametrize("platform", ["linux", "freebsd"])
+def test_non_darwin_pressure_thresholds_are_strict(monkeypatch, swap, load, closed, platform):
+    monkeypatch.setattr(gate, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(
+        gate,
+        "Path",
+        lambda path: SimpleNamespace(
+            read_text=lambda: f"SwapTotal: 32000000 kB\nSwapFree: {int(32000000 - swap * 1024**2)} kB\n"
+        ),
+    )
+    monkeypatch.setattr(gate.os, "getloadavg", lambda: (0, load, 0))
     assert bool(gate._pressure_reason(9, 12)) is closed
 
 
-def test_probe_failure_is_closed(monkeypatch):
+@pytest.mark.parametrize("value", ["unknown", "", "0", "-1", "3", "nan", "inf"])
+def test_darwin_pressure_probe_failure_is_closed(monkeypatch, value):
     monkeypatch.setattr(gate.sys, "platform", "darwin")
-    monkeypatch.setattr(gate, "_sysctl", lambda key: "unknown")
-    assert gate._pressure_reason(9, 12) == "swap usage unavailable"
+    monkeypatch.setattr(gate, "_sysctl", lambda key: value)
+    assert "memory pressure level unavailable" in gate._pressure_reason(2, 12)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [subprocess.TimeoutExpired("sysctl", 5), subprocess.CalledProcessError(1, ["sysctl"]), FileNotFoundError("sysctl")],
+)
+def test_darwin_pressure_sysctl_failure_is_closed(monkeypatch, failure):
+    monkeypatch.setattr(gate.sys, "platform", "darwin")
+
+    def unavailable(key):
+        raise failure
+
+    monkeypatch.setattr(gate, "_sysctl", unavailable)
+    assert f"memory pressure level unavailable ({type(failure).__name__})" == gate._pressure_reason(2, 12)
+
+
+@pytest.mark.parametrize(
+    ("memory_limit", "load_limit", "expected"),
+    [
+        (2.5, 12.5, "memory pressure level 4 (under 2.5), load 3.00 (under 12.5)"),
+        (1e-5, 1e6, "memory pressure level 4 (under 1e-05), load 3.00 (under 1e+06)"),
+    ],
+)
+def test_darwin_pressure_limit_format_matches_menu_contract(monkeypatch, memory_limit, load_limit, expected):
+    monkeypatch.setattr(gate, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(gate, "_sysctl", lambda key: "4")
+    monkeypatch.setattr(gate.os, "getloadavg", lambda: (0, 3, 0))
+    assert gate._pressure_reason(memory_limit, load_limit) == expected
+
+
+@pytest.mark.parametrize("load", [float("nan"), float("inf")])
+def test_nonfinite_pressure_measurement_reason_names_memory(monkeypatch, load):
+    monkeypatch.setattr(gate, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(gate, "_sysctl", lambda key: "1")
+    monkeypatch.setattr(gate.os, "getloadavg", lambda: (0, load, 0))
+    assert gate._pressure_reason(2, 12) == "non-finite memory/load measurement"
+
+
+@pytest.mark.parametrize(
+    ("level", "load", "limit", "closed"),
+    [(1, 5, None, False), (2, 5, None, True), (4, 5, None, True), (1, 12, None, True), (2, 5, "4", False)],
+)
+def test_darwin_pressure_admission_uses_kernel_level(admission, monkeypatch, level, load, limit, closed):
+    path, clock = admission
+    monkeypatch.setattr(gate, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_WINDOW_SECONDS", "21600")
+    monkeypatch.setattr(gate.os, "cpu_count", lambda: 6)  # A default load limit of 12.
+    if limit is not None:
+        monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_PRESSURE_LEVEL", limit)
+    probes = []
+
+    def sysctl(key):
+        probes.append(key)
+        return str(level) if key == "kern.memorystatus_vm_pressure_level" else "used = 20G"
+
+    monkeypatch.setattr(gate, "_sysctl", sysctl)
+    monkeypatch.setattr(gate.os, "getloadavg", lambda: (0, load, 0))
+    monkeypatch.setattr(gate, "_pressure_reason", REAL_PRESSURE_REASON)
+    if closed:
+        with (
+            pytest.raises(gate.BackupGateDeferred, match=f"memory pressure level {level} .*load {load}"),
+            gate.backup_heavy_gate(deadline=15),
+        ):
+            pytest.fail("kernel pressure or load was ignored")
+        assert clock[0] == 15
+    else:
+        with gate.backup_heavy_gate(deadline=15):
+            assert clock[0] == 0
+            assert (path / "lock").is_dir()
+    assert probes and set(probes) == {"kern.memorystatus_vm_pressure_level"}
+    assert not (path / "lock").exists()
 
 
 def test_pressure_window_ends_runs_under_lock_and_clears_alert_on_admission(admission, monkeypatch):
@@ -228,7 +314,120 @@ def test_pressure_window_ends_runs_under_lock_and_clears_alert_on_admission(admi
     assert not job_alerts.active_alerts()
     assert not (path / "lock").exists()
     assert "running past window" in (path / "heavy.log").read_text()
-    assert "ignoring swap/load: swap too high" in (path / "heavy.log").read_text()
+    assert "ignoring pressure/load: swap too high" in (path / "heavy.log").read_text()
+
+
+@pytest.fixture
+def dated_admission(admission, monkeypatch):
+    path, clock = admission
+    due = datetime(2026, 12, 7, 14)
+    wall = [due]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = wall[0] + timedelta(seconds=clock[0])
+            return value if tz is None else value.astimezone(tz)
+
+    monkeypatch.setattr(gate, "datetime", Clock)
+    monkeypatch.setattr(gate.priority, "schedule", lambda home: (due.time(), None))
+    monkeypatch.setenv(gate.priority.OCCURRENCE_ENV, due.isoformat())
+    monkeypatch.setenv(gate.priority.RECOVERY_ENV, "1")
+    monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", "snapshot")
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_WINDOW_SECONDS", "21600")
+    monkeypatch.setattr(gate, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(
+        gate, "_sysctl", lambda key: "2" if key == "kern.memorystatus_vm_pressure_level" else "used = 21.5G"
+    )
+    monkeypatch.setattr(gate.os, "getloadavg", lambda: (0, 20, 0))
+    monkeypatch.setattr(gate, "_pressure_reason", REAL_PRESSURE_REASON)
+    return path, clock, wall, due
+
+
+@pytest.mark.parametrize(("age", "admitted_at"), [(21660, 0), (21600, 0), (21595, 5), (3600, None)])
+def test_dated_recovery_pressure_window_starts_at_due(dated_admission, age, admitted_at):
+    path, clock, wall, due = dated_admission
+    wall[0] = due + timedelta(seconds=age)
+    if admitted_at is None:
+        with (
+            pytest.raises(gate.BackupGateDeferred, match="remaining phase window exhausted"),
+            gate.backup_heavy_gate(deadline=15, job_key="backup-snapshot"),
+        ):
+            pytest.fail("recent due occurrence bypassed pressure")
+        assert clock[0] == 15
+        assert "running past window" not in (path / "heavy.log").read_text()
+    else:
+        with gate.backup_heavy_gate(deadline=15, job_key="backup-snapshot"):
+            assert clock[0] == admitted_at
+            assert (path / "lock").is_dir()
+        log = (path / "heavy.log").read_text()
+        assert "running past window after 21600s; ignoring pressure/load" in log
+        assert "window measured from due time" in log
+    assert not (path / "lock").exists()
+
+
+@pytest.mark.parametrize(("window_remaining", "admitted"), [(10, True), (20, False)])
+def test_dated_recovery_rechecks_pressure_window_under_lock(dated_admission, monkeypatch, window_remaining, admitted):
+    path, clock, wall, due = dated_admission
+    wall[0] = due + timedelta(seconds=21600 - window_remaining)
+    pressure_probes, disk_custody = [], []
+
+    def sysctl(key):
+        assert key == "kern.memorystatus_vm_pressure_level"
+        pressure_probes.append(clock[0])
+        if len(pressure_probes) == 1:
+            return "1"
+        clock[0] += 5  # A later sysctl can spend the remainder of a recovery's 15-second admission.
+        return "2"
+
+    def disk(host, failed_proofs=None, *, deadline=None, first_probe=True):
+        assert first_probe == (not disk_custody)
+        assert deadline == 15
+        disk_custody.append((path / "lock").exists())
+        if len(disk_custody) == 1:
+            clock[0] += 11  # Cross the pressure deadline during the pre-lock disk work.
+        return None
+
+    monkeypatch.setattr(gate, "_sysctl", sysctl)
+    monkeypatch.setattr(gate.os, "cpu_count", lambda: 10)
+    monkeypatch.setattr(gate.os, "getloadavg", lambda: (0, 5, 0))
+    monkeypatch.setattr(gate, "_disk_reason", disk)
+    if admitted:
+        with gate.backup_heavy_gate(deadline=15, job_key="backup-snapshot"):
+            assert clock[0] == 11
+            assert (path / "lock").is_dir()
+        assert pressure_probes == [0]
+        assert disk_custody == [False, True]  # Expiry still requires a disk recheck under custody.
+        assert "ignoring pressure/load" in (path / "heavy.log").read_text()
+    else:
+        with (
+            pytest.raises(gate.BackupGateDeferred, match="remaining phase window exhausted"),
+            gate.backup_heavy_gate(deadline=15, job_key="backup-snapshot"),
+        ):
+            pytest.fail("pressure was ignored before the window expired")
+        assert clock[0] == 16
+        assert pressure_probes == [0, 11]
+    assert not (path / "lock").exists()
+
+
+@pytest.mark.parametrize("blocker", ["disk", "lock"])
+def test_dated_past_window_preserves_disk_and_lane_custody(dated_admission, monkeypatch, blocker):
+    path, clock, wall, due = dated_admission
+    wall[0] = due + timedelta(hours=7)
+    if blocker == "lock":
+        (path / "lock").mkdir()
+        (path / "lock" / "owner").write_text("foreign lane")
+    else:
+        monkeypatch.setattr(gate, "_disk_reason", lambda *a, **kw: "disk floor")
+    with (
+        pytest.raises(gate.BackupGateDeferred, match="remaining phase window exhausted"),
+        gate.backup_heavy_gate(deadline=15, job_key="backup-snapshot"),
+    ):
+        pytest.fail("past-window admission bypassed disk or foreign custody")
+    assert clock[0] == 15
+    assert "running past window" not in (path / "heavy.log").read_text()
+    if blocker == "lock":
+        assert (path / "lock" / "owner").read_text() == "foreign lane"
 
 
 def test_past_window_still_waits_for_another_lanes_lock(admission, monkeypatch):
@@ -257,10 +456,23 @@ def test_past_window_still_waits_for_another_lanes_lock(admission, monkeypatch):
 
 
 @pytest.mark.parametrize("value", ["nan", "inf", "0", "-1"])
-def test_invalid_config_fails_before_admission(admission, monkeypatch, value):
-    path, _ = admission
+def test_invalid_config_warns_and_uses_the_default(admission, monkeypatch, caplog, value):
+    """One typo used to stop every backup from then on."""
+    path, clock = admission
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_WINDOW_SECONDS", "9000")
     monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_RETRY_SECONDS", value)
-    with pytest.raises(ValueError):
+    monkeypatch.setattr(gate, "_pressure_reason", lambda *args: "busy" if clock[0] < 1 else None)
+    monkeypatch.setattr(backup, "_supervise_backup_process", lambda seconds: 0)
+    assert backup.main() == 0
+    assert clock[0] == 600  # The default retry.
+    assert "BRAINLAYER_BACKUP_HEAVY_RETRY_SECONDS" in caplog.text
+    assert not (path / "lock").exists()
+
+
+def test_an_error_in_the_gate_releases_the_lock_and_is_reported(admission, monkeypatch):
+    path, _ = admission
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_LOG_PATH", str(path))
+    with pytest.raises(IsADirectoryError):
         backup.main()
     assert not (path / "lock").exists()
     assert "backup-daily" in job_alerts.active_alerts()
@@ -279,8 +491,10 @@ def test_m1_at_37_gib_still_runs_backup(disk_admission, monkeypatch):
     free_gib[0] = 37
     monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
     monkeypatch.setattr(gate.sys, "platform", "darwin")
-    monkeypatch.setattr(gate, "_sysctl", lambda key: "used = 1M")
-    monkeypatch.setattr(gate.os, "getloadavg", lambda: (1, 0, 0))
+    monkeypatch.setattr(
+        gate, "_sysctl", lambda key: "1" if key == "kern.memorystatus_vm_pressure_level" else "used = 1M"
+    )
+    monkeypatch.setattr(gate.os, "getloadavg", lambda: (0, 1, 0))
     monkeypatch.setattr(backup, "_should_run_full_verify", lambda date: True)  # peak 34 GiB, no extra M1 reserve
     # Remove the fixture's pressure fake: exercise the production resource check.
     monkeypatch.setattr(gate, "_pressure_reason", REAL_PRESSURE_REASON)
@@ -518,11 +732,11 @@ def test_unmeasurable_disk_is_not_waived_past_window(disk_admission, monkeypatch
 
 
 @pytest.mark.parametrize("floor", ["-1", "nan", "inf"])
-def test_invalid_host_floor_fails_closed(disk_admission, monkeypatch, floor):
+def test_invalid_host_floor_keeps_the_default_floor(disk_admission, monkeypatch, floor):
     path, _, _ = disk_admission
     monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB", floor)
-    with pytest.raises(ValueError):
-        backup.main()
+    assert backup.main() == 75  # 58 GiB are free: enough for the backup, not for the M4's 40 on top.
+    assert "peak plus 40 GiB host floor" in job_alerts.active_alerts()["backup-daily"]
     assert not (path / "lock").exists()
 
 
@@ -577,7 +791,8 @@ def test_sigkill_mid_wait_leaves_durable_alert(admission):
     read_fd, write_fd = os.pipe()
     script = """
 import os, signal
-from brainlayer import backup_daily as backup, backup_heavy_gate as gate
+from brainlayer import backup_daily as backup, backup_heavy_gate as gate, backup_overdue
+backup_overdue.read_age = lambda **kwargs: backup_overdue.Age(None, None, 3600)
 gate._pressure_reason = lambda *args: 'swap too high'
 gate._disk_reason = lambda host, failed_proofs=None, **kwargs: None
 def wait(seconds):
@@ -604,116 +819,41 @@ backup.main()
         os.close(read_fd)
 
 
-def test_m1_reserves_next_slot_while_another_lane_holds_lock(admission, monkeypatch):
-    path, clock = admission
+@pytest.mark.parametrize("cross_midnight", [False, True])
+def test_m1_dated_handoff_rechecks_under_lock(dated_admission, monkeypatch, cross_midnight):
+    path, clock, wall, due = dated_admission
+    wall[0] = due.replace(hour=23, minute=59, second=40)
     monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    lock, next_slot = path / "lock", path / ".m1-heavy.next"
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_RETRY_SECONDS", "600")
+    lock = path / "lock"
     lock.mkdir()
+    marker = path / ".m1-heavy.next"
+    marker.write_text("obsolete")
 
-    def sleep(seconds):
-        reservation = next_slot.read_text()
-        assert reservation.startswith("brainlayer-backup backup-daily ")
+    def release(seconds):
+        assert seconds == 15
         clock[0] += seconds
-        lock.rmdir()  # Its owner releases; a competing cooperative lane backs off.
-        competitor_took_lock = not next_slot.read_text().strip()
-        if competitor_took_lock:
-            lock.mkdir()
-        assert not competitor_took_lock
-        assert next_slot.read_text() == reservation
+        lock.rmdir()
 
-    monkeypatch.setattr(gate.time, "sleep", sleep)
-    with gate.backup_heavy_gate(deadline=30):
-        assert lock.is_dir()
-        assert not next_slot.exists()  # Remove, never empty, on acquisition.
-    assert clock[0] == 10
+    def probe(*args, **kwargs):
+        if lock.exists() and cross_midnight:
+            clock[0] += 5
 
-
-def test_m1_respects_foreign_next_even_when_lock_is_free(admission, monkeypatch):
-    path, _ = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    next_slot = path / ".m1-heavy.next"
-    next_slot.write_text("another-lane\n")
-    with pytest.raises(gate.BackupGateDeferred):
-        with gate.backup_heavy_gate(deadline=30):
-            pytest.fail("backup stole another lane's slot")
-    assert next_slot.read_text() == "another-lane\n"
-    assert not (path / "lock").exists()
+    monkeypatch.setattr(gate.time, "sleep", release)
+    monkeypatch.setattr(gate, "_disk_reason", probe)
+    if cross_midnight:
+        with pytest.raises(gate.BackupOccurrenceEnded), gate.backup_heavy_gate(deadline=90, job_key="backup-snapshot"):
+            pytest.fail("yesterday's slot admitted")
+    else:
+        with gate.backup_heavy_gate(deadline=90, job_key="backup-snapshot"):
+            assert clock[0] == 15 and lock.is_dir()
+    assert not lock.exists()
+    assert marker.read_text() == "obsolete"
 
 
-@pytest.mark.parametrize("ending", ["deadline", "signal", "exception"])
-def test_m1_cleans_own_waiting_reservation(admission, monkeypatch, ending):
-    path, clock = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    (path / "lock").mkdir()
-    next_slot = path / ".m1-heavy.next"
-
-    def sleep(seconds):
-        assert next_slot.read_text().startswith("brainlayer-backup ")
-        if ending == "signal":
-            signal.raise_signal(signal.SIGTERM)
-        if ending == "exception":
-            raise RuntimeError("synthetic failure")
-        clock[0] += seconds
-
-    monkeypatch.setattr(gate.time, "sleep", sleep)
-    expected = {"deadline": gate.BackupGateDeferred, "signal": SystemExit, "exception": RuntimeError}[ending]
-    with pytest.raises(expected):
-        with gate.backup_heavy_gate(deadline=10):
-            pytest.fail("held lock admitted")
-    assert not next_slot.exists()
-    assert (path / "lock").is_dir()
-
-
-def test_m1_never_cleans_a_replacement_reservation(admission, monkeypatch):
-    path, clock = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    (path / "lock").mkdir()
-    next_slot = path / ".m1-heavy.next"
-
-    def sleep(seconds):
-        assert next_slot.read_text().startswith("brainlayer-backup ")
-        next_slot.write_text("replacement-lane")
-        clock[0] += seconds
-
-    monkeypatch.setattr(gate.time, "sleep", sleep)
-    with pytest.raises(gate.BackupGateDeferred):
-        with gate.backup_heavy_gate(deadline=10):
-            pytest.fail("held lock admitted")
-    assert next_slot.read_text() == "replacement-lane"
-
-
-def test_m1_reclaims_foreign_next_only_after_lock_observed_free_over_ten_minutes(admission, monkeypatch):
-    path, clock = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    next_slot = path / ".m1-heavy.next"
-    next_slot.write_text("another-lane")
-    os.utime(next_slot, (1, 1))  # Old file age alone cannot establish a free lock.
-
-    def sleep(seconds):
-        assert next_slot.read_text() == "another-lane"
-        clock[0] += seconds
-
-    monkeypatch.setattr(gate.time, "sleep", sleep)
-    with gate.backup_heavy_gate(deadline=650):
-        assert clock[0] == 610
-        assert not next_slot.exists()
-
-
-def test_m1_does_not_follow_next_symlink(admission, monkeypatch):
-    path, _ = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    target = path / "foreign"
-    target.write_text("")
-    next_slot = path / ".m1-heavy.next"
-    next_slot.symlink_to(target)
-    with pytest.raises(gate.BackupGateDeferred):
-        with gate.backup_heavy_gate(deadline=10):
-            pytest.fail("unsafe reservation admitted")
-    assert next_slot.is_symlink()
-    assert target.read_text() == ""
-
-
-def test_m4_never_reads_or_writes_next(admission, monkeypatch):
+@pytest.mark.parametrize("host", ["m1", "m4"])
+def test_never_reads_or_writes_next(admission, monkeypatch, host):
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", host)
     path, _ = admission
     next_slot = path / ".m1-heavy.next"
     next_slot.symlink_to(path / "absent")
@@ -723,126 +863,93 @@ def test_m4_never_reads_or_writes_next(admission, monkeypatch):
     assert not (path / ".m4-heavy.next").exists()
 
 
-def test_m1_rechecks_foreign_reservation_after_resource_probe(admission, monkeypatch):
-    path, _ = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    next_slot = path / ".m1-heavy.next"
+@pytest.mark.parametrize("phase", ["snapshot", "all"])
+def test_m4_second_slot(dated_admission, monkeypatch, phase):
+    path, clock, _, _ = dated_admission
+    monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH")
+    monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", phase)
+    monkeypatch.setattr(gate, "_pressure_reason", lambda *args: None)
+    first, second = path / ".m4-heavy.lock", path / ".m4-heavy-2.lock"
+    first.mkdir()
+    foreign = "pid=2147483647\ncmd=private\n"
+    (first / "owner").write_text(foreign)
+    key = "backup-snapshot" if phase == "snapshot" else "backup-daily"
+    with gate.backup_heavy_gate(deadline=15, job_key=key):
+        assert clock[0] == 0
+        assert f"pid={os.getpid()} " in (second / "owner").read_text()
+    assert not second.exists()
+    assert (first / "owner").read_text() == foreign
 
-    def pressure(*args):
-        next_slot.write_text("new-lane")
-        return None
 
-    monkeypatch.setattr(gate, "_pressure_reason", pressure)
-    with pytest.raises(gate.BackupGateDeferred):
-        with gate.backup_heavy_gate(deadline=10):
-            pytest.fail("backup stole a slot published during its probe")
-    assert next_slot.read_text() == "new-lane"
-    assert not (path / "lock").exists()
+@pytest.mark.parametrize("brand", ["Apple M3 Max", "Intel(R) Core(TM) i7"])
+def test_unidentified_host_keeps_one_slot(dated_admission, monkeypatch, brand):
+    path, _, _, _ = dated_admission
+    monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH")
+    monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_HOST")
+    monkeypatch.setattr(gate, "_sysctl", lambda key: brand)
+    monkeypatch.setattr(gate, "_pressure_reason", lambda *args: None)
+    (path / ".m4-heavy.lock").mkdir()
+    with pytest.raises(gate.BackupGateDeferred), gate.backup_heavy_gate(deadline=15, job_key="backup-snapshot"):
+        pytest.fail("only a real M4 has a second slot")
 
 
-@pytest.mark.parametrize("replacement", ["content", "inode", "mtime"])
-def test_m1_stale_timer_restarts_for_fresh_reservation(admission, monkeypatch, replacement):
+@pytest.mark.parametrize("race", [False, True])
+def test_m4_both_held(dated_admission, monkeypatch, race):
+    path, clock, _, _ = dated_admission
+    monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH")
+    monkeypatch.setattr(gate, "_pressure_reason", lambda *args: None)
+    first, second = path / ".m4-heavy.lock", path / ".m4-heavy-2.lock"
+    first.mkdir()
+    (first / "owner").write_text("pid=2147483647\ncmd=private\n")
+    if race:
+        acquire = gate._acquire_backup_lock
+
+        def competing_lane(lock, job):
+            if lock == second:
+                second.mkdir()
+            return acquire(lock, job)
+
+        monkeypatch.setattr(gate, "_acquire_backup_lock", competing_lane)
+    else:
+        second.mkdir()
+    with pytest.raises(gate.BackupGateDeferred, match="lock held by another lane") as exc:
+        with gate.backup_heavy_gate(deadline=15, job_key="backup-snapshot"):
+            pytest.fail("both slots are held")
+    assert clock[0] == 15
+    assert ".m4-heavy.lock: pid=2147483647 not running" in str(exc.value)
+    assert ".m4-heavy-2.lock: holder unknown" in str(exc.value)
+    assert "private" not in (path / "heavy.log").read_text()
+    assert (first / "owner").is_file() and second.is_dir()
+
+
+def test_m4_holder_requires_matching_birth_token(dated_admission, monkeypatch):
+    from brainlayer import supervisor_guard
+
+    path, *_ = dated_admission
+    owner = path / "owner"
+    owner.write_text(f"lane=brainlayer-backup job=backup-daily pid={os.getpid()} start=now\n")
+    assert gate._holder_status(path) == "holder unknown"
+    owner.write_text(f"pid={os.getpid()}\npid_start=v2:darwin:123.000004\ncmd=private\n")
+    monkeypatch.setattr(supervisor_guard, "start_time", lambda pid: "123:4")
+    assert gate._holder_status(path) == f"pid={os.getpid()} running"
+    monkeypatch.setattr(supervisor_guard, "start_time", lambda pid: "123:5")
+    assert "not running (pid reused)" in gate._holder_status(path)
+    owner.unlink()
+    owner.symlink_to(path / "missing")
+    assert gate._holder_status(path) == "holder unknown"
+
+
+@pytest.mark.parametrize("host", ["m1", "m4"])
+def test_m1_default_and_m4_override_stay_single_slot(admission, monkeypatch, host):
     path, clock = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    next_slot = path / ".m1-heavy.next"
-    next_slot.write_text("lane-x")
-
-    def sleep(seconds):
-        clock[0] += seconds
-        if clock[0] == 600:
-            lock = path / "lock"
-            lock.mkdir()  # X takes/releases between the backup's samples.
-            if replacement == "inode":
-                fresh = path / "fresh"
-                fresh.write_text("lane-x")
-                fresh.replace(next_slot)
-            elif replacement == "content":
-                next_slot.write_text("lane-y fresh")
-            else:
-                info = next_slot.stat()
-                os.utime(next_slot, ns=(info.st_atime_ns, info.st_mtime_ns + 1))
-            lock.rmdir()
-
-    monkeypatch.setattr(gate.time, "sleep", sleep)
-    with pytest.raises(gate.BackupGateDeferred):
-        with gate.backup_heavy_gate(deadline=650):
-            pytest.fail("fresh reservation was reclaimed using X's old timer")
-    assert next_slot.read_text() == ("lane-y fresh" if replacement == "content" else "lane-x")
-
-
-@pytest.mark.parametrize("probe", ["pressure", "disk"])
-def test_m1_resource_deferral_withdraws_reservation(admission, monkeypatch, probe):
-    path, clock = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    lock, next_slot = path / "lock", path / ".m1-heavy.next"
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", host)
+    if host == "m1":
+        monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH")
+    else:
+        monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH", str(path / ".m4-heavy.lock"))
+    lock = path / f".{host}-heavy.lock"
     lock.mkdir()
-    monkeypatch.setattr(gate, f"_{probe}_reason", lambda *args, **kwargs: "resource unavailable" if clock[0] else None)
-
-    def sleep(seconds):
-        if clock[0] == 0:
-            assert next_slot.exists()
-            lock.rmdir()
-        else:
-            assert not next_slot.exists()
-            lock.mkdir()  # Another cooperative lane can take the free lock.
-            lock.rmdir()
-        clock[0] += seconds
-
-    monkeypatch.setattr(gate.time, "sleep", sleep)
     with pytest.raises(gate.BackupGateDeferred):
-        with gate.backup_heavy_gate(deadline=20):
-            pytest.fail("resource deferral admitted")
-    assert not next_slot.exists()
-
-
-def test_m1_exclusive_publication_preserves_concurrent_foreign_slot(admission, monkeypatch):
-    path, _ = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    (path / "lock").mkdir()
-    next_slot = path / ".m1-heavy.next"
-    # Exercise both the old replace publisher and the exclusive link publisher.
-    for name in ("link", "replace"):
-        original = getattr(gate.os, name)
-
-        def publish(source, target, *args, _original=original, **kwargs):
-            if Path(target) == next_slot:
-                next_slot.write_text("concurrent-lane")
-            return _original(source, target, *args, **kwargs)
-
-        monkeypatch.setattr(gate.os, name, publish)
-
-    def sleep(seconds):
-        assert next_slot.read_text() == "concurrent-lane"
-        raise RuntimeError("publication inspected")
-
-    monkeypatch.setattr(gate.time, "sleep", sleep)
-    with pytest.raises(RuntimeError, match="publication inspected"):
-        with gate.backup_heavy_gate():
-            pytest.fail("held lock admitted")
-    assert next_slot.read_text() == "concurrent-lane"
-
-
-def test_m1_post_lock_bounce_releases_waiting_slot(admission, monkeypatch):
-    path, clock = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    lock, next_slot = path / "lock", path / ".m1-heavy.next"
-    lock.mkdir()
-
-    def pressure(*args):
-        return "transient pressure" if clock[0] == 10 and lock.exists() else None
-
-    def sleep(seconds):
-        if clock[0] == 0:
-            assert next_slot.read_text().startswith("brainlayer-backup ")
-            lock.rmdir()
-        else:
-            assert not lock.exists()  # Failed post-lock probe released custody.
-            assert not next_slot.exists()  # Pressure deferral must not reserve the next slot.
-        clock[0] += seconds
-
-    monkeypatch.setattr(gate, "_pressure_reason", pressure)
-    monkeypatch.setattr(gate.time, "sleep", sleep)
-    with gate.backup_heavy_gate(deadline=40):
-        assert clock[0] == 20
-        assert lock.is_dir()
-        assert not next_slot.exists()
+        with gate.backup_heavy_gate(deadline=15):
+            pytest.fail("single slot is held")
+    assert clock[0] == 15 and lock.is_dir()

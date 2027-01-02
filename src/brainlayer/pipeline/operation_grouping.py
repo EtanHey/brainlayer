@@ -13,6 +13,8 @@ import logging
 import uuid
 from typing import Any, Dict, List, Optional
 
+from .._helpers import escape_like
+
 logger = logging.getLogger(__name__)
 
 # Operation type definitions
@@ -432,12 +434,12 @@ def run_operation_grouping(
             vector_store.clear_session_operations(session_id)
 
         # Get chunks for this session
-        source_file_pattern = f"%{session_id}%"
+        source_file_pattern = f"%{escape_like(session_id)}%"
         chunk_rows = list(
             cursor.execute(
                 """SELECT id, content, content_type, metadata
                FROM chunks
-               WHERE source_file LIKE ?
+               WHERE source_file LIKE ? ESCAPE '\\'
                ORDER BY ROWID""",
                 (source_file_pattern,),
             )

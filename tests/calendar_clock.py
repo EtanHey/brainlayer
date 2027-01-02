@@ -4,6 +4,8 @@ import datetime as dt
 import sys
 import time
 
+from tests._clock import patch_clock
+
 
 def pin_wall_clock(monkeypatch, instant):
     """Pin wall time and return cleanup for aliases imported before teardown."""
@@ -32,22 +34,28 @@ def pin_wall_clock(monkeypatch, instant):
         def today(cls):
             return DateTime.now().date()
 
+    def wall_time():
+        return instant.timestamp() + time.monotonic() - started
+
     # Also cover `from datetime import datetime` bindings made during collection.
     for module in tuple(sys.modules.values()):
-        if module is None or not getattr(module, "__name__", "").startswith(("brainlayer.", "tests.")):
+        if (
+            module is None
+            or module is sys.modules[__name__]
+            or not getattr(module, "__name__", "").startswith(("brainlayer.", "tests."))
+        ):
             continue
         for name, value in tuple(vars(module).items()):
-            if value is original_datetime:
+            if name == "time" and value is time:
+                patch_clock(monkeypatch, module, time=wall_time)
+            elif value is original_time:
+                monkeypatch.setattr(module, name, wall_time)
+            elif value is original_datetime:
                 monkeypatch.setattr(module, name, DateTime)
             elif value is original_date:
                 monkeypatch.setattr(module, name, Date)
     monkeypatch.setattr(dt, "datetime", DateTime)
     monkeypatch.setattr(dt, "date", Date)
-
-    def wall_time():
-        return instant.timestamp() + time.monotonic() - started
-
-    monkeypatch.setattr(time, "time", wall_time)
 
     def restore_late_imports():
         for module in tuple(sys.modules.values()):

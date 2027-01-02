@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shlex
@@ -12,10 +13,13 @@ from pathlib import Path
 from typing import Any, Iterable, Protocol
 
 from .embeddings import DEFAULT_MODEL, embedding_input
+from .vector_repair import refuse_foreign_model
 from .vector_store import VectorStore
 
 logger = logging.getLogger(__name__)
 
+# So many failures without one success mean the store or the model is at fault, not the notes.
+MAX_FAILED_IN_A_ROW = 200
 HEAVY_ML_EXECUTABLES = (
     "llama-server",
     "ollama",
@@ -31,6 +35,8 @@ HEAVY_ML_PYTHON_MARKERS = (
 
 
 class BatchEmbeddingModel(Protocol):
+    model_name: str
+
     def encode(self, texts: list[str], **kwargs: Any) -> Iterable[Any]:
         """Return one embedding per input text."""
 
@@ -48,6 +54,7 @@ class BackfillResult:
     processed: int
     failed: int
     elapsed_seconds: float
+    skipped: int = 0
 
     @property
     def chunks_per_second(self) -> float:
@@ -107,9 +114,15 @@ def fetch_unvectored_batch(
     *,
     batch_size: int,
     include_inactive: bool = False,
+    exclude_ids: set[str] | None = None,
 ) -> list[PendingChunk]:
     """Fetch the next resumable batch of active chunks missing vectors."""
     where_sql = _pending_where_sql(store, include_inactive=include_inactive)
+    params = []
+    if exclude_ids:
+        # A changed or failed note may still be pending. Leave it for the next run.
+        where_sql += " AND c.id NOT IN (SELECT value FROM json_each(?))"
+        params.append(json.dumps(list(exclude_ids)))
     rows = store.conn.cursor().execute(
         f"""
         SELECT c.id, c.content
@@ -119,7 +132,7 @@ def fetch_unvectored_batch(
         ORDER BY c.created_at ASC, c.id ASC
         LIMIT ?
         """,
-        (batch_size,),
+        (*params, batch_size),
     )
     return [PendingChunk(chunk_id=str(chunk_id), content=str(content)) for chunk_id, content in rows]
 
@@ -130,7 +143,15 @@ def _to_float_list(embedding: Any) -> list[float]:
     return [float(value) for value in embedding]
 
 
-def write_chunk_embeddings(store: VectorStore, chunks: list[PendingChunk], embeddings: Iterable[Any]) -> int:
+def write_chunk_embeddings(
+    store: VectorStore,
+    chunks: list[PendingChunk],
+    embeddings: Iterable[Any],
+    *,
+    include_inactive: bool = False,
+    skipped_ids: set[str] | None = None,
+    failed_ids: set[str] | None = None,
+) -> int:
     """Write float and binary vectors for a batch, returning successful rows."""
     cursor = store.conn.cursor()
     written = 0
@@ -138,17 +159,42 @@ def write_chunk_embeddings(store: VectorStore, chunks: list[PendingChunk], embed
     try:
         cursor.execute("BEGIN IMMEDIATE")
         transaction_started = True
-        for chunk, embedding in zip(chunks, embeddings):
+        where_sql = _pending_where_sql(store, include_inactive=include_inactive)
+        check_sql = f"""
+            SELECT 1 FROM chunks c
+            LEFT JOIN chunk_vectors_rowids r ON c.id = r.id
+            WHERE c.id = ? AND c.content = ? AND {where_sql}
+        """
+        vectors = list(embeddings)
+        # With a vector too few or too many, nobody knows which note each one belongs to.
+        complete = len(vectors) == len(chunks)
+        for position, chunk in enumerate(chunks):
+            if not cursor.execute(check_sql, (chunk.chunk_id, chunk.content)).fetchone():
+                if skipped_ids is not None:
+                    skipped_ids.add(chunk.chunk_id)
+                continue
+            # A binary write can fail after the float insert would hide this note from retries.
+            cursor.execute("SAVEPOINT backfill_note")
             try:
-                store._upsert_chunk_vector(cursor, chunk.chunk_id, _to_float_list(embedding))
-                written += 1
+                if not complete:
+                    raise ValueError(f"model returned {len(vectors)} embeddings for {len(chunks)} notes")
+                store._upsert_chunk_vector(cursor, chunk.chunk_id, _to_float_list(vectors[position]))
             except Exception as exc:
                 logger.warning("Failed to write embedding for %s: %s", chunk.chunk_id, exc)
+                # A full store or an interrupt has already ended the whole batch: keep that error.
+                if not store.conn.in_transaction:
+                    raise
+                cursor.execute("ROLLBACK TO backfill_note")
+                if failed_ids is not None:
+                    failed_ids.add(chunk.chunk_id)
+            else:
+                written += 1
+            cursor.execute("RELEASE backfill_note")
         cursor.execute("COMMIT")
         transaction_started = False
         return written
     except Exception:
-        if transaction_started:
+        if transaction_started and store.conn.in_transaction:
             cursor.execute("ROLLBACK")
         raise
 
@@ -227,10 +273,14 @@ def run_reembed_backfill(
     The run is resumable because each batch is selected with a LEFT JOIN against
     `chunk_vectors`; reruns skip rows that already received vectors.
     """
+    # The model that will write is the injected one, whatever `model_name` says.
+    refuse_foreign_model(model_name if model is None else getattr(model, "model_name", "an unnamed model's"))
     store = VectorStore(Path(db_path), readonly=dry_run)
     start = time.monotonic()
     processed = 0
-    failed = 0
+    failed_ids: set[str] = set()
+    failed_in_a_row = 0
+    skipped_ids: set[str] = set()
     before_count = count_unvectored_chunks(store, include_inactive=include_inactive)
 
     try:
@@ -244,10 +294,10 @@ def run_reembed_backfill(
                 elapsed_seconds=elapsed,
             )
 
-        active_model = model or load_embedding_model(model_name)
+        active_model = model if model is not None else load_embedding_model(model_name)
         batch_number = 0
         page_size = candidate_page_size or max(batch_size * 64, 4096)
-        while True:
+        while failed_in_a_row < MAX_FAILED_IN_A_ROW:
             remaining_limit = None if limit is None else max(limit - processed, 0)
             if remaining_limit == 0:
                 break
@@ -256,6 +306,7 @@ def run_reembed_backfill(
             candidates = fetch_unvectored_batch(
                 store,
                 batch_size=effective_page_size,
+                exclude_ids=skipped_ids | failed_ids,
                 include_inactive=include_inactive,
             )
             candidate_query_ms = (time.monotonic() - candidate_start) * 1000
@@ -282,11 +333,25 @@ def run_reembed_backfill(
                 encode_ms = (time.monotonic() - encode_start) * 1000
 
                 write_start = time.monotonic()
-                written = write_chunk_embeddings(store, chunks, embeddings)
+                written = write_chunk_embeddings(
+                    store,
+                    chunks,
+                    embeddings,
+                    include_inactive=include_inactive,
+                    skipped_ids=skipped_ids,
+                    failed_ids=failed_ids,
+                )
                 vector_write_ms = (time.monotonic() - write_start) * 1000
 
                 processed += written
-                failed += len(chunks) - written
+                for chunk in chunks:
+                    if chunk.chunk_id in failed_ids:
+                        failed_in_a_row += 1
+                    elif chunk.chunk_id not in skipped_ids:
+                        failed_in_a_row = 0
+                    # A success later in the same batch does not undo a streak that was already long enough.
+                    if failed_in_a_row >= MAX_FAILED_IN_A_ROW:
+                        break
                 batch_number += 1
                 elapsed = time.monotonic() - start
                 rate = processed / elapsed if elapsed > 0 else 0.0
@@ -294,7 +359,7 @@ def run_reembed_backfill(
                     (
                         "Reembed backfill batch: batch=%d size=%d written=%d "
                         "candidate_query_ms=%.1f encode_ms=%.1f vector_write_ms=%.1f "
-                        "processed=%d failed=%d rate=%.1f chunks/s"
+                        "processed=%d failed=%d skipped=%d rate=%.1f chunks/s"
                     ),
                     batch_number,
                     len(chunks),
@@ -303,9 +368,13 @@ def run_reembed_backfill(
                     encode_ms,
                     vector_write_ms,
                     processed,
-                    failed,
+                    len(failed_ids),
+                    len(skipped_ids),
                     rate,
                 )
+                if failed_in_a_row >= MAX_FAILED_IN_A_ROW:
+                    logger.error("Stopped after %d failed notes in a row; no further batch starts", failed_in_a_row)
+                    break
 
         after_count = count_unvectored_chunks(store, include_inactive=include_inactive)
         elapsed = time.monotonic() - start
@@ -313,7 +382,8 @@ def run_reembed_backfill(
             before_count=before_count,
             after_count=after_count,
             processed=processed,
-            failed=failed,
+            failed=len(failed_ids),
+            skipped=len(skipped_ids),
             elapsed_seconds=elapsed,
         )
     finally:

@@ -1,6 +1,7 @@
 import json
 import os
 import pwd
+import socket
 import subprocess
 import sys
 import time
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import sprint_gate
+from tests._clock import patch_clock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "sprint_gate.py"
@@ -330,7 +332,7 @@ def test_roundtrip_archives_the_probe_chunk_it_planted(monkeypatch):
     client, calls = _roundtrip_client({"status": "STORED", "chunk_id": "chunk-42"})
     monkeypatch.setattr(sprint_gate, "MCPClient", lambda _path, _timeout: client)
     monkeypatch.setattr(sprint_gate, "search_visible", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(sprint_gate.time, "monotonic", lambda: 0.0)
+    patch_clock(monkeypatch, sprint_gate, monotonic=lambda: 0.0)
 
     result = sprint_gate.check_mcp(ROUNDTRIP_CONFIG)
 
@@ -347,7 +349,7 @@ def test_roundtrip_fails_when_it_cannot_retire_its_own_probe_chunk(monkeypatch):
     )
     monkeypatch.setattr(sprint_gate, "MCPClient", lambda _path, _timeout: client)
     monkeypatch.setattr(sprint_gate, "search_visible", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(sprint_gate.time, "monotonic", lambda: 0.0)
+    patch_clock(monkeypatch, sprint_gate, monotonic=lambda: 0.0)
 
     result = sprint_gate.check_mcp(ROUNDTRIP_CONFIG)
 
@@ -369,7 +371,7 @@ def test_roundtrip_never_archives_a_chunk_the_gate_did_not_create(monkeypatch, d
     client, calls = _roundtrip_client({"status": dedupe_status, "stored_new": False, "chunk_id": existing})
     monkeypatch.setattr(sprint_gate, "MCPClient", lambda _path, _timeout: client)
     monkeypatch.setattr(sprint_gate, "search_visible", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(sprint_gate.time, "monotonic", lambda: 0.0)
+    patch_clock(monkeypatch, sprint_gate, monotonic=lambda: 0.0)
 
     result = sprint_gate.check_mcp(ROUNDTRIP_CONFIG)
 
@@ -389,7 +391,7 @@ def test_a_stored_probe_is_still_archived_when_stored_new_is_reported(monkeypatc
     client, calls = _roundtrip_client({"status": "STORED", "stored_new": True, "chunk_id": "chunk-42"})
     monkeypatch.setattr(sprint_gate, "MCPClient", lambda _path, _timeout: client)
     monkeypatch.setattr(sprint_gate, "search_visible", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(sprint_gate.time, "monotonic", lambda: 0.0)
+    patch_clock(monkeypatch, sprint_gate, monotonic=lambda: 0.0)
 
     result = sprint_gate.check_mcp(ROUNDTRIP_CONFIG)
 
@@ -419,7 +421,7 @@ def test_roundtrip_retires_its_probe_chunk_even_when_the_search_raises(monkeypat
         raise RuntimeError("socket died mid-search")
 
     monkeypatch.setattr(sprint_gate, "search_visible", explode)
-    monkeypatch.setattr(sprint_gate.time, "monotonic", lambda: 0.0)
+    patch_clock(monkeypatch, sprint_gate, monotonic=lambda: 0.0)
 
     with pytest.raises(RuntimeError, match="socket died mid-search"):
         sprint_gate.check_mcp(ROUNDTRIP_CONFIG)
@@ -431,7 +433,7 @@ def test_roundtrip_reports_a_store_that_returned_no_chunk_id(monkeypatch):
     client, calls = _roundtrip_client({"status": "STORED"})
     monkeypatch.setattr(sprint_gate, "MCPClient", lambda _path, _timeout: client)
     monkeypatch.setattr(sprint_gate, "search_visible", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(sprint_gate.time, "monotonic", lambda: 0.0)
+    patch_clock(monkeypatch, sprint_gate, monotonic=lambda: 0.0)
 
     result = sprint_gate.check_mcp(ROUNDTRIP_CONFIG)
 
@@ -448,8 +450,7 @@ def test_missing_wal_is_zero(tmp_path: Path):
 
 def test_search_visibility_rejects_zero_result_header_echo(monkeypatch):
     ticks = iter([0.0, 0.0, 1.0])
-    monkeypatch.setattr(sprint_gate.time, "monotonic", lambda: next(ticks))
-    monkeypatch.setattr(sprint_gate.time, "sleep", lambda _: None)
+    patch_clock(monkeypatch, sprint_gate, monotonic=lambda: next(ticks), sleep=lambda _: None)
     response = '## Entity: related context\n\n## Search results for "MARKER" - 0 of 0 shown\n\nNo results found.'
     client = SimpleNamespace(call=lambda _name, _arguments: {"content": [{"type": "text", "text": response}]})
     assert sprint_gate.search_visible(client, "MARKER", 0.5) is False
@@ -486,7 +487,7 @@ def test_deferred_roundtrip_uses_configured_wait_and_reports_observed(monkeypatc
     monkeypatch.setattr(sprint_gate, "MCPClient", lambda _path, _timeout: client)
     monkeypatch.setattr(sprint_gate, "search_visible", lambda _client, _marker, timeout: waits.append(timeout) or True)
     ticks = iter([10.0, 12.5])
-    monkeypatch.setattr(sprint_gate.time, "monotonic", lambda: next(ticks))
+    patch_clock(monkeypatch, sprint_gate, monotonic=lambda: next(ticks))
 
     config = {"socket_path": "unused", "mcp_timeout_seconds": 20, "thresholds": {"deferred_visibility_wait_seconds": 5}}
     result = sprint_gate.check_mcp(config)
@@ -795,16 +796,26 @@ def test_helper_started_at_parses_ps_lstart(monkeypatch):
 
 
 def test_helper_started_at_parses_real_ps_output_independent_of_parent_tz(monkeypatch):
-    """Mock-green is not live-green: real `ps`, and the answer must not move with the parent's TZ."""
-    started = sprint_gate.helper_started_at(os.getpid())
-    assert 0 <= time.time() - started < 3600
-    monkeypatch.setenv("TZ", "Pacific/Kiritimati")  # UTC+14: the fail-open direction
-    time.tzset()
+    """Mock-green is not live-green: real `ps`, and the answer must not move with the parent's TZ.
+
+    The process is a child started here, so its true start time is known however long the suite has
+    been running. The slack covers `ps` printing whole seconds; a zone read wrongly is off by at
+    least 15 minutes.
+    """
+    slack = 5
+    before = time.time()
+    child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+    after = time.time()
     try:
-        assert sprint_gate.helper_started_at(os.getpid()) == started
+        started = sprint_gate.helper_started_at(child.pid)
+        assert before - slack <= started <= after + slack
+        monkeypatch.setenv("TZ", "Pacific/Kiritimati")  # UTC+14: the fail-open direction
+        time.tzset()
+        assert sprint_gate.helper_started_at(child.pid) == started
     finally:
         monkeypatch.undo()
         time.tzset()
+        child.communicate()
 
 
 def test_stale_helper_blocks_dev_tree_proof_and_payload_records_both_timestamps(monkeypatch, capsys, tmp_path):
@@ -1467,3 +1478,20 @@ def test_idle_cpu_fail_on_one_process_is_never_masked_by_an_unmeasured_sibling(t
     assert check["details"]["cpu_verdicts"]["daemon"] == "FAIL"
     assert check["details"]["cpu_verdicts"]["helper"] == "UNMEASURED"
     assert check["details"]["cpu_over_measured_band"] == ["daemon"]
+
+
+def test_every_search_of_the_gate_carries_the_mark_that_keeps_it_out_of_the_question_record():
+    """BrainBar reads it (BrainBarHybridSingleFlightTests), ``question_record.py`` leaves such a search out."""
+    ours, theirs = socket.socketpair()
+    with ours, theirs, ours.makefile("rwb") as stream, theirs.makefile("rwb") as server:
+        ours.settimeout(5)
+        client = object.__new__(sprint_gate.MCPClient)
+        client.sock, client.stream, client.request_id = ours, stream, 0
+        server.write(b'{"id":1,"result":{"content":[]}}\n{"id":2,"result":{}}\n')
+        server.flush()
+        client.call("brain_search", {"query": "harbour", "num_results": 1})
+        client.request("tools/list")
+        asked, listing = json.loads(server.readline()), json.loads(server.readline())
+    assert asked["params"]["arguments"] == {"query": "harbour", "num_results": 1}
+    assert asked["params"]["_meta"] == {"brainlayer/unrecorded": True}
+    assert "_meta" not in listing.get("params", {})

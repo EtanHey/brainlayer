@@ -7,11 +7,67 @@ Resolution order:
 
 from __future__ import annotations
 
+import errno
+import logging
 import os
+import stat
 from pathlib import Path
 
 _CANONICAL_DB_PATH = Path.home() / ".local" / "share" / "brainlayer" / "brainlayer.db"
 SPOTLIGHT_EXCLUSION_MARKER = ".metadata_never_index"
+
+
+def _private_roots() -> tuple[Path, Path]:
+    home = Path.home()
+    return home / ".local/share/brainlayer", home / ".brainlayer"
+
+
+def mkdir_runtime_directory(directory: Path, *, parents: bool = True, mode: int = 0o777) -> None:
+    """Keep the two home roots private even when their first writer needs a child."""
+    # Path.mkdir(parents=True) ignores mode on intermediate directories. Apply
+    # the same rule to each missing parent, without re-creating existing ones.
+    if directory.absolute() in _private_roots():
+        mode &= 0o700
+    try:
+        directory.mkdir(mode=mode, exist_ok=True)
+    except FileNotFoundError:
+        if not parents or directory.parent == directory:
+            raise
+        mkdir_runtime_directory(directory.parent)
+        directory.mkdir(mode=mode, exist_ok=True)
+
+
+def tighten_private_roots() -> None:
+    """Once per daemon start, remove group/other access from existing owned roots."""
+    if os.name != "posix":
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    for root in _private_roots():
+        try:
+            _guard_test_runtime_path(root, source="private runtime folder")
+            # Pin every component beneath HOME. Never chmod a resolved link target.
+            home = Path.home()
+            # HOME may itself be a link. Only descend from its pinned target.
+            fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                for part in root.relative_to(home).parts:
+                    child = os.open(part, flags, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                info = os.fstat(fd)
+                if info.st_uid == os.geteuid() and info.st_mode & 0o077:
+                    os.fchmod(fd, stat.S_IMODE(info.st_mode) & ~0o077)
+            finally:
+                os.close(fd)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+                logging.getLogger(__name__).warning(
+                    "Left the permissions of %s alone: it, or a folder above it, is a link or no folder", root
+                )
+                continue
+            logging.getLogger(__name__).warning("Could not make %s private: %s", root, exc)
 
 
 def is_spotlight_excluded(path: Path) -> bool:
@@ -64,7 +120,7 @@ def get_db_path() -> Path:
     """Resolve the DB path, creating only the canonical path's parent."""
     db_path = resolve_db_path()
     if not os.environ.get("BRAINLAYER_DB"):
-        db_path.parent.mkdir(parents=True, exist_ok=True)
+        mkdir_runtime_directory(db_path.parent)
     return db_path
 
 

@@ -21,10 +21,9 @@ final class ReturnedChunkIDContractTests: XCTestCase {
     private func withDatabase(_ body: (BrainDatabase, MCPRouter) throws -> Void) throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let database = BrainDatabase(path: directory.appendingPathComponent("fixture.db").path)
-        defer { database.close() }
         let router = MCPRouter(profile: "full")
+        defer { XCTAssertEqual(finishRoutedStoreFixture(router, database: database, directory: directory), .finished) }
         router.setDatabase(database)
         try body(database, router)
     }

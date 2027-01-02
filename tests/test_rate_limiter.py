@@ -16,22 +16,25 @@ def test_token_bucket_rate():
     assert elapsed >= 1.9
 
 
-def test_token_bucket_burst():
-    from brainlayer.pipeline.rate_limiter import TokenBucket
+def test_token_bucket_burst(monkeypatch):
+    from types import SimpleNamespace
 
-    bucket = TokenBucket(rate_per_sec=20.0, burst=5)
+    from brainlayer.pipeline import rate_limiter
 
-    start = time.monotonic()
+    waits = []
+    monkeypatch.setattr(rate_limiter, "time", SimpleNamespace(monotonic=lambda: sum(waits)))
+    bucket = rate_limiter.TokenBucket(rate_per_sec=20.0, burst=5)
+
+    def advance(timeout):
+        assert not waits, "one refill should suffice"
+        waits.append(timeout)
+
+    monkeypatch.setattr(bucket._condition, "wait", advance)
     for _ in range(5):
         bucket.acquire()
-    initial_elapsed = time.monotonic() - start
-
-    sixth_start = time.monotonic()
+    assert waits == []
     bucket.acquire()
-    sixth_elapsed = time.monotonic() - sixth_start
-
-    assert initial_elapsed < 0.02
-    assert sixth_elapsed >= 0.045
+    assert waits == [pytest.approx(0.05)]
 
 
 def test_token_bucket_rejects_non_positive_requests():

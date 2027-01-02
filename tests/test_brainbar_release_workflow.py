@@ -321,7 +321,9 @@ def _run_fake_release(
         path = fake_bin / command
         path.write_text(f"#!{sys.executable}\n" + _FAKE_RELEASE_COMMAND, encoding="utf-8")
         path.chmod(0o700)
-    for command in ("bash", "git", "mkdir", "mktemp", "rm", "ruby"):
+    # uname: macOS's own /usr/bin/ruby runs it at startup and exits without it, so the ZIP
+    # verifier's clean-up would fail here for a reason no real release has.
+    for command in ("bash", "git", "mkdir", "mktemp", "rm", "ruby", "uname"):
         executable = shutil.which(command)
         if executable is None:
             pytest.skip(f"Fake BrainBar release requires {command} on PATH")

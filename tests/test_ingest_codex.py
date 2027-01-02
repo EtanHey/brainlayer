@@ -188,7 +188,7 @@ class TestInferProjectFromCwd:
         assert _infer_project_from_cwd("/Users/etan/Gits/golems") == "golems"
 
     def test_nested_path(self):
-        assert _infer_project_from_cwd("/Users/etan/Gits/brainlayer/src") == "src"
+        assert _infer_project_from_cwd(str(Path.home() / "Gits/brainlayer/src")) == "brainlayer"
 
     def test_none(self):
         assert _infer_project_from_cwd(None) is None

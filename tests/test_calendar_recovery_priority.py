@@ -22,7 +22,7 @@ def priority_runner(runner, monkeypatch):
     # beside its receipt reserve instead of completion.runner's 60-second budget.
     (runner.directory.parent / "fixture.env").write_text("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS=600\n")
     monkeypatch.setenv("BRAINLAYER_JSONL_BACKUP_LOG_PATH", str(runner.directory.parent / "missing.log"))
-    monkeypatch.setattr(calendar, "report", lambda *_a: None)
+    monkeypatch.setattr(calendar, "report", lambda *_a, **kw: None)
 
     def new_guard(*_a, **_k):
         stream = (runner.directory.parent / "heartbeat").open("ab", buffering=0)

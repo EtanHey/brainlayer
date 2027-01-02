@@ -78,7 +78,7 @@ test runs in the `test` job.
   checks: at least amber; the 6th (`ingest_alert_red_ticks`): red. UNOBSERVED codes are never a good
   check: the count holds, and after `unknown_amber_ticks` (3) such checks in a row the state is at
   least amber. `coverage_drop` is ignored while maintenance pauses the drain.
-- With a verdict, the dot is the verdict (`badge_state.py:127`). An `unknown` check counts as
+- With a verdict, the dot is the verdict (`badge_state.py:128`). An `unknown` check counts as
   green in the dot.
 - What the watcher publishes, and when (`watcher.py`): an unreadable transcript is a
   `file_ingestion_failure` on the same poll. `coverage_drop` needs 300 s of monotonic (awake)
@@ -96,7 +96,7 @@ writes, heartbeat and persisted-clock ages (awake and wall), resume and grace wi
 verdict (state, unknown ticks, good ticks), and the stall and blind counters. `coverage.json`
 maps each model action to a source line and pins each source by sha256.
 
-The wired agents are `default_watch_roots` (`watcher.py:360`): claude, codex, cursor,
+The wired agents are `default_watch_roots` (`watcher.py:397`): claude, codex, cursor,
 cursor-agent-transcripts and gemini, which is Antigravity (agy), the current Gemini agent, at
 `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl`. The verdict does not depend on which agent writes. Agent
 identity matters only in the replay, where each agent writes its own format.
@@ -133,7 +133,7 @@ the bounds. That is up to about 40,000 distinct states each.
 Before the fix, the `before-fix-coverage` counterexample is three states: the fault starts, the
 heartbeat stays fresh every tick, and `v` is still green at stall 3. The fixed traces
 (`traces/{lag,coverage,dbfail,rootgone}.json`, matched by the real code for all five agents) read:
-lag amber on the first fault tick; coverage, dbfail and rootgone amber on the 2nd (the watcher's
+lag and dbfail amber on the first fault tick, coverage and rootgone amber on the 2nd (the watcher's
 300 s debounce); red on the 6th alert check; then red → recovering → green on the 2 good ticks after
 the fault. `alert-across-sleep` (Codex r1 #4): an alert from before a 30 min lid close, re-read
 before the first poll after wake, holds amber without escalating, then clears on the next new

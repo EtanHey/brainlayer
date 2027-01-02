@@ -2,6 +2,33 @@
 import XCTest
 
 final class MCPTransportHealthTests: XCTestCase {
+    func testDropDetailExpiresWithItsEventAndMalformedDetailDoesNotLoseEpisode() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("transport-health.json")
+        let db = root.appendingPathComponent("fixture.db").path
+        let start = Date()
+        var elapsed: TimeInterval = 0
+        let first = MCPTransportHealth(path: path.path, now: { start.addingTimeInterval(elapsed) }, uptime: { elapsed })
+        first.record(.requestsDropped, peerClosed: false, longestMS: 80000)
+        elapsed = 10
+        first.record(.requestsDropped, count: 3, peerClosed: true, longestMS: 31000)
+        elapsed = 900
+        first.publish(dbPath: db, inFlight: 0)
+        var value = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any])
+        XCTAssertEqual(value["drop_detail"] as? [String: Int], ["peer": 3, "server": 0, "longest_ms": 31000])
+        var saved = try XCTUnwrap(value["incident"] as? [String: Any])
+        saved["drop_detail"] = ["peer": 3, "server": 0, "longest_ms": true] as [String: Any]
+        value["incident"] = saved
+        try JSONSerialization.data(withJSONObject: value).write(to: path)
+        let next = MCPTransportHealth(path: path.path, now: { start.addingTimeInterval(elapsed) }, uptime: { elapsed })
+        next.publish(dbPath: db, inFlight: 0)
+        let restored = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any])
+        let episode = try XCTUnwrap(restored["incident"] as? [String: Any])
+        XCTAssertEqual((episode["counts"] as? [String: Int])?["requests_dropped"], 3)
+        XCTAssertNil(episode["drop_detail"])
+    }
+
     func testReceiptFileRejectsForeignOwnerAndNonRegularFiles() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

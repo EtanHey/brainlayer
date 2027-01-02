@@ -20,6 +20,44 @@ class PopulationStore(SearchMixin):
         return self.conn.cursor()
 
 
+def test_borrowed_reader_refreshes_both_population_bounds(tmp_path):
+    import asyncio
+    from contextlib import closing
+
+    from brainlayer.engine import recall
+    from brainlayer.mcp.search_handler import _run_engine
+    from brainlayer.runtime_store import ReadonlyStore
+    from brainlayer.vector_store import VectorStore
+    from tests.test_hybrid_search import _fill_binary_vectors, _insert_chunk
+
+    path = tmp_path / "borrowed.db"
+    near = [0.5] * 1024
+
+    def query(reader, topic):
+        version = reader._get_read_conn().execute("PRAGMA data_version").fetchone()
+        result = recall(
+            store=reader, embed_fn=lambda _: near, topic=topic, max_results=5, warm_rrf=True, flat_scan=False
+        )
+        bounds = (reader._checkpoint_filtered_knn_k(1, False), reader._audit_filtered_knn_k(1, False))
+        return version, {row["chunk_id"] for row in result.related_chunks}, bounds
+
+    with closing(VectorStore(path)) as writer, closing(ReadonlyStore(path)) as pooled:
+        # Separate event loops borrow the same store on distinct executor threads.
+        version, ids, bounds = asyncio.run(_run_engine(lambda: query(pooled, "before"), False))
+        assert not ids and bounds == (1, 1)
+        with writer.conn:
+            for i in range(80):
+                _insert_chunk(writer, chunk_id=f"old{i}", content=f"retired {i}", embedding=near)
+            writer.conn.execute("UPDATE chunks SET archived_at = '2026-12-01'")
+            for i in range(3):
+                _insert_chunk(writer, chunk_id=f"live{i}", content=f"current {i}", embedding=[-0.5] * 1024)
+            _fill_binary_vectors(writer)
+        after, ids, bounds = asyncio.run(_run_engine(lambda: query(pooled, "zzzz"), False))
+        assert after == version
+        assert ids == {"live0", "live1", "live2"}
+        assert bounds == (84, 84)
+
+
 @pytest.mark.parametrize("include_checkpoints,include_audit", [(False, True), (True, False), (False, False)])
 def test_knn_estimate_has_fixed_sql_work_budget(tmp_path, include_checkpoints, include_audit):
     conn = apsw.Connection(str(tmp_path / "large-content.db"))

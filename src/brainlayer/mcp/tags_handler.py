@@ -5,6 +5,7 @@ import re
 
 from mcp.types import CallToolResult, TextContent
 
+from .._helpers import escape_like
 from ._shared import _error_result, _get_vector_store, logger
 
 _STOP_WORDS = frozenset(
@@ -140,12 +141,12 @@ def _search_tags(cursor, pattern: str, limit: int) -> dict:
         """
         SELECT tag, COUNT(DISTINCT chunk_id) AS count
         FROM chunk_tags
-        WHERE LOWER(tag) LIKE LOWER(?)
+        WHERE LOWER(tag) LIKE LOWER(?) ESCAPE '\\'
         GROUP BY tag
         ORDER BY count DESC
         LIMIT ?
         """,
-        (pattern + "%", limit),
+        (escape_like(pattern) + "%", limit),
     )
     rows = cursor.fetchall()
     tags = [{"tag": row[0], "count": row[1]} for row in rows]

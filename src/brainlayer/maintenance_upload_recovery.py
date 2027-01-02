@@ -7,6 +7,7 @@ from pathlib import Path
 
 from . import backup_daily as backup
 from .drive_credentials import _atomic_write
+from .job_schedules import RECOVERY_ATTEMPTS
 from .paths import get_db_path
 from .supervisor_jobs import UPLOAD_RECOVERY_TIMEOUT
 
@@ -17,14 +18,7 @@ def pending_upload_step(plan, directory):
     db = get_db_path()
     log = backup._backup_log_path(None, db_path=db)
     staging = Path(os.environ.get("BRAINLAYER_BACKUP_STAGING_DIR", str(backup.DEFAULT_STAGING_DIR))).resolve()
-    machine = backup.resolve_machine_id()
-    folder = os.environ.get("BRAINLAYER_BACKUP_DRIVE_FOLDER", os.environ.get("BRAINLAYER_BACKUP_DRIVE_PATH"))
-    context = dict(
-        db=str(db),
-        machine_id=machine,
-        drive_folder=folder or "/".join(backup.default_drive_folder_parts(machine)),
-        backup_log_provenance=backup._backup_log_provenance(),
-    )
+    context = backup.active_destination() | dict(db=str(db), backup_log_provenance=backup._backup_log_provenance())
     receipts = backup._read_backup_receipts(log, strict=True) if log.exists() else []
     latest = {r["snapshot"]: r for r in receipts if isinstance(r.get("snapshot"), str)}
     state_path = directory / "upload-recovery.json"
@@ -33,13 +27,14 @@ def pending_upload_step(plan, directory):
         not isinstance(entry, dict)
         or set(entry) != {"attempts", "bytes_confirmed"}
         or type(entry["attempts"]) is not int
-        or not 0 <= entry["attempts"] <= 2
+        or not 0 <= entry["attempts"] <= RECOVERY_ATTEMPTS
         or type(entry["bytes_confirmed"]) is not int
         or entry["bytes_confirmed"] < 0
         for entry in attempts.values()
     ):
         raise ValueError("Invalid upload recovery attempts")
     exhausted = False
+    require_lock = backup.backup_lock.mode() != "off"
     for receipt in reversed(list(latest.values())):
         path = Path(receipt["snapshot"])
         artifact = receipt.get("local_artifact")
@@ -57,6 +52,9 @@ def pending_upload_step(plan, directory):
             or artifact.get("size") != path.stat().st_size
         ):
             continue
+        if require_lock and not path.name.endswith(backup.backup_lock.SUFFIX):
+            print(f"Backup lock enabled. Pending readable backup {path.name} stays local and is not sent.", flush=True)
+            continue
         # Identity is verified again by the upload child under its staging lock. The selector
         # uses the durable verification, never spends minutes hashing on the calendar heartbeat.
         key = json.dumps([str(path.resolve()), artifact["sha256"]])
@@ -71,7 +69,7 @@ def pending_upload_step(plan, directory):
         # A reservation counts until durable Drive progress proves that attempt advanced.
         # Compare before testing exhaustion so a second advancing attempt can unlock a third.
         count = 0 if committed > previous["bytes_confirmed"] else previous["attempts"]
-        if count >= 2:
+        if count >= RECOVERY_ATTEMPTS:
             exhausted = True
             continue
         step = next(s for s in plan.candidates if s.name == "backup-daily")

@@ -15,6 +15,7 @@ import pytest
 from typer.testing import CliRunner
 
 from brainlayer.vector_store import VectorStore
+from tests._clock import patch_clock
 
 # Repair (c): doctor backlog counts use archived_at, not archived/status twins.
 
@@ -720,7 +721,7 @@ def test_roundtrip_probe_reports_writer_conflict_without_traceback(tmp_path, mon
         def __init__(self, _db_path):
             raise RuntimeError("another writer is using brainlayer.db")
 
-    monkeypatch.setattr(doctor, "VectorStore", BusyVectorStore)
+    monkeypatch.setattr(doctor, "open_writer_store", BusyVectorStore)
 
     ok, _latency, reason = doctor._roundtrip_probe(tmp_path / "busy.db", timeout_seconds=0.1)
 
@@ -733,18 +734,17 @@ def test_roundtrip_probe_retries_transient_writer_conflict(tmp_path, monkeypatch
 
     db_path = tmp_path / "roundtrip-transient-writer.db"
     _build_db(db_path)
-    real_vector_store = doctor.VectorStore
+    open_writer = doctor.open_writer_store
     attempts = 0
 
-    class TransientBusyVectorStore(real_vector_store):
-        def __init__(self, db_path):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                raise RuntimeError("another writer is using brainlayer.db (pid 123)")
-            super().__init__(db_path)
+    def transient_busy(db_path):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("another writer is using brainlayer.db (pid 123)")
+        return open_writer(db_path)
 
-    monkeypatch.setattr(doctor, "VectorStore", TransientBusyVectorStore)
+    monkeypatch.setattr(doctor, "open_writer_store", transient_busy)
 
     ok, _latency, reason = doctor._roundtrip_probe(db_path, timeout_seconds=2.0)
 
@@ -796,8 +796,8 @@ def test_roundtrip_probe_attempts_search_after_slow_setup(tmp_path, monkeypatch)
             return None
 
     ticks = iter([0.0, 3.0, 3.1])
-    monkeypatch.setattr(doctor, "VectorStore", SlowSetupStore)
-    monkeypatch.setattr(doctor.time, "monotonic", lambda: next(ticks, 3.1))
+    monkeypatch.setattr(doctor, "open_writer_store", SlowSetupStore)
+    patch_clock(monkeypatch, doctor, monotonic=lambda: next(ticks, 3.1))
 
     ok, _latency, reason = doctor._roundtrip_probe(tmp_path / "slow-setup.db", timeout_seconds=2.0)
 
@@ -1764,7 +1764,7 @@ def test_run_doctor_uses_sample_time_for_post_sample_drain_liveness(tmp_path, mo
     config.drain_liveness_stale_seconds = 300
     (config.queue_dir / "pending.jsonl").write_text('{"kind":"watcher_chunk"}\n', encoding="utf-8")
     drain_reads = 0
-    now_reads = 0
+    post_sample_clock_reads = 0
     original_load_json = doctor._load_json
 
     def fake_load_json(path: Path) -> dict:
@@ -1779,9 +1779,11 @@ def test_run_doctor_uses_sample_time_for_post_sample_drain_liveness(tmp_path, mo
         return original_load_json(path)
 
     def fake_now() -> datetime:
-        nonlocal now_reads
-        now_reads += 1
-        return NOW if now_reads == 1 else NOW + timedelta(seconds=2)
+        nonlocal post_sample_clock_reads
+        if drain_reads < 2:
+            return NOW
+        post_sample_clock_reads += 1
+        return NOW + timedelta(seconds=2)
 
     monkeypatch.setattr(doctor, "_load_json", fake_load_json)
 
@@ -1795,7 +1797,7 @@ def test_run_doctor_uses_sample_time_for_post_sample_drain_liveness(tmp_path, mo
     issue = next(issue for issue in result.issues if issue.code == "drain_liveness_stalled")
     assert result.exit_code == 1
     assert drain_reads == 2
-    assert now_reads == 2
+    assert post_sample_clock_reads == 1
     assert issue.details["heartbeat_age_seconds"] == 301.0
 
 
@@ -2426,3 +2428,241 @@ def test_installed_version_check_never_selects_developer_script(monkeypatch):
     assert doctor.default_version_check_path() == (
         Path(doctor.__file__).resolve().parent / "launchd" / "brainlayer-version-check.sh"
     )
+
+
+def test_doctor_command_repairs_trigger_drift(doctor_cli_fixture):
+    from brainlayer.runtime_store import SchemaFingerprintMismatch, open_writer_store
+
+    config, app, args = doctor_cli_fixture
+    with closing(sqlite3.connect(config.db_path)) as conn:
+        conn.execute("DROP TRIGGER chunks_fts_insert")
+    with pytest.raises(SchemaFingerprintMismatch, match="brainlayer doctor"):
+        open_writer_store(config.db_path)
+    result = CliRunner().invoke(app, [*args, "--json"])
+    payload = json.loads(result.stdout)
+    assert payload["roundtrip_latency_seconds"] is not None
+    assert not any(issue["code"] == "roundtrip_vector_probe_failed" for issue in payload["issues"])
+    with open_writer_store(config.db_path) as writer:
+        assert not writer.conn.in_transaction
+
+
+@pytest.mark.parametrize(
+    ("state", "minutes", "expected"),
+    [("failed", 1, True), ("pending", 60, True), ("pending", 59, False), ("finished", 61, False)],
+)
+def test_fallback_replay_information(tmp_path, state, minutes, expected):
+    from brainlayer.doctor import run_doctor
+
+    db = tmp_path / "replay.db"
+    _build_db(db)
+    config = _doctor_config(tmp_path, db)
+    config.drain_health_path.write_text(
+        json.dumps(
+            {
+                "updated_at": NOW.isoformat(),
+                "fallback_replay": state,
+                "drain_started_at": (NOW - timedelta(minutes=minutes)).isoformat(),
+            }
+        )
+    )
+    result = run_doctor(config, ps_output_fn=_hotlane_ps, command_runner=_loaded_launchctl, now_fn=lambda: NOW)
+    assert result.exit_code == 0
+    assert [(issue.code, issue.severity) for issue in result.issues if issue.code.startswith("fallback_replay_")] == (
+        [(f"fallback_replay_{state}", "info")] if expected else []
+    )
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+@pytest.mark.parametrize(
+    "vectored,total,recent,oldest,unknown",
+    [
+        (9, 0, 0, 0, 0),
+        (2, 2, 1, 23, 1),
+        (0, 4, 2, 24 + 1 / 3600, 1),
+    ],
+)
+def test_vector_coverage_windows(tmp_path, snapshot, vectored, total, recent, oldest, unknown):
+    import apsw
+
+    from brainlayer import doctor
+    from brainlayer.health_check import count_missing_embeddings
+
+    path = tmp_path / "coverage.db"
+    cutoff = NOW - timedelta(hours=24)
+    with closing(apsw.Connection(str(path))) as conn:
+        conn.execute("CREATE TABLE chunk_vectors_rowids(id INTEGER PRIMARY KEY)")
+        conn.execute(
+            "CREATE TABLE chunks(id INTEGER PRIMARY KEY, created_at TEXT, content, archived_at, superseded_by, aggregated_into)"
+        )
+        conn.executemany(
+            "INSERT INTO chunks VALUES(?, ?, ?, ?, ?, ?)",
+            [
+                (1, (cutoff - timedelta(seconds=1)).isoformat(), "old", None, None, None),
+                (2, cutoff.isoformat(), "edge", None, None, None),
+                (3, "2026-06-21T15:00:00+02:00", "offset", None, None, None),
+                (4, None, "unknown", None, None, None),
+                (5, NOW.isoformat(), "archived", "x", None, None),
+                (6, NOW.isoformat(), "superseded", None, "x", None),
+                (7, NOW.isoformat(), "aggregate", None, None, "x"),
+                (8, NOW.isoformat(), "", None, None, None),
+                (9, NOW.isoformat(), None, None, None, None),
+            ],
+        )
+        conn.execute("INSERT INTO chunk_vectors_rowids SELECT id FROM chunks WHERE id <= ?", (vectored,))
+        result = doctor.DoctorResult(NOW.isoformat(), True, 0)
+        doctor._check_vector_coverage(
+            doctor.DoctorConfig(db_path=path, embedding_grace_hours=6), result, NOW, conn if snapshot else None
+        )
+    assert result.missing_vectors == count_missing_embeddings(path) == total
+    assert result.recent_unvectored_chunks == recent
+    issues = {issue.code: issue for issue in result.issues}
+    if not total:
+        assert not issues
+        return
+    assert issues["unvectored_age_unknown"].details == {"count": unknown}
+    assert issues["vector_parity_gap"].details["oldest_age_hours"] == pytest.approx(oldest)
+    assert issues["recent_unvectored_chunks"].details["oldest_age_hours"] == (24 if recent == 2 else 23)
+
+
+def test_vector_coverage_reads_vector_ids_once_per_window(tmp_path):
+    import apsw
+
+    from brainlayer import doctor
+
+    path = tmp_path / "coverage.db"
+    _build_db(path, missing_recent_vector=True)
+    with closing(apsw.Connection(str(path))) as conn:
+        statements = []
+        conn.set_exec_trace(lambda cursor, sql, bindings: statements.append(sql) is None)
+        result = doctor.DoctorResult(NOW.isoformat(), True, 0)
+        doctor._check_vector_coverage(doctor.DoctorConfig(db_path=path), result, NOW, conn)
+    assert result.missing_vectors == result.recent_unvectored_chunks == 1
+    assert len([sql for sql in statements if "chunk_vectors_rowids" in sql.lower()]) == 2
+
+
+def test_vector_coverage_keeps_counts_when_age_check_fails(tmp_path):
+    from brainlayer import doctor
+
+    path = tmp_path / "coverage.db"
+    _build_db(path, missing_recent_vector=True)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("DELETE FROM chunk_vectors_rowids WHERE id = 'doctor-healthy-1'")
+        conn.execute("UPDATE chunks SET created_at = 'invalid'")
+    result = doctor.DoctorResult(NOW.isoformat(), True, 0)
+    doctor._check_vector_coverage(doctor.DoctorConfig(db_path=path), result, NOW, None)
+    assert result.missing_vectors == result.recent_unvectored_chunks == 2
+    assert [(issue.code, issue.severity, issue.message) for issue in result.issues] == [
+        (
+            "recent_vector_coverage_failed",
+            "fatal",
+            "could not check recent vector coverage: Invalid isoformat string: 'invalid'",
+        ),
+        ("vector_parity_failed", "fatal", "could not check vector parity: Invalid isoformat string: 'invalid'"),
+    ]
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+@pytest.mark.parametrize("future_seconds", [0, 1])
+def test_vector_grace_during_doctor_startup(tmp_path, monkeypatch, read_only, future_seconds):
+    from brainlayer import doctor, drain
+
+    path = tmp_path / "late.db"
+    config = _doctor_config(tmp_path, path)
+    config.read_only = read_only
+    config.roundtrip_probe_enabled = False
+    config.embedding_grace_hours = 6
+    clock = NOW
+    with VectorStore(path) as writer:
+        drain._ensure_watcher_liveness_schema(writer.conn)
+
+        def import_during_rerank(_result):
+            nonlocal clock
+            clock += timedelta(seconds=1)
+            patch_clock(monkeypatch, drain, time=(clock + timedelta(seconds=future_seconds)).timestamp)
+            drain._apply_watcher(
+                writer.conn,
+                {
+                    "chunk_id": "late",
+                    "content": "late orchard import",
+                    "created_at": (NOW - timedelta(hours=20)).isoformat(),
+                },
+            )
+
+        monkeypatch.setattr(doctor, "_check_reranker", import_during_rerank)
+        result = doctor.run_doctor(
+            config, ps_output_fn=_hotlane_ps, command_runner=_loaded_launchctl, now_fn=lambda: clock
+        )
+    assert result.checked_at == NOW.isoformat()
+    issues = {issue.code: issue for issue in result.issues}
+    for code in ("recent_unvectored_chunks", "vector_parity_gap"):
+        assert issues[code].severity == ("fatal" if future_seconds else "warning")
+        if not future_seconds:
+            assert issues[code].details["oldest_age_hours"] == 0
+    assert result.exit_code == int(bool(future_seconds))
+
+
+def test_vector_grace_after_watcher_merge(tmp_path, monkeypatch):
+    from brainlayer import doctor, drain
+
+    path = tmp_path / "merged.db"
+    old = NOW - timedelta(hours=20)
+    content = " ".join(f"word{i}" for i in range(250))
+    event = {"chunk_id": "original", "content": content, "created_at": old.isoformat()}
+    with VectorStore(path) as store:
+        conn = store.conn
+        drain._ensure_watcher_liveness_schema(conn)
+        patch_clock(monkeypatch, drain, time=old.timestamp)
+        drain._apply_watcher(conn, event)
+        _insert_vector(store, "original", 1.0)
+        assert list(conn.execute("SELECT id FROM chunk_vectors_rowids")) == [("original",)]
+        assert conn.execute("SELECT ingested_at FROM chunks").fetchone() == (int(old.timestamp()),)
+
+        patch_clock(monkeypatch, drain, time=NOW.timestamp)
+        drain._apply_watcher(conn, {**event, "chunk_id": "duplicate", "content": content + " amendment"})
+        assert list(conn.execute("SELECT created_at, ingested_at, instr(content, 'amendment') > 0 FROM chunks")) == [
+            (old.isoformat().replace("+00:00", "Z"), int(NOW.timestamp()), 1)
+        ]
+        assert not list(conn.execute("SELECT id FROM chunk_vectors_rowids"))
+        result = doctor.DoctorResult(NOW.isoformat(), True, 0)
+        doctor._check_vector_coverage(doctor.DoctorConfig(db_path=path, embedding_grace_hours=6), result, NOW, conn)
+    assert {issue.code: issue.severity for issue in result.issues} == {
+        "recent_unvectored_chunks": "warning",
+        "vector_parity_gap": "warning",
+    }
+
+
+@pytest.mark.parametrize(
+    "created_hours,ingested,expected_hours,unknown",
+    [
+        (20, int(NOW.timestamp()) - 60, 1 / 60, 0),
+        (25, int(NOW.timestamp()) - 60, 1 / 60, 0),
+        (20, int(NOW.timestamp()) - 7 * 3600, 7, 0),
+        (1, int(NOW.timestamp()) - 7 * 3600, 1, 0),
+        (20, None, 20, 0),
+        (20, "bad", 20, 0),
+        (20, NOW.timestamp() - 0.5, 20, 0),
+        (20, int(NOW.timestamp()) + 1, 20, 0),
+        (None, int(NOW.timestamp()) - 3600, 1, 0),
+        (None, "bad", 0, 1),
+        (None, int(NOW.timestamp()) + 1, 0, 1),
+    ],
+)
+def test_vector_wait_uses_later_valid_time(tmp_path, created_hours, ingested, expected_hours, unknown):
+    from brainlayer import doctor
+
+    path = tmp_path / "import.db"
+    created = (NOW - timedelta(hours=created_hours)).isoformat() if created_hours is not None else None
+    with VectorStore(path) as store:
+        _insert_chunk(store, "import")
+        store.conn.execute("UPDATE chunks SET created_at = ?, ingested_at = ?", (created, ingested))
+        result = doctor.DoctorResult(NOW.isoformat(), True, 0)
+        doctor._check_vector_coverage(
+            doctor.DoctorConfig(db_path=path, embedding_grace_hours=6), result, NOW, store.conn
+        )
+    issues = {issue.code: issue for issue in result.issues}
+    assert result.missing_vectors == 1
+    assert result.recent_unvectored_chunks == int(created_hours is not None and created_hours <= 24)
+    assert ("unvectored_age_unknown" in issues) == bool(unknown)
+    gap = issues["vector_parity_gap"]
+    assert gap.details["oldest_age_hours"] == pytest.approx(expected_hours)
+    assert gap.severity == ("fatal" if expected_hours > 6 else "warning")

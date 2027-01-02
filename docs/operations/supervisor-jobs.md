@@ -38,7 +38,8 @@ blockers repeat at most once per minute; successful starts reset that suppressio
 
 Child policy is established after custody registration and before exec: file limits,
 nice priority, Darwin background state and disk I/O policy. Standard children clear
-inherited background state. Unknown plist keys or unsupported policy values are errors;
+inherited background state. Jobs that can hold the store's write lock, and the watcher, are
+Standard with normal disk I/O and give way through nice only. Unknown plist keys or unsupported policy values are errors;
 BrainBar bundle association belongs to the consolidated launcher, not a child process.
 Each child's crash backoff preserves its ThrottleInterval. The supervisor launcher must
 start at nice 0 so children can adopt their own nice values without privileged elevation.

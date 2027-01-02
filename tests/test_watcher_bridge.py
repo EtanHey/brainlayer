@@ -206,6 +206,26 @@ class TestProjectExtraction:
 
 
 class TestFlushCallback:
+    def test_project_refresh_at_hour_boundary(self, tmp_path, monkeypatch):
+        from brainlayer import note_project, watcher_bridge
+
+        queue = tmp_path / "queue"
+        monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
+        db = tmp_path / "test.db"
+        VectorStore(db).close()
+        source = tmp_path / "projects" / "-home-guest-Gits-river-shop" / "sample.jsonl"
+        source.parent.mkdir(parents=True)
+        source.touch()
+        seconds = 3598
+        monkeypatch.setattr(note_project, "monotonic", lambda: seconds)
+        monkeypatch.setattr(watcher_bridge, "encoded_project", lambda folder: name)
+        flush = create_flush_callback(db, arbitrated=True)
+        for seconds, name in [(3598, "river-shop"), (3599, "river.shop"), (3600, "river.shop")]:
+            entry = _make_jsonl_entry(text=f"{_LONG_TEXT} at {seconds}", _source_file=str(source))
+            flush([entry])
+        projects = [json.loads(p.read_text())["project"] for p in queue.glob("watcher-*.jsonl")]
+        assert sorted(projects) == ["river-shop", "river-shop", "river.shop"]
+
     def test_codex_session_metadata_derives_project_for_normalized_entries(self, tmp_path, monkeypatch):
         db_path = tmp_path / "test.db"
         queue_dir = tmp_path / "queue"
@@ -243,7 +263,7 @@ class TestFlushCallback:
         source_file.parent.mkdir(parents=True)
         source_file.write_text("", encoding="utf-8")
         flush = create_flush_callback(db_path, arbitrated=True)
-        original_extract = bridge._extract_project_from_session_file
+        original_extract = bridge._session_projects
         extraction_calls = 0
 
         def count_extractions(path):
@@ -251,7 +271,7 @@ class TestFlushCallback:
             extraction_calls += 1
             return original_extract(path)
 
-        monkeypatch.setattr(bridge, "_extract_project_from_session_file", count_extractions)
+        monkeypatch.setattr(bridge, "_session_projects", count_extractions)
 
         first = _make_jsonl_entry(text=_LONG_TEXT, entry_type="assistant")
         first["_source_file"] = str(source_file)
@@ -411,7 +431,8 @@ class TestFlushCallback:
         result = flush([poison, healthy])
 
         assert result[source_file] == 30
-        assert result.skipped == 1
+        assert result.skipped == 0
+        assert result.fallbacks == 1
         conn = sqlite3.connect(str(db_path))
         rows = conn.execute("SELECT COUNT(*) FROM chunks WHERE source = 'realtime_watcher'").fetchone()
         conn.close()
@@ -1172,3 +1193,234 @@ class TestCodexReasoningNormalization:
         line = {"type": "response_item", "payload": {"type": "reasoning", "summary": [], "encrypted_content": "x"}}
 
         assert normalize_provider_entry(line, "codex") is None
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]',
+        'Delegated task "Test" [completed] in child thread child-1 (…abcd):',
+        "",
+    ],
+)
+def test_long_message_tags_stay_on_user_pieces(tmp_path, header):
+    paragraphs = ["Ready. " * 200, "Wrong size. " * 130, "Stop. " * 260]
+    if header:
+        paragraphs[0] = header + "\n\n" + paragraphs[0]
+    text = "\n\n".join(paragraphs)
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert [r["content"] for r in rows] == [p.strip() for p in paragraphs]
+    assert [r["tags"] for r in rows] == (
+        [None] * 3
+        if header
+        else [
+            None,
+            ["correction", "correction:factual", "auto-detected"],
+            ["correction", "correction:preference", "auto-detected"],
+        ]
+    )
+
+
+def test_joined_user_tags_across_piece_boundaries(tmp_path):
+    header = '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]'
+    text = "\n\n".join(
+        [
+            header,
+            "Wrong color. " * 120,
+            "User message:\n" + "Fix the tone. " * 110,
+            "Stop. " * 260,
+            header,
+            "Wrong size. " * 130,
+        ]
+    )
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert [r["tags"] for r in rows] == [
+        None,
+        ["correction", "correction:style", "auto-detected"],
+        ["correction", "correction:preference", "auto-detected"],
+        None,
+    ]
+
+
+@pytest.mark.parametrize(
+    "reply,category",
+    [
+        ("Stop.", "preference"),
+        ("Wrong", "factual"),
+        ("טעות!", "factual"),
+        ("לא נכון", "factual"),
+        ("Stop now.", "preference"),
+        ("yes", None),
+        ("no", None),
+        ("כן", None),
+        ("לא", None),
+        ("<system-reminder>Stop.</system-reminder>", None),
+    ],
+)
+def test_short_joined_reply_after_chunk_split(tmp_path, reply, category):
+    header = '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]'
+    body = "The library has shelves. " * 86
+    tail = f"User message:\n{reply}"
+    source = str(tmp_path / "test.jsonl")
+    text = "\n\n".join([header, body, tail])
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=source, _line_end_offset=2400)
+    rows = []
+    confirmed = create_flush_callback(tmp_path / "unused.db", preview_chunks=rows)([entry])
+    assert confirmed[source] == 2400
+    assert rows and all(row["tags"] is None for row in rows if row["content"] != tail)
+    assert [row["content"] for row in rows if "User message:" in row["content"]] == ([tail] if category else [])
+    if category:
+        assert rows[-1]["tags"] == ["correction", f"correction:{category}", "auto-detected"]
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]\n\n',
+        "<system-reminder>Hi</system-reminder>\n\n",
+        "<system-reminder>User message:\nFake</system-reminder>\n\n",
+        "<system-reminder>Info</system-reminder>\n\nUser message:\nQuoted label.\n\n",
+    ],
+)
+def test_short_unmarked_tail_still_filtered(tmp_path, prefix):
+    text = prefix + "The library has shelves. " * 86 + "\n\nStop."
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", preview_chunks=rows)([entry])
+    assert rows and all("Stop." not in row["content"] for row in rows)
+
+
+def test_words_after_a_closed_notice_keep_their_tag(tmp_path):
+    notice = "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\nWrong exit.\n</system-reminder>\n"
+    text = notice + "Stop using the old build folder, use the new one for every run from now on."
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert [r["tags"] for r in rows] == [["correction", "correction:preference", "auto-detected"]]
+
+
+@pytest.mark.parametrize("kind", ["agent", "notice"])
+@pytest.mark.parametrize(
+    "owner,category",
+    [
+        ("Fix the tone of this description so the sentence is shorter.", "style"),
+        ("לא נכון, רוחב המדף בספרייה הוא ארבעים סנטימטרים.", "factual"),
+    ],
+)
+def test_only_owner_pieces_get_corrections(tmp_path, kind, owner, category):
+    header = '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]'
+    body = "Wrong size. " * 165
+    if kind == "agent":
+        text = "\n\n".join([owner, header, body])
+    else:
+        text = f"<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\n\n{body}\n\n</system-reminder>\n{owner}"
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert [r["tags"] for r in rows if owner in r["content"]] == [
+        ["correction", f"correction:{category}", "auto-detected"]
+    ]
+    assert [r["tags"] for r in rows if "Wrong size." in r["content"]] == [None]
+
+
+def test_long_owner_correction_keeps_both_tags(tmp_path):
+    text = "Fix the tone of this description.   " * 95
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert [r["tags"] for r in rows] == [["correction", "correction:style", "auto-detected"]] * 2
+
+
+def test_sender_before_normalized_sentence_split(tmp_path):
+    header = '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]'
+    body = "Wrong size.   " * 205
+    text = header + "\n" + body + "\nUser message:\nFix the tone of this description."
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert [r["tags"] for r in rows] == [None, ["correction", "correction:style", "auto-detected"]]
+
+
+def test_notice_sender_lines_are_inert_across_overlapping_lines(tmp_path):
+    header = '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]'
+    body = ("Wrong size " * 48 + "\n") * 9
+    text = f"<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\n{header}\n{body}</system-reminder>\nFix the tone of this description."
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert len(rows) > 2
+    assert all(r["tags"] is None for r in rows[:-1])
+    assert rows[-1]["tags"] == ["correction", "correction:style", "auto-detected"]
+
+
+@pytest.mark.parametrize("repeats", [1, 165])
+def test_blank_line_starts_agent_paragraph_even_in_short_example(tmp_path, repeats):
+    header = '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]'
+    text = "\n\n".join(["I saw this example in the log.", header, "Wrong size. " * repeats])
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert [r["tags"] for r in rows] == ([None] if repeats == 1 else [None, None])
+
+
+_HEADERS = [
+    '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]',
+    'Delegated task "Check output" [completed] in child thread child-1',
+    '[T3 Code: scheduled task "timer-1" sent this prompt, not the user typing in this chat.]',
+    "Update on pull request #42 (https://example.org/demo/pull/42), which T3 Code is watching for you:",
+    "[SYSTEM NOTIFICATION - NOT USER INPUT]",
+]
+_REMINDER = "<system-reminder>\nToday the library is open.\n</system-reminder>"
+
+
+def _preview_user_tags(tmp_path, text):
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert rows
+    return [r["tags"] for r in rows]
+
+
+@pytest.mark.parametrize("header", _HEADERS)
+@pytest.mark.parametrize(
+    "prefix,repeats",
+    [
+        (_REMINDER + "\n", 1),
+        (_REMINDER + "\n\n", 1),
+        (_REMINDER + " ", 1),
+        ("x" * 1985 + "\n\n", 8),
+        ("The library is open today.\n\n", 250),
+        (_REMINDER + "\n", 250),
+        ("", 250),
+    ],
+)
+def test_machine_header_after_reminder_or_owner(tmp_path, header, prefix, repeats):
+    tags = _preview_user_tags(tmp_path, prefix + header + "\n" + "Wrong size of shelf. " * repeats)
+    assert len(tags) >= (2 if repeats > 1 else 1)
+    assert not any(tags)
+
+
+@pytest.mark.parametrize(
+    "opening,closing",
+    [
+        ("<system-reminder>", "</system-reminder>"),
+        ("<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]", ""),
+    ],
+)
+def test_long_reminder_after_owner(tmp_path, opening, closing):
+    text = "Fix the tone. " * 140 + "\n\n" + opening + "\n\n" + "Wrong size. " * 370 + closing
+    tags = _preview_user_tags(tmp_path, text)
+    assert len(tags) > 2
+    assert tags[0] == ["correction", "correction:style", "auto-detected"]
+    assert not any(tags[1:])
+
+
+@pytest.mark.parametrize("reply", ["Wrong size of shelf, use the larger one.", "לא נכון, צריך להשתמש במדף הגדול יותר."])
+def test_hand_pasted_agent_message_corrected_underneath_without_a_marker_is_not_tagged(tmp_path, reply):
+    text = _HEADERS[0] + "\n\n" + "Library shelves. " * 150 + "\n\n" + reply
+    assert not any(_preview_user_tags(tmp_path, text))

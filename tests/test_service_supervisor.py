@@ -84,7 +84,7 @@ def child_stderr(path, limit=STDERR_TAIL):
 
 @pytest.fixture
 def native():
-    with tempfile.TemporaryDirectory(prefix="bl-s-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="bl-s-", dir="/var/tmp") as directory:
         path, processes, groups = Path(directory), [], set()
 
         def request(action="status", component="*"):
@@ -530,8 +530,9 @@ def test_control_disconnect_is_expected_but_other_errors_surface(tmp_path, monke
     asyncio.run(scenario())
 
 
-def test_overdue_operation_records_reason_before_heartbeat_suppression(native, monkeypatch):
-    injection = """
+@pytest.mark.parametrize("slow_forget", [False, True], ids=["normal", "slow-forget"])
+def test_overdue_operation_records_reason_before_heartbeat_suppression(native, monkeypatch, slow_forget):
+    injection = f"""
 import time
 import brainlayer.service_supervisor as module
 original = module.gated_spawn
@@ -540,9 +541,16 @@ def stuck(*args, **kwargs):
   while True: time.sleep(.05)
  return original(*args, **kwargs)
 module.gated_spawn = stuck
+from brainlayer.supervisor_guard import Custody
+forget = Custody.forget
+def slow_forget(*args, **kwargs):
+ if {slow_forget!r} and (p/'wedge').exists(): time.sleep(.7)
+ return forget(*args, **kwargs)
+Custody.forget = slow_forget
 """
     boot = BOOT.replace("s=Supervisor(", injection + "\ns=Supervisor(")
-    boot = boot.replace("backoff=.3)", "backoff=.3,guard_timeout=.4,operation_timeout=.5)")
+    # Ordinary custody I/O can take longer on a loaded runner; the spawn wedge never ends.
+    boot = boot.replace("backoff=.3)", "backoff=.3,guard_timeout=.4,operation_timeout=2)")
     monkeypatch.setattr(sys.modules[__name__], "BOOT", boot)
     path, start, _ = native
     process, before, _ = start()
@@ -550,16 +558,18 @@ module.gated_spawn = stuck
     with socket.socket(socket.AF_UNIX) as client:
         client.connect(str(path / "control.sock"))
         client.sendall(b'{"action":"restart","component":"drain"}\n')
-    assert process.wait(timeout=3) == -signal.SIGKILL
+    assert process.wait(timeout=6) == -signal.SIGKILL
     eventually(lambda: not any(exists(c["pid"]) for c in before.values() if c["pid"]))
     rows = [json.loads(line) for line in (path / "operation-events.jsonl").read_text().splitlines()]
-    row = next(row for row in rows if row["event"] == "heartbeat-suppressed")
+    row = next((row for row in rows if row["event"] == "heartbeat-suppressed"), None)
+    assert row is not None, "missing heartbeat-suppressed event"
     assert row["reason"] == "operation-overdue" and row["operation"] == "spawn:drain"
-    assert row["age_s"] >= row["budget_s"] == 0.5
-    assert row["deadline_monotonic"] == row["started_monotonic"] + 0.5
+    assert row["age_s"] >= row["budget_s"] == 2
+    assert row["deadline_monotonic"] == row["started_monotonic"] + 2
     assert row["parent_pid"] == process.pid and row["parent_start_time"]
     timeouts = [json.loads(line) for line in (path / "guard-events.jsonl").read_text().splitlines()]
-    timeout = next(row for row in timeouts if row["event"] == "guard-timeout")
+    timeout = next((row for row in timeouts if row["event"] == "guard-timeout"), None)
+    assert timeout is not None, "missing guard-timeout event"
     assert timeout["ts"] >= row["ts"]
 
 
@@ -679,3 +689,53 @@ def test_supervisor_guard_timeout_defaults_to_120_and_reads_override(tmp_path, m
     monkeypatch.setenv("BRAINLAYER_SUPERVISOR_GUARD_TIMEOUT_SECONDS", "nan")
     with pytest.raises(ValueError, match="BRAINLAYER_SUPERVISOR_GUARD_TIMEOUT_SECONDS"):
         Supervisor({}, tmp_path / "s.sock")
+
+
+@pytest.mark.parametrize("target", ["brainbar-activation", "*"])
+def test_socket_restart_forces_ready_activation(tmp_path, monkeypatch, target):
+    import asyncio
+
+    from brainlayer.brainbar_auto_activation import ActivationCheck
+    from brainlayer.brainbar_identity import JOBS
+
+    # Relative socket name keeps long worktree paths within the Unix socket limit.
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"stage": "ready", "identity": {"app": str(tmp_path)}}))
+    state.with_suffix(".lock").touch()
+    for label, _ in JOBS:
+        (tmp_path / f"{label}.plist").touch()
+    (tmp_path / "Contents/MacOS").mkdir(parents=True)
+    (tmp_path / "Contents/MacOS/BrainBar").touch()
+    (tmp_path / "Contents/Info.plist").touch()
+    check = ActivationCheck(tmp_path, state, tmp_path / "update")
+    assert not check.skip()
+    check.ready = True
+    assert check.skip()
+    activation = Component((sys.executable, "-c", "pass"), interval=5, activation_check=check)
+    other = Component((sys.executable, "-c", "pass"), interval=60)
+    for component in (activation, other):
+        component.schedule_after(180)
+    supervisor = Supervisor({"brainbar-activation": activation, "watch": other}, Path("control.sock"))
+
+    async def scenario():
+        task = asyncio.create_task(supervisor.run())
+        try:
+            async with asyncio.timeout(15):
+                while supervisor.guard is None and not task.done():
+                    await asyncio.sleep(0.01)
+                reader, writer = await asyncio.open_unix_connection(str(supervisor.path))
+                try:
+                    writer.write(json.dumps({"action": "restart", "component": target}).encode() + b"\n")
+                    response = json.loads(await reader.readline())
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+                assert "error" not in response, response
+                assert response["components"]["brainbar-activation"]["starts"] == 1
+                assert other.starts == int(target == "*")
+        finally:
+            supervisor.stop.set()
+            await task
+
+    asyncio.run(scenario())

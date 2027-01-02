@@ -149,7 +149,9 @@ class Bridge:
         args = {"query": nonce, "num_results": 20, "detail": "full"}
         if tagged:
             args["tag"] = "harness-probe"
-        result = self.rpc("tools/call", {"name": "brain_search", "arguments": args})
+        # Not an agent's question. The probed agent's own search is known by QUERY (question_record.py).
+        mark = {"brainlayer/unrecorded": True}
+        result = self.rpc("tools/call", {"name": "brain_search", "arguments": args, "_meta": mark})
         if result.get("isError"):
             raise RuntimeError("Direct search returned isError")
         return result

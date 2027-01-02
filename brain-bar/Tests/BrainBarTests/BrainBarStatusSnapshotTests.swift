@@ -6,6 +6,21 @@ import XCTest
 /// and Backups. Every case below feeds one fixture to every surface and asserts they agree.
 @MainActor
 final class BrainBarStatusSnapshotTests: XCTestCase {
+    func testAbsoluteDateMatchesFreshFormatterAcrossSettingsAndThreads() {
+        DispatchQueue.concurrentPerform(iterations: 48) { index in
+            var calendar = Calendar(identifier: index.isMultiple(of: 2) ? .gregorian : .buddhist)
+            calendar.locale = Locale(identifier: index.isMultiple(of: 3) ? "he_IL" : "en_US")
+            calendar.timeZone = TimeZone(identifier: index.isMultiple(of: 4) ? "Asia/Jerusalem" : "America/New_York")!
+            let fresh = DateFormatter()
+            fresh.calendar = calendar
+            fresh.timeZone = calendar.timeZone
+            fresh.locale = Locale(identifier: "en_US_POSIX")
+            fresh.dateFormat = "yyyy-MM-dd HH:mm z"
+            let date = Self.now.addingTimeInterval(Double(index) * 86_400)
+            XCTAssertEqual(BrainBarStatusSnapshot.absoluteDate(date, calendar: calendar), fresh.string(from: date))
+        }
+    }
+
     nonisolated static let now = ISO8601DateFormatter().date(from: "2026-10-26T14:10:00Z")!
     /// 03:15 local (UTC+2) tomorrow morning: the real calendar trigger.
     nonisolated static let nextRun = ISO8601DateFormatter().date(from: "2026-10-27T01:15:00Z")!
@@ -227,6 +242,70 @@ final class BrainBarStatusSnapshotTests: XCTestCase {
         inputs.backups = .measured(Self.backups(db: Self.hoursAgo(37)))
         let (_, value) = Self.assertAgree(inputs, dot: true, "stale DB copy")
         XCTAssertEqual(value.backups.badge, .attention)
+    }
+
+    /// 7-10 Dec 2026: 879 deferrals showed only as a quiet "Backup waiting" line. The escalated
+    /// alarm (`backup_deferral_alarm`) is the one job alert that lights the dot everywhere.
+    func testBackupDeferralAlarmIsADotWhileTheWaitingLineIsNot() {
+        var inputs = Self.healthy()
+        let waiting = "backup waiting behind the heavy-work gate since 2026-10-26T15:55:00+02:00: "
+            + "heavy lock held by another lane (never cleared by backup)"
+        inputs.jobAlerts = BrainBarJobAlerts(active: ["backup-snapshot": waiting])
+        Self.assertAgree(inputs, dot: false, "quiet waiting line")
+
+        let alarm = "Backup alarm: the database snapshot has deferred 72 times over 6.0 h behind the heavy-work "
+            + "gate since 2026-10-26T09:55:00+02:00; last cause: heavy lock held by another lane (never cleared by backup)"
+        inputs.jobAlerts = BrainBarJobAlerts(active: ["backup-snapshot": waiting, "backup-snapshot-deferral-alarm": alarm])
+        let (snapshot, value) = Self.assertAgree(inputs, dot: true, "deferral alarm")
+        XCTAssertEqual(value.dashboardItems, [alarm])
+        XCTAssertEqual(value.backups.badge, .attention)
+        let issue = try? XCTUnwrap(snapshot.issues.first { $0.alertKey == "backup-snapshot-deferral-alarm" })
+        XCTAssertEqual(issue?.severity, .attention)
+        XCTAssertTrue(BrainBarStatusSnapshot.isBackupDeferralAlarm(key: "backup-daily-deferral-alarm"))
+        XCTAssertFalse(BrainBarStatusSnapshot.isBackupDeferralAlarm(key: "backup-missed-day"))
+    }
+
+    /// `backup_overdue`'s alarm: the last verified backup is over a day old. Its key shares the deferral
+    /// alarm's suffix, so it is a red dot too, and it never ages into an "Earlier" line while it is live.
+    func testBackupOverdueAlarmIsADot() {
+        var inputs = Self.healthy()
+        let alarm = "Backup overdue: the last verified backup is from 2026-10-25T12:55:00+02:00, more than 26 h ago. "
+            + "The last try was held back: heavy lock held by another lane (never cleared by backup)"
+        inputs.jobAlerts = BrainBarJobAlerts(active: ["backup-overdue-deferral-alarm": alarm],
+                                             reportedAt: ["backup-overdue-deferral-alarm": Self.hoursAgo(30)])
+        let (_, value) = Self.assertAgree(inputs, dot: true, "overdue alarm")
+        XCTAssertEqual(value.dashboardItems, [alarm])
+        XCTAssertEqual(value.backups.badge, .attention)
+    }
+
+    /// The installed case: a fresh producer verdict owns the dot and downgrades every legacy row, and
+    /// it has no deferral check. A live deferral alarm still asks for action through that override.
+    func testBackupDeferralAlarmOutranksAGreenHealthVerdict() {
+        var inputs = Self.healthy()
+        inputs.badge?.healthVerdict = .init(dot: .green, checks: BrainBarMenuPresenter.known.map {
+            .init(name: $0, state: .green, note: "Measured check", blind: false)
+        }, notes: [], evaluatedAt: inputs.now)
+        let waiting = "backup waiting behind the heavy-work gate since 2026-10-26T15:55:00+02:00: heavy lock held"
+        inputs.jobAlerts = BrainBarJobAlerts(active: ["backup-snapshot": waiting])
+        let quiet = BrainBarStatusSnapshot.derive(inputs)
+        XCTAssertNotNil(quiet.healthVerdict, "the verdict must be fresh for this case")
+        XCTAssertEqual(quiet.verdict.dot, .green, "a waiting line alone stays green under a green verdict")
+        XCTAssertFalse(quiet.needsAttention)
+
+        let alarm = "Backup alarm: the database snapshot has deferred 144 times over 12.0 h behind the heavy-work "
+            + "gate since 2026-10-26T03:55:00+02:00; last cause: heavy lock held"
+        inputs.jobAlerts = BrainBarJobAlerts(active: ["backup-snapshot": waiting, "backup-snapshot-deferral-alarm": alarm])
+        let snapshot = BrainBarStatusSnapshot.derive(inputs)
+        XCTAssertEqual(snapshot.attention.map(\.text), [alarm], "the alarm keeps .attention through the verdict downgrade")
+        XCTAssertEqual(snapshot.verdict.dot, .red, "a live deferral alarm lights the dot over a green verdict")
+        XCTAssertEqual(snapshot.dashboardStatus.tone, .amber)
+        XCTAssertEqual(snapshot.dashboardStatus.headline, "1 thing needs you")
+        XCTAssertEqual(BrainBarStatusPopoverController.statusLineTitle(for: snapshot.verdict), "1 thing needs you")
+
+        inputs.badge?.healthVerdict = .init(dot: .amber, checks: [], notes: [], evaluatedAt: inputs.now.addingTimeInterval(-7_200))
+        let stale = BrainBarStatusSnapshot.derive(inputs)
+        XCTAssertNotNil(stale.staleHealthVerdict, "a two-hour-old verdict is stale")
+        XCTAssertEqual(stale.verdict.dot, .red, "a stale amber verdict does not hide the alarm either")
     }
 
     func testStaleTranscriptCopyWithFreshDatabaseIsADot() {

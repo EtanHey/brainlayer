@@ -11,6 +11,113 @@ from pathlib import Path
 import pytest
 
 
+@pytest.mark.parametrize(
+    "fault",
+    ["promote", "restore", "transfer", "success", "first", "resident", "INT", "TERM", "HUP", "TERM-restore"],
+)
+def test_resident_promotion(tmp_path: Path, isolate_brainlayer_runtime_paths, fault: str) -> None:
+    import brainlayer
+
+    root = Path(__file__).resolve().parents[1]
+    assert Path(brainlayer.__file__).resolve() == root / "src/brainlayer/__init__.py"
+    script = (root / "brain-bar/build-app.sh").read_text()
+    start = script.index("\n}", script.index("stage_protected_resident_rebuild() {")) + 2
+    end = script.index("\n}", script.index("promote_protected_resident_rebuild() {")) + 2
+    resident = tmp_path / "target/resident"
+    resident.parent.mkdir()
+    if fault != "first":
+        resident.mkdir()
+        (resident / "original").touch()
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "replacement").touch()
+
+    # No command lookup. Only exact fixture paths can reach the filesystem helpers.
+    harness = r"""
+set -euo pipefail
+trap 'echo ran >> exit-marker' EXIT
+trap -p EXIT INT TERM HUP > traps-before
+PROTECTED_RESIDENT_STAGED_BUILD=1
+PROTECTED_RESIDENT_FINAL_APP_DIR=target/resident
+APP_DIR=staged
+dirname() { [[ "$1" == target/resident ]] && echo target; }
+mkdir() { [[ "$*" == "-p target" ]]; }
+mktemp() {
+    [[ "$*" == "-d target/.brainbar-promote.XXXXXX" ]] || exit 90
+    /bin/mkdir target/work && echo target/work
+}
+rm() {
+    case "$*" in
+        "-rf target/resident"|"-rf target/work") /bin/mv "$2" discarded ;;
+        *) exit 91 ;;
+    esac
+}
+mv() {
+    case "$1:$2" in
+        staged:target/work/new)
+            if [[ "$fault" == transfer ]]; then
+                /bin/mkdir target/work/new
+                echo transfer >&2
+                return 42
+            fi ;;
+        target/resident:target/work/old)
+            if [[ "$fault" == resident ]]; then echo resident >&2; return 45; fi
+            case "$fault" in
+                INT|TERM|HUP|TERM-restore)
+                    # Only the top-level fixture shell may signal itself.
+                    [[ "$BASH_SUBSHELL" == 0 ]] || exit 93
+                    /bin/mv "$1" "$2" || exit 94
+                    echo "$fault" >&2
+                    builtin kill -s "${fault%-restore}" "$$"
+                    return 0 ;;
+            esac ;;
+        target/work/old:target/resident)
+            if [[ "$fault" == restore || "$fault" == TERM-restore ]]; then echo restore >&2; return 43; fi ;;
+        staged:target/resident|target/work/new:target/resident)
+            if [[ "$fault" == promote || "$fault" == restore ]]; then echo promote >&2; return 44; fi ;;
+        *) exit 92 ;;
+    esac
+    /bin/mv "$1" "$2"
+}
+"""
+    result = subprocess.run(
+        ["/bin/bash", "--noprofile", "--norc"],
+        input=harness
+        + script[start:end]
+        + "\npromote_protected_resident_rebuild\ntrap -p EXIT INT TERM HUP > traps-after\n"
+        + '[[ "$APP_DIR" == target/resident ]]\n',
+        cwd=tmp_path,
+        env={"HOME": str(tmp_path), "PATH": str(tmp_path / "empty"), "fault": fault},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    errors = [line for line in result.stderr.splitlines() if line.startswith("[build-app] ERROR")]
+    if fault in {"success", "first"}:
+        assert result.returncode == 0, result.stderr
+        assert (resident / "replacement").is_file()
+        assert not (resident / "original").exists()
+        assert not (tmp_path / "target/work").exists()
+        assert (tmp_path / "traps-after").read_text() == (tmp_path / "traps-before").read_text()
+        assert not errors
+    else:
+        assert result.returncode != 0
+        assert fault in result.stderr.splitlines()
+        if fault in {"restore", "TERM-restore"}:
+            assert (tmp_path / "target/work/old/original").is_file()
+            assert "target/work/old" in result.stderr
+            assert len(errors) == 1 and "target/work/old" in errors[0]
+        else:
+            assert (resident / "original").is_file()
+            if fault == "resident":
+                assert (tmp_path / "target/work/new/replacement").is_file()
+                assert "target/work/new" in result.stderr
+            if fault not in {"INT", "TERM", "HUP"}:
+                assert len(errors) == 1, result.stderr
+                assert "kept" in errors[0].lower()
+    assert (tmp_path / "exit-marker").read_text() == "ran\n"
+
+
 def _clean_git_env() -> dict[str, str]:
     return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
 
@@ -63,8 +170,14 @@ def _prepare_build_repo(tmp_path: Path, repo_name: str, branch: str = "main") ->
     script_dir.mkdir(parents=True, exist_ok=True)
     source_script = Path(__file__).resolve().parents[1] / "brain-bar" / "build-app.sh"
     target_script = script_dir / "build-app.sh"
-    helper = source_script.with_name("install-services.py")
-    _write_tracked_file(repo, "brain-bar/install-services.py", helper.read_text())
+    for relative in (
+        "brain-bar/install-services.py",
+        "brain-bar/Scripts/brainbar_stdio_adapter.py",
+        "src/brainlayer/__init__.py",
+        "src/brainlayer/parent_death.py",
+        "src/brainlayer/socket_hygiene.py",
+    ):
+        _write_tracked_file(repo, relative, (source_script.parents[1] / relative).read_text())
     shutil.copy2(source_script, target_script)
     _write_tracked_file(repo, "README.md", "# test repo\n")
     _write_tracked_file(repo, ".gitignore", ".venv/\ndocs.local/\n.build.noindex/\n")

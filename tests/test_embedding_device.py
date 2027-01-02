@@ -1,6 +1,65 @@
+import os
+import sys
 from types import ModuleType, SimpleNamespace
 
+import pytest
+
 from brainlayer import embeddings
+from tests._clock import patch_clock
+
+
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize(
+    ("device", "config", "expected"),
+    [
+        ("mps", "", ["mps_large_alloc_threshold_mb:10"]),
+        ("mps", "max_split_size_mb:64", ["max_split_size_mb:64,mps_large_alloc_threshold_mb:10"]),
+        ("mps", "max_split_size_mb:64, mps_large_alloc_threshold_mb : 0", []),
+        ("cpu", "", []),
+    ],
+)
+def test_allocator_before_weights_once(monkeypatch, direct, device, config, expected):
+    events = []
+    torch = SimpleNamespace(_C=SimpleNamespace(_accelerator_setAllocatorSettings=events.append))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", config)
+    monkeypatch.setenv(embeddings.MPS_MEMORY_CAP_ENV, "0")
+    monkeypatch.setattr(embeddings, "_mps_cap_applied", False)
+    monkeypatch.setattr(embeddings, "_loaded_model_names", set())
+    monkeypatch.delenv(embeddings.FORBID_MODEL_LOAD_ENV, raising=False)
+
+    def allocate(*args, **kwargs):
+        events.append("weights")
+        return object()
+
+    monkeypatch.setattr(embeddings, "_load_direct", allocate if direct else lambda *args: None)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=allocate))
+    for _ in range(2):
+        assert embeddings.EmbeddingModel(device=device)._load_model() is not None
+    assert events == [*expected, "weights", "weights"]
+    assert os.environ["PYTORCH_ALLOC_CONF"] == config
+    assert embeddings._mps_cap_applied == (device == "mps")
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_allocator_failure_keeps_cap_and_loads(monkeypatch, caplog, missing):
+    fractions = []
+
+    def refuse(config):
+        raise RuntimeError("unsupported setting")
+
+    api = SimpleNamespace() if missing else SimpleNamespace(_accelerator_setAllocatorSettings=refuse)
+    mps = SimpleNamespace(recommended_max_memory=lambda: 8 * 1024**3, set_per_process_memory_fraction=fractions.append)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(_C=api, mps=mps))
+    monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
+    monkeypatch.setenv(embeddings.MPS_MEMORY_CAP_ENV, "4")
+    monkeypatch.setattr(embeddings, "_mps_cap_applied", False)
+    monkeypatch.delenv(embeddings.FORBID_MODEL_LOAD_ENV, raising=False)
+    monkeypatch.setattr(embeddings, "_load_direct", lambda *args: object())
+    for _ in range(2):
+        assert embeddings.EmbeddingModel(device="mps")._load_model() is not None
+    assert fractions == [0.5]
+    assert caplog.text.count("mps_large_alloc_threshold_mb") == 1
 
 
 def test_requested_batch_size_reaches_encoder_without_reordering():
@@ -49,7 +108,7 @@ def test_embedding_timings_separate_model_load_from_each_encode(monkeypatch):
         timings[name] = timings.get(name, 0) + milliseconds
 
     monkeypatch.setattr(model, "_load_model", load)
-    monkeypatch.setattr("brainlayer.embeddings.time.perf_counter", lambda: clock[0], raising=False)
+    patch_clock(monkeypatch, embeddings, perf_counter=lambda: clock[0])
     model.embed_chunks(
         [SimpleNamespace(content=str(i)) for i in range(3)],
         batch_size=2,

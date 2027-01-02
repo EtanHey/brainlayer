@@ -4,13 +4,15 @@ import BrainBarLifecycle
 // "Reconnect Google Drive" (Etan: "click once and never again"). BrainBar reads and renews the
 // Drive access that BrainLayer's backups use ONLY through the backend's CLI contract:
 //   brainlayer backup auth --status --json → {"state":"valid"|"expiring"|"missing"|"invalid"|"unknown",
-//                                            "reason":…, "expires_at":…, "days_left":…}
+//                                            "reason":…, "expires_at":…, "days_left":…,
+//                                            "saved_inode":…|null}  (saved_inode: healthy answers only)
 //   brainlayer backup auth --json          → {"status":"ok"|"cancelled"|"timeout"|"error", "reason":…}
 // It only stats the token file; it never reads its contents and never shows a token.
 
 struct BrainLayerCLIResult: Equatable, Sendable {
     let terminationStatus: Int32
     let stdout: String
+    var stderr = ""
     /// The runner stopped the CLI at its timeout; it did not finish on its own.
     var timedOut = false
     var updateBlock: BrainBarKegLaunch.Blocked?
@@ -50,6 +52,22 @@ struct DriveAuthStatus: Equatable, Sendable {
 
     static func unknown(_ reason: String) -> DriveAuthStatus {
         DriveAuthStatus(state: .unknown, reason: reason, expiresAt: nil)
+    }
+}
+
+/// What a finished status check did to the token file.
+enum DriveTokenSave: Equatable, Sendable {
+    case nothing
+    /// The check replaced the file; this is the replacement's inode.
+    case inode(UInt64)
+    /// A command line from before `saved_inode`: every healthy check may have saved a new token.
+    case unreported
+
+    static func parse(_ result: BrainLayerCLIResult?) -> DriveTokenSave {
+        guard let result, let object = DriveAuthJSON.lastObject(in: result.stdout) else { return .nothing }
+        if let saved = object["saved_inode"] { return (saved as? NSNumber).map { DriveTokenSave.inode($0.uint64Value) } ?? .nothing }
+        // It saves only after Google accepted the sign-in; every other answer leaves the file alone.
+        return ["valid", "expiring"].contains(object["state"] as? String) ? .unreported : .nothing
     }
 }
 
@@ -202,12 +220,13 @@ enum DriveAuthJSON {
 }
 
 /// The live runner: `brainlayer` resolved explicitly (a GUI app has no shell PATH), stdout
-/// captured, stderr discarded. It returns at its timeout whatever the child does (#1028 review
+/// captured, stderr discarded unless the caller opts in. It returns at its timeout whatever the child does (#1028 review
 /// B1): the CLI runs in its own process group, stdout is read without blocking on it, and at the
 /// deadline the whole group gets SIGTERM, a grace, then SIGKILL.
 struct ProcessBrainLayerCLIRunner: BrainLayerCLIRunning {
     var environment: [String: String] = ProcessInfo.processInfo.environment
     var updateRoot = BrainBarKegLaunch.root
+    var captureStandardErrorFor: [String]?
 
     /// `BRAINLAYER_CLI` when set (and it must exist), else the Homebrew formula's stable
     /// `opt/brainlayer/bin/brainlayer` under `HOMEBREW_PREFIX`, /opt/homebrew or /usr/local.
@@ -230,7 +249,7 @@ struct ProcessBrainLayerCLIRunner: BrainLayerCLIRunning {
             } catch { return nil }
         }
         return Self.spawn(executable: executable, arguments: arguments, environment: environment, timeout: timeout,
-                          updateRoot: updateRoot)
+                          updateRoot: updateRoot, captureStandardError: arguments == captureStandardErrorFor)
     }
 
     /// SIGTERM to SIGKILL.
@@ -247,19 +266,33 @@ struct ProcessBrainLayerCLIRunner: BrainLayerCLIRunning {
         environment: [String: String],
         timeout: TimeInterval,
         grace: TimeInterval = terminationGrace,
-        updateRoot: String = BrainBarKegLaunch.root
+        updateRoot: String = BrainBarKegLaunch.root,
+        captureStandardError: Bool = false
     ) -> BrainLayerCLIResult? {
         var pipeFDs: [Int32] = [-1, -1]
         guard pipe(&pipeFDs) == 0 else { return nil }
         let readFD = pipeFDs[0], writeFD = pipeFDs[1]
         _ = fcntl(readFD, F_SETFD, FD_CLOEXEC)
+        var errorFDs: [Int32] = [-1, -1]
+        if captureStandardError {
+            guard pipe(&errorFDs) == 0 else {
+                close(readFD)
+                close(writeFD)
+                return nil
+            }
+            _ = fcntl(errorFDs[0], F_SETFD, FD_CLOEXEC)
+        }
 
         var actions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&actions)
         defer { posix_spawn_file_actions_destroy(&actions) }
         posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
         posix_spawn_file_actions_adddup2(&actions, writeFD, STDOUT_FILENO)
-        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+        if captureStandardError {
+            posix_spawn_file_actions_adddup2(&actions, errorFDs[1], STDERR_FILENO)
+        } else {
+            posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+        }
 
         var attributes: posix_spawnattr_t?
         posix_spawnattr_init(&attributes)
@@ -282,20 +315,27 @@ struct ProcessBrainLayerCLIRunner: BrainLayerCLIRunning {
         } catch {
             close(writeFD)
             close(readFD)
+            if captureStandardError {
+                close(errorFDs[1])
+                close(errorFDs[0])
+            }
             guard let blocked = error as? BrainBarKegLaunch.Blocked else { return nil }
             return .init(terminationStatus: 75, stdout: "", updateBlock: blocked)
         }
         close(writeFD)
+        if captureStandardError { close(errorFDs[1]) }
         guard spawned == 0 else {
             close(readFD)
+            if captureStandardError { close(errorFDs[0]) }
             return nil
         }
 
         let output = CLIOutputReader(fd: readFD)
-        let drained = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .utility).async {
-            output.drain()
-            drained.signal()
+        let diagnostics = captureStandardError ? CLIOutputReader(fd: errorFDs[0]) : nil
+        let readers = [output, diagnostics].compactMap { $0 }
+        let drained = DispatchGroup()
+        for reader in readers {
+            DispatchQueue.global(qos: .utility).async(group: drained) { reader.drain() }
         }
         let child = CLIChild(pid: pid)
         let exited = DispatchSemaphore(value: 0)
@@ -316,12 +356,13 @@ struct ProcessBrainLayerCLIRunner: BrainLayerCLIRunning {
         // Whatever the CLI wrote is kept; a descendant still holding its stdout is stopped, not waited for.
         if drained.wait(timeout: .now() + drainWait) == .timedOut {
             child.signalGroup(SIGKILL, evenAfterExit: true)
-            output.stop()
+            for reader in readers { reader.stop() }
             _ = drained.wait(timeout: .now() + drainWait)
         }
         return BrainLayerCLIResult(
             terminationStatus: child.terminationStatus ?? 128 + SIGKILL,
             stdout: String(decoding: output.data, as: UTF8.self),
+            stderr: diagnostics.map { String(decoding: $0.data, as: UTF8.self) } ?? "",
             timedOut: timedOut
         )
     }
@@ -409,6 +450,8 @@ final class BrainBarDriveAuthModel: ObservableObject {
     /// Bumped by every status read; a read that a newer one has overtaken is dropped.
     private var statusGeneration = 0
     private var staleRefreshInFlight = false
+    /// Told about every check, whoever asked for it, so it never takes a check's own save for news.
+    private weak var tokenSampler: DriveTokenStatusSampler?
 
     nonisolated static let statusArguments = ["backup", "auth", "--status", "--json"]
     nonisolated static let reconnectArguments = ["backup", "auth", "--json"]
@@ -426,6 +469,14 @@ final class BrainBarDriveAuthModel: ObservableObject {
         self.runner = runner
     }
 
+    /// The token-file watch that belongs to this model; the caller keeps it alive and samples it.
+    func makeTokenSampler(readStamp: @escaping () -> DriveTokenStatusSampler.Stamp?,
+                          now: @escaping () -> Date = Date.init) -> DriveTokenStatusSampler {
+        let sampler = DriveTokenStatusSampler(readStamp: readStamp, now: now) { [weak self] in await self?.refreshStatus() }
+        tokenSampler = sampler
+        return sampler
+    }
+
     func refreshStatus() async {
         guard let runner else {
             status = .unknown("Drive status is not checked in this process")
@@ -433,9 +484,13 @@ final class BrainBarDriveAuthModel: ObservableObject {
         }
         statusGeneration += 1
         let generation = statusGeneration
+        let sampler = tokenSampler
+        sampler?.checkBegan()
         let result = await Task.detached(priority: .utility) {
             runner.run(Self.statusArguments, timeout: Self.statusTimeout)
         }.value
+        // An overtaken check's answer is dropped below, so its save still needs one that counts.
+        sampler?.checkEnded(generation == statusGeneration ? DriveTokenSave.parse(result) : .nothing)
         // An older read (say, one begun before a reconnect) never overwrites a newer one.
         guard generation == statusGeneration else { return }
         status = DriveAuthStatus.parse(result)
@@ -489,6 +544,8 @@ final class BrainBarDriveAuthModel: ObservableObject {
 
 /// Metadata-only sampling survives atomic replacement and absent parent directories. A change
 /// must settle for one second before requesting status; unchanged/missing files do no CLI work.
+/// A status check may itself save the file. That save is not news: following it would start a check
+/// that saves again, without end. So nothing is decided while a check runs, and its own save is skipped.
 @MainActor
 final class DriveTokenStatusSampler {
     struct Stamp: Equatable {
@@ -516,6 +573,8 @@ final class DriveTokenStatusSampler {
     private let refresh: () async -> Void
     private var previous: Stamp?
     private var changedAt: Date?
+    private var checksRunning = 0
+    private var ownSaves: Set<UInt64> = []
 
     init(readStamp: @escaping () -> Stamp?, now: @escaping () -> Date = Date.init,
          refresh: @escaping () async -> Void) {
@@ -525,12 +584,29 @@ final class DriveTokenStatusSampler {
         previous = readStamp()
     }
 
+    func checkBegan() { checksRunning += 1 }
+
+    func checkEnded(_ save: DriveTokenSave) {
+        checksRunning -= 1
+        switch save {
+        case .nothing: break
+        case let .inode(inode): ownSaves.insert(inode)
+        case .unreported:
+            // Its save hides any earlier change, but it read the file just before saving, so its answer covers that.
+            previous = readStamp()
+            changedAt = nil
+        }
+    }
+
     func sample() async {
+        guard checksRunning == 0 else { return }
         let current = readStamp()
         if current != previous {
             previous = current
-            changedAt = now()
+            // Someone else's later replacement has another inode and is still followed.
+            changedAt = current.map { ownSaves.contains($0.inode) } == true ? nil : now()
         }
+        ownSaves.removeAll()
         guard let changedAt, now().timeIntervalSince(changedAt) >= 1 else { return }
         self.changedAt = nil
         await refresh()

@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import sqlite3
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -22,6 +23,7 @@ from time import perf_counter
 from typing import Any
 
 from ..alarm import BrainLayerAlarm, raise_alarm
+from ..paths import mkdir_runtime_directory
 from ..t3_sources import DEFAULT_T3_STATE_DB as DEFAULT_T3_STATE_DB
 from ..t3_sources import resolve_t3_sources
 from . import t3_bookmark
@@ -104,6 +106,15 @@ def _v2_native_id(raw: str, provider_thread_id: str) -> str | None:
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+
+
+def _scratch_project_ids(conn: sqlite3.Connection) -> set[str]:
+    from ..note_project import is_t3_scratch
+
+    if "workspace_root" not in _table_columns(conn, "projection_projects"):
+        return set()
+    rows = conn.execute("SELECT project_id, workspace_root FROM projection_projects")
+    return {key for key, root in rows if isinstance(root, str) and is_t3_scratch(root)}
 
 
 def _read_v2_catalog(conn: sqlite3.Connection, state_db: str, thread_ids: set[str] | None):
@@ -243,6 +254,7 @@ class T3IngestionResult:
     chunks_planned: int = 0
     chunks_indexed: int = 0
     chunks_deferred: int = 0
+    chunks_refused: int = 0
     duplicates_accepted: int = 0
     messages_skipped: dict[str, int] = field(default_factory=dict)
     side_tables: dict[str, Any] = field(default_factory=dict)
@@ -262,6 +274,33 @@ class T3SchemaError(RuntimeError):
                 sort_keys=True,
             )
         )
+
+
+@dataclass
+class _Selection:
+    message_ids: set[str]
+    thread_ids: set[str]
+    # Thread metadata always uses thread_ids, including rename-only events.
+    narrowed: set[str] = field(default_factory=set)
+
+
+def _ownership(destination, catalog, side, previous=None):
+    from .t3_ownership import ownership_facts
+
+    if not catalog or not side.get("all_provider_threads") or side.get("invalid_provider_payloads"):
+        return {}
+    conn = sqlite3.connect(f"{destination.absolute().as_uri()}?mode=ro", uri=True, timeout=5.0)
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        return ownership_facts(conn, catalog, previous)
+    finally:
+        conn.close()
+
+
+def _coverage_policy():
+    from .. import __version__, number_mask
+
+    return [__version__, number_mask.enabled()]
 
 
 class T3Reader:
@@ -305,29 +344,31 @@ class T3Reader:
                     )
                     if self._bookmark_info["mode"] in ("incremental", "bounded"):
                         tids.update(self._previous_bookmark.get("held_threads", ()))
-                        selection = (mids, tids)
+                        selection = _Selection(mids, tids)
                         if getattr(self, "_include_message_identities", False):
                             # Legacy precedence needs all V2 owners, not just touched threads.
                             # Read IDs only, in the same snapshot as the event window.
                             self._message_identities = set(
                                 conn.execute("SELECT thread_id, message_id FROM orchestration_v2_projection_messages")
                             )
-            threads = (
-                self._read_v2_snapshot(conn, selection) if self.projection_version == 2 else self._read_snapshot(conn)
-            )
             request = getattr(self, "_catalog_request", None)
             if self.projection_version == 2 and request is not None:
-                # Same snapshot as the chunk read. Only an incremental window touches a
-                # known thread set; a bounded window misses rename-only threads, so every
-                # other mode (and an empty side table) rebuilds the whole catalog.
                 incremental = getattr(self, "_bookmark_info", {}).get("mode") == "incremental"
-                ids = {thread.thread_id for thread in threads} if request == "touched" and incremental else None
+                ids = selection.thread_ids.copy() if request == "touched" and incremental else None
                 if ids is not None:
-                    # Watcher-only arrivals produce no T3 event. Retry unresolved
-                    # eligible sessions without expanding the chunk/event selection.
+                    # Watcher-only retries refresh the catalog, never the message bookmark.
                     ids.update(getattr(self, "_catalog_retry_ids", ()))
                 self._catalog, self._catalog_info = _read_v2_catalog(conn, str(self.state_db_path), ids)
                 self._catalog_info["scope"] = "touched" if ids is not None else "all"
+                if incremental:
+                    touched = selection.thread_ids & {entry.thread_id for entry in self._catalog}
+                    if ids is not None and hasattr(self, "_ownership_db") and touched:
+                        selection = self._incremental_selection(conn, selection, touched)
+                    self._catalog_info["narrow_threads"] = len(selection.narrowed)
+                    self._catalog_info["full_threads"] = len(touched - selection.narrowed)
+            threads = (
+                self._read_v2_snapshot(conn, selection) if self.projection_version == 2 else self._read_snapshot(conn)
+            )
         except BrainLayerAlarm:
             raise
         except T3PayloadError as error:
@@ -380,6 +421,89 @@ class T3Reader:
                 conn.close()
 
         raise AssertionError("T3 reader failure path must raise")
+
+    def _incremental_selection(self, conn, selection, touched):
+        previous = self._previous_bookmark
+        keys = self._coverage_keys
+        if (
+            not isinstance(keys, dict)
+            or self._has_pending_chunks
+            or "pending_to" in previous
+            or "updated_at" not in _table_columns(conn, "orchestration_v2_projection_messages")
+            or not {"payload_json", "event_type"} <= _table_columns(conn, "orchestration_events")
+        ):
+            return selection
+        narrow = touched.intersection(keys).difference(previous.get("held_threads", ()))
+        if not narrow:
+            return selection
+        # Use the same evidence for selecting and classifying messages. The
+        # destination read closes before any writer opens. Keep its cost out
+        # of read_ms, which measures source selection and projection reads.
+        started = perf_counter()
+        try:
+            self._facts = _ownership(self._ownership_db, self._catalog, self._catalog_info, keys)
+        except (OSError, sqlite3.Error) as error:
+            self._fail(
+                "t3_ownership_failure",
+                "BrainLayer session evidence could not be read",
+                {"db_path": str(self._ownership_db)},
+                error,
+            )
+        self._ownership_ms = (perf_counter() - started) * 1000
+        narrow = {
+            tid for tid in narrow if (self._facts[tid].extends_previous if tid in self._facts else keys[tid] == "t3")
+        }
+        for entry in self._catalog:
+            if sum(bool(p.native_session_id) for p in entry.provider_threads) > 1:
+                narrow.discard(entry.thread_id)
+        if not narrow:
+            return selection
+
+        # T3's message.updated projector upserts payload.id, even for backdated
+        # edits and streaming completion. Never infer ordering from wall time.
+        # Ignore only known non-message activity. An unfamiliar replay/import
+        # event or an unusable message identity needs the whole thread.
+        rows = conn.execute(
+            """
+            SELECT stream_id, CASE WHEN event_type='message.updated' AND json_valid(payload_json)
+                THEN CASE WHEN json_type(payload_json, '$.id')='text'
+                          THEN json_extract(payload_json, '$.id') END END
+            FROM orchestration_events WHERE sequence > ? AND sequence <= ?
+              AND (event_type IS NULL OR event_type NOT IN (
+                'thread.pinned', 'thread.unpinned', 'thread.pin-reordered', 'thread.active-reordered',
+                'thread.auto-settle-set', 'thread.marked-unread', 'thread.tool-overrides-updated',
+                'thread.guest-share-updated',
+                'thread.metadata-updated', 'thread.visit-recorded', 'thread.visited',
+                'thread.archived', 'thread.unarchived', 'thread.settled', 'thread.unsettled',
+                'thread.snoozed', 'thread.unsnoozed', 'thread.pull-request-link-updated',
+                'thread.pull-request-synced', 'thread.issue-synced', 'thread.tags-updated',
+                'thread.model-selection-updated', 'thread.interaction-mode-updated',
+                'thread.runtime-mode-updated', 'thread.provider-switched',
+                'run.created', 'run.updated', 'run.output-submitted', 'run.background-work-cancelled',
+                'run-attempt.created', 'run-attempt.updated', 'node.updated', 'subagent.updated',
+                'provider-session.attached', 'provider-session.updated', 'provider-session.detached',
+                'provider-thread.updated', 'provider-turn.updated', 'runtime-request.updated',
+                'plan.updated', 'turn-item.updated', 'checkpoint-scope.created', 'checkpoint.captured',
+                'context-handoff.updated', 'context-transfer.created', 'context-transfer.updated'
+              ))
+            """,
+            (previous["last_sequence"], self._next_bookmark["last_sequence"]),
+        )
+        changed = set()
+        for tid, mid in rows:
+            if not isinstance(mid, str) or not mid:
+                narrow.discard(tid)
+            elif tid in narrow:
+                changed.add(mid)
+        narrow.difference_update(
+            row[0]
+            for row in conn.execute(
+                "SELECT DISTINCT thread_id FROM orchestration_v2_projection_messages "
+                "WHERE thread_id IN (SELECT value FROM json_each(?)) AND julianday(updated_at) IS NULL",
+                (json.dumps(sorted(narrow)),),
+            )
+        )
+        return _Selection(changed, selection.thread_ids, narrow)
 
     def _connect(self) -> sqlite3.Connection:
         if not self.state_db_path.is_file():
@@ -446,6 +570,7 @@ class T3Reader:
 
         runtimes = {row[0]: row[1:] for row in runtime_rows}
         threads = []
+        scratch = _scratch_project_ids(conn)
         for thread_id, project_id, project_name, title, created_at in thread_rows:
             runtime = runtimes.get(thread_id)
             runtime_provider = runtime[0] if runtime else None
@@ -456,7 +581,7 @@ class T3Reader:
                     project_id=project_id,
                     title=title,
                     created_at=created_at,
-                    project_name=project_name,
+                    project_name="t3-scratch" if project_id in scratch else project_name,
                     messages=tuple(messages_by_thread.get(thread_id, ())),
                     provider_name=runtime_provider,
                     provider_session_id=runtime_session_id,
@@ -472,10 +597,17 @@ class T3Reader:
         params = []
         clauses = []
         if selection is not None:
-            for column, ids in zip(("message_id", "thread_id"), selection):
-                if ids:
-                    clauses.append(f"{column} IN (SELECT value FROM json_each(?))")
-                    params.append(json.dumps(sorted(ids)))
+            if selection.message_ids:
+                clause = "message_id IN (SELECT value FROM json_each(?))"
+                params.append(json.dumps(sorted(selection.message_ids)))
+                if selection.narrowed:
+                    clause += " AND thread_id IN (SELECT value FROM json_each(?))"
+                    params.append(json.dumps(sorted(selection.narrowed)))
+                clauses.append(clause)
+            full = selection.thread_ids - selection.narrowed
+            if full:
+                clauses.append("thread_id IN (SELECT value FROM json_each(?))")
+                params.append(json.dumps(sorted(full)))
         selected = "" if selection is None else " AND (" + (" OR ".join(clauses) or "0") + ")"
         message_rows = conn.execute(
             "SELECT message_id, thread_id, role, created_at, payload_json "
@@ -487,7 +619,7 @@ class T3Reader:
         thread_filter = ""
         thread_params = ()
         if selection is not None:
-            touched = selection[1] | {row[1] for row in message_rows}
+            touched = selection.thread_ids | {row[1] for row in message_rows}
             thread_filter = "WHERE t.thread_id IN (SELECT value FROM json_each(?))"
             thread_params = (json.dumps(sorted(touched)),)
         thread_rows = conn.execute(
@@ -520,6 +652,7 @@ class T3Reader:
             messages.setdefault(thread_id, []).append(T3Message(message_id, thread_id, role, text, created_at))
 
         threads = []
+        scratch = _scratch_project_ids(conn)
         for thread_id, project_id, project_name, title, created_at, default_provider, active_provider in thread_rows:
             provider = providers.get(active_provider)
             threads.append(
@@ -528,7 +661,7 @@ class T3Reader:
                     project_id=project_id,
                     title=title,
                     created_at=created_at,
-                    project_name=project_name,
+                    project_name="t3-scratch" if project_id in scratch else project_name,
                     messages=tuple(messages.get(thread_id, ())),
                     provider_name=provider[0] if provider else default_provider,
                     provider_session_id=provider[1] if provider else None,
@@ -574,7 +707,7 @@ class T3Reader:
             **self._last_counts,
         }
         try:
-            self.health_path.parent.mkdir(parents=True, exist_ok=True)
+            mkdir_runtime_directory(self.health_path.parent)
             temp_path = self.health_path.with_suffix(".tmp")
             temp_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
             temp_path.replace(self.health_path)
@@ -599,6 +732,7 @@ def _provider_session_id(resume_cursor_json: str | None) -> str | None:
 class _IndexBudget:
     remaining: int = DEFAULT_T3_MAX_CHANGED_CHUNKS
     deferred: int = 0
+    refused: int = 0
     oldest_first: bool = False
     pending_ids: set[str] | None = None
     deferred_ids: set[str] = field(default_factory=set)
@@ -619,10 +753,36 @@ def _newest_chunk_key(chunk):
     return created.replace(tzinfo=created.tzinfo or timezone.utc), chunk.metadata["chunk_id"]
 
 
+def _first_stored_id(destination, ids):
+    """Check stable IDs in priority order, including archived rows. Read errors must propagate."""
+    from ..vector_store import VectorStore
+
+    try:
+        destination.stat()
+    except FileNotFoundError:
+        return None
+    with VectorStore(destination, readonly=True) as store:
+        for chunk_id in ids:
+            if store.conn.execute("SELECT 1 FROM chunks WHERE id = ?", (chunk_id,)).fetchone():
+                return chunk_id
+    return None
+
+
+def _legacy_can_skip(previous, fingerprint, destination):
+    # Old bookmarks need one full pass. Explicit null means no candidate was stored.
+    if "last_stored_id" not in previous:
+        return False
+    last = previous["last_stored_id"]
+    if previous != {**fingerprint, "last_stored_id": last}:
+        return False
+    return last is None or (isinstance(last, str) and _first_stored_id(destination, [last]) is not None)
+
+
 def _index_chunks(
     chunks, *, source_file: str, project: str | None, db_path: Path, budget: _IndexBudget | None = None
 ) -> int:
     from ..index_new import _scrubbed_chunk, index_chunks_to_sqlite
+    from ..ingest_guard import recursive_mcp_output_reason, reject_recursive_mcp_output
     from ..runtime_store import open_writer_store
     from ..system_prompt_guard import looks_like_system_prompt
 
@@ -635,11 +795,28 @@ def _index_chunks(
         ]
         # Match index admission before budgeting and change detection.
         # Empty inputs are handled skips, not pending writes to replay.
+        # A redaction can lengthen the text past the prompt check's limit, so ask again.
+        eligible = [chunk for chunk in eligible if not looks_like_system_prompt(chunk.content)]
         admitted = [chunk for chunk in eligible if chunk.content.strip()]
         skipped_empty = len(eligible) - len(admitted)
         if skipped_empty:
             logger.info("T3 index admission skipped_empty_chunks=%s source_file=%s", skipped_empty, source_file)
-        eligible = admitted
+        eligible = []
+        refusals = Counter()
+        for chunk in admitted:
+            chunk_id = chunk.metadata.get("chunk_id")
+            try:
+                reject_recursive_mcp_output(chunk.content, chunk_id=chunk_id, source_file=source_file)
+            except ValueError:
+                reason = recursive_mcp_output_reason(chunk.content, chunk_id=chunk_id, source_file=source_file)
+                if reason is None:
+                    raise
+                refusals[reason] += 1
+                continue
+            eligible.append(chunk)
+        if refusals:
+            budget.refused += refusals.total()
+            logger.info("T3 index admission chunks_refused=%s reasons=%s", refusals.total(), dict(refusals))
         if budget.pending_ids is not None:
             eligible = [chunk for chunk in eligible if chunk.metadata["chunk_id"] in budget.pending_ids]
     with ExitStack() as writers:
@@ -670,6 +847,7 @@ def _index_chunks(
                 db_path=db_path,
                 store=store,
                 defer_embedding=True,
+                numbers_masked=True,
             )
         if indexed != len(selected):
             raise RuntimeError(
@@ -730,7 +908,7 @@ def _storage_safe_identity(raw: str, *, digest_of: str, suffix: str = "") -> str
     """
     from ..pipeline.secret_scrub import scrub_for_storage
 
-    if scrub_for_storage(raw)[0] == raw:
+    if scrub_for_storage(raw, numbers=False)[0] == raw:
         return raw
     return f"t3:sha256:{hashlib.sha256(digest_of.encode('utf-8')).hexdigest()}{suffix}"
 
@@ -738,7 +916,7 @@ def _storage_safe_identity(raw: str, *, digest_of: str, suffix: str = "") -> str
 def _scrubbed_error_text(error: BaseException) -> str:
     from ..pipeline.secret_scrub import scrub_for_storage
 
-    return scrub_for_storage(str(error))[0]
+    return scrub_for_storage(str(error), numbers=False)[0]
 
 
 def _chunk_id(thread: T3Thread, message: T3Message, index: int) -> str:
@@ -852,8 +1030,7 @@ def ingest_t3(
     """Replay changed T3 messages, yielding covered text to the session layer.
 
     State defaults beside health; ``health_path=None`` disables implicit state.
-    Dry runs persist state only with an explicit ``bookmark_path`` and never
-    open a BrainLayer destination. Dry-run state cannot skip a real backfill.
+    Dry runs report health without opening a destination or using replay state.
     """
     destination = Path(db_path).expanduser() if db_path is not None else None
     read_started = perf_counter()
@@ -866,15 +1043,16 @@ def ingest_t3(
         failed_reader._write_health(alerting=True, alert_reasons=["source_selection_failure"])
         raise
     reader = T3Reader(sources[0][0], health_path=health_path, projection_version=sources[0][1])
-    # Dry-run state is explicitly opt-in and never shares production replay state.
     state_path = (
         Path(bookmark_path).expanduser()
         if bookmark_path is not None
         else (Path(health_path).expanduser().with_name("t3-bookmark.json") if health_path is not None else None)
     )
-    state = t3_bookmark.load(state_path) if state_path is not None and (not dry_run or bookmark_path) else {}
-    # A different destination needs a full backfill, including dry-run → real indexing.
-    target = "dry-run" if dry_run else str(destination.resolve()) if destination else "default"
+    if dry_run:
+        state_path = None
+    state = t3_bookmark.load(state_path) if state_path is not None else {}
+    # A different destination needs a full backfill.
+    target = str(destination.resolve()) if destination else "default"
     if state.get("target") != target:
         state = {}
     pending_ids = state.get("pending_chunks")
@@ -926,9 +1104,14 @@ def ingest_t3(
                 fingerprints[path] = _legacy_fingerprint(path)
             except OSError as error:
                 fingerprints[path] = error
-    reader._include_message_identities = any(
-        not isinstance(fingerprint, OSError) and fingerprint != state.get("sources", {}).get(str(path.resolve()), {})
+    idle_legacy = {
+        path
         for path, fingerprint in fingerprints.items()
+        if not isinstance(fingerprint, OSError)
+        and _legacy_can_skip(state.get("sources", {}).get(str(path.resolve()), {}), fingerprint, destination)
+    }
+    reader._include_message_identities = any(
+        path not in idle_legacy and not isinstance(fingerprint, OSError) for path, fingerprint in fingerprints.items()
     )
     threads = []
     seen_messages = set()
@@ -950,6 +1133,14 @@ def ingest_t3(
                 source_reader._previous_bookmark = {} if pending_unknown else previous
                 source_reader._has_pending_chunks = bool(pending_ids)
                 if side["state"] in ("empty", "populated"):
+                    if sum(v == 2 for _, v in sources) == 1:
+                        source_reader._ownership_db = destination
+                        source_reader._coverage_policy = _coverage_policy()
+                        source_reader._coverage_keys = (
+                            previous.get("coverage")
+                            if previous.get("coverage_policy") == source_reader._coverage_policy
+                            else None
+                        )
                     source_reader._catalog_request = "all" if side["state"] == "empty" else "touched"
                     source_reader._catalog_retry_ids = unresolved.get(str(path), set())
             else:
@@ -964,13 +1155,14 @@ def ingest_t3(
                         {"state_db_path": str(path), "error_type": type(error).__name__},
                         error,
                     )
-                next_state["sources"][key] = fingerprint
-                if previous == fingerprint:
+                if path in idle_legacy:
+                    next_state["sources"][key] = previous
                     continue
                 if "pending_chunks" in state:
-                    next_state["sources"].pop(key, None)
                     if previous:
                         next_state["sources"][key] = previous
+                else:
+                    next_state["sources"][key] = fingerprint
             with _timed_phase(reader._timings, "read_ms"):
                 source_threads = source_reader.read_threads(report_success=False)
             if hasattr(source_reader, "_next_bookmark"):
@@ -1003,7 +1195,7 @@ def ingest_t3(
                     messages.append(message)
             threads.append((path, replace(thread, messages=tuple(messages))))
         seen_messages.update(getattr(source_reader, "_message_identities", ()))
-    reader._timings["read_ms"] = (perf_counter() - read_started) * 1000
+    reader._timings["read_ms"] = (perf_counter() - read_started) * 1000 - getattr(reader, "_ownership_ms", 0)
     result = T3IngestionResult(
         **getattr(reader, "_bookmark_info", {}),
         threads_seen=len({thread.thread_id for _, thread in threads}),
@@ -1013,21 +1205,28 @@ def ingest_t3(
     )
     chunks = []
     batches = {}
-    facts = {}
+    facts = reader._facts if hasattr(reader, "_facts") else _ownership(destination, catalog.values(), side)
+    # Only a complete, successfully committed read can establish coverage.
+    # Pruning, frozen replay and multiple V2 sources cannot certify skipped rows.
     if (
-        catalog
-        and side["state"] in ("empty", "populated")
-        and side.get("all_provider_threads")
-        and not side.get("invalid_provider_payloads")
+        hasattr(reader, "_ownership_db")
+        and hasattr(reader, "_next_bookmark")
+        and reader._bookmark_info["mode"] != "bounded"
+        and not pending_ids
+        and "pending_to" not in reader._previous_bookmark
     ):
-        from .t3_ownership import ownership_facts
-
-        conn = sqlite3.connect(f"{destination.absolute().as_uri()}?mode=ro", uri=True, timeout=5.0)
-        try:
-            conn.execute("PRAGMA query_only=ON")
-            facts = ownership_facts(conn, catalog.values())
-        finally:
-            conn.close()
+        previous_keys = reader._coverage_keys
+        keys = (
+            dict(previous_keys)
+            if result.mode == "incremental" and side["state"] == "populated" and isinstance(previous_keys, dict)
+            else {}
+        )
+        for path, thread in threads:
+            if path == reader.state_db_path:
+                fact = facts.get(thread.thread_id)
+                keys[thread.thread_id] = fact.fingerprint if fact else "t3"
+        reader._next_bookmark["coverage_policy"] = reader._coverage_policy
+        reader._next_bookmark["coverage"] = keys
     held_threads_by_source = {}
     with _timed_phase(reader._timings, "chunk_ms"):
         for path, thread in threads:
@@ -1084,12 +1283,14 @@ def ingest_t3(
                     batch, source_file=str(path), project=None, db_path=destination, budget=budget
                 )
             result.chunks_deferred = budget.deferred
+            result.chunks_refused = budget.refused
             if result.chunks_indexed:
                 result.embed_deferred_to = T3_EMBED_DEFERRED_TO
         except BaseException as exc:
             # Preserve failure/cancellation semantics and any committed rows for stable-ID replay.
             # A successful projection read must not remain the final health result of a failed import.
             reader._last_counts["chunks_planned"] = result.chunks_planned
+            reader._last_counts["chunks_refused"] = budget.refused
             reader._last_counts.update(getattr(reader, "_bookmark_info", {}))
             reader._last_counts["bookmark_held"] = "indexing_failure"
             reader._failures.append(
@@ -1176,13 +1377,19 @@ def ingest_t3(
                     "pending_to": candidate["last_sequence"],
                 }
         t3_bookmark.save(state_path, deferred_state)
-    if state_path is not None and (not dry_run or bookmark_path) and result.bookmark_held is None:
+    if state_path is not None and result.bookmark_held is None:
+        # A pending replay may have indexed only a subset. Keep its previous fingerprint.
+        if "pending_chunks" not in state:
+            for path in fingerprints.keys() - idle_legacy:
+                newest = sorted(batches.get(path, ()), key=_newest_chunk_key, reverse=True)
+                last = _first_stored_id(destination, (c.metadata["chunk_id"] for c in newest)) if newest else None
+                next_state["sources"][str(path.resolve())]["last_stored_id"] = last
         try:
             t3_bookmark.save(state_path, next_state)
         except OSError as error:
             reader._last_counts["bookmark_held"] = "state_write_failure"
             reader._fail("t3_bookmark_failed", "T3 replay state could not be saved", {}, error)
-    elif state_path is None or (dry_run and bookmark_path is None):
+    elif state_path is None:
         result.bookmark_held = "state_disabled"
     for phase, elapsed in reader._timings.items():
         setattr(result, phase, elapsed)
@@ -1201,6 +1408,7 @@ def ingest_t3(
                 "chunks_planned": result.chunks_planned,
                 "chunks_indexed": result.chunks_indexed,
                 "chunks_deferred": result.chunks_deferred,
+                "chunks_refused": result.chunks_refused,
                 "embed_deferred_to": result.embed_deferred_to,
                 "duplicates_accepted": result.duplicates_accepted,
                 "messages_skipped": sum(result.messages_skipped.values()),

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime as dt
 import json
 import math
 import os
@@ -15,6 +16,7 @@ import stat
 import sys
 from pathlib import Path
 
+from .brainbar_auto_activation import ActivationCheck
 from .brainbar_update_custody import update_root
 from .paths import supervisor_socket_path
 from .service_supervisor import Component, Supervisor
@@ -23,6 +25,13 @@ from .supervisor_adapters import ALIASES
 TRANSCRIPT_RECOVERY_RUN_TIMEOUT = 7500
 TRANSCRIPT_RECOVERY_EXIT_TIMEOUT = 60
 UPLOAD_RECOVERY_TIMEOUT = 3690
+CALENDAR_RESERVATION = dt.timedelta(hours=2, minutes=45)
+CALENDAR_SHUTDOWN_TIMEOUT = 15
+# Background lets macOS starve a process on a busy Mac. A job that can hold the store's write lock
+# then stalls every other writer, so it gives way through Nice only. LowPriorityIO is an explicit
+# False: a missing key would leave an inherited I/O throttle in place.
+# tests/test_store_writer_priority.py lists every job and fails on a writer that is Background.
+STORE_WRITER_POLICY = dict(Nice=10, ProcessType="Standard", LowPriorityIO=False)
 _BACKGROUND_JOB_POLICY = dict(Nice=10, ProcessType="Background", LowPriorityIO=True)
 RESOURCE_POLICY_KEYS = ("SoftResourceLimits", "Nice", "LowPriorityIO", "ProcessType")
 
@@ -190,7 +199,8 @@ def load_components(path: Path, socket_path: Path) -> dict[str, Component]:
             exit_timeout=2,
             stdout=socket_path.with_name("wal-fallback.out.log"),
             stderr=socket_path.with_name("wal-fallback.err.log"),
-            policy=_BACKGROUND_JOB_POLICY.copy() if sys.platform == "darwin" else {},
+            # TRUNCATE holds the write lock while it copies the WAL back.
+            policy=STORE_WRITER_POLICY.copy() if sys.platform == "darwin" else {},
         ),
     )
     components["wal-checkpoint-fallback"].schedule_after(900)
@@ -208,14 +218,18 @@ def with_brainbar_monitor(components, path):
         for key in ("BRAINLAYER_FORBID_BRAINBAR_SOCKET", "BRAINBAR_UPDATE_ROOT"):
             if key in os.environ:
                 monitor_env[key] = os.environ[key]
+        root = update_root()
+        state = path.with_name("brainbar-activation.json")
         components["brainbar-activation"] = Component(
             (
                 sys.executable,
                 "-m",
                 "brainlayer.brainbar_auto_activation",
                 "--state",
-                str(path.with_name("brainbar-activation.json")),
+                str(state),
+                "--report-ready",
             ),
+            activation_check=ActivationCheck(Path.home() / "Library/LaunchAgents", state, root),
             env=monitor_env,
             interval=5,
             run_timeout=180,
@@ -225,7 +239,6 @@ def with_brainbar_monitor(components, path):
             policy=_BACKGROUND_JOB_POLICY.copy(),
         )
         _add_backup_recovery(components, path)
-        root = update_root()
         for child in components.values():
             # All resident launches start the keg's Python bootstrap, including shell commands.
             child.update_root = root
@@ -281,6 +294,17 @@ def _add_backup_recovery(components, path):
         run_timeout=UPLOAD_RECOVERY_TIMEOUT + 120,
         stdout=logs / "database-upload-recovery.out.log",
         stderr=logs / "database-upload-recovery.err.log",
+    )
+    upload = components["database-upload-recovery"]
+    components["database-snapshot-recovery"] = replace(
+        upload,
+        argv=tuple("--recover-snapshot" if arg == "--recover-upload" else arg for arg in upload.argv),
+        interval=300,
+        # The snapshot itself uses the calendar's bounded work deadline. Keep the
+        # supervisor backstop long enough to reap the group after an in-flight attempt.
+        run_timeout=CALENDAR_RESERVATION.total_seconds() + 2 * CALENDAR_SHUTDOWN_TIMEOUT + upload.exit_timeout,
+        stdout=logs / "database-snapshot-recovery.out.log",
+        stderr=logs / "database-snapshot-recovery.err.log",
     )
 
 

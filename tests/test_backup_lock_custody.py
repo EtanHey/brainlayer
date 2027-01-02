@@ -2,10 +2,11 @@
 
 import asyncio
 import datetime as dt
+import errno
 import os
 import signal
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -48,7 +49,7 @@ def test_heavy_owner_is_published_and_removed_on_unwind(admission, ending):  # n
 
 
 @pytest.mark.parametrize("probe", ["pressure", "disk"])
-def test_m1_post_lock_resource_deferral_frees_next_before_retry(admission, monkeypatch, probe):  # noqa: F811
+def test_m1_post_lock_resource_deferral_frees_lock_before_retry(admission, monkeypatch, probe):  # noqa: F811
     path, clock = admission
     monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
     lock, next_slot = path / "lock", path / ".m1-heavy.next"
@@ -59,7 +60,7 @@ def test_m1_post_lock_resource_deferral_frees_next_before_retry(admission, monke
 
     def retry(seconds):
         if clock[0] == 0:
-            assert next_slot.read_text().startswith("brainlayer-backup ")
+            assert not next_slot.exists()
             lock.rmdir()  # Foreign owner releases between admission attempts.
         else:
             assert not lock.exists()
@@ -73,6 +74,64 @@ def test_m1_post_lock_resource_deferral_frees_next_before_retry(admission, monke
     with gate.backup_heavy_gate(deadline=40):
         assert clock[0] == 20
         assert not next_slot.exists()
+
+
+def test_backup_release_preserves_replacement_owner(admission):  # noqa: F811
+    path, _ = admission
+    lock = path / "lock"
+    parked = path / "parked"
+    with pytest.raises(RuntimeError, match="Backup lock directory changed"), gate.backup_heavy_gate():
+        lock.rename(parked)
+        lock.mkdir()
+        (lock / "owner").write_text("foreign owner")
+    assert (lock / "owner").read_text() == "foreign owner"
+    assert "brainlayer-backup" in (parked / "owner").read_text()
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_descriptor_open_failure_does_not_strand_heavy_slot(admission, monkeypatch, foreign):  # noqa: F811
+    path, _ = admission
+    lock = path / "lock"
+    real_open = os.open
+
+    def exhausted(candidate, flags, *args, **kwargs):
+        if flags & os.O_DIRECTORY and Path(candidate).parent == path:
+            if foreign:
+                if lock.exists():
+                    lock.rename(path / "displaced")
+                lock.mkdir()
+            raise OSError(errno.EMFILE, "synthetic descriptor exhaustion")
+        return real_open(candidate, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", exhausted)
+        with pytest.raises(OSError, match="descriptor exhaustion"), gate.backup_heavy_gate():
+            pytest.fail("admitted without custody")
+    if foreign:
+        assert lock.is_dir() and not list(lock.iterdir())
+        lock.rmdir()
+    assert not lock.exists()
+    with gate.backup_heavy_gate():
+        assert (lock / "owner").is_file()
+
+
+@pytest.mark.parametrize("policy_platform", ["darwin", "linux"])
+def test_native_claim_does_not_replace_empty_foreign_lock(tmp_path, monkeypatch, policy_platform):
+    lock = tmp_path / "lock"
+    lock.mkdir()
+    foreign = lock.stat()
+    with monkeypatch.context() as patch, pytest.raises(FileExistsError):
+        patch.setattr(gate.sys, "platform", policy_platform)
+        gate._acquire_backup_lock(lock, "backup-snapshot")
+    assert os.path.samestat(foreign, lock.stat())
+    assert list(tmp_path.iterdir()) == [lock]
+    lock.rmdir()
+    with monkeypatch.context() as patch:
+        patch.setattr(gate.sys, "platform", policy_platform)
+        directory, owner = gate._acquire_backup_lock(lock, "backup-snapshot")
+    assert os.path.samestat(os.fstat(directory), lock.stat())
+    gate._release_backup_lock(lock, directory, owner)
+    assert not lock.exists()
 
 
 @pytest.mark.parametrize("weekly", [False, True])
@@ -89,7 +148,7 @@ def test_calendar_releases_heavy_custody_before_upload(
     (tmp_path / "fixture.env").write_text("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS=600\n")
     heavy, upload = path / "lock", path / "upload-lock"
     monkeypatch.setenv("BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH", str(upload))
-    monkeypatch.setattr(gate, "expected_phase_seconds", lambda: 1)
+    monkeypatch.setattr(gate, "expected_phase_seconds", lambda phase=None: 1)
     phases, events = [], []
     now = dt.datetime(2026, 12, 1, 4, 45)
     plan = calendar.calendar_steps("/fixture/python", "/fixture/cli", tmp_path, now.date())
@@ -152,11 +211,16 @@ def test_calendar_releases_heavy_custody_before_upload(
 def test_daytime_calendar_runs_snapshot_then_upload(runner, monkeypatch, tmp_path, weekly, start_available):  # noqa: F811
     (tmp_path / "fixture.env").write_text("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS=600\n")
     monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(runner.alerts))
+
     # The plan's lib-dir schedule must win over the package's schedule.
-    monkeypatch.setattr(calendar, "_configured_calendar_start", lambda *_: dt.time(3, 15))
+    def calendar_start(lib_dir=None):
+        if lib_dir == tmp_path:
+            return dt.time(14) if start_available else None
+        return dt.time(3, 15)
+
+    monkeypatch.setattr(calendar, "_configured_calendar_start", calendar_start)
     now = dt.datetime(2026, 12, 2, 14)
     plan = calendar.calendar_steps("/unused/python", "/unused/cli", tmp_path, now.date())
-    plan = replace(plan, nightly_start=dt.time(14) if start_available else None)
     runner.directory.mkdir(mode=0o700)
     calendar._atomic_write(
         runner.directory / "state.json",

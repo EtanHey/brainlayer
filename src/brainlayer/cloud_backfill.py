@@ -21,6 +21,7 @@ from .pipeline.enrichment_results import (
     HIGH_VALUE_TYPES,
     parse_enrichment,
 )
+from .sqlite_uri import readonly_uri
 from .vector_store import VectorStore
 
 _sleep = time.sleep
@@ -289,7 +290,7 @@ class ReadOnlyBackfillStore:
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
-        self.conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=5)
+        self.conn = sqlite3.connect(readonly_uri(self.db_path), uri=True, timeout=5)
 
     def _read_cursor(self):
         return self.conn.cursor()

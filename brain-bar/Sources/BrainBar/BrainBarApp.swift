@@ -114,6 +114,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             jobAlertsURL: BrainBarJobAlerts.producerURL(dbPath: dbPath, producerLabel: BrainBarJobAlerts.badgeProducerLabel),
             lifecycleLog: BrainBarLog.lifecycleLogFile())
         runtime.jobsModel = jobsModel
+        collector.menuNeedsTextCoverage = { [weak jobsModel] in
+            jobsModel.map { BrainBarMenuPresenter.needsKeywordCoverage($0.menuCapture(stats: nil)) } ?? false
+        }
         runtime.updates.busy = { [weak jobsModel] in
             guard let model = jobsModel, model.hasCompletedLaunchdSample else { return "Job status unavailable" }
             for job in [BrainLayerLaunchdJob.backupDaily, .jsonlBackup, .maintenanceNightly, .maintenanceWeekly] {
@@ -162,9 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // reconnect deadline appears at least 48 hours before expiry without opening Backups.
         runtime.driveAuth.install(runner: ProcessBrainLayerCLIRunner())
         let tokenURL = DriveTokenStatusSampler.tokenURL()
-        let tokenSampler = DriveTokenStatusSampler(readStamp: { DriveTokenStatusSampler.stamp(url: tokenURL) }) {
-            [driveAuth = runtime.driveAuth] in await driveAuth.refreshStatus()
-        }
+        let tokenSampler = runtime.driveAuth.makeTokenSampler(readStamp: { DriveTokenStatusSampler.stamp(url: tokenURL) })
         driveTokenSamplingTask = Task {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }

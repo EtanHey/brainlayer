@@ -1,6 +1,9 @@
 """Search and recall MCP handlers."""
 
+from __future__ import annotations
+
 import asyncio
+import contextvars
 import glob
 import json
 import math
@@ -11,21 +14,34 @@ import socket
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import apsw
-from mcp.types import TextContent
 
 from .. import search_profile, telemetry
 from .._helpers import _escape_fts5_query, _is_sqlite_busy_error
+from ..archive_lifecycle import lifecycle_active_clauses
 from ..chunk_origin import CHUNK_ORIGIN_PRECOMPACT_CHECKPOINT, is_precompact_checkpoint_content
 from ..content_class import content_class_is_default_hidden, normalize_content_class
+from ..date_range import created_between
+from ..date_range import resolve as resolve_dates
 from ..lexical_defense import _normalize_surface, load_effective_lexical_defense_dictionary
+from ..question_record import note_failed, note_returned
 from ..search_fanout import run_fan_out
-from ..search_repo import _is_audit_recursion_metadata, _metadata_matches_project_scope
-from ..socket_hygiene import refuse_production_brainbar_socket
+from ..search_repo import (
+    _is_audit_recursion_metadata,
+    _metadata_matches_project_scope,
+    _source_class_where,
+    _temporal_current_clause,
+)
+from ..socket_hygiene import refuse_production_brainbar_socket, require_same_user
+from ..source_visibility import is_hidden_source_class
+
+if TYPE_CHECKING:
+    from mcp.types import TextContent
 
 # Retry settings for DB lock resilience on reads
 _RETRY_MAX_ATTEMPTS = 3
@@ -56,6 +72,7 @@ from ._shared import (
     _query_signals_recall,
     _query_signals_think,
     _search_store_checkout,
+    _text_content,
     logger,
 )
 from ._shared import (
@@ -288,6 +305,7 @@ def _forward_to_helper(sock_path: str, query: str, **kwargs) -> dict[str, Any]:
         client.settimeout(_HELPER_SOCKET_TIMEOUT_SECONDS)
         refuse_production_brainbar_socket(sock_path)
         client.connect(sock_path)
+        require_same_user(client, sock_path)
         client.sendall(json.dumps(request).encode("utf-8") + b"\n")
         buffer = b""
         while b"\n" not in buffer:
@@ -362,7 +380,7 @@ def _helper_response_to_search_result(response: dict[str, Any], latency_ms: floa
     structured["via_helper"] = True
     structured["helper_latency_ms"] = round(latency_ms, 3)
     text = str(response.get("text") or "")
-    return ([TextContent(type="text", text=text)], structured)
+    return ([_text_content(text)], structured)
 
 
 _CHUNK_ID_QUERY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)+$")
@@ -370,7 +388,7 @@ _CHUNK_ID_QUERY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)+$")
 
 def _empty_exact_chunk_lookup_result(query: str) -> tuple[list[TextContent], dict]:
     structured: dict[str, Any] = {"query": query, "total": 0, "results": []}
-    return ([TextContent(type="text", text=format_search_results(query, [], 0))], structured)
+    return ([_text_content(format_search_results(query, [], 0))], structured)
 
 
 def _parsed_chunk_tags(chunk: dict[str, Any]) -> list[Any]:
@@ -414,6 +432,28 @@ def _lexical_defense_variants(query: str) -> list[str]:
     return variants
 
 
+_SURFACE_SQL = "LOWER(REPLACE(REPLACE(REPLACE(REPLACE({col}, '-', ''), '_', ''), '.', ''), ' ', ''))"
+
+
+def _known_surfaces(tokens: list[str], store: Any) -> set[str]:
+    """The words that are an entity's name or alias, in one pass over the names instead of one per word."""
+    name, alias = (_SURFACE_SQL.format(col=col) for col in ("name", "alias"))
+    words = {_normalize_surface(token) for token in tokens}
+    try:
+        rows = store._read_cursor().execute(
+            f"""
+            WITH word AS MATERIALIZED (SELECT value FROM json_each(?))
+            SELECT {name} FROM kg_entities WHERE {name} IN word
+            UNION SELECT {alias} FROM kg_entity_aliases WHERE {alias} IN word
+            """,
+            (json.dumps(list(words)),),
+        )
+        return {row[0] for row in rows}
+    except apsw.Error as exc:
+        logger.debug("KG names not read in one pass, asking word by word: %s", type(exc).__name__)
+        return words
+
+
 def _kg_alias_variants(query: str, store: Any) -> list[str]:
     try:
         normalized_candidates = {_normalize_surface(query)}
@@ -424,7 +464,6 @@ def _kg_alias_variants(query: str, store: Any) -> list[str]:
 
         cursor = store._read_cursor()
         placeholders = ", ".join("?" for _ in normalized_candidates)
-        normalizer = "LOWER(REPLACE(REPLACE(REPLACE(REPLACE({col}, '-', ''), '_', ''), '.', ''), ' ', ''))"
         params = [*normalized_candidates, *normalized_candidates]
         entity_rows = list(
             cursor.execute(
@@ -432,8 +471,8 @@ def _kg_alias_variants(query: str, store: Any) -> list[str]:
                 SELECT DISTINCT e.id, e.name
                 FROM kg_entities e
                 LEFT JOIN kg_entity_aliases a ON a.entity_id = e.id
-                WHERE {normalizer.format(col="e.name")} IN ({placeholders})
-                   OR {normalizer.format(col="a.alias")} IN ({placeholders})
+                WHERE {_SURFACE_SQL.format(col="e.name")} IN ({placeholders})
+                   OR {_SURFACE_SQL.format(col="a.alias")} IN ({placeholders})
                 """,
                 params,
             )
@@ -466,21 +505,22 @@ def _kg_alias_variants(query: str, store: Any) -> list[str]:
 
         return variants
     except apsw.BusyError as exc:
-        logger.debug("KG alias expansion skipped on BusyError: %s", exc)
+        logger.debug("KG alias expansion skipped on BusyError: %s", type(exc).__name__)
         return []
     except apsw.Error as exc:
-        logger.debug("KG alias expansion skipped on APSW error: %s", exc)
+        logger.debug("KG alias expansion skipped on APSW error: %s", type(exc).__name__)
         return []
 
 
 def _expanded_fts_query(query: str, store: Any) -> str | None:
     token_clauses: list[str] = []
     expanded = False
+    known = _known_surfaces(query.split(), store)
 
     for token in query.split():
         variants = _lexical_defense_variants(token)
         seen = {value.casefold().strip() for value in variants if value.strip()}
-        for variant in _kg_alias_variants(token, store):
+        for variant in _kg_alias_variants(token, store) if _normalize_surface(token) in known else ():
             dedupe_key = variant.casefold().strip()
             if dedupe_key and dedupe_key not in seen:
                 seen.add(dedupe_key)
@@ -517,6 +557,7 @@ def _exact_chunk_lookup_result(
     intent: str | None = None,
     sentiment: str | None = None,
     source_filter: str | None = None,
+    source_file_filter_like: str | None = None,
     correction_category: str | None = None,
     include_checkpoints: bool = False,
     include_audit: bool = False,
@@ -531,6 +572,8 @@ def _exact_chunk_lookup_result(
 
     chunk = store.get_chunk(candidate)
     if not chunk:
+        return None
+    if is_hidden_source_class(chunk.get("source_class")):
         return None
     if chunk.get("status") not in (None, "active"):
         return None
@@ -569,11 +612,15 @@ def _exact_chunk_lookup_result(
         chunk_importance = chunk.get("importance")
         if not isinstance(chunk_importance, (int, float)) or float(chunk_importance) < float(importance_min):
             return _empty_exact_chunk_lookup_result(query)
-    chunk_date = chunk.get("created_at", "")[:10] if chunk.get("created_at") else None
-    if date_from is not None and (chunk_date is None or chunk_date < date_from):
-        return _empty_exact_chunk_lookup_result(query)
-    if date_to is not None and (chunk_date is None or chunk_date > date_to):
-        return _empty_exact_chunk_lookup_result(query)
+    clauses, params = created_between("created_at", date_from, date_to)
+    if source_file_filter_like:
+        clauses.append("source_file LIKE ? ESCAPE '\\'")
+        params.append(source_file_filter_like)
+    if clauses:
+        # Let SQLite apply the same date and literal file rules as ordinary search.
+        inside = f"SELECT 1 FROM (SELECT ? AS created_at, ? AS source_file) WHERE {' AND '.join(clauses)}"
+        if not list(store._read_cursor().execute(inside, [chunk.get("created_at"), chunk.get("source_file"), *params])):
+            return _empty_exact_chunk_lookup_result(query)
 
     item = {
         "score": 1.0,
@@ -595,7 +642,7 @@ def _exact_chunk_lookup_result(
 
     structured = {"query": query, "total": 1, "results": structured_results}
     formatted_text = format_search_results(query, structured_results, 1, detail=detail)
-    return ([TextContent(type="text", text=formatted_text)], structured)
+    return ([_text_content(formatted_text)], structured)
 
 
 def _detect_entities(query: str, store: Any) -> list[dict]:
@@ -681,7 +728,7 @@ def _detect_entities(query: str, store: Any) -> list[dict]:
 
         return matched
     except Exception as e:
-        logger.debug("Entity detection failed: %s", e)
+        logger.debug("Entity detection failed: %s", type(e).__name__)
         return []
 
 
@@ -689,54 +736,61 @@ def _kg_facts_sql(
     store: Any,
     entity_name: str,
     *,
+    entity_id: str | None = None,
     include_checkpoints: bool = False,
     include_audit: bool = False,
-) -> list[dict]:
+    include_archived: bool = False,
+    include_hidden_source_classes: bool = False,
+) -> list[dict] | None:
     """Pure SQL KG fact lookup — no embeddings, no vector search.
 
     Returns typed relations for an entity, excluding co_occurs_with noise.
-    This always works even when the embedding model isn't loaded.
+    For a detected ID, None means the lookup failed and [] means no facts.
+    Legacy name-only callers always receive a list.
     """
+    by_name = entity_id is None
     try:
         cursor = store._read_cursor()
-        # Find entity ID
-        row = list(
-            cursor.execute(
-                "SELECT id FROM kg_entities WHERE LOWER(name) = LOWER(?) LIMIT 1",
-                (entity_name,),
+        # Distinct entities can share a display name. Only resolve name-only callers.
+        if by_name:
+            row = list(
+                cursor.execute(
+                    "SELECT id FROM kg_entities WHERE LOWER(name) = LOWER(?) LIMIT 1",
+                    (entity_name,),
+                )
             )
-        )
-        if not row:
-            return []
+            if not row:
+                return []
+            entity_id = row[0][0]
 
-        entity_id = row[0][0]
+        # LEFT JOIN leaves unsourced facts visible. Apply the same predicates as
+        # ranked search before LIMIT so hidden facts cannot crowd out visible ones.
+        def visibility_filters(alias: str) -> list[str]:
+            filters = [
+                _source_class_where(store, alias=alias, include_hidden_source_classes=include_hidden_source_classes),
+                _temporal_current_clause(store, alias),
+            ]
+            if not include_checkpoints and getattr(store, "_has_chunk_origin", True):
+                filters.append(store._checkpoint_exclusion_clause(alias))
+            if not include_audit:
+                filters.append(store._audit_recursion_exclusion_sql(f"{alias}.id", f"{alias}.tags", f"{alias}.content"))
+            return [f"({clause})" for clause in filters if clause]
 
-        source_chunk_join = ""
-        checkpoint_filter = ""
-        audit_filter = ""
-        params: list[Any] = [entity_id, entity_id]
-        needs_source_chunk = (
-            not include_checkpoints and getattr(store, "_has_chunk_origin", True)
-        ) or not include_audit
-        if needs_source_chunk:
-            source_chunk_join = "LEFT JOIN chunks source_chunk ON r.source_chunk_id = source_chunk.id"
-        if not include_checkpoints and getattr(store, "_has_chunk_origin", True):
-            checkpoint_clause = store._checkpoint_exclusion_clause("source_chunk")
-            checkpoint_filter = f"""
-                     AND (
-                         r.source_chunk_id IS NULL
-                         OR source_chunk.id IS NULL
-                         OR ({checkpoint_clause})
-                     )
-            """
-        if not include_audit:
-            audit_filter = f"""
-                     AND (
-                         r.source_chunk_id IS NULL
-                         OR source_chunk.id IS NULL
-                         OR {store._audit_recursion_exclusion_sql("source_chunk.id", "source_chunk.tags", "source_chunk.content")}
-                     )
-            """
+        source_filters = visibility_filters("source_chunk")
+        if not include_archived:
+            # Dedupe retires the source without moving the relation. An alias can
+            # replace its lifecycle check only, never its class or invalidation.
+            active = " AND ".join(lifecycle_active_clauses("source_chunk"))
+            if cursor.execute("SELECT 1 FROM sqlite_master WHERE name='chunk_id_alias'").fetchone():
+                kept = " AND ".join(lifecycle_active_clauses("kept") + visibility_filters("kept"))
+                active = f"""({active}) OR EXISTS (
+                    SELECT 1 FROM chunk_id_alias a JOIN chunks kept ON kept.id = a.canonical_chunk_id
+                    WHERE a.old_chunk_id = r.source_chunk_id AND {kept}
+                )"""
+            source_filters.append(f"({active})")
+        source_filter = ""
+        if source_filters:
+            source_filter = f"AND (source_chunk.id IS NULL OR ({' AND '.join(source_filters)}))"
 
         # Get all semantic relations (exclude co_occurs_with)
         facts_raw = list(
@@ -747,7 +801,7 @@ def _kg_facts_sql(
                    FROM kg_relations r
                    JOIN kg_entities se ON r.source_id = se.id
                    JOIN kg_entities te ON r.target_id = te.id
-                   {source_chunk_join}
+                   LEFT JOIN chunks source_chunk ON r.source_chunk_id = source_chunk.id
                    WHERE (r.source_id = ? OR r.target_id = ?)
                      AND r.relation_type != 'co_occurs_with'
                      AND r.expired_at IS NULL
@@ -755,11 +809,10 @@ def _kg_facts_sql(
                      AND (r.valid_until IS NULL OR julianday(r.valid_until) >= julianday('now'))
                      AND (se.expired_at IS NULL)
                      AND (te.expired_at IS NULL)
-                     {checkpoint_filter}
-                     {audit_filter}
+                     {source_filter}
                    ORDER BY r.confidence DESC
                    LIMIT 20""",
-                params,
+                (entity_id, entity_id),
             )
         )
 
@@ -784,9 +837,51 @@ def _kg_facts_sql(
                 }
             )
         return result
-    except Exception as e:
-        logger.warning("SQL KG lookup failed for %s: %s", entity_name, e)
-        return []
+    except Exception as exc:
+        if by_name:
+            logger.warning("SQL KG lookup failed: %s", type(exc).__name__)
+            return []
+        return None  # The implicit route reports the failure once, even without a card.
+
+
+def _file_session_details(file_path: str, session_ids: list[str], project: str | None, consumer_scope: Any):
+    """Add context only for the scoped history, independently of the filtered notes."""
+    parts = []
+    try:
+        from ..engine import RecallResult, file_session_contexts
+
+        with _vector_store_checkout() as store:
+            summaries, incomplete = file_session_contexts(store, session_ids, tolerate_errors=True)
+        summaries = _filter_rows_for_consumer_scope(summaries, project, consumer_scope)
+        if summaries:
+            parts.append(_text_content(RecallResult(target=file_path, session_summaries=summaries).format()))
+    except Exception:
+        logger.warning("Could not read file session details", exc_info=True)
+        incomplete = True
+    if incomplete:
+        parts.append(_text_content("Could not read file session details. Try again for the full answer."))
+    return parts
+
+
+def _combined_answer(first: Any, notes: Any, missing_first: str):
+    """Join successful text blocks, preserving the first error if neither lookup succeeded."""
+    # Errors are PlainResult in the helper and CallToolResult in the library.
+    # Success is a list (possibly empty) or a pair of that list and structured data.
+    if isinstance(first, tuple):
+        first = first[0]
+    if isinstance(notes, tuple):
+        notes = notes[0]
+    if isinstance(first, list) and isinstance(notes, list):
+        return [*first, *notes]
+    if not isinstance(first, list) and not isinstance(notes, list):
+        return first
+    if isinstance(first, list):
+        return [*first, _text_content("Could not retrieve related notes. Try again for the full answer.")]
+    return [*notes, _text_content(f"{missing_first} Try again for the full answer.")]
+
+
+# Only the helper binds this for the duration of one request, including nested routes.
+helper_scorer: contextvars.ContextVar = contextvars.ContextVar("helper_scorer", default=None)
 
 
 async def _brain_search(
@@ -824,6 +919,8 @@ async def _brain_search(
     fan_out: bool = False,
 ):
     """Unified search dispatcher -- routes to the right internal handler."""
+    if tag == "":
+        tag = None
     if search_profile.enabled() and profile_query_id is None:
         profile_query_id = search_profile.new_query_id()
     profile_started = search_profile.now()
@@ -881,7 +978,7 @@ async def _brain_search(
                     latency_ms = (time.perf_counter() - helper_started) * 1000
                     return _helper_response_to_search_result(response, latency_ms)
                 except Exception as exc:
-                    logger.debug("Warm helper route failed for %s: %s", sock_path, exc)
+                    logger.debug("Warm helper route failed for %s: %s", sock_path, type(exc).__name__)
         return await _brain_search_dispatch(
             query=query,
             project=project,
@@ -960,20 +1057,28 @@ async def _brain_search_dispatch(
         return _error_result(
             f"num_results={num_results} must be between {_MIN_PUBLIC_NUM_RESULTS} and {_MAX_PUBLIC_NUM_RESULTS}"
         )
+    try:
+        date_from, date_to = resolve_dates(date_from, date_to)
+    except ValueError as exc:
+        return _error_result(str(exc))
     if fan_out and order != "relevance":
         return _error_result("fan_out requires order='relevance'")
     if fan_out and any(value is not None for value in (file_path, chunk_id, entity_id)):
         return _error_result("fan_out supports generic query search only; omit file_path, chunk_id, and entity_id")
 
-    if project is None:
+    from ..scoping import resolve_consumer_role, resolve_consumer_scope
+
+    consumer = resolve_consumer_role(consumer)  # Once, so an invalid role is warned about once.
+    # The lookup starts git. These two roles never use its answer, only fan_out does.
+    if project is None and (fan_out or consumer not in ("orchestrator", "coach")):
         try:
             from ..scoping import resolve_project_scope
 
-            project = resolve_project_scope()
+            with search_profile.measure("scope"):
+                project = resolve_project_scope()
         except Exception:
             logger.debug("Project auto-scope failed, proceeding without scope")
     requested_project = project
-    from ..scoping import resolve_consumer_scope
 
     consumer_scope = resolve_consumer_scope(project=project, consumer=consumer, include_checkpoints=include_checkpoints)
     project = consumer_scope.project_filter
@@ -1010,15 +1115,42 @@ async def _brain_search_dispatch(
         )
 
     if chunk_id is not None:
+        # Context reads a conversation window, not a filtered search result. Never
+        # silently discard constraints on the target or the surrounding chunks.
+        unsupported = {
+            # These roles replace a caller's project with their own scope.
+            "project": requested_project
+            if consumer in ("orchestrator", "coach") and requested_project != project
+            else None,
+            "tag": tag,
+            "date_from": date_from,
+            "date_to": date_to,
+            "importance_min": importance_min,
+            "content_type": content_type,
+            "source": None if source == "all" else source,
+            "intent": intent,
+            "sentiment": sentiment,
+            "source_filter": source_filter,
+            "correction_category": correction_category,
+            "file_path": file_path,
+        }
+        conflicts = [name for name, value in unsupported.items() if value is not None]
+        if conflicts:
+            return _error_result(
+                f"chunk_id context does not support {', '.join(conflicts)}. "
+                "Use the ID as query and omit chunk_id to search with filters."
+            )
         with _vector_store_checkout() as store:
             chunk = store.get_chunk(chunk_id)
+        if content_class_filter and not isinstance(chunk, dict):
+            return _empty_exact_chunk_lookup_result(query)
         if isinstance(chunk, dict) and not _metadata_matches_project_scope(
             {"project": chunk.get("project")},
             project,
             consumer_scope,
         ):
             empty = {"query": query, "total": 0, "results": []}
-            return ([TextContent(type="text", text="No results found.")], empty)
+            return ([_text_content("No results found.")], empty)
         if (
             not include_checkpoints
             and isinstance(chunk, dict)
@@ -1028,22 +1160,22 @@ async def _brain_search_dispatch(
             )
         ):
             empty = {"query": query, "total": 0, "results": []}
-            return ([TextContent(type="text", text="No results found.")], empty)
+            return ([_text_content("No results found.")], empty)
         if (
             not include_audit
             and isinstance(chunk, dict)
             and _is_audit_recursion_metadata({"tags": _parsed_chunk_tags(chunk)}, chunk.get("content"))
         ):
             empty = {"query": query, "total": 0, "results": []}
-            return ([TextContent(type="text", text="No results found.")], empty)
+            return ([_text_content("No results found.")], empty)
         if isinstance(chunk, dict):
             chunk_class = normalize_content_class(chunk.get("content_class"))
             if content_class_filter and chunk_class != normalize_content_class(content_class_filter):
                 empty = {"query": query, "total": 0, "results": []}
-                return ([TextContent(type="text", text="No results found.")], empty)
+                return ([_text_content("No results found.")], empty)
             if not include_operational and content_class_is_default_hidden(chunk_class):
                 empty = {"query": query, "total": 0, "results": []}
-                return ([TextContent(type="text", text="No results found.")], empty)
+                return ([_text_content("No results found.")], empty)
         return await _context(
             chunk_id=chunk_id,
             before=before,
@@ -1053,50 +1185,95 @@ async def _brain_search_dispatch(
             consumer_scope=consumer_scope,
         )
 
-    allow_file_route = order == "relevance" and not fan_out
-    origin_file_path = file_path if order == "origin" else None
-
-    if allow_file_route and file_path is not None and _query_has_regression_signal(query):
-        regression_result = await _regression(file_path=file_path, project=project, consumer_scope=consumer_scope)
-        recall_result = await _recall(
-            file_path=file_path,
-            project=project,
-            max_results=max_results,
-            include_audit=include_audit,
-            agent_id=agent_id,
-            consumer_scope=consumer_scope,
-        )
-        merged_text = []
-        if isinstance(regression_result, list):
-            merged_text.extend(regression_result)
-        if isinstance(recall_result, tuple):
-            merged_text.extend(recall_result[0])
-        else:
-            merged_text.extend(recall_result)
-        return merged_text
+    # The routes below answer from session records or in groups, and know none of these filters. Rather
+    # than leave a filter out, a search that has one is an ordinary search. Only a file asked for by path
+    # keeps its timeline, which holds edits that no note names, unless there is a date.
+    note_filters = (
+        date_from,
+        date_to,
+        tag,
+        importance_min,
+        sentiment,
+        content_type,
+        intent,
+        source_filter,
+        correction_category,
+        content_class_filter,
+    )
+    has_note_filter = any(value is not None for value in note_filters) or source not in (None, "all")
+    allow_special_routes = order == "relevance" and not fan_out and not has_note_filter
+    allow_file_route = order == "relevance" and not fan_out and date_from is None and date_to is None
+    origin_file_path = file_path if order == "origin" or has_note_filter else None
 
     if allow_file_route and file_path is not None:
-        timeline = await _file_timeline(file_path=file_path, project=project, limit=50, consumer_scope=consumer_scope)
-        recall_result = await _recall(
-            file_path=file_path,
-            project=project,
-            max_results=max_results,
-            include_audit=include_audit,
-            agent_id=agent_id,
-            consumer_scope=consumer_scope,
-        )
-        merged_text = []
-        if isinstance(timeline, list):
-            merged_text.extend(timeline)
-        if isinstance(recall_result, tuple):
-            merged_text.extend(recall_result[0])
+        session_ids: list[str] = []
+        if _query_has_regression_signal(query):
+            history = await _regression(
+                file_path=file_path,
+                project=project,
+                consumer_scope=consumer_scope,
+                omit_empty=True,
+                session_ids=session_ids,
+            )
+            missing = "Could not check the file for regressions."
         else:
-            merged_text.extend(recall_result)
-        return merged_text
+            history = await _file_timeline(
+                file_path=file_path,
+                project=project,
+                limit=50,
+                consumer_scope=consumer_scope,
+                omit_empty=True,
+                session_ids=session_ids,
+            )
+            missing = "Could not read the file's full history."
+
+        if has_note_filter or include_checkpoints or include_operational:
+            notes = await _search(
+                query=file_path.rsplit("/", 1)[-1],
+                project=project,
+                content_type=content_type,
+                num_results=max_results,
+                source=source,
+                tag=tag,
+                intent=intent,
+                importance_min=importance_min,
+                date_from=date_from,
+                date_to=date_to,
+                sentiment=sentiment,
+                agent_id=agent_id,
+                detail=detail,
+                order=order,
+                source_filter_like=source_filter,
+                correction_category=correction_category,
+                include_checkpoints=include_checkpoints,
+                include_audit=include_audit,
+                include_operational=include_operational,
+                content_class_filter=content_class_filter,
+                profile_query_id=profile_query_id,
+                profile_scope=profile_scope,
+                brainbar_helper_fast_profile=brainbar_helper_fast_profile,
+                consumer_scope=consumer_scope,
+            )
+            if isinstance(history, list) and history and session_ids:
+                history.extend(_file_session_details(file_path, session_ids, project, consumer_scope))
+        else:
+            notes = await _recall(
+                file_notes_only=True,
+                has_file_history=isinstance(history, list) and bool(history),
+                session_ids=session_ids,
+                file_path=file_path,
+                project=project,
+                max_results=max_results,
+                include_audit=include_audit,
+                agent_id=agent_id,
+                consumer_scope=consumer_scope,
+                flat_scan=brainbar_helper_fast_profile,
+            )
+        return _combined_answer(history, notes, missing)
 
     extracted_file = None if fan_out else _extract_file_path(query)
     if extracted_file:
-        if allow_file_route:
+        if allow_special_routes:
             return await _brain_search(
                 query=query,
                 project=project,
@@ -1125,11 +1302,10 @@ async def _brain_search_dispatch(
                 profile_scope=profile_scope,
                 brainbar_helper_fast_profile=brainbar_helper_fast_profile,
             )
-        origin_file_path = origin_file_path or extracted_file
+        if order == "origin":
+            origin_file_path = origin_file_path or extracted_file
 
-    allow_smart_route = order == "relevance" and not fan_out
-
-    if allow_smart_route and _query_signals_current_context(query):
+    if allow_special_routes and _query_signals_current_context(query):
         ctx = await _current_context(hours=24, project=project, consumer_scope=consumer_scope)
         think_result = await _think(
             context=query,
@@ -1138,19 +1314,11 @@ async def _brain_search_dispatch(
             include_audit=include_audit,
             agent_id=agent_id,
             consumer_scope=consumer_scope,
+            flat_scan=brainbar_helper_fast_profile,
         )
-        merged_text = []
-        if isinstance(ctx, tuple):
-            merged_text.extend(ctx[0])
-        else:
-            merged_text.extend(ctx)
-        if isinstance(think_result, tuple):
-            merged_text.extend(think_result[0])
-        else:
-            merged_text.extend(think_result)
-        return merged_text
+        return _combined_answer(ctx, think_result, "Could not read recent activity.")
 
-    if allow_smart_route and _query_signals_think(query):
+    if allow_special_routes and _query_signals_think(query):
         return await _think(
             context=query,
             project=project,
@@ -1158,9 +1326,10 @@ async def _brain_search_dispatch(
             include_audit=include_audit,
             agent_id=agent_id,
             consumer_scope=consumer_scope,
+            flat_scan=brainbar_helper_fast_profile,
         )
 
-    if allow_smart_route and _query_signals_recall(query):
+    if allow_special_routes and _query_signals_recall(query):
         return await _recall(
             topic=query,
             project=project,
@@ -1168,10 +1337,12 @@ async def _brain_search_dispatch(
             include_audit=include_audit,
             agent_id=agent_id,
             consumer_scope=consumer_scope,
+            flat_scan=brainbar_helper_fast_profile,
         )
 
     effective_source = None if source == "all" else source
-    with _vector_store_checkout() as store:
+    source_file_filter_like = _source_file_like_pattern(origin_file_path)
+    with search_profile.measure("expand"), _vector_store_checkout() as store:
         exact_chunk_hit = _exact_chunk_lookup_result(
             query,
             store,
@@ -1186,6 +1357,7 @@ async def _brain_search_dispatch(
             intent=intent,
             sentiment=sentiment,
             source_filter=source_filter,
+            source_file_filter_like=source_file_filter_like,
             correction_category=correction_category,
             include_checkpoints=include_checkpoints,
             include_audit=include_audit,
@@ -1196,7 +1368,6 @@ async def _brain_search_dispatch(
         if exact_chunk_hit is not None:
             return exact_chunk_hit
         fts_query_override = _expanded_fts_query(query, store)
-    source_file_filter_like = _source_file_like_pattern(origin_file_path)
 
     if fan_out:
         return await _fan_out_search(
@@ -1227,9 +1398,7 @@ async def _brain_search_dispatch(
             consumer_scope=consumer_scope,
         )
 
-    # Entity-aware routing: detect known entity names in query.
-    # Path 1: Pure SQL KG lookup (no embeddings, always works).
-    # Path 2: Full kg_hybrid_search with vector similarity (optional, needs embedding model).
+    # A detected name can add context, but only an explicit entity_id restricts notes.
     # Skip entity routing when additional filters are active.
     has_active_filters = any(
         [
@@ -1250,171 +1419,23 @@ async def _brain_search_dispatch(
     if has_active_filters:
         detected_entities = []
     else:
-        with _vector_store_checkout() as store:
+        with search_profile.measure("kg"), _vector_store_checkout() as store:
             detected_entities = _detect_entities(query, store)
+
+    card = None
     if detected_entities:
-        entity_name = detected_entities[0]["name"]
-
-        # Path 1: Pure SQL KG facts (no embedding model needed, always runs)
-        with _vector_store_checkout() as store:
-            fact_items = _kg_facts_sql(
-                store, entity_name, include_checkpoints=include_checkpoints, include_audit=include_audit
+        entity = detected_entities[0]
+        with search_profile.measure("kg"), _vector_store_checkout() as store:
+            facts = _kg_facts_sql(
+                store,
+                entity["name"],
+                entity_id=entity["id"],
+                include_checkpoints=include_checkpoints,
+                include_audit=include_audit,
             )
+        card = _EntityCard(entity["id"], entity["name"], facts)
 
-        # Path 2: Try full hybrid search (embedding + vector + KG)
-        structured_results = []
-        kg_degraded = False
-        kg_degrade_reason = None
-        kg_fail_fast = False
-
-        def _emit_kg_degrade(reason: str) -> None:
-            if not os.environ.get("AXIOM_TOKEN"):
-                return
-            event = {
-                "_type": "kg_degraded",
-                "reason": reason,
-                "entity": entity_name,
-                "query_preview": query[:200],
-                "timestamp": _utcnow_iso(),
-                "mcp_host": platform.node(),
-            }
-            try:
-                loop = asyncio.get_running_loop()
-                loop.run_in_executor(None, telemetry.emit, "brainlayer-search-degrade", event)
-            except Exception:
-                pass
-
-        try:
-            normalized_project = _normalize_project_name(project)
-            loop = asyncio.get_running_loop()
-            model = _get_embedding_model()
-            query_embedding = await loop.run_in_executor(None, model.embed_query, query)
-            kg_n_results = _origin_candidate_count(num_results) if order == "origin" else num_results
-
-            with _vector_store_checkout() as store:
-                kg_results = store.kg_hybrid_search(
-                    query_embedding=query_embedding,
-                    query_text=query,
-                    n_results=kg_n_results,
-                    entity_name=entity_name,
-                    project_filter=normalized_project,
-                    include_checkpoints=include_checkpoints,
-                    include_audit=include_audit,
-                    include_operational=include_operational,
-                    content_class_filter=content_class_filter,
-                    agent_id=agent_id,
-                    brainbar_helper_fast_profile=brainbar_helper_fast_profile,
-                    consumer_scope=consumer_scope,
-                    warm_rrf=True,
-                )
-            chunk_results = kg_results.get("chunks", {})
-            if order == "origin" and chunk_results.get("ids") and chunk_results["ids"][0]:
-                chunk_results = _sort_hybrid_results_by_origin(chunk_results, num_results)
-
-            if chunk_results.get("ids") and chunk_results["ids"][0]:
-                for cid, doc, meta, dist in zip(
-                    chunk_results["ids"][0],
-                    chunk_results["documents"][0],
-                    chunk_results["metadatas"][0],
-                    chunk_results["distances"][0],
-                ):
-                    score = 1 - dist if dist is not None else 0
-                    if detail == "compact":
-                        item = _build_compact_result(
-                            {
-                                "score": round(score, 4),
-                                "chunk_id": cid,
-                                "project": _normalize_project_name(meta.get("project")) or "unknown",
-                                "content": doc,
-                                "source_file": meta.get("source_file", "unknown"),
-                                "date": meta.get("created_at", "")[:10] if meta.get("created_at") else None,
-                                "importance": meta.get("importance"),
-                                "summary": meta.get("summary"),
-                            }
-                        )
-                    else:
-                        item = {
-                            "score": round(score, 4),
-                            "chunk_id": cid,
-                            "content": doc,
-                            "entity": entity_name,
-                        }
-                    structured_results.append(item)
-        except (RuntimeError, OSError, MemoryError) as e:
-            reason = "embedding_or_model"
-            logger.warning(
-                "KG hybrid search degraded: reason=%s entity=%s query=%r err=%s",
-                reason,
-                entity_name,
-                query,
-                e,
-            )
-            kg_degraded = True
-            kg_degrade_reason = reason
-            _emit_kg_degrade(reason)
-        except Exception as e:
-            if _is_sqlite_vec_knn_error(e):
-                reason = "sqlite_vec_knn"
-                kg_fail_fast = True
-            else:
-                reason = e.__class__.__name__
-            logger.warning(
-                "KG hybrid search degraded (unexpected): reason=%s entity=%s query=%r err=%s",
-                reason,
-                entity_name,
-                query,
-                e,
-                exc_info=True,
-            )
-            kg_degraded = True
-            kg_degrade_reason = reason
-            _emit_kg_degrade(reason)
-
-        # If we have KG facts OR chunk results, return them
-        if fact_items or structured_results:
-            structured = {
-                "query": query,
-                "entity": entity_name,
-                "total": len(structured_results),
-                "results": structured_results,
-                "facts": fact_items,
-            }
-            if order == "origin":
-                structured["order"] = order
-                structured["order_scope"] = _ORIGIN_ORDER_SCOPE
-            if kg_degraded:
-                structured["kg_degraded"] = True
-                structured["kg_degrade_reason"] = kg_degrade_reason
-            formatted_text = format_kg_search(entity_name, structured_results, fact_items, query)
-            if order == "origin":
-                formatted_text += f"\n{_ORIGIN_ORDER_LABEL}"
-            if kg_degraded:
-                formatted_text += f"\n⚠ KG search degraded — reason={kg_degrade_reason} — showing SQL-only results"
-            return ([TextContent(type="text", text=formatted_text)], structured)
-
-        if kg_fail_fast:
-            structured = {
-                "query": query,
-                "entity": entity_name,
-                "total": 0,
-                "results": [],
-                "facts": fact_items,
-                "kg_degraded": True,
-                "kg_degrade_reason": kg_degrade_reason,
-            }
-            formatted_text = format_search_results(query, [], 0)
-            formatted_text += f"\n⚠ KG search degraded — reason={kg_degrade_reason} — skipping second hybrid search"
-            return ([TextContent(type="text", text=formatted_text)], structured)
-
-        if kg_degraded:
-            logger.warning(
-                "KG degrade hidden by fall-through: reason=%s entity=%s query=%r",
-                kg_degrade_reason,
-                entity_name,
-                query,
-            )
-
-    result = await _search(
+    return await _search(
         query=query,
         project=project,
         content_type=content_type,
@@ -1441,8 +1462,103 @@ async def _brain_search_dispatch(
         profile_scope=profile_scope,
         brainbar_helper_fast_profile=brainbar_helper_fast_profile,
         consumer_scope=consumer_scope,
+        card=card,
     )
-    return result
+
+
+@dataclass(frozen=True)
+class _EntityCard:
+    entity_id: str
+    name: str
+    facts: list[dict] | None  # None indicates a failed fact read, distinct from zero matches.
+
+    def visible_links(self, results: list[dict]) -> set[str]:
+        """Only a link to a visible note can support a card without facts."""
+        if not results:
+            return set()
+        ids = [item["chunk_id"] for item in results]
+        placeholders = ",".join("?" for _ in ids)
+        with search_profile.measure("kg"), _vector_store_checkout() as store:
+            rows = store._read_cursor().execute(
+                f"SELECT chunk_id FROM kg_entity_chunks WHERE entity_id = ? AND chunk_id IN ({placeholders})",
+                [self.entity_id, *ids],
+            )
+            return {row[0] for row in rows}
+
+    def render(self, structured: dict, detail: str, order: str, *, error: Exception | None = None):
+        """Augment the ranked result without starting a second retrieval."""
+        reason = structured.get("kg_degrade_reason")
+        if error is not None:
+            if _is_sqlite_vec_knn_error(error):
+                reason = "sqlite_vec_knn"
+            elif isinstance(error, (RuntimeError, OSError, MemoryError)):
+                reason = "embedding_or_model"
+            else:
+                reason = type(error).__name__
+        elif not reason and structured.get("fallback_reason"):
+            reason = "embedding_or_model"
+
+        query = structured["query"]
+        if reason:
+            _report_kg_degrade(reason)
+            if error is not None and not self.facts and reason != "sqlite_vec_knn":
+                return _error_result(f"Search error (query='{query[:50]}...'): {error}")
+            structured.update(kg_degraded=True, kg_degrade_reason=reason)
+
+        facts = self.facts or []
+        structured.update(entity=self.name, facts=facts)
+        with search_profile.measure("format"):
+            text = format_kg_search(self.name, structured["results"], facts, query, detail=detail)
+        if order == "origin":
+            structured.update(order=order, order_scope=_ORIGIN_ORDER_SCOPE)
+            text += f"\n{_ORIGIN_ORDER_LABEL}"
+        if reason:
+            text += f"\n⚠ KG search degraded — reason={reason}"
+            if error is not None:
+                text += " — showing SQL-only results" if self.facts else " — skipping second hybrid search"
+        if fallback := structured.get("fallback_reason"):
+            text += f"\nSearch mode: FTS fallback ({fallback}); vector embedding was skipped."
+        return _ranked_response(text, structured)
+
+
+_WEAK_MATCH_NOTICE = "No strong match: none of these notes looks like an answer, so it may not be in the memory."
+_INCOMPLETE_FILTER_NOTICE = "Results may be incomplete because the nearest notes may not cover every match, so try a narrower tag or date range."
+
+
+def _ranked_response(text: str, structured: dict):
+    if structured.get("weak_match"):
+        if (
+            not structured["results"]
+            or structured.get("facts")
+            or structured.get("degraded")
+            or structured.get("kg_degraded")
+            or structured.get("search_mode") == "fts_fallback"
+        ):
+            del structured["weak_match"]
+        else:
+            text += f"\n{_WEAK_MATCH_NOTICE}"
+    if structured.get("session_enrichment_degraded"):
+        text += "\n⚠ Session context unavailable."
+    if notice := structured.get("notice"):
+        text += f"\n{notice}"
+    return ([_text_content(text)], structured)
+
+
+def _report_kg_degrade(reason: str) -> None:
+    logger.warning("KG hybrid search degraded: reason=%s", reason)
+    if not os.environ.get("AXIOM_TOKEN"):
+        return
+    event = {
+        "_type": "kg_degraded",
+        "reason": reason,
+        "timestamp": _utcnow_iso(),
+        "mcp_host": platform.node(),
+    }
+    try:
+        loop = asyncio.get_running_loop()
+        loop.run_in_executor(None, telemetry.emit, "brainlayer-search-degrade", event)
+    except Exception:
+        pass
 
 
 async def _fan_out_search(
@@ -1481,6 +1597,7 @@ async def _fan_out_search(
         date_from=date_from,
         tag=tag,
         base_kwargs={
+            "fan_out_scope": True,
             "project": project,
             "content_type": content_type,
             "source": source,
@@ -1508,9 +1625,15 @@ async def _fan_out_search(
     )
     text = format_search_results(query, structured["results"], structured["total"], detail=detail)
     if structured["degraded"]:
-        reasons = "; ".join(f"{item['scope']}: {item['reason']}" for item in structured["degraded_scopes"])
-        text += f"\n\n⚠ Fan-out degraded — {reasons}"
-    return ([TextContent(type="text", text=text)], structured)
+        # Keep the individual scopes in the structured reply, but warn once for the page.
+        scopes = structured["degraded_scopes"]
+        other = [item for item in scopes if item["reason"] != "incomplete_filter"]
+        if other:
+            reasons = "; ".join(f"{item['scope']}: {item['reason']}" for item in other)
+            text += f"\n\n⚠ Fan-out degraded — {reasons}"
+        if len(other) < len(scopes) and (tag or date_from or date_to) and structured["total"] < num_results:
+            structured["notice"] = _INCOMPLETE_FILTER_NOTICE
+    return _ranked_response(text, structured)
 
 
 def _escape_like_pattern(value: str) -> str:
@@ -1564,7 +1687,7 @@ async def _brain_resume(session_id: str | None = None, lookback_days: int = 7):
         with _vector_store_checkout() as store:
             if not getattr(store, "_has_chunk_origin", True):
                 structured = {"session_id": session_id, "lookback_days": days, "total": 0, "results": []}
-                return ([TextContent(type="text", text="No PreCompact checkpoints found.")], structured)
+                return ([_text_content("No PreCompact checkpoints found.")], structured)
 
             rows = await _execute_resume_query_with_retry(
                 store,
@@ -1601,7 +1724,7 @@ async def _brain_resume(session_id: str | None = None, lookback_days: int = 7):
             "results": structured_results,
         }
         if not structured_results:
-            return ([TextContent(type="text", text="No PreCompact checkpoints found.")], structured)
+            return ([_text_content("No PreCompact checkpoints found.")], structured)
 
         output_parts = [f"## PreCompact Checkpoints ({len(structured_results)})"]
         for index, item in enumerate(structured_results, start=1):
@@ -1612,7 +1735,7 @@ async def _brain_resume(session_id: str | None = None, lookback_days: int = 7):
                 header += f" | session: {item['session_id']}"
             output_parts.append(header)
             output_parts.append(item["content"])
-        return ([TextContent(type="text", text="\n".join(output_parts))], structured)
+        return ([_text_content("\n".join(output_parts))], structured)
     except Exception as exc:
         return _error_result(f"Resume error: {exc}")
 
@@ -1751,7 +1874,10 @@ async def _brain_recall(
             }
         )
 
-    if project is None and resolved_mode != "sessions":
+    # Context needs the caller's project before role scoping. _brain_search
+    # handles automatic scope for roles that need it.
+    context_search = resolved_mode == "search" and chunk_id is not None
+    if project is None and resolved_mode != "sessions" and not context_search:
         try:
             from ..scoping import resolve_project_scope
 
@@ -1776,7 +1902,7 @@ async def _brain_recall(
             return _error_result("query is required for mode=search")
         return await _brain_search(
             query=query,
-            project=requested_project if fan_out else project,
+            project=requested_project if fan_out or context_search else project,
             consumer=consumer,
             file_path=file_path,
             chunk_id=chunk_id,
@@ -1879,8 +2005,47 @@ async def _search(
     profile_scope: str = "search.mcp",
     brainbar_helper_fast_profile: bool = False,
     consumer_scope: Any | None = None,
+    card: _EntityCard | None = None,
+    fan_out_scope: bool = False,
 ):
     """Execute a hybrid search query (semantic + keyword via RRF). Retries on BusyError."""
+    fallback_reason = None
+    session_enrichment_degraded = False
+    incomplete_filter = False
+    weak_match = False
+    primary_incomplete = False
+
+    def finish(text: str, structured: dict):
+        if fan_out_scope and primary_incomplete:
+            structured["_primary_incomplete"] = True
+        if weak_match:
+            structured["weak_match"] = True
+        note_returned(structured["results"], fallback=bool(fallback_reason), cut=fallback_reason == "embed_timeout")
+        if incomplete_filter and len(structured["results"]) < num_results:
+            structured.update(degraded=True, degrade_reason="incomplete_filter", notice=_INCOMPLETE_FILTER_NOTICE)
+        if session_enrichment_degraded:
+            structured.update(degraded=True, session_enrichment_degraded=True)
+        if card:
+            linked = set()
+            reason = "facts_unavailable" if card.facts is None else None
+            try:
+                if not card.facts or detail == "full":
+                    linked = card.visible_links(structured["results"])
+            except apsw.Error as exc:
+                reason = "facts_and_links_unavailable" if card.facts is None else type(exc).__name__
+            if reason:
+                structured.update(kg_degraded=True, kg_degrade_reason=reason)
+                if not card.facts and not linked:
+                    _report_kg_degrade(reason)
+                    text += f"\n⚠ KG search degraded — reason={reason}"
+            if detail == "full":
+                for item in structured["results"]:
+                    if item["chunk_id"] in linked:
+                        item["entity"] = card.name
+            if card.facts or linked:
+                return card.render(structured, detail, order)
+        return _ranked_response(text, structured)
+
     try:
         # Backward compat: old 'format' kwarg overrides 'detail'
         if output_format is not None:
@@ -1896,19 +2061,15 @@ async def _search(
         hybrid_n_results = _origin_candidate_count(num_results) if order == "origin" else num_results
 
         with _vector_store_checkout() as store:
-            if store.count() == 0:
+            if not store.has_chunks():
                 empty = {"query": query, "total": 0, "results": []}
-                return (
-                    [TextContent(type="text", text="Knowledge base is empty. Run 'brainlayer index' to populate it.")],
-                    empty,
-                )
+                return finish("Knowledge base is empty. Run 'brainlayer index' to populate it.", empty)
 
         normalized_project = _normalize_project_name(project)
         loop = asyncio.get_running_loop()
         embed_started = search_profile.now()
         query_embedding = None
         search_mode = "hybrid"
-        fallback_reason = None
         embed_timeout_ms = _embed_timeout_ms()
         if not _EMBED_IN_FLIGHT.acquire(blocking=False):
             search_mode = "fts_fallback"
@@ -1955,7 +2116,10 @@ async def _search(
 
             try:
                 try:
-                    embed_future = loop.run_in_executor(None, embed_query_guarded)
+                    # copy_context is shallow. Give the worker its own profile
+                    # so it cannot write into a fallback after a timeout.
+                    with search_profile.collect() as encode_stages:
+                        embed_future = loop.run_in_executor(None, contextvars.copy_context().run, embed_query_guarded)
                 except Exception:
                     release_embed_lock_once()
                     raise
@@ -1990,6 +2154,10 @@ async def _search(
                 )
             else:
                 search_profile.emit(profile_scope, "embed", profile_query_id, search_profile.dur_ms(embed_started))
+                if query_embedding is not None:
+                    for key in ("device", "presence"):
+                        if key in encode_stages:
+                            search_profile.observation(key, encode_stages[key])
 
         if source == "all":
             source_filter = None
@@ -2018,6 +2186,7 @@ async def _search(
                             query_text=query,
                             fts_query_override=fts_query_override,
                             n_results=hybrid_n_results,
+                            scorer=helper_scorer.get() if order == "relevance" else None,
                             project_filter=normalized_project,
                             content_type_filter=content_type,
                             source_filter=source_filter,
@@ -2079,6 +2248,10 @@ async def _search(
                 **fields,
             )
 
+        # Read before enrichment or origin ordering can replace the result dictionary.
+        weak_match = results.get("weak_match")
+        primary_incomplete = results.get("_primary_incomplete", False)
+        incomplete_filter = bool((tag or date_from or date_to) and results.get("degraded"))
         if not results["documents"][0]:
             empty = {"query": query, "total": 0, "results": [], "search_mode": search_mode}
             text = "No results found."
@@ -2086,10 +2259,17 @@ async def _search(
                 empty["fallback_reason"] = fallback_reason
                 empty["degraded"] = True
                 text = f"No results found. Search mode: FTS fallback ({fallback_reason}); vector embedding was skipped."
-            return ([TextContent(type="text", text=text)], empty)
+            return finish(text, empty)
 
-        with _vector_store_checkout() as store:
-            results = store.enrich_results_with_session_context(results)
+        # Enrichment writes metadata in place. Publish it only after every read succeeds.
+        try:
+            with search_profile.measure("session"), _vector_store_checkout() as store:
+                enriched = dict(results, metadatas=[[meta.copy() for meta in results["metadatas"][0]]])
+                enriched = store.enrich_results_with_session_context(enriched)
+        except (apsw.Error, UnicodeDecodeError):
+            session_enrichment_degraded = True
+        else:
+            results = enriched
         if order == "origin":
             results = _sort_hybrid_results_by_origin(results, num_results)
 
@@ -2129,18 +2309,20 @@ async def _search(
             if order == "origin":
                 structured["order"] = order
                 structured["order_scope"] = _ORIGIN_ORDER_SCOPE
-            formatted_text = format_search_results(
-                query,
-                structured_results,
-                len(structured_results),
-                order=order if order == "origin" else None,
-            )
+            with search_profile.measure("format"):
+                formatted_text = format_search_results(
+                    query,
+                    structured_results,
+                    len(structured_results),
+                    order=order if order == "origin" else None,
+                )
             if search_mode == "fts_fallback":
                 formatted_text = (
                     f"{formatted_text}\n\nSearch mode: FTS fallback ({fallback_reason}); vector embedding was skipped."
                 )
-            return ([TextContent(type="text", text=formatted_text)], structured)
+            return finish(formatted_text, structured)
 
+        format_started = search_profile.now()
         output_parts = [f"## Search Results for: {query}\n"]
         if search_mode == "fts_fallback":
             output_parts.append(f"Search mode: FTS fallback ({fallback_reason}); vector embedding was skipped.")
@@ -2226,9 +2408,16 @@ async def _search(
         if order == "origin":
             structured["order"] = order
             structured["order_scope"] = _ORIGIN_ORDER_SCOPE
-        return ([TextContent(type="text", text="\n".join(output_parts))], structured)
+        search_profile.emit(profile_scope, "format", profile_query_id, search_profile.dur_ms(format_started))
+        return finish("\n".join(output_parts), structured)
 
     except Exception as e:
+        note_failed(e, cut=fallback_reason == "embed_timeout")
+        if card:
+            empty = {"query": query, "total": 0, "results": []}
+            if fallback_reason:
+                empty.update(search_mode="fts_fallback", fallback_reason=fallback_reason, degraded=True)
+            return card.render(empty, detail, order, error=e)
         return _error_result(f"Search error (query='{query[:50]}...'): {str(e)}")
 
 
@@ -2250,7 +2439,7 @@ async def _stats():
             f"FTS5: {fts5_health['severity']} | chunks={fts5_health['chunk_count']:,} "
             f"| fts={fts5_health['fts_count']:,} | desync={fts5_health['desync_pct']:.2f}%"
         )
-        return ([TextContent(type="text", text=output)], structured)
+        return ([_text_content(output)], structured)
     except Exception as e:
         return _error_result(f"Stats error: {str(e)}")
 
@@ -2261,11 +2450,11 @@ async def _list_projects() -> list[TextContent]:
         with _vector_store_checkout() as store:
             stats = store.get_stats()
         if not stats["projects"]:
-            return [TextContent(type="text", text="No projects indexed yet.")]
+            return [_text_content("No projects indexed yet.")]
         output = "## Indexed Projects\n\n"
         for proj in sorted(stats["projects"]):
             output += f"- {proj}\n"
-        return [TextContent(type="text", text=output)]
+        return [_text_content(output)]
     except Exception as e:
         return _error_result(f"Error listing projects: {str(e)}")
 
@@ -2293,7 +2482,7 @@ async def _context(
         if result.get("error"):
             return _error_result(f"Unknown chunk_id '{chunk_id[:20]}...'. Use chunk_id from brainlayer_search results.")
         if not result.get("context"):
-            return [TextContent(type="text", text="No context available for this chunk.")]
+            return [_text_content("No context available for this chunk.")]
         chunks = []
         for chunk in result["context"]:
             chunks.append(
@@ -2307,7 +2496,7 @@ async def _context(
                     "content": chunk.get("content", ""),
                 }
             )
-        return [TextContent(type="text", text=format_recalled_context(chunk_id, chunks))]
+        return [_text_content(format_recalled_context(chunk_id, chunks))]
     except Exception as e:
         return _error_result(f"Context error: {str(e)}")
 
@@ -2317,6 +2506,9 @@ async def _file_timeline(
     project: str | None = None,
     limit: int = 50,
     consumer_scope: Any | None = None,
+    *,
+    omit_empty: bool = False,
+    session_ids: list[str] | None = None,
 ) -> list[TextContent]:
     """Get interaction timeline for a file."""
     try:
@@ -2325,17 +2517,21 @@ async def _file_timeline(
             interactions = store.get_file_timeline(file_path, project=prefilter_project, limit=limit)
         interactions = _filter_rows_for_consumer_scope(interactions, project, consumer_scope)
         if not interactions:
-            return [TextContent(type="text", text=f"No interactions found for '{file_path}'.")]
+            return [] if omit_empty else [_text_content(f"No interactions found for '{file_path}'.")]
+        if session_ids is not None:
+            session_ids.extend(row["session_id"] for row in interactions if row.get("session_id"))
         output_parts = [f"## File Timeline: {file_path}\n", f"Found {len(interactions)} interactions:\n"]
+        output_parts.append("### File History")
         for i, row in enumerate(interactions):
             ts = row.get("timestamp", "?")
             action = row.get("action", "?")
-            session = row.get("session_id", "?")[:8]
+            session = (row.get("session_id") or "?")[:8]
             proj = row.get("project", "?")
             fp = row.get("file_path", file_path)
             output_parts.append(f"{i + 1}. **{action}** `{fp}` at {ts} (session: {session}, project: {proj})")
-        return [TextContent(type="text", text="\n".join(output_parts))]
+        return [_text_content("\n".join(output_parts))]
     except Exception as e:
+        note_failed(e)
         return _error_result(f"File timeline error: {str(e)}")
 
 
@@ -2345,7 +2541,7 @@ async def _operations(session_id: str) -> list[TextContent]:
         with _vector_store_checkout() as store:
             ops = store.get_session_operations(session_id)
         if not ops:
-            return [TextContent(type="text", text=f"No operations for session '{session_id[:8]}...'.")]
+            return [_text_content(f"No operations for session '{session_id[:8]}...'.")]
         output_parts = [f"## Operations: {session_id[:8]}...\n", f"Found {len(ops)} operations:\n"]
         for i, op in enumerate(ops):
             outcome = op.get("outcome", "unknown")
@@ -2353,7 +2549,7 @@ async def _operations(session_id: str) -> list[TextContent]:
             output_parts.append(
                 f"{i + 1}. **{op.get('operation_type', '?')}** -- {op.get('summary') or '?'} [{outcome}] at {ts}"
             )
-        return [TextContent(type="text", text="\n".join(output_parts))]
+        return [_text_content("\n".join(output_parts))]
     except Exception as e:
         return _error_result(f"Operations error: {str(e)}")
 
@@ -2362,6 +2558,9 @@ async def _regression(
     file_path: str,
     project: str | None = None,
     consumer_scope: Any | None = None,
+    *,
+    omit_empty: bool = False,
+    session_ids: list[str] | None = None,
 ) -> list[TextContent]:
     """Analyze a file for regressions."""
     try:
@@ -2370,12 +2569,17 @@ async def _regression(
             result = store.get_file_regression(file_path, project=prefilter_project)
         result = _filter_regression_for_consumer_scope(result, project, consumer_scope)
         if not result["timeline"]:
-            return [TextContent(type="text", text=f"No interactions found for '{file_path}'.")]
+            return [] if omit_empty else [_text_content(f"No interactions found for '{file_path}'.")]
+        if session_ids is not None:
+            session_ids.extend(row["session_id"] for row in result["timeline"][-20:] if row.get("session_id"))
         parts = [f"## Regression Analysis: {file_path}\n", f"Timeline: {len(result['timeline'])} interactions\n"]
+        parts.append("### File History")
+        for row in result["timeline"][-20:]:
+            parts.append(f"**{row['action']}** at {row['timestamp']} (session: {(row.get('session_id') or '?')[:8]})")
         if result["last_success"]:
             ls = result["last_success"]
             parts.append(
-                f"**Last success:** {ls['timestamp']} (session {ls['session_id'][:8]}, branch {ls.get('branch', '?')})\n"
+                f"**Last success:** {ls['timestamp']} (session {(ls['session_id'] or '?')[:8]}, branch {ls.get('branch', '?')})\n"
             )
         else:
             parts.append("**No successful operations found**\n")
@@ -2385,8 +2589,9 @@ async def _regression(
                 ts = (c["timestamp"] or "?")[:19]
                 branch = c.get("branch") or "?"
                 parts.append(f"{i + 1}. {c['action']} at {ts} (branch: {branch})")
-        return [TextContent(type="text", text="\n".join(parts))]
+        return [_text_content("\n".join(parts))]
     except Exception as e:
+        note_failed(e)
         return _error_result(f"Regression error: {str(e)}")
 
 
@@ -2402,7 +2607,7 @@ async def _plan_links(
                 ctx = None
         if session_id:
             if not ctx:
-                return [TextContent(type="text", text=f"No context for session '{session_id[:8]}'.")]
+                return [_text_content(f"No context for session '{session_id[:8]}'.")]
             parts = [
                 f"## Session {ctx['session_id'][:8]}\n",
                 f"- Branch: {ctx.get('branch') or '?'}",
@@ -2411,14 +2616,14 @@ async def _plan_links(
                 f"- Phase: {ctx.get('plan_phase') or '(none)'}",
                 f"- Story: {ctx.get('story_id') or '(none)'}",
             ]
-            return [TextContent(type="text", text="\n".join(parts))]
+            return [_text_content("\n".join(parts))]
 
         with _vector_store_checkout() as store:
             sessions = store.get_sessions_by_plan(plan_name=plan_name, project=project)
             stats = store.get_plan_linking_stats()
         if not sessions:
             msg = f"No sessions linked to plan '{plan_name}'." if plan_name else "No plan-linked sessions found."
-            return [TextContent(type="text", text=msg)]
+            return [_text_content(msg)]
 
         title = plan_name or "All Plans"
         parts = [f"## Sessions: {title}\n"]
@@ -2431,9 +2636,28 @@ async def _plan_links(
             started = (s.get("started_at") or "")[:19]
             parts.append(f"- {sid} | {plan}/{phase} | {branch} {pr} | {started}")
         parts.append(f"\nTotal: {stats['linked_sessions']}/{stats['total_sessions']} linked")
-        return [TextContent(type="text", text="\n".join(parts))]
+        return [_text_content("\n".join(parts))]
     except Exception as e:
         return _error_result(f"Plan links error: {str(e)}")
+
+
+async def _run_engine(search, flat_scan: bool):
+    """Run one blocking engine search, off the event loop unless it reads the in-memory copy.
+
+    That copy serves only the thread that loaded it. The helper answers one request
+    at a time on one thread, so there a worker thread would only make this search, and
+    the next one, load the whole copy again.
+    """
+    if not flat_scan:
+        return await asyncio.get_running_loop().run_in_executor(None, contextvars.copy_context().run, search)
+    try:
+        return search()
+    except apsw.SchemaChangeError as exc:
+        # This thread's reader is long-lived, so it can meet a schema change. _search retries it once too.
+        if "vtable constructor failed:" not in str(exc).lower():
+            raise
+        logger.warning("Search FTS constructor schema change, retrying once")
+        return search()
 
 
 async def _think(
@@ -2443,22 +2667,22 @@ async def _think(
     include_audit: bool = False,
     agent_id: str | None = None,
     consumer_scope: Any | None = None,
+    flat_scan: bool = False,
 ):
     """Execute think -- retrieve relevant memories for current task."""
     try:
         from ..engine import think
 
         model = _get_embedding_model()
-        loop = asyncio.get_running_loop()
 
         def _embed(text: str) -> list[float]:
-            return model.embed_query(text)
+            with search_profile.measure("embed"):
+                return model.embed_query(text)
 
         normalized_project = _normalize_project_name(project)
         prefilter_project = _prefilter_project_for_consumer_scope(normalized_project, consumer_scope)
         with _vector_store_checkout() as store:
-            result = await loop.run_in_executor(
-                None,
+            result = await _run_engine(
                 lambda: think(
                     context=context,
                     store=store,
@@ -2469,9 +2693,12 @@ async def _think(
                     agent_id=agent_id,
                     consumer_scope=consumer_scope,
                     warm_rrf=True,
+                    flat_scan=flat_scan,
                 ),
+                flat_scan,
             )
         result = _filter_think_result_for_consumer_scope(result, normalized_project, consumer_scope)
+        note_returned([*result.decisions, *result.patterns, *result.bugs, *result.context])
         structured = {
             "query": result.query,
             "total": result.total,
@@ -2480,8 +2707,9 @@ async def _think(
             "bugs": [_memory_to_dict(i) for i in result.bugs],
             "context": [_memory_to_dict(i) for i in result.context],
         }
-        return ([TextContent(type="text", text=result.format())], structured)
+        return ([_text_content(result.format())], structured)
     except Exception as e:
+        note_failed(e)
         return _error_result(f"Think error: {str(e)}")
 
 
@@ -2493,6 +2721,10 @@ async def _recall(
     include_audit: bool = False,
     agent_id: str | None = None,
     consumer_scope: Any | None = None,
+    flat_scan: bool = False,
+    file_notes_only: bool = False,
+    has_file_history: bool = False,
+    session_ids: list[str] | None = None,
 ):
     """Execute recall -- proactive context retrieval."""
     try:
@@ -2501,15 +2733,16 @@ async def _recall(
         model = _get_embedding_model()
         normalized_project = _normalize_project_name(project)
         prefilter_project = _prefilter_project_for_consumer_scope(normalized_project, consumer_scope)
-        loop = asyncio.get_running_loop()
 
         def _embed(text: str) -> list[float]:
-            return model.embed_query(text)
+            with search_profile.measure("embed"):
+                return model.embed_query(text)
 
         with _vector_store_checkout() as store:
-            result = await loop.run_in_executor(
-                None,
+            result = await _run_engine(
                 lambda: recall(
+                    file_notes_only=file_notes_only,
+                    session_ids=session_ids,
                     store=store,
                     embed_fn=_embed,
                     file_path=file_path,
@@ -2520,9 +2753,12 @@ async def _recall(
                     agent_id=agent_id,
                     consumer_scope=consumer_scope,
                     warm_rrf=True,
+                    flat_scan=flat_scan,
                 ),
+                flat_scan,
             )
         result = _filter_recall_result_for_consumer_scope(result, normalized_project, consumer_scope)
+        note_returned(result.related_chunks)
         structured = {
             "target": result.target,
             "file_history": [
@@ -2545,8 +2781,13 @@ async def _recall(
                 for s in result.session_summaries
             ],
         }
-        return ([TextContent(type="text", text=result.format())], structured)
+        text = result.format()
+        if has_file_history and not result.related_chunks:
+            empty = "No related notes found."
+            text = f"{text}\n\n{empty}" if result.session_summaries else empty
+        return ([_text_content(text)], structured)
     except Exception as e:
+        note_failed(e)
         return _error_result(f"Recall error: {str(e)}")
 
 
@@ -2565,7 +2806,7 @@ async def _sessions(
         with _vector_store_checkout() as store:
             result = sessions(store=store, project=prefilter_project, days=days, limit=limit)
         result = _filter_sessions_for_consumer_scope(result, normalized_project, consumer_scope)
-        return [TextContent(type="text", text=format_sessions(result, days=days))]
+        return [_text_content(format_sessions(result, days=days))]
     except Exception as e:
         return _error_result(f"Sessions error: {str(e)}")
 
@@ -2577,9 +2818,8 @@ async def _session_summary(session_id: str):
             enrichment = store.get_session_enrichment(session_id)
         if not enrichment:
             return [
-                TextContent(
-                    type="text",
-                    text=f"No saved summary for session '{session_id[:8]}...'. Session enrichment has been retired.",
+                _text_content(
+                    f"No saved summary for session '{session_id[:8]}...'. Session enrichment has been retired."
                 )
             ]
         parts = [f"## Session Summary: {session_id[:8]}...\n"]
@@ -2627,7 +2867,7 @@ async def _session_summary(session_id: str):
             parts.append(f"**What failed:** {enrichment['what_failed']}")
         if enrichment.get("topic_tags"):
             parts.append(f"\n**Tags:** {', '.join(enrichment['topic_tags'][:10])}")
-        return [TextContent(type="text", text="\n".join(parts))]
+        return [_text_content("\n".join(parts))]
     except Exception as e:
         return _error_result(f"Session summary error: {str(e)}")
 
@@ -2656,6 +2896,7 @@ async def _current_context(hours: int = 24, project: str | None = None, consumer
                 for s in result.recent_sessions
             ],
         }
-        return ([TextContent(type="text", text=result.format())], structured)
+        return ([_text_content(result.format())], structured)
     except Exception as e:
+        note_failed(e)
         return _error_result(f"Current context error: {str(e)}")

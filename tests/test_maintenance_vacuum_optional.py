@@ -15,6 +15,7 @@ import pytest
 from brainlayer import backup_daily as backup
 from brainlayer import job_alerts, maintenance
 from brainlayer import maintenance_calendar as calendar
+from tests import test_service_supervisor as native_tests
 from tests.test_maintenance_calendar import control, native  # noqa: F401
 from tests.test_maintenance_wal_reclaim import weekly  # noqa: F401
 from tests.test_weekly_local_gate import local_lane  # noqa: F401
@@ -68,8 +69,8 @@ def test_r1_snapshot_reuse_preserves_weekly_vacuum_gate(
     if age_hours > 6:
         # A new attempted_at cannot freshen old bytes or authorize an overwrite.
         before = archive.read_bytes()
-        with pytest.raises(FileExistsError):
-            backup.run_backup(**local_lane, phase="snapshot")
+        result = backup.run_backup(**local_lane, phase="snapshot")
+        assert result["message"] == "already backed up today"
         assert archive.read_bytes() == before
         capsys.readouterr()
         assert maintenance.main(["--full"]) == 75
@@ -194,7 +195,12 @@ def test_freelist_threshold_is_inclusive_and_configurable(weekly, monkeypatch, r
 def test_consecutive_nights_retry_weekly_then_select_light_and_keep_upload_input(
     request, local_lane, local_clock, monkeypatch, capsys, tmp_path
 ):
-    request.getfixturevalue("control")
+    _, _, query, _ = request.getfixturevalue("control")
+
+    def services_started():
+        services = query()["components"].values()
+        return all(s["pid"] or s["paused"] or not s["configured"] for s in services)
+
     clock = [dt.datetime(2026, 10, 11, 4, 30)]
     state_dir = tmp_path / "calendar"
     config = maintenance.MaintenanceConfig(
@@ -241,6 +247,9 @@ def test_consecutive_nights_retry_weekly_then_select_light_and_keep_upload_input
 
     monkeypatch.setattr(calendar, "_execute_step", execute)
     for day in (11, 12, 13):
+        # A service that is just starting holds the shared lock, and a hold then gives up at once.
+        # Real nights are a day apart; these are milliseconds apart, so wait for the restarts.
+        native_tests.eventually(services_started)
         clock[0] = clock[0].replace(day=day)
         local_clock("UTC", clock[0])
         selected.clear()

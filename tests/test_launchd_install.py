@@ -440,7 +440,7 @@ def test_rollback_without_transaction_is_noop(inputs, monkeypatch, capsys, archi
 def test_archive_pattern_matches_pr_b_in_bash_and_python():
     pattern = r"\.archive-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}"
     assert f"BRAINLAYER_ARCHIVE_PATTERN='^{pattern}$'" in (ROOT / "scripts/launchd/install.sh").read_text()
-    for module, variable in [("launchd_revert", "p"), ("launchd_consolidation", "archive")]:
+    for module, variable in [("launchd_revert", "p"), ("migration_custody", "archive")]:
         assert f're.fullmatch(r"{pattern}", {variable}.name)' in (ROOT / f"src/brainlayer/{module}.py").read_text()
 
 

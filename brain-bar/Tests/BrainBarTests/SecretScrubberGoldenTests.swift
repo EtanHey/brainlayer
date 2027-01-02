@@ -51,18 +51,39 @@ final class SecretScrubberGoldenTests: XCTestCase {
     }
 
     // The fixture writes any run of 16+ identical characters as {{c*N}}, so no
-    // token-shaped literal is committed. tests/test_secret_scrub_golden.py
-    // expands it the same way.
+    // token-shaped literal is committed, and the readable middle of a web token as
+    // {{claims:issuer/role}}. A signer may also write it indented: Supabase's own key generator
+    // does. tests/test_secret_scrub_golden.py expands them all the same way.
+    private static let claimForms = [
+        ("claims", #"{"iss":"ISSUER","role":"ROLE"}"#),
+        ("claims-indented", "{\n    \"iss\": \"ISSUER\",\n    \"role\": \"ROLE\"\n}"),
+        ("claims-spaced", "{  \n    \"iss\": \"ISSUER\",\n    \"role\": \"ROLE\"\n}"),
+    ]
+
     private static func expand(_ text: String) -> String {
-        let pattern = try! NSRegularExpression(pattern: #"\{\{([A-Za-z0-9])\*(\d+)\}\}"#)
+        var runs = text
+        for (marker, form) in claimForms {
+            runs = replacing(#"\{\{\#(marker):([a-z-]+)/([a-z_]+)\}\}"#, in: runs) { issuer, role in
+                let body = form.replacingOccurrences(of: "ISSUER", with: issuer).replacingOccurrences(of: "ROLE", with: role)
+                return Data(body.utf8).base64EncodedString()
+                    .replacingOccurrences(of: "+", with: "-")
+                    .replacingOccurrences(of: "/", with: "_")
+                    .replacingOccurrences(of: "=", with: "")
+            }
+        }
+        return replacing(#"\{\{([A-Za-z0-9])\*(\d+)\}\}"#, in: runs) { character, count in
+            String(repeating: character, count: Int(count) ?? 0)
+        }
+    }
+
+    private static func replacing(_ regex: String, in text: String, with make: (String, String) -> String) -> String {
+        let pattern = try! NSRegularExpression(pattern: regex)
         let source = text as NSString
         var output = ""
         var cursor = 0
         for match in pattern.matches(in: text, range: NSRange(location: 0, length: source.length)) {
             output += source.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
-            let character = source.substring(with: match.range(at: 1))
-            let count = Int(source.substring(with: match.range(at: 2))) ?? 0
-            output += String(repeating: character, count: count)
+            output += make(source.substring(with: match.range(at: 1)), source.substring(with: match.range(at: 2)))
             cursor = match.range.location + match.range.length
         }
         output += source.substring(from: cursor)
@@ -114,6 +135,92 @@ final class SecretScrubberGoldenTests: XCTestCase {
         let started = Date()
         _ = SecretScrubber.scrub(text)
         XCTAssertLessThan(Date().timeIntervalSince(started), 2.0)
+    }
+
+    func testHexAssignmentRangePreservesLabelAndPunctuation() {
+        let value = String(repeating: "a12cB78d", count: 5)
+        let prefix = "🔒 Client Secret: "
+        let result = SecretScrubber.scrub(prefix + value + ".")
+        XCTAssertEqual(result.text, prefix + "[REDACTED:assignment].")
+        XCTAssertEqual(result.redactions.first?.start, prefix.utf16.count)
+        XCTAssertEqual(result.redactions.first?.end, prefix.utf16.count + value.utf16.count)
+    }
+
+    func testEscapedLabelRunsAreFast() {
+        let units = [
+            ("providers", "api_key=ntn_" + String(repeating: "0", count: 46) + ":token="),
+            ("hyphens", "key-"), ("slashes", "\\"), ("quotes", "\\\""),
+            ("labels", "key\\\""), ("separators", "k_key\\\": "),
+            ("end-slash", "key\\"), ("three-slashes", "k_key" + String(repeating: "\\", count: 3)),
+        ]
+        let size = 128 * 1024
+        for (name, unit) in units {
+            let text = String(String(repeating: unit, count: size / unit.count + 1).prefix(size))
+            let started = Date()
+            _ = SecretScrubber.scrub(text)
+            let elapsed = Date().timeIntervalSince(started)
+            print("128 KiB scrub \(name) \(elapsed) seconds")
+            XCTAssertLessThan(elapsed, 2.0, name)
+        }
+    }
+
+    func testNamesCodeReferencesAndBotTokensAreFast() {
+        let units = [
+            ("", "stable_key=review:quiet-winter-garden:project-checklist "),
+            ("", "stable_key=abcd1-efgh2-ijkl3-mnop4-qrst5 "),
+            ("stable_key=", "quiet-winter-"),
+            ("", "stable_key=" + String(repeating: "AbcDef", count: 13) + " "),
+            ("api_key=process.env.", "ABCD_"),
+            ("", "0123456789:"),
+            ("", "0123456789:" + String(repeating: "A", count: 36)),
+            ("", "0123456789:AA"),
+            ("", "key=aB3dE5gH7jK9mN1p:0123456789:AA" + String(repeating: "0", count: 33) + " "),
+        ]
+        let size = 256 * 1024
+        for (prefix, unit) in units {
+            let text = String((prefix + String(repeating: unit, count: size / unit.count + 1)).prefix(size))
+            let started = Date()
+            _ = SecretScrubber.scrub(text)
+            XCTAssertLessThan(Date().timeIntervalSince(started), 2.0, unit)
+        }
+    }
+
+    func testWebTokenRunsAreFast() {
+        let run = String(repeating: "eyJ", count: 170)
+        let size = 128 * 1024
+        for unit in ["eyJ", "eyJaaaaaaaa.eyJ", run + ".", run + "." + String(repeating: "eyJ", count: 680) + "!"] {
+            let text = String(String(repeating: unit, count: size / unit.count + 1).prefix(size))
+            let started = Date()
+            _ = SecretScrubber.scrub(text)
+            let elapsed = Date().timeIntervalSince(started)
+            print("128 KiB web token runs of \(unit.count) \(elapsed) seconds")
+            XCTAssertLessThan(elapsed, 2.0, "runs of \(unit.count)")
+        }
+        let token = "eyJhbGciOiJIUzI1NiJ9.eyJhYWFhYWFhYWFh." + String(repeating: "a", count: 1_048_576)
+        XCTAssertEqual(SecretScrubber.scrub(token).providers, [])
+    }
+
+    func testLongAssignmentsAcrossWindows() {
+        let unit = "abcdefghijklmnopqrstuvwxyzABCDEF"
+        let value = String(repeating: unit, count: 32_768)
+        let line = "api_key=\"" + String(repeating: unit, count: 40) + "\""
+        let stride = SecretScrubber.maxScanUnits - SecretScrubber.windowOverlapUnits
+        let gap = String(repeating: " ", count: stride - line.utf16.count)
+        for count in [4, 8, 16] {
+            let prefix = String(repeating: " ", count: 130_000)
+            let input = prefix + Array(repeating: line, count: count).joined(separator: gap)
+            let expected = prefix + Array(repeating: "api_key=\"[REDACTED:assignment]\"", count: count).joined(separator: gap)
+            let started = Date()
+            let result = SecretScrubber.scrub(input)
+            print("scrub \(count) window edges \(Date().timeIntervalSince(started)) seconds")
+            XCTAssertTrue(result.text == expected)
+            XCTAssertEqual(result.redactions.count, count)
+        }
+        let started = Date()
+        let result = SecretScrubber.scrub("api_key=" + value)
+        print("scrub 1 MiB value \(Date().timeIntervalSince(started)) seconds")
+        XCTAssertTrue(result.text == "api_key=[REDACTED:assignment]")
+        XCTAssertEqual(SecretScrubber.scrub(result.text).text, result.text)
     }
 
     func testThousandsOfFindingsAreFast() {

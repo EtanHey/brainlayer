@@ -18,6 +18,17 @@ from tests.drive_listing_assertions import (
 )
 
 
+def _md5(path: Path | str) -> str:
+    """What Drive answers for an object that arrived whole."""
+    return hashlib.md5(Path(path).read_bytes()).hexdigest()
+
+
+def _sent_md5(home: Path) -> str:
+    """The checksum Drive lists for the one archive that was sent."""
+    receipts = json.loads((home / "state.json").read_text())["drive_archives"].values()
+    return next(iter(receipts))["archive_md5"]
+
+
 def test_real_jsonl_receipt_shapes_pin_legacy_and_current() -> None:
     fixture = Path(__file__).parent / "fixtures/observability/logs/healthy-dev/jsonl-backup.log"
     receipts = [json.loads(line) for line in fixture.read_text(encoding="utf-8").splitlines()]
@@ -82,17 +93,17 @@ def test_crash_partial_is_reported_and_preserved_without_coverage_proof(tmp_path
 
 def test_cleanup_removes_only_old_owned_temp_files_when_lock_is_free(tmp_path, capsys):
     import os
-    import time
 
     from brainlayer import jsonl_backup
 
+    now = jsonl_backup.time.time()
     old = tmp_path / ".claude-jsonl-2026-09-14.tar.gz.sxftirr4.tmp"
     fresh = tmp_path / ".claude-jsonl-2026-09-30.tar.gz.fresh.tmp"
     other = tmp_path / "unrelated.tmp"
     for path in (old, fresh, other):
         path.write_bytes(b"fixture")
-        os.utime(path, (time.time(), time.time()))
-    os.utime(old, (time.time() - 9 * 86400, time.time() - 9 * 86400))
+        os.utime(path, (now, now))
+    os.utime(old, (now - 9 * 86400,) * 2)
     jsonl_backup._cleanup_stale_staging_temps(tmp_path, older_than_days=7)
     assert not old.exists()
     assert fresh.exists() and other.exists()
@@ -102,13 +113,13 @@ def test_cleanup_removes_only_old_owned_temp_files_when_lock_is_free(tmp_path, c
 def test_cleanup_preserves_old_temp_when_backup_lock_is_held(tmp_path):
     import fcntl
     import os
-    import time
 
     from brainlayer import jsonl_backup
 
+    now = jsonl_backup.time.time()
     old = tmp_path / ".claude-jsonl-2026-09-14.tar.gz.sxftirr4.tmp"
     old.write_bytes(b"fixture")
-    os.utime(old, (time.time() - 9 * 86400, time.time() - 9 * 86400))
+    os.utime(old, (now - 9 * 86400,) * 2)
     with (tmp_path / ".jsonl-backup.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         jsonl_backup._cleanup_stale_staging_temps(tmp_path, older_than_days=7)
@@ -123,7 +134,12 @@ def _mock_drive_success(jsonl_backup, monkeypatch, uploads: list[Path] | None = 
     def upload(path, *args, **kwargs):  # noqa: ARG001
         if uploads is not None:
             uploads.append(Path(path))
-        return {"id": "drive-id", "name": Path(path).name, "size": str(Path(path).stat().st_size)}
+        return {
+            "id": "drive-id",
+            "name": Path(path).name,
+            "size": str(Path(path).stat().st_size),
+            "md5Checksum": _md5(path),
+        }
 
     monkeypatch.setattr(jsonl_backup.backup_daily, "upload_file_to_drive_raw", upload)
     monkeypatch.setattr(jsonl_backup.backup_daily, "verify_drive_upload", lambda *args, **kwargs: None)
@@ -143,7 +159,7 @@ def test_jsonl_drive_calls_follow_backup_daily_signatures(tmp_path, monkeypatch)
     monkeypatch.setattr(jsonl_backup.backup_daily, "ensure_drive_folder_chain", lambda *args: "folder-id")
     upload = create_autospec(
         jsonl_backup.backup_daily.upload_file_to_drive_raw,
-        return_value={"id": "drive-id", "md5Checksum": "abc123"},
+        side_effect=lambda path, *args, **kwargs: {"id": "drive-id", "md5Checksum": _md5(path)},
     )
     verify = create_autospec(jsonl_backup.backup_daily.verify_drive_upload, return_value=None)
     monkeypatch.setattr(jsonl_backup.backup_daily, "upload_file_to_drive_raw", upload)
@@ -360,6 +376,7 @@ def test_jsonl_retention_opt_in_trashes_drive_objects_and_never_hard_deletes(tmp
             "id": "new-id",
             "name": Path(path).name,
             "size": str(Path(path).stat().st_size),
+            "md5Checksum": _md5(path),
         },
     )
     before = snapshot_non_trashed_drive_ids(service, folder_id="folder-id")
@@ -498,7 +515,7 @@ def test_jsonl_retention_invariant_is_a_ci_guard_not_only_a_behavior_fixture():
             "coverage must read the recorded archive md5 from persisted state",
         ),
         (
-            "recorded_hash == _sha256_file(candidate.path)",
+            "recorded_hash == _source_sha256(candidate)",
             "recorded_hash != _sha256_file(candidate.path)",
             "coverage must compare the live source bytes with the archived source digest",
         ),
@@ -608,31 +625,35 @@ def _state_matches(entry, candidate, surviving_archives=None):
             state_path,
             _update_state_for_uploaded(
                 state,
-                changed,
+                proven,
                 archive_path.name,
                 archive_id=file_id,
                 archive_md5=uploaded.get("md5Checksum"),
-                digests=bundle_digests,
+                digests={**bundle.digests, **bundle.live_digests},
+                archived_at=now if resume is None else resume.stat().st_mtime,
+                logins=bundle.logins,
                 # An active source was deliberately omitted from this bootstrap.
                 # Leave the global marker unset so the next run seeds that source.
                 icloud_dir=icloud_dir,
                 icloud_copy=result.get("icloud_copy"),
-                clear_icloud_verification=bool(icloud_bootstrap_pending and active),
+                clear_icloud_verification=icloud_seed_incomplete,
             ),
         )
 """
     constructed_state_block = """        uploaded_state = _update_state_for_uploaded(
             state,
-            changed,
+            proven,
             archive_path.name,
             archive_id=file_id,
             archive_md5=uploaded.get("md5Checksum"),
-            digests=bundle_digests,
+            digests={**bundle.digests, **bundle.live_digests},
+            archived_at=now if resume is None else resume.stat().st_mtime,
+            logins=bundle.logins,
             # An active source was deliberately omitted from this bootstrap.
             # Leave the global marker unset so the next run seeds that source.
             icloud_dir=icloud_dir,
             icloud_copy=result.get("icloud_copy"),
-            clear_icloud_verification=bool(icloud_bootstrap_pending and active),
+            clear_icloud_verification=icloud_seed_incomplete,
         )
 """
     assert persisted_state_block in source
@@ -955,7 +976,7 @@ def test_concurrent_jsonl_backups_serialize_creation_through_state_persistence(t
             "id": f"drive-{len(uploads)}",
             "name": Path(file_path).name,
             "size": str(Path(file_path).stat().st_size),
-            "md5Checksum": f"md5-{len(uploads)}",
+            "md5Checksum": _md5(file_path),
         }
         surviving.append(uploaded)
         return uploaded
@@ -1027,12 +1048,13 @@ def test_run_jsonl_backup_uploads_incremental_bundle_verifies_and_enqueues_summa
             "id": "drive-jsonl-id",
             "name": Path(file_path).name,
             "size": str(Path(file_path).stat().st_size),
-            "md5Checksum": "md5-jsonl",
+            "md5Checksum": _md5(file_path),
         }
 
-    def fake_prune(service, *, folder_parts, retention_policy):  # noqa: ARG001
+    def fake_prune(service, *, folder_parts, retention_policy, before_trash):  # noqa: ARG001
+        before_trash({"old-id"})
         pruned.append(retention_policy.keep_latest)
-        return ["claude-jsonl-2026-05-01.tar.gz"]
+        return [("old-id", "claude-jsonl-2026-05-01.tar.gz")]
 
     monkeypatch.setattr(jsonl_backup.backup_daily, "upload_file_to_drive_raw", fake_upload)
     monkeypatch.setattr(jsonl_backup, "_prune_drive_backups_to_trash", fake_prune)
@@ -1050,11 +1072,12 @@ def test_run_jsonl_backup_uploads_incremental_bundle_verifies_and_enqueues_summa
 
     assert uploads == [tmp_path / "staging" / "claude-jsonl-2026-06-05.tar.gz"]
     assert pruned == [30]
+    assert result["retention_deleted"] == ["claude-jsonl-2026-05-01.tar.gz"]
     assert result["status"] == "uploaded"
     assert result["uploaded"] is True
     assert result["verified"] is True
     assert result["archive_id"] == "drive-jsonl-id"
-    assert result["md5Checksum"] == "md5-jsonl"
+    assert result["md5Checksum"] == _md5(uploads[0])
     assert set(result) == {
         "already_covered_files",
         "append_snapshot_file_count",
@@ -1062,20 +1085,32 @@ def test_run_jsonl_backup_uploads_incremental_bundle_verifies_and_enqueues_summa
         "archive_id",
         "archive_listing_count",
         "attempted_at",
+        "backlog_remaining_bytes",
+        "backlog_remaining_file_count",
         "bundled_file_count",
+        "bundled_source_bytes",
         "bytes",
         "content_verified_file_count",
         "drive_file",
         "forever_files",
         "forever_uploaded_file_count",
         "gzip_test",
+        "left_out",
+        "left_out_by_folder",
+        "left_out_by_name",
+        "links_and_databases",
+        "links_outside_home",
+        "stores_dated_ahead",
         "local_archive_removed",
         "local_retention_deleted",
         "local_retention_reconciled",
+        "login_tables_left_out",
+        "login_values_left_out",
         "md5Checksum",
         "retention",
         "retention_deleted",
         "retention_mode",
+        "session_coverage_schema",
         "skipped_active_count",
         "source_file_count",
         "status",
@@ -1088,7 +1123,8 @@ def test_run_jsonl_backup_uploads_incremental_bundle_verifies_and_enqueues_summa
     assert result["archive_listing_count"] == 3
     assert result["content_verified_file_count"] == 3
     assert result["skipped_active_count"] == 1
-    assert active.as_posix() not in (tmp_path / "state.json").read_text()
+    recorded = json.loads((tmp_path / "state.json").read_text())
+    assert active.as_posix() not in recorded["files"] and active.as_posix() in recorded["in_use"]
     state = json.loads((tmp_path / "state.json").read_text())
     assert sorted(state["files"]) == sorted(path.as_posix() for path in old_files)
     rows = [json.loads(line) for line in (tmp_path / "jsonl-backup.log").read_text().splitlines()]
@@ -1449,7 +1485,9 @@ def test_pending_icloud_receipt_resolves_without_rebundling(tmp_path, monkeypatc
     resolved = [False]
 
     _mock_drive_success(jsonl_backup, monkeypatch)
-    monkeypatch.setattr(jsonl_backup, "_list_surviving_archives", lambda *args, **kwargs: {"drive-id": None})
+    monkeypatch.setattr(
+        jsonl_backup, "_list_surviving_archives", lambda *args, **kwargs: {"drive-id": _sent_md5(tmp_path)}
+    )
 
     def state_probe(*args, **kwargs):  # noqa: ARG001
         if not resolved[0]:
@@ -2691,7 +2729,9 @@ def test_icloud_bootstrap_with_active_source_does_not_mark_complete(tmp_path, mo
     assert validated_sources == {inactive.as_posix()}
 
     first_archive = state["files"][inactive.as_posix()]["icloud_archive"]
-    monkeypatch.setattr(jsonl_backup, "_list_surviving_archives", lambda *args, **kwargs: {"drive-id": None})
+    monkeypatch.setattr(
+        jsonl_backup, "_list_surviving_archives", lambda *args, **kwargs: {"drive-id": _sent_md5(tmp_path)}
+    )
     second = jsonl_backup.run_backup(
         source_roots=[source_root],
         state_path=state_path,
@@ -2766,7 +2806,7 @@ def test_drive_only_state_update_preserves_prior_icloud_coverage():
     assert updated["icloud_verified"] is True
 
 
-def test_default_source_roots_append_all_agent_cli_transcript_roots(monkeypatch):
+def test_first_twelve_source_rows_are_frozen_because_archives_name_them_by_position(monkeypatch):
     from brainlayer import jsonl_backup
 
     home = Path("/Users/tester")
@@ -2774,7 +2814,7 @@ def test_default_source_roots_append_all_agent_cli_transcript_roots(monkeypatch)
 
     roots = jsonl_backup.default_source_roots()
 
-    assert [(root.path, root.include_globs) for root in roots] == [
+    assert [(root.path, root.include_globs) for root in roots[:12]] == [
         (home / ".claude" / "projects", ("**/*.jsonl",)),
         (home / ".claude-archive", ("**/*.jsonl",)),
         (home / ".codex" / "sessions", ("**/*.jsonl",)),
@@ -2990,9 +3030,11 @@ def test_jsonl_forever_upload_uses_separate_folder_and_rolling_prune_only(tmp_pa
             "id": f"drive-{len(uploaded)}",
             "name": Path(file_path).name,
             "size": str(Path(file_path).stat().st_size),
+            "md5Checksum": _md5(file_path),
         }
 
-    def fake_prune(service, *, folder_parts, retention_policy):  # noqa: ARG001
+    def fake_prune(service, *, folder_parts, retention_policy, before_trash):  # noqa: ARG001
+        before_trash(set())
         pruned_folder_parts.append(list(folder_parts))
         return []
 
@@ -3049,7 +3091,12 @@ def test_jsonl_forever_hashes_the_staged_copy_before_upload(tmp_path, monkeypatc
     def fake_upload(file_path, folder_id, credentials, **kwargs):  # noqa: ARG001
         path = Path(file_path)
         uploaded.append((path, path.read_bytes()))
-        return {"id": f"drive-{len(uploaded)}", "name": path.name, "size": str(path.stat().st_size)}
+        return {
+            "id": f"drive-{len(uploaded)}",
+            "name": path.name,
+            "size": str(path.stat().st_size),
+            "md5Checksum": _md5(path),
+        }
 
     monkeypatch.setattr(jsonl_backup.shutil, "copyfile", fake_copyfile)
     monkeypatch.setattr(jsonl_backup.backup_daily, "upload_file_to_drive_raw", fake_upload)
@@ -3095,7 +3142,12 @@ def test_jsonl_forever_upload_caches_source_folder_lookup_per_root(tmp_path, mon
     def fake_upload(file_path, folder_id, credentials, **kwargs):  # noqa: ARG001
         path = Path(file_path)
         uploaded.append(path)
-        return {"id": f"drive-{len(uploaded)}", "name": path.name, "size": str(path.stat().st_size)}
+        return {
+            "id": f"drive-{len(uploaded)}",
+            "name": path.name,
+            "size": str(path.stat().st_size),
+            "md5Checksum": _md5(path),
+        }
 
     monkeypatch.setattr(jsonl_backup.backup_daily, "ensure_drive_folder_chain", fake_ensure)
     monkeypatch.setattr(jsonl_backup.backup_daily, "upload_file_to_drive_raw", fake_upload)
@@ -3143,9 +3195,15 @@ def test_jsonl_backup_persists_daily_state_when_forever_upload_fails(tmp_path, m
         uploads.append(path)
         if len(uploads) == 2:
             raise RuntimeError("forever failed")
-        return {"id": "daily-drive-id", "name": path.name, "size": str(path.stat().st_size)}
+        return {
+            "id": "daily-drive-id",
+            "name": path.name,
+            "size": str(path.stat().st_size),
+            "md5Checksum": _md5(path),
+        }
 
-    def fake_prune(service, *, folder_parts, retention_policy):  # noqa: ARG001
+    def fake_prune(service, *, folder_parts, retention_policy, before_trash):  # noqa: ARG001
+        before_trash(set())
         pruned_folder_parts.append(list(folder_parts))
         return []
 
@@ -3194,7 +3252,7 @@ def test_run_jsonl_backup_second_run_noops_when_state_covers_files(tmp_path, mon
     def _upload(file_path, folder_id, credentials, **kwargs):
         path = Path(file_path)
         uploads.append(path)
-        obj = {"id": f"drive-{len(uploads)}", "name": path.name, "md5Checksum": f"md5-{len(uploads)}"}
+        obj = {"id": f"drive-{len(uploads)}", "name": path.name, "md5Checksum": _md5(file_path)}
         surviving.append(obj)
         return {**obj, "size": str(path.stat().st_size)}
 
@@ -3294,7 +3352,12 @@ def test_local_only_jsonl_bundle_does_not_advance_upload_state(tmp_path, monkeyp
 
     def fake_upload(file_path, folder_id, credentials, **kwargs):  # noqa: ARG001
         uploads.append(Path(file_path))
-        return {"id": "drive-jsonl-id", "name": Path(file_path).name, "size": str(Path(file_path).stat().st_size)}
+        return {
+            "id": "drive-jsonl-id",
+            "name": Path(file_path).name,
+            "size": str(Path(file_path).stat().st_size),
+            "md5Checksum": _md5(file_path),
+        }
 
     monkeypatch.setattr(jsonl_backup.backup_daily, "upload_file_to_drive_raw", fake_upload)
 
@@ -3383,8 +3446,6 @@ def test_failed_bundle_verification_never_reports_uploaded_status(tmp_path, monk
     source_root = tmp_path / "sessions"
     _write_jsonl(source_root / "changed.jsonl", mtime=now - 3600)
     corrupt = tmp_path / "staging" / "claude-jsonl-2026-09-09.tar.gz"
-    corrupt.parent.mkdir()
-    corrupt.write_bytes(b"not a gzip")
     uploads: list[Path] = []
     monkeypatch.setattr(jsonl_backup.backup_daily, "get_drive_credentials", lambda: object())
     monkeypatch.setattr(jsonl_backup.backup_daily, "build_drive_service", lambda: object())
@@ -3394,7 +3455,12 @@ def test_failed_bundle_verification_never_reports_uploaded_status(tmp_path, monk
         "upload_file_to_drive_raw",
         lambda path, *args, **kwargs: uploads.append(Path(path)),
     )
-    monkeypatch.setattr(jsonl_backup, "create_jsonl_bundle_with_digests", lambda *args, **kwargs: (corrupt, {}, {}))
+
+    def corrupt_bundle(*_args, **_kwargs):
+        corrupt.write_bytes(b"not a gzip")
+        return corrupt, {}, {}
+
+    monkeypatch.setattr(jsonl_backup, "create_jsonl_bundle_with_digests", corrupt_bundle)
 
     result = jsonl_backup.run_backup(
         source_roots=[source_root],
@@ -3552,7 +3618,7 @@ def test_pruned_bundle_uncovers_its_files_instead_of_orphaning_them(tmp_path, mo
     def _upload(file_path, folder_id, credentials, **kwargs):
         p = Path(file_path)
         uploads.append(p)
-        obj = {"id": f"drive-{len(uploads)}", "name": p.name, "md5Checksum": f"md5-{len(uploads)}"}
+        obj = {"id": f"drive-{len(uploads)}", "name": p.name, "md5Checksum": _md5(file_path)}
         surviving.append(obj)
         return {**obj, "size": str(p.stat().st_size)}
 
@@ -3608,7 +3674,7 @@ def _install_drive(monkeypatch, jsonl_backup, uploads, surviving):
     def _upload(file_path, folder_id, credentials, **kwargs):
         path = Path(file_path)
         uploads.append(path)
-        obj = {"id": f"drive-{len(uploads)}", "name": path.name, "md5Checksum": f"md5-{len(uploads)}"}
+        obj = {"id": f"drive-{len(uploads)}", "name": path.name, "md5Checksum": _md5(file_path)}
         surviving.append(obj)
         return {**obj, "size": str(path.stat().st_size)}
 
@@ -3637,7 +3703,7 @@ def test_same_named_replacement_object_does_not_prove_survival(tmp_path, monkeyp
 
     # Original object pruned; a DIFFERENT object with the same name remains.
     surviving.clear()
-    surviving.append({"id": "some-other-object", "name": original_name, "md5Checksum": "md5-1"})
+    surviving.append({"id": "some-other-object", "name": original_name, "md5Checksum": _md5(uploads[0])})
 
     second = jsonl_backup.run_backup(date_stamp="2026-06-06", **kwargs)
     assert second["already_covered_files"] == 0
@@ -3673,7 +3739,8 @@ def test_recorded_digest_describes_the_bundled_bytes_not_a_later_read(tmp_path, 
     digest against the live file, calls it covered, and the archived version is the one
     nobody can recover.
     """
-    from brainlayer import jsonl_backup
+    from brainlayer import jsonl_backup, session_coverage
+    from brainlayer.backup_sources import BackupSourceRoot
 
     now = time.time()
     source_root = tmp_path / "sessions"
@@ -3696,7 +3763,7 @@ def test_recorded_digest_describes_the_bundled_bytes_not_a_later_read(tmp_path, 
         # with identical length and restore its mtime, exactly the window the old code lost.
         target.write_text('{"v":"bbb"}\n', encoding="utf-8")
         os.utime(target, (now - 3600, now - 3600))
-        obj = {"id": f"drive-{len(uploads)}", "name": path.name, "md5Checksum": f"md5-{len(uploads)}"}
+        obj = {"id": f"drive-{len(uploads)}", "name": path.name, "md5Checksum": _md5(file_path)}
         surviving.append(obj)
         return {**obj, "size": str(path.stat().st_size)}
 
@@ -3709,6 +3776,8 @@ def test_recorded_digest_describes_the_bundled_bytes_not_a_later_read(tmp_path, 
     assert recorded == hashlib.sha256(b'{"v":"aaa"}\n').hexdigest(), (
         "digest must be of the bytes placed in the archive, not of a later re-read"
     )
+    report = session_coverage.measure(state, home=tmp_path, roots=[BackupSourceRoot(source_root, tool="test")])
+    assert report["tools"]["test"] == {"on_disk": 1, "in_backup": 0}
 
     second = jsonl_backup.run_backup(date_stamp="2026-06-06", **kwargs)
     assert second["already_covered_files"] == 0, "the unarchived rewrite must not read as covered"
@@ -3762,8 +3831,8 @@ def test_vanished_source_does_not_abort_the_nightly_run(tmp_path, monkeypatch):
 
     real_discover = jsonl_backup._discover_jsonl_candidates
 
-    def _discover_then_vanish(roots):
-        found = real_discover(roots)
+    def _discover_then_vanish(*args):
+        found = real_discover(*args)
         doomed.unlink(missing_ok=True)  # gone after discovery, before coverage hashing
         return found
 

@@ -34,6 +34,10 @@ enum NDProvider {
         let viewBox: CGRect
         let path: String
         let evenOdd: Bool
+
+        func shape(in rect: CGRect) -> Path {
+            NDSVGPath.path(path, viewBox: viewBox, in: rect)
+        }
     }
 
     static func name(_ family: AgentFamily) -> String {

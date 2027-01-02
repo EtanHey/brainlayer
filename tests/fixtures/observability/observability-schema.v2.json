@@ -595,6 +595,10 @@
             },
             "disabled_dir_present": {
               "type": "boolean"
+            },
+            "schedule_state": {
+              "const": "off",
+              "description": "The saved Off setting, installed maintenance plist and loaded service agree. Omitted when deliberate Off has not been measured."
             }
           }
         },

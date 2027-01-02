@@ -1,0 +1,188 @@
+{
+  "sample_now": "2026-12-05T12:00:00+02:00",
+  "list": {
+    "schema": 2,
+    "status": "ok",
+    "jobs": [
+      {
+        "id": "backup-daily",
+        "title": "Back up the database",
+        "cadence": "daily",
+        "weekday": null,
+        "time": "16:30",
+        "enabled": true,
+        "next_run": "2026-12-05T16:30:00+02:00",
+        "source": "setting",
+        "editable": true,
+        "reason": "",
+        "revision": "example-1"
+      },
+      {
+        "id": "jsonl-backup",
+        "title": "Back up sessions",
+        "cadence": "daily",
+        "weekday": null,
+        "time": "18:45",
+        "enabled": true,
+        "next_run": "2026-12-05T18:45:00+02:00",
+        "source": "setting",
+        "editable": true,
+        "reason": "",
+        "revision": "example-2"
+      },
+      {
+        "id": "maintenance-nightly",
+        "title": "Nightly check-up",
+        "cadence": "daily",
+        "weekday": null,
+        "time": "03:15",
+        "enabled": true,
+        "next_run": "2026-12-06T03:15:00+02:00",
+        "source": "setting",
+        "editable": true,
+        "reason": "",
+        "revision": "example-3"
+      },
+      {
+        "id": "maintenance-weekly",
+        "title": "Weekly clean",
+        "cadence": "weekly",
+        "weekday": 7,
+        "time": "04:10",
+        "enabled": true,
+        "next_run": "2026-12-06T04:10:00+02:00",
+        "source": "setting",
+        "editable": true,
+        "reason": "",
+        "revision": "example-4"
+      },
+      {
+        "id": "decay",
+        "title": "Fade old memories",
+        "cadence": "weekly",
+        "weekday": 7,
+        "time": "05:20",
+        "enabled": false,
+        "next_run": null,
+        "source": "setting",
+        "editable": true,
+        "reason": "",
+        "revision": "example-5"
+      },
+      {
+        "id": "repair-fts",
+        "title": "Repair word search",
+        "cadence": "weekly",
+        "weekday": 7,
+        "time": "06:30",
+        "enabled": true,
+        "next_run": "2026-12-06T06:30:00+02:00",
+        "source": "setting",
+        "editable": true,
+        "reason": "",
+        "revision": "example-6"
+      },
+      {
+        "id": "wal-checkpoint",
+        "title": "Tidy up storage",
+        "cadence": "daily",
+        "weekday": null,
+        "time": "02:05",
+        "enabled": true,
+        "next_run": "2026-12-06T02:05:00+02:00",
+        "source": "setting",
+        "editable": true,
+        "reason": "",
+        "revision": "example-7"
+      },
+      {
+        "id": "watch",
+        "title": "Read",
+        "cadence": "always-running",
+        "weekday": null,
+        "time": null,
+        "enabled": null,
+        "next_run": null,
+        "source": null,
+        "editable": false,
+        "reason": "This service runs continuously.",
+        "revision": null
+      },
+      {
+        "id": "hotlane",
+        "title": "Keep search ready",
+        "cadence": "always-running",
+        "weekday": null,
+        "time": null,
+        "enabled": null,
+        "next_run": null,
+        "source": null,
+        "editable": false,
+        "reason": "This service runs continuously.",
+        "revision": null
+      },
+      {
+        "id": "drain",
+        "title": "Save queue",
+        "cadence": "always-running",
+        "weekday": null,
+        "time": null,
+        "enabled": null,
+        "next_run": null,
+        "source": null,
+        "editable": false,
+        "reason": "This service runs continuously.",
+        "revision": null
+      }
+    ]
+  },
+  "save": {
+    "schema": 2,
+    "status": "ok",
+    "job": {
+      "id": "backup-daily",
+      "title": "Back up the database",
+      "cadence": "daily",
+      "weekday": null,
+      "time": "17:00",
+      "enabled": true,
+      "next_run": "2026-12-05T17:00:00+02:00",
+      "source": "setting",
+      "editable": true,
+      "reason": "",
+      "revision": "example-11"
+    }
+  },
+  "stale_save": {
+    "schema": 2,
+    "status": "error",
+    "code": "stale_revision",
+    "reason": "This schedule changed. Review the saved values before saving again.",
+    "job": {
+      "id": "backup-daily",
+      "title": "Back up the database",
+      "cadence": "daily",
+      "weekday": null,
+      "time": "17:00",
+      "enabled": true,
+      "next_run": "2026-12-05T17:00:00+02:00",
+      "source": "setting",
+      "editable": true,
+      "reason": "",
+      "revision": "example-11"
+    }
+  },
+  "unavailable_list": {
+    "schema": 2,
+    "status": "error",
+    "code": "unavailable",
+    "reason": "The active scheduler could not be read."
+  },
+  "unknown_job": {
+    "schema": 2,
+    "status": "error",
+    "code": "unknown_job",
+    "reason": "This job is unknown.",
+    "job": null
+  }
+}

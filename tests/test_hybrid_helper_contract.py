@@ -33,14 +33,25 @@ def test_brainbar_hybrid_helper_ndjson_contract_accepts_documented_brain_search_
     sitecustomize_dir.mkdir()
     (sitecustomize_dir / "sitecustomize.py").write_text(
         """
+import brainlayer.embeddings as embeddings
 import brainlayer.mcp._shared as shared
 import brainlayer.mcp.search_handler as search_handler
 from mcp.types import TextContent
 
 
 class FakeModel:
+    loaded = False
+
+    def __init__(self, *args, **kwargs):
+        self.model_name = "fake"
+
     def embed_query(self, query):
         return [0.01] * 1024
+
+
+# The helper builds its tiered embedder from brainlayer.embeddings (it runs as __main__).
+embeddings.EmbeddingModel = FakeModel
+embeddings.default_device = lambda: "cpu"
 
 
 class FakeCursor:
@@ -78,7 +89,6 @@ class FakeStore:
         }
 
 
-shared._get_embedding_model = lambda: FakeModel()
 shared._get_search_vector_store = lambda: FakeStore()
 
 
@@ -125,6 +135,8 @@ search_handler._brain_search = fake_brain_search
                 "source": "all",
                 "tag": "contract",
                 "importance_min": 7,
+                "date_from": "2026-05-28T21:00:00.000Z",
+                "date_to": "2026-05-29T20:59:59.999Z",
                 "agent_id": "contract-test-agent",
                 "num_results": 3,
                 "max_results": 9,
@@ -164,6 +176,8 @@ search_handler._brain_search = fake_brain_search
         "agent_id",
         "allow_helper_route",
         "brainbar_helper_fast_profile",
+        "date_from",
+        "date_to",
         "detail",
         "importance_min",
         "max_results",

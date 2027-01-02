@@ -71,7 +71,14 @@ def find_stray_apps(*roots: Path, include_worktrees: bool = True) -> list[Path]:
             raise ValueError(f"Expected a repo/worktree directory: {root}")
         if root.is_relative_to("/Applications"):
             continue
-        for directory, children, files in os.walk(root, followlinks=False, onerror=_raise_walk_error):
+
+        def raise_unless_a_folder_inside_went(error: OSError) -> None:
+            # A second pytest run in the same checkout removes its own temporary cache folder while we walk.
+            # The root itself must be there: a scan that saw nothing is not a clean one.
+            if not isinstance(error, FileNotFoundError) or Path(error.filename) == root:
+                raise error
+
+        for directory, children, files in os.walk(root, followlinks=False, onerror=raise_unless_a_folder_inside_went):
             here = Path(directory)
             in_docs = root.name == "docs.local" or "docs.local" in here.relative_to(root).parts
             for name in children[:]:
@@ -88,10 +95,6 @@ def find_stray_apps(*roots: Path, include_worktrees: bool = True) -> list[Path]:
                 if name.endswith(".app") or (in_docs and is_binary(path)):
                     strays.add(path)
     return sorted(strays)
-
-
-def _raise_walk_error(error: OSError) -> None:
-    raise error
 
 
 if __name__ == "__main__":

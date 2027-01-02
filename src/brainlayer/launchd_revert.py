@@ -10,15 +10,15 @@ import json
 import os
 import plistlib
 import re
-import stat
 import time
 from pathlib import Path
 
 from .consolidation_plan import ALIASES, ARCHIVED, NEW, UNMANAGED, disabled_overrides, read_owned
 from .launchd_consolidation import publication_paths, wait_custody
-from .migration_custody import _write_exclusive, migration_lock, write_new_file
+from .migration_custody import _write_exclusive, migration_archive, migration_lock, write_new_file
 from .migration_journal import archive_replace, recover_staging, sync_directory
 from .migration_runtime import LaunchdRuntime, pid_alive
+from .script_copy_refresh import publish_helpers
 
 
 def revert(home, journal, domain, run, *, alive=pid_alive, clock=time):
@@ -56,15 +56,7 @@ def revert(home, journal, domain, run, *, alive=pid_alive, clock=time):
             return document
         if phase not in {"migrated", "reverting", "reverted"} or document.get("recovery_refusal"):
             raise RuntimeError("migration is not a completed/reverting transaction; reconciliation required")
-        archive = Path(document["archive"])
-        if (
-            archive.parent != agents
-            or not re.fullmatch(r"\.archive-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}", archive.name)
-            or archive.resolve() != archive.absolute()
-            or archive.stat().st_uid != os.getuid()
-            or stat.S_IMODE(archive.stat().st_mode) != 0o700
-        ):
-            raise RuntimeError("migration archive custody changed")
+        archive = migration_archive(agents, document)
         states = document["states"]
         legacy = set(ALIASES) | ARCHIVED
         if not set(states).issubset(legacy | set(NEW)) or not set(NEW).issubset(states):
@@ -197,6 +189,7 @@ def revert(home, journal, domain, run, *, alive=pid_alive, clock=time):
                 wait_custody(path, clock=clock)
             return document
 
+        publish_helpers(home, document.get("legacy_helpers"), restore=True, check_only=True)
         # Persist the ownership handoff before the first bootout. Every subsequent
         # cut re-enters through the same journal; the old archive is never consumed.
         if phase == "migrated":
@@ -228,6 +221,7 @@ def revert(home, journal, domain, run, *, alive=pid_alive, clock=time):
                     raise RuntimeError("published file changed before unlink")
                 path.unlink()
                 sync_directory(path.parent)
+        publish_helpers(home, document.get("legacy_helpers"), restore=True)
         for path, raw in originals.items():
             if not os.path.lexists(path):
                 try:

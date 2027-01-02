@@ -795,6 +795,21 @@ async def test_think_filters_with_expanded_lead_scope(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_file_timeline_shows_a_row_without_a_session(monkeypatch):
+    from brainlayer.mcp.search_handler import _file_timeline
+
+    class FakeStore:
+        def get_file_timeline(self, file_path, project=None, limit=50):  # noqa: ANN001, ARG002
+            return [{"file_path": file_path, "timestamp": "2026-06-01T00:00:00Z", "session_id": None, "action": "edit"}]
+
+    monkeypatch.setattr("brainlayer.mcp.search_handler._get_vector_store", lambda: FakeStore())
+
+    text = _text_parts(await _file_timeline(file_path="src/app.py"))
+    assert "Found 1 interactions" in text
+    assert "(session: ?, project: ?)" in text
+
+
+@pytest.mark.asyncio
 async def test_lead_file_timeline_skips_single_project_prefilter(monkeypatch):
     from brainlayer.mcp.search_handler import _file_timeline
 
@@ -1098,18 +1113,20 @@ async def test_entity_kg_search_receives_consumer_scope(monkeypatch):
     calls = []
 
     class FakeStore:
-        def kg_hybrid_search(self, **kwargs):
-            calls.append(kwargs)
-            return {"chunks": {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}}
+        def has_chunks(self):
+            return True
 
-        def hybrid_search(self, **_kwargs):
+        def hybrid_search(self, **kwargs):
+            calls.append(kwargs)
             return {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
 
     monkeypatch.setattr("brainlayer.mcp.search_handler._helper_route_enabled", lambda: False)
     monkeypatch.setattr("brainlayer.mcp.search_handler._get_vector_store", lambda: FakeStore())
     monkeypatch.setattr("brainlayer.mcp.search_handler._get_embedding_model", lambda: _ScopedEmbeddingModel())
     monkeypatch.setattr("brainlayer.mcp.search_handler._expanded_fts_query", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr("brainlayer.mcp.search_handler._detect_entities", lambda *_args, **_kwargs: [{"name": "RepoA"}])
+    monkeypatch.setattr(
+        "brainlayer.mcp.search_handler._detect_entities", lambda *_args, **_kwargs: [{"name": "RepoA", "id": "e1"}]
+    )
     monkeypatch.setattr("brainlayer.mcp.search_handler._kg_facts_sql", lambda *_args, **_kwargs: [])
 
     await _brain_search(
@@ -1119,5 +1136,6 @@ async def test_entity_kg_search_receives_consumer_scope(monkeypatch):
         allow_helper_route=False,
     )
 
+    assert len(calls) == 1 and calls[0]["entity_id"] is None
     assert calls[0]["consumer_scope"].project_filter == "repo-a"
     assert calls[0]["consumer_scope"].allow_null_project is False

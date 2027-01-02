@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .number_mask import mask_for_storage
+from .paths import mkdir_runtime_directory
 from .vector_store import VectorStore
 
 CONVENTIONAL_RE = re.compile(
@@ -49,7 +51,7 @@ def get_repos_config_path() -> Path:
 def ensure_repos_config(path: Path | None = None, default_repos: list[str] | None = None) -> Path:
     """Ensure the repos config exists and is valid JSON."""
     target = path or get_repos_config_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(target.parent)
     if not target.exists():
         payload = {"repos": default_repos or []}
         target.write_text(json.dumps(payload, indent=2) + "\n")
@@ -111,6 +113,8 @@ def apply_migration_invalidation(
         return 0
 
     old_pattern, new_pattern = migration
+    literal = old_pattern.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pattern = f"%{literal}%"
     invalidation_id = f"migration-{commit_hash}"
     cursor = store.conn.cursor()
     rowcount = (
@@ -121,12 +125,12 @@ def apply_migration_invalidation(
             invalidated_by = ?
         WHERE invalidated_by IS NULL
           AND (
-                lower(content) LIKE lower(?)
-             OR lower(commit_message) LIKE lower(?)
-             OR lower(COALESCE(tags, '')) LIKE lower(?)
+                lower(content) LIKE lower(?) ESCAPE '\\'
+             OR lower(commit_message) LIKE lower(?) ESCAPE '\\'
+             OR lower(COALESCE(tags, '')) LIKE lower(?) ESCAPE '\\'
           )
         """,
-            (invalidation_id, f"%{old_pattern}%", f"%{old_pattern}%", f"%{old_pattern}%"),
+            (invalidation_id, pattern, pattern, pattern),
         )
         .getconnection()
         .changes()
@@ -158,6 +162,8 @@ def learn_git_history(store: VectorStore, repos: list[Path], since: str = "30d")
                 skipped += 1
                 continue
 
+            # Once, so the memory, its search copy and the migration row all agree.
+            commit = {**commit, "message": mask_for_storage(commit["message"])}
             parsed = parse_commit_message(commit["message"])
             importance = 7.0 if parsed.memory_type == "migration" else 5.0
             cursor.execute(

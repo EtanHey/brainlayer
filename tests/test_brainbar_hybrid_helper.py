@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import threading
@@ -8,13 +9,20 @@ from pathlib import Path
 import pytest
 from mcp.types import CallToolResult, TextContent
 
-from brainlayer.brainbar_hybrid_helper import HybridSearchHelper
+from brainlayer.brainbar_hybrid_helper import HybridSearchHelper, TieredEmbedder
+
+
+@pytest.fixture(autouse=True)
+def _clear_rerank_switch(monkeypatch):
+    monkeypatch.delenv("BRAINLAYER_RERANK", raising=False)
 
 
 def test_warm_preloads_embedding_without_running_hybrid_search(monkeypatch, tmp_path):
     calls = []
 
     class FakeModel:
+        loaded = False
+
         def embed_query(self, text):
             calls.append(("embed_query", text))
             return [0.1, 0.2, 0.3]
@@ -24,10 +32,13 @@ def test_warm_preloads_embedding_without_running_hybrid_search(monkeypatch, tmp_
             calls.append(("hybrid_search", kwargs))
             raise AssertionError("warmup must not run a full hybrid search")
 
-    monkeypatch.setattr("brainlayer.mcp._shared._get_embedding_model", lambda: FakeModel())
     monkeypatch.setattr("brainlayer.mcp._shared._get_search_vector_store", lambda: FakeStore())
 
-    helper = HybridSearchHelper(socket_path=tmp_path / "helper.sock", db_path=tmp_path / "test.db")
+    helper = HybridSearchHelper(
+        socket_path=tmp_path / "helper.sock",
+        db_path=tmp_path / "test.db",
+        embedder_factory=lambda idle_s: TieredEmbedder(idle_s, active=FakeModel(), idle=FakeModel()),
+    )
     helper.warm()
 
     assert calls == [("embed_query", "brainbar hybrid helper warmup")]
@@ -36,11 +47,11 @@ def test_warm_preloads_embedding_without_running_hybrid_search(monkeypatch, tmp_
 def test_status_reports_helper_readiness(tmp_path):
     helper = HybridSearchHelper(socket_path=tmp_path / "helper.sock", db_path=tmp_path / "brain.db")
 
-    assert helper._handle_request({"method": "status"}) == {"ok": True, "ready": False}
+    assert helper._handle_request({"method": "status"}) == {"ok": True, "ready": False, "rerank": {"state": "absent"}}
 
     helper._ready = True
 
-    assert helper._handle_request({"method": "status"}) == {"ok": True, "ready": True}
+    assert helper._handle_request({"method": "status"}) == {"ok": True, "ready": True, "rerank": {"state": "absent"}}
 
 
 def test_helper_does_not_bind_socket_until_warm_finishes(tmp_path):
@@ -80,6 +91,8 @@ def test_warm_does_not_sleep_for_hybrid_search_retries(monkeypatch, tmp_path):
     calls = []
 
     class FakeModel:
+        loaded = False
+
         def embed_query(self, text):
             calls.append(("embed_query", text))
             return [0.1, 0.2, 0.3]
@@ -89,10 +102,13 @@ def test_warm_does_not_sleep_for_hybrid_search_retries(monkeypatch, tmp_path):
             calls.append(kwargs)
             raise AssertionError("warmup must not retry a full hybrid search")
 
-    monkeypatch.setattr("brainlayer.mcp._shared._get_embedding_model", lambda: FakeModel())
     monkeypatch.setattr("brainlayer.mcp._shared._get_search_vector_store", lambda: FakeStore())
 
-    helper = HybridSearchHelper(socket_path=tmp_path / "helper.sock", db_path=tmp_path / "test.db")
+    helper = HybridSearchHelper(
+        socket_path=tmp_path / "helper.sock",
+        db_path=tmp_path / "test.db",
+        embedder_factory=lambda idle_s: TieredEmbedder(idle_s, active=FakeModel(), idle=FakeModel()),
+    )
     helper.warm()
 
     assert calls == [("embed_query", "brainbar hybrid helper warmup")]
@@ -125,6 +141,7 @@ def test_helper_routes_brain_search_to_python_mcp_with_source_all_default(monkey
         }
     )
 
+    assert response["metadata"].pop("ms")["t"] >= 0
     assert response == {
         "ok": True,
         "text": "hybrid result manual-a0b8a",
@@ -132,7 +149,8 @@ def test_helper_routes_brain_search_to_python_mcp_with_source_all_default(monkey
             "structuredContent": {
                 "query": "techgym speakers workshop",
                 "results": [{"chunk_id": "manual-a0b8a"}],
-            }
+            },
+            "limits": ["speakers-workshop", None, None, None, 8],
         },
     }
     assert calls == [
@@ -189,12 +207,66 @@ def test_helper_preserves_brain_search_mcp_error(monkeypatch, tmp_path):
     helper = HybridSearchHelper(socket_path=tmp_path / "helper.sock", db_path=tmp_path / "test.db")
     response = helper._handle_request({"method": "brain_search", "arguments": {"query": "x"}})
 
+    assert response["metadata"].pop("ms")["t"] >= 0
     assert response == {
         "ok": True,
         "text": "Invalid detail='verbose'",
         "metadata": {},
         "isError": True,
     }
+
+
+@pytest.mark.parametrize("via_helper", [True, False])
+@pytest.mark.parametrize("failing", ["first", "second", "both", "neither"])
+@pytest.mark.parametrize(
+    "query, first, second",
+    [
+        ("harbour.py", "_file_timeline", "_recall"),
+        ("broke harbour.py", "_regression", "_recall"),
+        ("what am I working on", "_current_context", "_think"),
+    ],
+)
+def test_one_failed_lookup_leaves_the_other_ones_answer(
+    query, first, second, failing, via_helper, monkeypatch, tmp_path
+):
+    from brainlayer.mcp import _shared, search_handler
+
+    asked = []
+
+    def lookup(name, position):
+        async def answer(**_):
+            asked.append(name)
+            if failing in (position, "both"):
+                return _shared._error_result(f"{name} error: disk is full")
+            content = [_shared._text_content(f"{position} answer")]
+            return content if name in ("_file_timeline", "_regression") else (content, {"results": []})
+
+        return answer
+
+    monkeypatch.setattr(search_handler, first, lookup(first, "first"))
+    monkeypatch.setattr(search_handler, second, lookup(second, "second"))
+    if via_helper:
+        helper = HybridSearchHelper(socket_path=tmp_path / "helper.sock", db_path=tmp_path / "test.db")
+        response = helper._handle_request({"method": "brain_search", "arguments": {"query": query}})
+        assert response["ok"] is True
+        error = response.get("isError", False)
+        text = response["text"]
+    else:
+        result = asyncio.run(search_handler._brain_search(query=query, allow_helper_route=False))
+        error = isinstance(result, CallToolResult) and result.is_error
+        text = "\n".join(block.text for block in (result.content if error else result))
+
+    assert asked == [first, second]
+    assert error == (failing == "both")
+    if failing == "both":
+        assert text == f"{first} error: disk is full"
+    elif failing == "neither":
+        assert text == "first answer\nsecond answer"
+    else:
+        answer, notice = text.split("\n")
+        assert answer == ("second answer" if failing == "first" else "first answer")
+        assert "try again" in notice.lower()
+        assert "disk" not in notice and "_" not in notice and "harbour" not in notice
 
 
 def test_content_text_extracts_single_dict_text():
@@ -311,3 +383,28 @@ def test_python_mcp_brain_search_never_forwards_a_client_profile_query_id(monkey
     assert "profile_query_id" not in kwargs
     assert "_profile_query_id" not in kwargs
     assert [key for key, value in kwargs.items() if value == client_value] == ["query"]
+
+
+def test_concurrent_request_timings_are_private(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from brainlayer import search_profile
+
+    barrier = Barrier(2)
+    monkeypatch.delenv("BRAINLAYER_SEARCH_PROFILE", raising=False)
+
+    async def fake_search(**kwargs):
+        search_profile.emit("search.helper", "embed", dur_ms=float(kwargs["query"]))
+        barrier.wait(timeout=3)
+        return [], {"results": []}
+
+    monkeypatch.setattr("brainlayer.mcp.search_handler._brain_search", fake_search)
+
+    def run(value):
+        helper = HybridSearchHelper(socket_path=tmp_path / "unused.sock", db_path=tmp_path / "unused.db")
+        return helper._handle_request({"method": "brain_search", "arguments": {"query": str(value)}})
+
+    with ThreadPoolExecutor(2) as pool:
+        answers = list(pool.map(run, [12, 34]))
+    assert [a["metadata"]["ms"]["e"] for a in answers] == [12, 34]

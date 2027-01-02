@@ -488,6 +488,21 @@ def _create_v2_fixture(path):
     return path
 
 
+@pytest.mark.parametrize("version", [1, 2])
+def test_scratch_root_wins_over_title_only_for_scratch(tmp_path, version):
+    from brainlayer.ingest.t3 import T3Reader
+
+    state = _create_v2_fixture(tmp_path / "state.sqlite")
+    with sqlite3.connect(state) as conn:
+        conn.execute("ALTER TABLE projection_projects ADD COLUMN workspace_root TEXT")
+        conn.execute("UPDATE projection_projects SET title='No project', workspace_root='/home/guest/Gits/other'")
+        conn.execute(
+            "UPDATE projection_projects SET workspace_root='/home/guest/.t3/scratch' WHERE project_id='golems'"
+        )
+    threads = T3Reader(state, health_path=None, projection_version=version).read_threads()
+    assert [t.project_name for t in threads] == ["No project", "t3-scratch"]
+
+
 def test_v2_reader_uses_selected_projection_preserves_all_projects_and_waits_for_streaming(tmp_path):
     from brainlayer.ingest.t3 import T3Reader
 
@@ -1039,7 +1054,9 @@ def test_empty_t3_inputs_are_handled_before_embedding_and_budget(tmp_path, monke
         monkeypatch.setattr(
             index_new,
             "scrub_for_storage",
-            lambda text, metadata: ("", metadata) if text == blank else real_scrub(text, metadata),
+            lambda text, metadata, **options: (
+                ("", metadata) if text == blank else real_scrub(text, metadata, **options)
+            ),
         )
     upserted = _spy_upserts(monkeypatch)
     destination = tmp_path / "copy.db"

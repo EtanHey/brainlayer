@@ -95,6 +95,14 @@ def _has_exact_false_rejection(
     return False
 
 
+def _hashes_the_live_source(function: ast.FunctionDef | None) -> bool:
+    """Every return is a digest of the bytes on disk now: the file, or a store with its log."""
+    returned = (
+        [ast.unparse(node.value) for node in ast.walk(function) if isinstance(node, ast.Return)] if function else []
+    )
+    return sorted(returned) == ["_sha256_file(candidate.path)", "session_stores.live_digest(candidate.path)"]
+
+
 def _passes_live_inventory(call: ast.Call) -> bool:
     if any(
         keyword.arg == "surviving_archives"
@@ -144,7 +152,7 @@ def _allowed_coverage_return(node: ast.Return, parents: dict[ast.AST, ast.AST]) 
         return (
             any(isinstance(operator, ast.Eq) for operator in node.value.ops)
             and "recorded_hash" in rendered
-            and "_sha256_file(candidate.path)" in rendered
+            and "_source_sha256(candidate)" in rendered
         )
     if not (isinstance(node.value, ast.Constant) and node.value.value is True):
         return False
@@ -468,9 +476,9 @@ def inspect_jsonl_retention_invariant(source: str, *, backup_daily_source: str) 
     if not _has_reachable_compare(
         state_matches,
         operator=ast.Eq,
-        terms=("recorded_hash", "_sha256_file(candidate.path)"),
+        terms=("recorded_hash", "_source_sha256(candidate)"),
         parents=parents,
-    ):
+    ) or not _hashes_the_live_source(_function(tree, "_source_sha256")):
         errors.append("coverage must compare the live source bytes with the archived source digest")
     if any(
         not _allowed_coverage_return(node, parents)

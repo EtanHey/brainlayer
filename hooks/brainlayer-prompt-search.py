@@ -11,24 +11,30 @@ Output: plain text to stdout (injected as Claude context).
 Target: <500ms total.
 """
 
+# This file runs as a new process before every prompt, and the prompt waits for it. An import
+# that only one route needs sits in that route's function, not here.
+import time
+
+_STARTED = time.monotonic()
+
+import _thread
+import itertools
 import json
-import math
 import os
-import queue
 import re
 import sqlite3
 import sys
-import threading
-import time
 from datetime import datetime, timedelta, timezone
-from hashlib import sha256
 from pathlib import Path
 
-from brainlayer.archive_lifecycle import lifecycle_active_clauses_present
+try:
+    from _sha2 import sha256  # The same digest as hashlib's, without loading OpenSSL.
+except ImportError:
+    from hashlib import sha256
 
 from brainlayer import paths
+from brainlayer.archive_lifecycle import lifecycle_active_clauses_present
 from brainlayer.classify import classify_prompt
-from brainlayer.phonetic import looks_hebrew, phonetic_key, phonetic_tokens
 
 try:
     from brainlayer.source_visibility import hidden_source_class_sql
@@ -65,6 +71,15 @@ def lazy_import_ms():
     return _LAZY["import_ms"]
 
 
+def _phonetic():
+    """brainlayer.phonetic, loaded for a Hebrew word only: its abydos package takes about 30 ms."""
+    started = time.monotonic()
+    from brainlayer import phonetic
+
+    _LAZY["import_ms"] += (time.monotonic() - started) * 1000
+    return phonetic
+
+
 def detect_correction(prompt):
     impl = _LAZY["detect_correction"]
     if impl is None:
@@ -85,7 +100,7 @@ MAX_ADAPTIVE_INJECTION = 3
 MAX_HYBRID_CANDIDATES = 8
 DEGRADED_PREFIX = "⚠️ DEGRADED: BrainLayer"
 DEFAULT_EMBED_TIMEOUT_MS = 1000.0
-HYBRID_IN_FLIGHT = threading.Lock()
+HYBRID_IN_FLIGHT = _thread.allocate_lock()  # What threading.Lock() returns.
 
 
 def degraded_notice(reason):
@@ -97,6 +112,8 @@ def emit_degraded(reason):
 
 
 def embed_timeout_ms():
+    import math
+
     raw = os.environ.get("BRAINLAYER_EMBED_TIMEOUT_MS", str(DEFAULT_EMBED_TIMEOUT_MS))
     try:
         value = float(raw)
@@ -108,6 +125,9 @@ def embed_timeout_ms():
 
 
 def run_with_timeout(func, timeout_ms, *args, **kwargs):
+    import queue
+    import threading
+
     if not HYBRID_IN_FLIGHT.acquire(blocking=False):
         raise TimeoutError("hybrid search already in progress")
 
@@ -550,11 +570,8 @@ _CANONICAL_DB = os.path.expanduser("~/.local/share/brainlayer/brainlayer.db")
 
 def get_db_path():
     env = os.environ.get("BRAINLAYER_DB")
-    if env and os.path.exists(env):
-        return env
-    if os.path.exists(_CANONICAL_DB):
-        return _CANONICAL_DB
-    return None
+    path = os.path.expanduser(env) if env else _CANONICAL_DB
+    return path if os.path.isfile(path) else None
 
 
 def is_deep_mode(prompt_lower):
@@ -671,12 +688,123 @@ def _kg_entity_chunks_has_relation_type(conn):
     return has_column
 
 
-def _load_entity_cache(conn=None):
+INJECT_TYPES = ("person", "company", "agent", "project", "technology", "tool")
+_TYPE_SLOTS = ", ".join("?" * len(INJECT_TYPES))
+_ALL_ENTITIES_SQL = f"SELECT id, name, entity_type FROM kg_entities WHERE entity_type IN ({_TYPE_SLOTS})"
+_ALL_ALIASES_SQL = f"""
+    SELECT a.alias, e.id, e.name, e.entity_type
+    FROM kg_entity_aliases a
+    JOIN kg_entities e ON a.entity_id = e.id
+    WHERE e.entity_type IN ({_TYPE_SLOTS})
+"""
+# When two entities share a name, the first row of the full read wins, and SQLite's choice of
+# index decides which row that is. Each known choice, with the sort key that gives its order.
+_ENTITY_ORDERS = {
+    "SEARCH kg_entities USING INDEX idx_kg_entities_type (entity_type=?)": lambda row: (row[3], row[4]),
+    "SCAN kg_entities": lambda row: row[4],
+}
+_ALIAS_ORDERS = {
+    "SEARCH e USING INDEX idx_kg_entities_type (entity_type=?)"
+    " | SEARCH a USING INDEX idx_kg_alias_entity (entity_id=?)": lambda row: (row[3], row[4], row[5]),
+    "SCAN e | SEARCH a USING INDEX idx_kg_alias_entity (entity_id=?)": lambda row: (row[4], row[5]),
+    "SCAN a USING COVERING INDEX sqlite_autoindex_kg_entity_aliases_1"
+    " | SEARCH e USING INDEX sqlite_autoindex_kg_entities_1 (id=?)": lambda row: (row[0], row[1]),
+}
+# Every character str.split() cuts at, as index ranges: a stored name may start with one.
+_SPACE_RANGES = (
+    ("\t", "\x0e"),
+    ("\x1c", "!"),
+    ("\x85", "\x86"),
+    ("\xa0", "\xa1"),
+    ("\u1680", "\u1681"),
+    ("\u2000", "\u200b"),
+    ("\u2028", "\u202a"),
+    ("\u202f", "\u2030"),
+    ("\u205f", "\u2060"),
+    ("\u3000", "\u3001"),
+)
+_NAME_START = 3
+# Past this many different word starts (a pasted log), one full read is the cheaper look-up.
+_MAX_NAME_STARTS = 500
+_SQL_BATCH = 100
+
+
+def _name_ranges(words):
+    """Index ranges holding every stored name that starts with one of these lower-case words."""
+    ranges = list(_SPACE_RANGES)
+    for start in {word[:_NAME_START] for word in words}:
+        # Outside ASCII only the Kelvin sign lowers to a character a prompt word can hold.
+        cases = [{char, char.upper(), "\u212a"} if char == "k" else {char, char.upper()} for char in start]
+        for chars in itertools.product(*cases):
+            low = "".join(chars)
+            ranges.append((low, low[:-1] + chr(ord(low[-1]) + 1)))
+    return ranges
+
+
+def _batches(items):
+    for index in range(0, len(items), _SQL_BATCH):
+        yield items[index : index + _SQL_BATCH]
+
+
+def _rowids_named_with(conn, table, column, words):
+    """Rows whose name uses only words of the prompt, read from the name index alone."""
+    rowids = set()
+    for batch in _batches(_name_ranges(words)):
+        where = " OR ".join([f"({column} >= ? AND {column} < ?)"] * len(batch))
+        for rowid, name in conn.execute(
+            f"SELECT rowid, {column} FROM {table} WHERE {where}", [bound for pair in batch for bound in pair]
+        ).fetchall():
+            if words.issuperset(name.lower().split()):
+                rowids.add(rowid)
+    return list(rowids)
+
+
+def _names_in_prompt(conn, words, sql, orders, table, column, columns):
+    """The rows of the full read `sql` that this prompt can match, in the order it gives them.
+
+    None when that order is not known: the caller then does the full read.
+    """
+    rows = []
+    for batch in _batches(_rowids_named_with(conn, table, column, words)):
+        slots = ", ".join("?" * len(batch))
+        rows += conn.execute(
+            columns.format(slots=slots, types=_TYPE_SLOTS),
+            (*batch, *INJECT_TYPES),
+        ).fetchall()
+    if len({_normalize_name(row[0]) for row in rows}) < len(rows):
+        plan = " | ".join(step[3] for step in conn.execute(f"EXPLAIN QUERY PLAN {sql}", INJECT_TYPES).fetchall())
+        if plan not in orders:
+            return None
+        rows.sort(key=orders[plan])
+    return rows
+
+
+def _normalize_name(name):
+    return " ".join(str(name).lower().split())
+
+
+def _by_name(rows):
+    """Group (stored name, id, name, type) rows by normalized name; also the longest name in words."""
+    by_name = {}
+    longest = 1
+    for stored, entity_id, name, entity_type, *_ in rows:
+        normalized = _normalize_name(stored)
+        if not normalized:
+            continue
+        by_name.setdefault(normalized, []).append({"id": entity_id, "name": name, "entity_type": entity_type})
+        longest = max(longest, len(normalized.split()))
+    return by_name, longest
+
+
+def _load_entity_cache(conn=None, words=None):
+    """Entity and alias names by normalized name: all of them, or only those `words` can spell."""
     global _ENTITY_CACHE, _ENTITY_CACHE_DB_PATH
 
-    inject_types = ("person", "company", "agent", "project", "technology", "tool")
-    cache_key = _get_connection_cache_key(conn)
-    if _ENTITY_CACHE is not None and _ENTITY_CACHE_DB_PATH == cache_key:
+    db_key = _get_connection_cache_key(conn)
+    if words is not None and len({word[:_NAME_START] for word in words}) > _MAX_NAME_STARTS:
+        words = None
+    cache_key = db_key if words is None else (db_key, words)
+    if _ENTITY_CACHE is not None and _ENTITY_CACHE_DB_PATH in (db_key, cache_key):
         return _ENTITY_CACHE
 
     close_conn = False
@@ -685,50 +813,48 @@ def _load_entity_cache(conn=None):
         close_conn = True
 
     try:
-        entities_by_name = {}
-        aliases_by_name = {}
-        max_name_tokens = 1
-        max_alias_tokens = 1
-
-        for entity_id, name, entity_type in conn.execute(
-            """
-            SELECT id, name, entity_type
-            FROM kg_entities
-            WHERE entity_type IN (?, ?, ?, ?, ?, ?)
-            """,
-            inject_types,
-        ).fetchall():
-            normalized = " ".join(str(name).lower().split())
-            if not normalized:
-                continue
-            entities_by_name.setdefault(normalized, []).append(
-                {"id": entity_id, "name": name, "entity_type": entity_type}
+        entities = aliases = None
+        if words is not None:
+            entities = _names_in_prompt(
+                conn,
+                words,
+                _ALL_ENTITIES_SQL,
+                _ENTITY_ORDERS,
+                "kg_entities",
+                "name",
+                "SELECT name, id, name, entity_type, rowid FROM kg_entities"
+                " WHERE rowid IN ({slots}) AND +entity_type IN ({types})",
             )
-            max_name_tokens = max(max_name_tokens, len(normalized.split()))
+        if entities is None:
+            entities = [
+                (name, entity_id, name, entity_type)
+                for entity_id, name, entity_type in conn.execute(_ALL_ENTITIES_SQL, INJECT_TYPES).fetchall()
+            ]
 
         alias_table_exists = bool(
             conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kg_entity_aliases' LIMIT 1"
             ).fetchall()
         )
-        if alias_table_exists:
-            for alias, entity_id, name, entity_type in conn.execute(
-                """
-                SELECT a.alias, e.id, e.name, e.entity_type
-                FROM kg_entity_aliases a
-                JOIN kg_entities e ON a.entity_id = e.id
-                WHERE e.entity_type IN (?, ?, ?, ?, ?, ?)
-                """,
-                inject_types,
-            ).fetchall():
-                normalized = " ".join(str(alias).lower().split())
-                if not normalized:
-                    continue
-                aliases_by_name.setdefault(normalized, []).append(
-                    {"id": entity_id, "name": name, "entity_type": entity_type}
-                )
-                max_alias_tokens = max(max_alias_tokens, len(normalized.split()))
+        if not alias_table_exists:
+            aliases = []
+        elif words is not None:
+            aliases = _names_in_prompt(
+                conn,
+                words,
+                _ALL_ALIASES_SQL,
+                _ALIAS_ORDERS,
+                "kg_entity_aliases",
+                "alias",
+                "SELECT a.alias, e.id, e.name, e.entity_type, e.rowid, a.rowid"
+                " FROM kg_entity_aliases a CROSS JOIN kg_entities e ON e.id = a.entity_id"
+                " WHERE a.rowid IN ({slots}) AND +e.entity_type IN ({types})",
+            )
+        if aliases is None:
+            aliases = conn.execute(_ALL_ALIASES_SQL, INJECT_TYPES).fetchall()
 
+        entities_by_name, max_name_tokens = _by_name(entities)
+        aliases_by_name, max_alias_tokens = _by_name(aliases)
         _ENTITY_CACHE = {
             "entities_by_name": entities_by_name,
             "aliases_by_name": aliases_by_name,
@@ -787,16 +913,16 @@ def _match_entity_spans(tokens, candidates_by_name, max_tokens, inject_types, se
 def detect_entities_in_prompt(prompt, conn=None):
     """Detect known KG entity names in the prompt.
 
-    Loads KG entity names into a module-level cache and performs
+    Reads the KG entity names this prompt's words can spell and performs
     case-insensitive hash-table lookups over contiguous prompt token spans.
     Multi-word names are matched longest-first.
     """
-    inject_types = {"person", "company", "agent", "project", "technology", "tool"}
+    inject_types = set(INJECT_TYPES)
     tokens = _iter_prompt_tokens(prompt)
     if not tokens:
         return []
 
-    cache = _load_entity_cache(conn)
+    cache = _load_entity_cache(conn, frozenset(token[1] for token in tokens))
     seen_ids = set()
 
     matched = _match_entity_spans(
@@ -815,7 +941,8 @@ def detect_entities_in_prompt(prompt, conn=None):
     )
     matched.extend(alias_matches)
 
-    if conn is None:
+    hebrew_words = [candidate for candidate, _ in tokens if HEBREW_CANDIDATE_RE.search(candidate)]
+    if conn is None or not hebrew_words:
         return matched
 
     try:
@@ -830,13 +957,12 @@ def detect_entities_in_prompt(prompt, conn=None):
     except sqlite3.Error:
         return matched
 
-    for candidate, _ in tokens:
-        if not looks_hebrew(candidate):
-            continue
-        query_tokens = phonetic_tokens(candidate)
+    phonetic = _phonetic()
+    for candidate in hebrew_words:
+        query_tokens = phonetic.phonetic_tokens(candidate)
         if not query_tokens:
             continue
-        query_key = phonetic_key(candidate)
+        query_key = phonetic.phonetic_key(candidate)
         best_row = None
         best_score = 0.0
         for row in phonetic_rows:
@@ -863,6 +989,14 @@ def detect_entities_in_prompt(prompt, conn=None):
     return matched
 
 
+def _active_visible_chunk_sql(conn):
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(chunks)")}
+    clauses = lifecycle_active_clauses_present(columns, "c")
+    if "source_class" in columns:
+        clauses.append(hidden_source_class_sql("c.source_class"))
+    return " AND ".join(clauses) or "1=1"
+
+
 def get_entity_chunks(entity_id, conn, limit=3):
     """Get top linked chunk summaries for an entity."""
     try:
@@ -870,22 +1004,32 @@ def get_entity_chunks(entity_id, conn, limit=3):
         if _kg_entity_chunks_has_relation_type(conn):
             relation_filter = "AND COALESCE(ec.relation_type, '') != 'co_occurs_with'"
 
-        rows = conn.execute(
+        # Best link first, one note at a time: joining and then sorting read every note linked to
+        # the entity, and a busy entity has thousands.
+        links = conn.execute(
             f"""
-            SELECT c.content, c.created_at, c.project
+            SELECT ec.chunk_id
             FROM kg_entity_chunks ec
-            JOIN chunks c ON c.id = ec.chunk_id
             WHERE ec.entity_id = ?
               {relation_filter}
-              AND {visible_source_class_sql(conn)}
+            ORDER BY ec.relevance DESC
+            """,
+            (entity_id,),
+        )
+        note_sql = f"""
+            SELECT c.content, c.created_at, c.project, c.id
+            FROM chunks c
+            WHERE c.id = ?
+              AND {_active_visible_chunk_sql(conn)}
               AND COALESCE(c.project, '') != 'eval-sandbox'
               AND COALESCE(c.tags, '') NOT LIKE '%"eval-test"%'
-            ORDER BY ec.relevance DESC
-            LIMIT ?
-            """,
-            (entity_id, limit),
-        ).fetchall()
-        return rows
+        """
+        rows = []
+        for (chunk_id,) in links:
+            rows += conn.execute(note_sql, (chunk_id,)).fetchall()
+            if len(rows) >= limit:
+                break
+        return rows[:limit]
     except sqlite3.Error:
         return []
 
@@ -1088,7 +1232,7 @@ def run_hybrid_search(prompt, db_path, keywords, limit):
 
 def run_fts_search(db_path, keywords, limit):
     """Current FTS-only fallback path."""
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1)
+    conn = sqlite3.connect(f"{Path(db_path).absolute().as_uri()}?mode=ro", uri=True, timeout=1)
     try:
         conn.execute("PRAGMA busy_timeout=1000")
         conn.execute("PRAGMA query_only=true")
@@ -1099,7 +1243,7 @@ def run_fts_search(db_path, keywords, limit):
             FROM chunks_fts f
             JOIN chunks c ON c.id = f.chunk_id
             WHERE chunks_fts MATCH ?
-              AND {visible_source_class_sql(conn)}
+              AND {_active_visible_chunk_sql(conn)}
               AND COALESCE(c.project, '') != 'eval-sandbox'
               AND COALESCE(c.tags, '') NOT LIKE '%"eval-test"%'
             ORDER BY rank
@@ -1162,6 +1306,7 @@ def record_injection_event(
         return
 
     try:
+        from brainlayer.number_mask import mask_for_storage
         from brainlayer.pipeline.secret_scrub import scrub_secrets
     except ImportError:
         return
@@ -1170,6 +1315,11 @@ def record_injection_event(
         prompt = scrub_secrets(prompt).text
     except Exception:
         return  # Best-effort telemetry must fail closed without blocking a prompt.
+    try:
+        prompt = mask_for_storage(prompt)
+    except Exception as exc:
+        print(f"brainlayer-prompt-search: number mask failed ({type(exc).__name__}); event dropped", file=sys.stderr)
+        return
 
     conn = None
     try:
@@ -1207,26 +1357,48 @@ def record_prompt_classification(session_id, prompt, classification):
     if not prompt:
         return
 
-    log_path = os.environ.get(
+    record_prompt_event(prompt_log_path(), session_id, prompt, classification=classification)
+
+
+def prompt_log_path():
+    return os.environ.get(
         "BRAINLAYER_PROMPT_CLASSIFICATION_LOG",
         os.path.expanduser("~/.local/share/brainlayer/prompt_classification_events.jsonl"),
     )
+
+
+def record_prompt_event(log_path, session_id, prompt, **fields):
+    append_event(
+        log_path,
+        lambda: {"session_id": session_id, "prompt_hash": sha256(prompt.encode("utf-8")).hexdigest(), **fields},
+    )
+
+
+def append_event(log_path, fields):
+    """Best-effort: `fields` is called in here, so a prompt that cannot be encoded only loses its row."""
     try:
-        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        parent = Path(log_path).parent
+        if hasattr(paths, "mkdir_runtime_directory"):
+            paths.mkdir_runtime_directory(parent)
+        else:  # A copied hook may run against the preceding keg.
+            root = Path.home() / ".local/share/brainlayer"
+            if parent == root or root in parent.parents:
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            parent.mkdir(parents=True, exist_ok=True)
         with open(log_path, "a", encoding="utf-8") as f:
-            f.write(
-                json.dumps(
-                    {
-                        "session_id": session_id,
-                        "prompt_hash": sha256(prompt.encode("utf-8")).hexdigest(),
-                        "classification": classification,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                    }
-                )
-                + "\n"
-            )
-    except OSError:
+            f.write(json.dumps({**fields(), "timestamp": datetime.now(timezone.utc).isoformat()}) + "\n")
+    except (OSError, ValueError, TypeError):
         pass
+
+
+def entity_cards_enabled():
+    override = os.environ.get("BRAINLAYER_ENTITY_CARDS")
+    if override in {"on", "off"}:
+        return override == "on"
+    try:
+        return not os.path.exists(os.path.expanduser("~/.config/brainlayer/entity-cards-off"))
+    except (OSError, ValueError):
+        return True
 
 
 def build_fts_query(keywords):
@@ -1234,10 +1406,7 @@ def build_fts_query(keywords):
 
 
 def fetch_matching_chunks(conn, fts_query, limit, date_from=None):
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(chunks)").fetchall()}
-    active_sql = " AND ".join(lifecycle_active_clauses_present(columns, "c")) or "1=1"
-    if "source_class" in columns:
-        active_sql = f"{active_sql} AND {hidden_source_class_sql('c.source_class')}"
+    active_sql = _active_visible_chunk_sql(conn)
     extra_sql = ""
     params = [fts_query]
     if date_from:
@@ -1259,14 +1428,16 @@ def fetch_matching_chunks(conn, fts_query, limit, date_from=None):
     ).fetchall()
 
 
-def inject_entity_context(lines, prompt, conn):
+def inject_entity_context(lines, prompt, conn, card_lines):
     entities = detect_entities_in_prompt(prompt, conn)
     for entity in entities[:2]:
         etype = entity["entity_type"]
         ename = entity["name"]
+        card_lines[len(lines)] = ("entity", entity["id"])
         lines.append(f"[Entity: {ename} -- {etype}]")
         entity_chunks = get_entity_chunks(entity["id"], conn, limit=1)
-        for content, created_at, project in entity_chunks:
+        for content, created_at, project, chunk_id in entity_chunks:
+            card_lines[len(lines)] = ("chunk", chunk_id)
             date = created_at[:10] if created_at else "?"
             proj = f" ({project})" if project else ""
             lines.append(f"- [{date}{proj}] {truncate(content, max_chars=120)}")
@@ -1352,12 +1523,15 @@ def main():
     entities_detected = 0
     fallback_rows = []
     result_line_start = 0
+    classification = None
 
     def finalize_and_exit(*, mode=None):
         final_mode = mode or telemetry_mode
         should_record = bool(new_chunk_ids) or final_mode == "degraded"
+        store_write_ms = 0.0
         if should_record and session_id and prompt and db_path:
             token_estimate = sum(len(b) // 4 for b in new_briefs)
+            store_write_started = time.monotonic()
             record_injection_event(
                 db_path=db_path,
                 session_id=session_id,
@@ -1367,6 +1541,18 @@ def main():
                 latency_ms=elapsed_ms(start),
                 mode=final_mode,
                 entities_detected=entities_detected,
+            )
+            store_write_ms = elapsed_ms(store_write_started)
+        if classification:
+            # hook_ms runs from this file's first line: Python's own start comes before it.
+            append_event(
+                prompt_log_path(),
+                lambda: {
+                    "event": "hook_time",
+                    "route": classification,
+                    "hook_ms": round(elapsed_ms(_STARTED), 1),
+                    "store_write_ms": round(store_write_ms, 1),
+                },
             )
         sys.exit(0)
 
@@ -1423,7 +1609,7 @@ def main():
         pass
 
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1)
+        conn = sqlite3.connect(f"{Path(db_path).absolute().as_uri()}?mode=ro", uri=True, timeout=1)
         # AIDEV-NOTE: Do NOT set journal_mode=WAL on readonly — it requires a write lock.
         # WAL is already set by the Python writer. Just set query_only for safety.
         conn.execute("PRAGMA busy_timeout=1000")
@@ -1486,18 +1672,19 @@ def main():
     fts_query = build_fts_query(keywords)
 
     lines = []
+    card_lines = {}
     if correction_category:
         lines.append(correction_notice(correction_category))
     try:
         if classification == "entity_lookup" and search_elapsed_ms(start) < DEADLINE_MS:
-            detected_entities = inject_entity_context(lines, prompt, conn)
+            detected_entities = inject_entity_context(lines, prompt, conn, card_lines)
             entities_detected = len(detected_entities)
         elif (
             classification in {"knowledge_question", "follow_up", "hebrew_query"}
             and search_elapsed_ms(start) < DEADLINE_MS
         ):
             if detected_entities and classification == "knowledge_question":
-                inject_entity_context(lines, prompt, conn)
+                inject_entity_context(lines, prompt, conn, card_lines)
 
             date_from = None
             label = "auto"
@@ -1550,7 +1737,10 @@ def main():
         conn.close()
 
     # Inject search-before-assume reminder when prompt contains assumption-prone keywords
-    assume_detected = any(re.search(r"\b" + re.escape(trigger) + r"\b", prompt_lower) for trigger in ASSUME_TRIGGERS)
+    assume_detected = any(
+        trigger in prompt_lower and re.search(r"\b" + re.escape(trigger) + r"\b", prompt_lower)
+        for trigger in ASSUME_TRIGGERS
+    )
     if assume_detected:
         lines.append(
             "⚠️ SEARCH-BEFORE-ASSUME: This prompt mentions personal/biographical facts. "
@@ -1574,7 +1764,31 @@ def main():
             survived = max(0, content_kept - result_line_start)
             new_chunk_ids = new_chunk_ids[:survived]
             new_briefs = new_briefs[:survived]
-        print("\n".join(capped))
+        # Hide cards after capping so keyword selection and dedup stay identical.
+        if card_lines:
+            enabled = entity_cards_enabled()
+            kept = len(lines) - dropped
+            visible = [entry for index, entry in card_lines.items() if index < kept]
+            if visible:
+                log_path = os.environ.get(
+                    "BRAINLAYER_ENTITY_CARD_LOG",
+                    os.path.expanduser("~/.local/share/brainlayer/entity-card-events.jsonl"),
+                )
+                record_prompt_event(
+                    log_path,
+                    session_id,
+                    prompt,
+                    state="on" if enabled else "off",
+                    entity_ids=[item for kind, item in visible if kind == "entity"],
+                    chunk_ids=[item for kind, item in visible if kind == "chunk"],
+                )
+            if not enabled:
+                capped = [line for i, line in enumerate(lines[:kept]) if i not in card_lines]
+                other_dropped = dropped - (len(card_lines) - len(visible))
+                if other_dropped:
+                    capped.append(_CAP_NOTE.format(dropped=other_dropped))
+        if capped:
+            print("\n".join(capped))
 
     # Register newly injected chunks in coordination file
     if session_id and new_chunk_ids:
@@ -1595,4 +1809,15 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as done:
+        if done.code:
+            raise
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except (OSError, ValueError, AttributeError):
+            raise done from None  # The reader went away, or there is no stdout: Python ends as it always did.
+        # Everything is written and closed. Taking the modules apart would only hold the prompt.
+        os._exit(0)

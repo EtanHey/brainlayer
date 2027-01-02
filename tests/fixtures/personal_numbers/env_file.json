@@ -1,0 +1,25 @@
+{
+  "cases": [
+    {"name": "plain", "file": "BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled\n", "enabled": true},
+    {"name": "no line end", "file": "BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled", "enabled": true},
+    {"name": "export and quotes", "file": "OTHER=1\nexport BRAINLAYER_MASK_PERSONAL_NUMBERS=\"labelled\"\n", "enabled": true},
+    {"name": "single quotes", "file": "BRAINLAYER_MASK_PERSONAL_NUMBERS='labelled'\n", "enabled": true},
+    {"name": "spaces and tabs", "file": " \tBRAINLAYER_MASK_PERSONAL_NUMBERS \t= \tlabelled \t\n", "enabled": true},
+    {"name": "windows line ends", "file": "OTHER=1\r\nBRAINLAYER_MASK_PERSONAL_NUMBERS=labelled\r\nLAST=1\r\n", "enabled": true},
+    {"name": "file on beats inherited off", "inherited": "off", "file": "BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled\n", "enabled": true},
+    {"name": "file off beats inherited on", "inherited": "labelled", "file": "BRAINLAYER_MASK_PERSONAL_NUMBERS=off\n", "enabled": false},
+    {"name": "empty in the file beats inherited on", "inherited": "labelled", "file": "BRAINLAYER_MASK_PERSONAL_NUMBERS=\n", "enabled": false},
+    {"name": "silent file keeps inherited on", "inherited": "labelled", "file": "OTHER=off\n", "enabled": true},
+    {"name": "silent file keeps the default", "file": "OTHER=labelled\n", "enabled": false},
+    {"name": "comment", "file": "# BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled\n", "enabled": false},
+    {"name": "comment after the value", "file": "BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled # on\n", "enabled": false},
+    {"name": "last one wins", "file": "BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled\nBRAINLAYER_MASK_PERSONAL_NUMBERS=off\n", "enabled": false},
+    {"name": "command substitution is skipped", "file": "BRAINLAYER_MASK_PERSONAL_NUMBERS=$(echo labelled)\n", "enabled": false},
+    {"name": "skipped substitution keeps inherited on", "inherited": "labelled", "file": "BRAINLAYER_MASK_PERSONAL_NUMBERS=`echo off`\n", "enabled": true},
+    {"name": "two spaces after export", "file": "export  BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled\n", "enabled": false},
+    {"name": "tab after export", "file": "export\tBRAINLAYER_MASK_PERSONAL_NUMBERS=labelled\n", "enabled": false},
+    {"name": "form feed is not a line end", "file": "OTHER=1\fBRAINLAYER_MASK_PERSONAL_NUMBERS=labelled\n", "enabled": false},
+    {"name": "a longer name is another setting", "file": "MY_BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled\n", "enabled": false},
+    {"name": "typo", "file": "BRAINLAYER_MASK_PERSONAL_NUMBERS=labeled\n", "enabled": false}
+  ]
+}

@@ -97,6 +97,7 @@ class RestartableLineServer:
                 if not line:
                     break
                 request = json.loads(line.decode("utf-8"))
+                self.last_request = request
                 response = {
                     "jsonrpc": "2.0",
                     "id": request["id"],
@@ -284,6 +285,11 @@ def test_stdio_bridge_reconnects_without_process_restart(tmp_path: Path) -> None
     try:
         _write_json_line(process, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
         assert _read_json_line(process)["result"] == {"generation": 1}
+
+        params = {"name": "brain_search", "arguments": {"query": "fixture"}, "_meta": {"brainlayer/timing": True}}
+        _write_json_line(process, {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": params})
+        assert _read_json_line(process)["id"] == 3
+        assert server.last_request["params"] == params
 
         server.stop()
         time.sleep(0.1)
@@ -539,8 +545,8 @@ def test_stdio_bridge_exits_after_notification_only_frame_at_stdin_eof(monkeypat
         def fileno(self) -> int:
             return self.client.fileno()
 
-        def getsockopt(self, _level: int, _option: int) -> int:
-            return 0
+        def getsockopt(self, *args):
+            return self.client.getsockopt(*args)
 
         def send(self, data: bytes | memoryview) -> int:
             payload = bytes(data)
@@ -631,8 +637,8 @@ def test_stdio_bridge_ignores_unmatched_backend_response_id_before_eof_drain(mon
         def fileno(self) -> int:
             return self.client.fileno()
 
-        def getsockopt(self, _level: int, _option: int) -> int:
-            return 0
+        def getsockopt(self, *args):
+            return self.client.getsockopt(*args)
 
         def send(self, data: bytes | memoryview) -> int:
             payload = bytes(data)
@@ -732,8 +738,8 @@ def test_stdio_bridge_replays_full_frame_after_partial_socket_send_then_reconnec
         def fileno(self) -> int:
             return self.client.fileno()
 
-        def getsockopt(self, _level: int, _option: int) -> int:
-            return 0
+        def getsockopt(self, *args):
+            return self.client.getsockopt(*args)
 
         def send(self, data: bytes | memoryview) -> int:
             payload = bytes(data)
@@ -1003,8 +1009,8 @@ def test_stdio_bridge_returns_error_when_backend_disconnects_after_full_send(mon
         def fileno(self) -> int:
             return self.client.fileno()
 
-        def getsockopt(self, _level: int, _option: int) -> int:
-            return 0
+        def getsockopt(self, *args):
+            return self.client.getsockopt(*args)
 
         def send(self, data: bytes | memoryview) -> int:
             request_received.set()
@@ -1098,8 +1104,8 @@ def test_stdio_bridge_exits_when_backend_never_replies_after_stdin_eof(monkeypat
         def fileno(self) -> int:
             return self.client.fileno()
 
-        def getsockopt(self, _level: int, _option: int) -> int:
-            return 0
+        def getsockopt(self, *args):
+            return self.client.getsockopt(*args)
 
         def send(self, data: bytes | memoryview) -> int:
             request_received.set()
@@ -1203,8 +1209,8 @@ def test_stdio_bridge_forwards_server_initiated_tools_list_changed(monkeypatch) 
         def fileno(self) -> int:
             return self.client.fileno()
 
-        def getsockopt(self, _level: int, _option: int) -> int:
-            return 0
+        def getsockopt(self, *args):
+            return self.client.getsockopt(*args)
 
         def send(self, data: bytes | memoryview) -> int:
             payload = bytes(data)

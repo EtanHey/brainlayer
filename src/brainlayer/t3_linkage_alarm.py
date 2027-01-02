@@ -122,6 +122,7 @@ def _raise_deduplicated(path: Path, source: str, fingerprint: str, event: alarm.
         and cached["state"] == "pending"
         and 0 <= now - cached["last_alert_at"] < REMINDER_SECONDS
     ):
+        alarm.note_pending_retry(event, fingerprint)
         _count(now, "suppressed_unchanged")
         raise event
     emit = True
@@ -183,6 +184,8 @@ def _raise_deduplicated(path: Path, source: str, fingerprint: str, event: alarm.
     if emit:
         event.context.update(emission_reason=reason, source_fingerprint=fingerprint)
         alarm.emit_alarm(event)
+    else:
+        alarm.note_pending_retry(event, fingerprint)
     raise event
 
 

@@ -5,6 +5,40 @@ import pytest
 import brainlayer.health_check as health_check
 
 
+@pytest.mark.parametrize("timeout", [None, 0.4, 0.5, 3, 12.5])
+def test_cli_canary_timeout_default_and_override(tmp_path, monkeypatch, timeout):
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+
+    from brainlayer.cli import app
+
+    captured = []
+
+    def run(config):
+        captured.append(config)
+        return SimpleNamespace(ok=True, to_dict=lambda: {"ok": True})
+
+    monkeypatch.setattr(health_check, "run_health_check", run)
+    args = ["health-check", "--db", str(tmp_path / "brainlayer.db"), "--json"]
+    if timeout is not None:
+        args += ["--socket-timeout", str(timeout)]
+    result = CliRunner().invoke(app, args)
+    if timeout == 0.4:
+        assert result.exit_code == 2, result.output
+        assert not captured
+        return
+
+    assert result.exit_code == 0, result.output
+    expected = (
+        health_check.HYBRID_SEARCH_BUDGET_SECONDS + health_check.CANARY_FALLBACK_AND_MARGIN_SECONDS
+        if timeout is None
+        else timeout
+    )
+    assert len(captured) == 1
+    assert captured[0].socket_timeout_seconds == expected
+
+
 def test_missing_embeddings_sql_uses_archived_at_not_flag():
     assert "archived_at IS NULL" in health_check.MISSING_EMBEDDINGS_SQL
     assert "COALESCE(c.archived, 0) = 0" not in health_check.MISSING_EMBEDDINGS_SQL

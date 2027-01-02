@@ -957,7 +957,7 @@ final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
                 let mid = NDWaveform.offset(target: target, phase: Double(target) - 0.5, pitch: pitch)
                 XCTAssertEqual(mid, pitch / 2, accuracy: 0.0001)
                 XCTAssertEqual(NDWaveform.offset(target: target, phase: Double(target), pitch: pitch), 0)
-                XCTAssertEqual(NDWaveform.baseline(canvas, nowTick: true), NDWaveform.baseline(canvas, nowTick: true))
+                let charts = NDWaveform.charts(canvas, nowTick: true, size: size)
                 let atStart = NDWaveform.strip(after, width: canvas.width, size: size, offset: pitch)
                 let during = NDWaveform.strip(after, width: canvas.width, size: size, offset: mid)
                 let rest = NDWaveform.strip(after, width: canvas.width, size: size, offset: 0)
@@ -965,6 +965,18 @@ final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
                 XCTAssertEqual(atStart.count, count + 1)
                 XCTAssertEqual(during.count, count + 1)
                 XCTAssertEqual(rest.count, count)
+                // Both sets of bars stay on their baselines while the strip moves horizontally.
+                for (moving, settled) in zip(during.dropFirst(), rest) {
+                    let movingBars = NDWaveform.barRects(after, bucket: moving.bucket, x: moving.x,
+                                                        width: bw, charts: charts, size: size)
+                    let settledBars = NDWaveform.barRects(after, bucket: settled.bucket, x: settled.x,
+                                                         width: bw, charts: charts, size: size)
+                    XCTAssertEqual(moving.x - settled.x, mid, accuracy: 0.0001)
+                    XCTAssertEqual(movingBars.saves?.maxY, settledBars.saves?.maxY, "the saves baseline holds")
+                    XCTAssertEqual(size == .hero ? movingBars.lines?.maxY : movingBars.lines?.minY,
+                                   size == .hero ? settledBars.lines?.maxY : settledBars.lines?.minY,
+                                   "the session-lines baseline holds")
+                }
                 // At t = 0 the strip's first n entries are exactly the bars on screen before the change.
                 for i in 0..<count {
                     XCTAssertEqual(atStart[i].x, shown[i].x, accuracy: 0.0001, "bar \(i) does not move at t = 0")
@@ -1045,12 +1057,14 @@ final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
         XCTAssertFalse(keepingUnits(report).contains(" "))
     }
 
-    /// R1 § 3.1: 6 pt bars with 2 pt corners in the window, 3 pt bars with 1 pt in the dropdown; never more than half a bar.
+    /// R1 § 3.1 / w487: a pair of 4 pt bars (9 pt with their 1 pt gap) with 2 pt corners in the window, 3 pt bars with
+    /// 1 pt in the dropdown; never more than half a bar.
     func testShortHeroBarsAreNotBeads() {
-        XCTAssertEqual(NDWaveform.barRadius(height: 40, width: 6, pill: false, corner: 2), 2)
-        XCTAssertEqual(NDWaveform.barRadius(height: 2, width: 6, pill: false, corner: 2), 1, "a 2 pt bar is not a bead")
+        XCTAssertEqual(NDWaveform.barRadius(height: 40, width: NDWaveform.heroBar, pill: false, corner: 2), 2)
+        XCTAssertEqual(NDWaveform.barRadius(height: 2, width: NDWaveform.heroBar, pill: false, corner: 2), 1, "a 2 pt bar is not a bead")
         XCTAssertEqual(NDWaveform.barRadius(height: 9, width: 3, pill: false, corner: 1), 1)
-        XCTAssertEqual(NDWaveform.layout(width: 800, count: 60, size: .hero).bar, 6)
+        XCTAssertEqual(NDWaveform.heroBar, 4)
+        XCTAssertEqual(NDWaveform.layout(width: 800, count: 60, size: .hero).bar, 9)
         XCTAssertEqual(NDWaveform.layout(width: 128, count: 24, size: .menu).bar, 3)
     }
 
@@ -1224,7 +1238,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         XCTAssertNil(calm.status[.read], "the fixture has a poll heartbeat, not a measured successful read")
         XCTAssertEqual(calm.status[.queue]?.text, Say.empty, "R1.12 (F): Save queue says it is empty")
         XCTAssertEqual(calm.status[.mac]?.text, Say.keptNewest(3, NDFormat.ageText(4 * 3600)), "R1.5 change 8: the copies kept")
-        XCTAssertEqual(calm.status[.drive]?.text, Say.lastUpload(NDFormat.ageText(3 * 3600)), "Drive's newest upload of either kind")
+        XCTAssertEqual(calm.status[.drive]?.text, Say.databaseAgo(NDFormat.ageText(3 * 3600)), "the database copy, by name")
         XCTAssertEqual(calm.status[.jobs]?.text, Say.lastRunAgo(NDFormat.ageText(5 * 3600)))
         XCTAssertEqual(calm.status[.search]?.text, "99% searchable", "R1.12 (F): Search says how much is searchable")
         XCTAssertTrue(calm.status.values.allSatisfy { $0.severity == nil })
@@ -1233,7 +1247,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         XCTAssertEqual(agent.agentFaults, [.cursor: .red])
         XCTAssertEqual(agent.treatment(.agents), .fault)
         XCTAssertTrue(NDPipe.allCases.allSatisfy { agent.look($0) == .flowing }, "an agent's fault is its icon, no pipe changes")
-        XCTAssertEqual(agent.status[.read], .init(text: Say.providerNotRead("Cursor"), severity: .red), "R1.12 (E4): red, like every fault status")
+        XCTAssertEqual(agent.status[.read], .init(text: Say.providerNotRead("Grok Build"), severity: .red), "R1.12 (E4): red, like every fault status")
 
         for name in [Fixture.Name.driveSignedOut, .reconnectWaiting] {
             let drive = pipeline(name)
@@ -1336,7 +1350,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
                 XCTAssertEqual(NDButtonPolicy.filled(action), [.reconnectDrive, .connectDrive].contains(action.kind), name.rawValue)
             }
         }
-        XCTAssertEqual(r1(.twoFaults).items.first?.menuDetail, Say.lastDriveUpload(NDFormat.ageText(27 * 3600)))
+        XCTAssertEqual(r1(.twoFaults).items.first?.menuDetail, Say.lastDatabaseUpload(NDFormat.ageText(27 * 3600)))
         XCTAssertEqual(r1(.twoFaults).items.last?.title, "Nightly check-up failed 3 nights", "R1.12 (§ C): one wording")
     }
 
@@ -1351,7 +1365,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         XCTAssertEqual(count, 9, stripped)
         XCTAssertEqual(r1.menuRows.map(\.value), ["", Say.searchablePercent(99), Say.ago(NDFormat.ageText(4 * 3600)), Say.fine])
         let two = NDR1.make(Fixture.inputs(.twoFaults), NDModel.make(Fixture.inputs(.twoFaults)))
-        XCTAssertEqual(two.menuRows.map(\.value)[2], Say.driveAgo(NDFormat.ageText(27 * 3600)),
+        XCTAssertEqual(two.menuRows.map(\.value)[2], Say.databaseAgo(NDFormat.ageText(27 * 3600)),
                        "D7.3: the stale copy named, one number for one fact (as 'Nothing has uploaded for 27 h')")
         XCTAssertEqual(two.menuRows[2].tone, .fault)
         XCTAssertEqual(two.menuRows[3].value, Say.failed)
@@ -1588,7 +1602,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         let size = NSHostingController(rootView: NDHeadline(store: two, r1: two.r1).frame(width: 852))
             .sizeThatFits(in: CGSize(width: 852, height: 1000))
         XCTAssertEqual(size.height, NDType.headlineLine, accuracy: 1, "L27: one line; R1.12: the 24 pt headline on its 30 pt line")
-        XCTAssertEqual(two.r1.items.map(\.menuDetail), [Say.lastDriveUpload(NDFormat.ageText(27 * 3600)),
+        XCTAssertEqual(two.r1.items.map(\.menuDetail), [Say.lastDatabaseUpload(NDFormat.ageText(27 * 3600)),
                                                         Say.notCheckedSinceShort("Thursday")])
         XCTAssertNotEqual(NDPalette.menu, NDPalette.menuSelected, "a selected row's chart redraws in the selected colours")
         let pinned = BrainBarDesignFixture.makeNow(capturing: true, wall: Date(), pinned: "2026-11-16T02:24:30+02:00")
@@ -1613,8 +1627,9 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         for bucket in [0, 30, 59] {
             XCTAssertEqual(try XCTUnwrap(plotFrame(hover: bucket)), rest, "bucket \(bucket)")
         }
-        XCTAssertEqual(Say.upTo("4", minutes: 1), "up to 4/min")
-        XCTAssertEqual(Say.upTo("83", minutes: 3), "up to 83/3 min")
+        // w435: the span now sits under each chart's own count in its gutter ("/min"), no longer "up to N/min" in the legend.
+        XCTAssertEqual(Say.perSpan(minutes: 1), "/min")
+        XCTAssertEqual(Say.perSpan(minutes: 3), "/3 min")
     }
 
     /// Council r2a finding 4: the Reconnect hand-off never shows both: the line starts when the button's fade has ended,
@@ -1918,7 +1933,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
     }
 
     /// Lead (1.3 brief): inside Kept safe, 16 pt between the two stations' text blocks and 12 pt from any text to the frame,
-    /// at their widest statuses (R1.5: "3 kept, newest 30 h ago" and "last upload 27 h ago", both Semibold).
+    /// at their widest statuses (R1.5: "3 kept, newest 30 h ago" and "sessions unchecked", both Semibold).
     func testKeptSafeTextKeepsItsSpacing() {
         let L = NDPipelineLayout.self
         func block(_ s: NDStation, _ widest: String) -> ClosedRange<CGFloat> {
@@ -1926,7 +1941,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
             return (L.point(s).x - half)...(L.point(s).x + half)
         }
         let mac = block(.mac, Say.keptNewest(3, NDFormat.ageText(30 * 3600)))
-        let drive = block(.drive, Say.lastUpload(NDFormat.ageText(27 * 3600)))
+        let drive = block(.drive, Say.sessionsUnconfirmed)
         XCTAssertGreaterThanOrEqual(drive.lowerBound - mac.upperBound, 16)
         XCTAssertGreaterThanOrEqual(mac.lowerBound - L.keptSafe.minX, 12)
         XCTAssertGreaterThanOrEqual(L.keptSafe.maxX - drive.upperBound, 12)
@@ -1982,7 +1997,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
     /// R1.4 changes 1 to 3, L34, L38: four provider icons named for their providers; the fault lands on exactly the
     /// provider a check names, and on none in every other fixture.
     func testProviderIconsAreNamedAndOnlyTheNamedOneFaults() throws {
-        XCTAssertEqual(NDPipelineLayout.agentRows.map { NDProvider.name($0.0) }, ["Claude", "Codex", "Cursor", "Antigravity"])
+        XCTAssertEqual(NDPipelineLayout.agentRows.map { NDProvider.name($0.0) }, ["Claude", "Codex", "Grok Build", "Antigravity"])
         let chart = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Sources/BrainBar/NewDesign/NDPipelineChart.swift"), encoding: .utf8)
         let providers = try XCTUnwrap(chart.components(separatedBy: "ForEach(NDPipelineLayout.agentRows").last?.components(separatedBy: ".position(c)").first)
@@ -2040,7 +2055,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         let i = Fixture.inputs(.calm)
         // w307: the group's panel lists the four providers as its rows, each with its running count.
         XCTAssertEqual(NDStationPopover.lines(.agents, i, pipeline(.calm)), [Say.agentsPanelLine])
-        XCTAssertEqual(NDStationPopover.rows(.agents, i, NDModel.make(i)).map(\.label), ["Claude", "Codex", "Cursor", "Antigravity"])
+        XCTAssertEqual(NDStationPopover.rows(.agents, i, NDModel.make(i)).map(\.label), ["Claude", "Codex", "Grok Build", "Antigravity"])
     }
 
     func testSessionsAndSavesWordsAreInTheirStationHovers() {
@@ -2052,7 +2067,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         let i = Fixture.inputs(.calm)
         let rows = NDStationPopover.rows(.queue, i, NDModel.make(i))
         XCTAssertEqual(rows.map(\.label), [Say.waitingRow])
-        XCTAssertEqual(rows.map(\.value), [Say.none])
+        XCTAssertEqual(rows.map(\.value), [Say.noneWord])
         let stuck = Fixture.inputs(.savesStuck)
         XCTAssertTrue(NDStationPopover.rows(.queue, stuck, NDModel.make(stuck)).isEmpty, "\"none\" only when it is measured empty")
     }
@@ -2095,7 +2110,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
             XCTAssertFalse(drawing.contains(moved), "the chart draws \(moved) at rest")
         }
         let window = try String(contentsOf: dir.appendingPathComponent("NDWindow.swift"), encoding: .utf8)
-        XCTAssertTrue(window.contains("Say.upTo("), "Activity carries each half's scale at rest")
+        XCTAssertTrue(window.contains("Say.perSpan("), "Activity carries each chart's scale at rest (w435: in its gutter)")
         for name in Fixture.Name.allCases {
             let texts = pipeline(name).status.values.map(\.text)
             XCTAssertFalse(texts.contains(Say.working), name.rawValue)  // R1.12 (F) brings "empty" back as Save queue's status
@@ -2206,7 +2221,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
                   let newest = store.inputs.capture.verdict?.checks.first(where: { $0.name == "backup_offsite" })?.ageS else { continue }
             let measure = NDFormat.ageText(newest)
             if r1.pipeline.treatment(.drive) != .fault {
-                XCTAssertEqual(r1.pipeline.status[.drive]?.text, Say.lastUpload(measure), "\(name.rawValue): the station")
+                XCTAssertEqual(r1.pipeline.status[.drive]?.text, Say.databaseAgo(measure), "\(name.rawValue): the station")
             }
             let lanes = NDBackupsPage(store: store).lanes(store.model)
             let driveLanes = lanes.filter { ["backup_offsite", "transcripts"].contains($0.id) }.map { plain($0.number.text) }
@@ -2216,7 +2231,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
                 let mac = store.inputs.capture.verdict?.checks.first { $0.name == "backup_local" }?.ageS ?? 0
                 XCTAssertEqual(row.value, Say.ago(NDFormat.ageText(max(mac, newest))), "\(name.rawValue): the Mac's or Drive's number")
             } else if r1.pipeline.condition(.drive) != .fine {
-                XCTAssertEqual(row.value, Say.driveAgo(measure), "\(name.rawValue): the dropdown names the same Drive age")
+                XCTAssertEqual(row.value, r1.pipeline.sessionsLine ?? Say.databaseAgo(measure), "\(name.rawValue): the dropdown names the same copy")
             }
             compared += 1
         }
@@ -2301,11 +2316,11 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         XCTAssertEqual(NDReadoutPlacement.origin(column: 300, barTop: 2, flips: false, size: size).y, NDReadoutPlacement.ceiling)
     }
 
-    /// R2A 3: Drive's status names what it measures (an upload); in backup-late the Mac copy's age stays the Mac's.
+    /// R2A 3: Drive's status names what it measures (the database copy in Drive); in backup-late the Mac copy's age stays the Mac's.
     func testR2A3DriveNamesWhatItMeasures() {
         let late = pipeline(.backupLate)
         XCTAssertEqual(late.status[.mac], .init(text: Say.keptNewest(2, NDFormat.ageText(30 * 3600)), severity: .orange))
-        XCTAssertTrue(late.status[.drive]?.text.hasPrefix("last upload ") == true, "Drive does not claim a fresh backup")
+        XCTAssertTrue(late.status[.drive]?.text.hasPrefix("database ") == true, "Drive does not claim a fresh backup")
         XCTAssertFalse(late.status[.drive]?.text.contains("backup") == true)
     }
 
@@ -2349,7 +2364,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         XCTAssertTrue(NDPipelineState.make(older).status[.read]?.text.hasPrefix("last read ") == true, "a read before the check: its time")
         // R1.12 (E2, replaces R1.7 item 5's dash): each station keeps its last-known value, as a clock time.
         XCTAssertTrue(stale.status[.mac]?.text.hasPrefix("3 kept, newest ") == true, stale.status[.mac]?.text ?? "nil")
-        XCTAssertTrue(stale.status[.drive]?.text.hasPrefix("last upload ") == true, stale.status[.drive]?.text ?? "nil")
+        XCTAssertTrue(stale.status[.drive]?.text.hasPrefix("database ") == true, stale.status[.drive]?.text ?? "nil")
         XCTAssertTrue(stale.status[.jobs]?.text.hasPrefix("last run ") == true, stale.status[.jobs]?.text ?? "nil")
     }
 
@@ -2595,7 +2610,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
     func testAFailingProviderIconOpensItsFaultPanel() throws {
         let store = NDStore(fixture: Fixture.inputs(.agentNotRead), page: .overview)
         let fault = NDStationPopover.model(.agents, item: store.r1.stationItems[.agents], store.inputs, store.model, store.r1.pipeline)
-        XCTAssertEqual(fault.title, Say.agentNotRead("Cursor"))
+        XCTAssertEqual(fault.title, Say.agentNotRead("Grok Build"))
         XCTAssertEqual(fault.action?.kind, .copyReport)
         let calm = NDStore(fixture: Fixture.inputs(.calm), page: .overview)
         let explain = NDStationPopover.model(.agents, item: calm.r1.stationItems[.agents], calm.inputs, calm.model, calm.r1.pipeline)
@@ -2629,9 +2644,11 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
     func testActivityHoverPicksTheBucketUnderThePointer() {
         XCTAssertEqual(NDActivitySection.bucket(at: 0, count: 60), 0)
         XCTAssertEqual(NDActivitySection.bucket(at: 13.4, count: 60), 1)
-        XCTAssertEqual(NDActivitySection.bucket(at: 767.9, count: 60), 59)
+        // w435: the plot is 742 pt (the gutter grew to 78 for one-line scales); gutter + plot stay 820.
+        XCTAssertEqual(NDActivitySection.gutter + NDActivitySection.plotWidth, 820)
+        XCTAssertEqual(NDActivitySection.bucket(at: 741.9, count: 60), 59)
         XCTAssertNil(NDActivitySection.bucket(at: -1, count: 60))
-        XCTAssertNil(NDActivitySection.bucket(at: 768, count: 60), "R1.2: a 768 pt plot inside its surface")
+        XCTAssertNil(NDActivitySection.bucket(at: 742, count: 60), "R1.2: a 742 pt plot inside its surface")
         XCTAssertNil(NDActivitySection.bucket(at: 10, count: 0))
     }
 
@@ -2698,13 +2715,13 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
             let p = NDPipelineState.make(i)
             guard p.condition(.drive) == .fine, !p.allUnconfirmed,
                   let db = i.capture.verdict?.checks.first(where: { $0.name == "backup_offsite" })?.ageS else { continue }
-            XCTAssertEqual(p.status[.drive]?.text, Say.lastUpload(NDFormat.ageText(db)), "\(name.rawValue)")
+            XCTAssertEqual(p.status[.drive]?.text, Say.databaseAgo(NDFormat.ageText(db)), "\(name.rawValue)")
         }
         let late = Fixture.inputs(.backupLate)
         let db = try XCTUnwrap(late.capture.verdict?.checks.first { $0.name == "backup_offsite" }?.ageS)
         XCTAssertEqual(db, 30 * 3600, "the fixture's database copy is as old as the late Mac copy")
         let r1 = NDR1.make(late, NDModel.make(late))
-        XCTAssertEqual(r1.pipeline.status[.drive]?.text, Say.lastUpload(NDFormat.ageText(db)))
+        XCTAssertEqual(r1.pipeline.status[.drive]?.text, Say.databaseAgo(NDFormat.ageText(db)))
         let store = NDStore(fixture: late, page: .overview)
         let rows = NDStationPopover.model(.drive, item: nil, late, store.model, r1.pipeline).rows
         XCTAssertEqual(rows.map(\.label), [Say.databaseCopy, Say.conversationsCopy], "the session files' age is a row")
@@ -2786,7 +2803,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
     func testR16JobsSwitchesShowTheirState() throws {
         XCTAssertEqual(NDColor.switchOn, NSColor.controlAccentColor)
         let source = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("Sources/BrainBar/NewDesign/NDPages.swift"), encoding: .utf8)
+            .deletingLastPathComponent().appendingPathComponent("Sources/BrainBar/NewDesign/NDScheduleControls.swift"), encoding: .utf8)
         XCTAssertTrue(source.contains(".toggleStyle(.switch)") && source.contains(".tint(ND.switchOn)"))
     }
 
@@ -2930,7 +2947,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         let stuck = NDR1.make(Fixture.inputs(.savesStuck), NDModel.make(Fixture.inputs(.savesStuck)))
         XCTAssertEqual(stuck.problemRows.map(\.words), ["Saves are stuck"])
         let agent = NDR1.make(Fixture.inputs(.agentNotRead), NDModel.make(Fixture.inputs(.agentNotRead)))
-        XCTAssertEqual(agent.problemRows.map(\.words), ["Cursor\u{2019}s sessions aren\u{2019}t being read"])
+        XCTAssertEqual(agent.problemRows.map(\.words), ["Grok Build\u{2019}s sessions aren\u{2019}t being read"])
     }
 
     /// R1.10 A 4 (L51): with one problem the headline is "1 thing needs you" and the row names the problem; the two never
@@ -3307,7 +3324,8 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
             .deletingLastPathComponent().appendingPathComponent("Sources/BrainBar/NewDesign/NDStationPanel.swift"), encoding: .utf8)
         XCTAssertTrue(source.contains("Text(keepingUnits(line)).font(NDType.panelBody).foregroundStyle(ND.t2)"))
         // #1899 R1 (N1): a quiet value ("none running", "not known") reads as body text; every other value stays semibold.
-        XCTAssertTrue(source.contains("Text(line.label).font(NDType.panelBody)")
+        XCTAssertTrue(source.contains("readoutLabel(line.label, provider: line.provider)")
+                      && source.contains("Text(label).font(NDType.panelBody).foregroundStyle(ND.t2)")
                       && source.contains("Text(line.value).font(line.quiet ? NDType.panelBody : NDType.panelValue)"))
         // Two of the deck's sentences run to three lines at 12 pt on their own: Read's explanation and the first sentence
         // of Drive's. Holding them to two needs shorter sentences in the deck (reported, not rewritten here).

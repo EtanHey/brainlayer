@@ -218,6 +218,7 @@ def sweep_dependencies(root=ROOT, revision=None):
         *[value for group in project.get("optional-dependencies", {}).values() for value in group],
     ]
     aliases = {
+        "google-api-python-client": ("googleapiclient",),
         "pyyaml": ("yaml",),
         "scikit-learn": ("sklearn",),
         # sentence-transformers declares torch; the selector must not install/load model runtimes.

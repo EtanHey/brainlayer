@@ -11,6 +11,7 @@ import brainlayer.cli as cli
 import brainlayer.watcher as watcher_module
 from brainlayer import queue_io
 from scripts.health_relay import health_relay
+from tests._clock import patch_clock
 from tests.test_watcher_durable_flush import MESSAGES, make_watcher
 
 
@@ -35,7 +36,7 @@ def watch(tmp_path, monkeypatch):
 
     monkeypatch.setattr(watcher_module, "datetime", Clock)
     monkeypatch.setattr(cli, "datetime", Clock)
-    monkeypatch.setattr(time, "monotonic", lambda: monotonic() + seconds[0])
+    patch_clock(monkeypatch, watcher_module, monotonic=lambda: monotonic() + seconds[0])
     return paths, seconds, Clock
 
 

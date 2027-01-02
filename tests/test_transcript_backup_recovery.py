@@ -54,7 +54,7 @@ def test_recovery_checks_receipt_and_runs_only_transcripts(
         return 0
 
     monkeypatch.setattr(calendar, "_execute_step", execute)
-    monkeypatch.setattr(calendar, "report", lambda *_a: None)
+    monkeypatch.setattr(calendar, "report", lambda *_a, **kw: None)
     plan = calendar.calendar_steps(sys.executable, "/unused", runner.logs, NOW.date())
     result = asyncio.run(
         calendar.run_calendar(
@@ -84,7 +84,7 @@ def test_missing_or_invalid_receipt_does_not_suppress_recovery(runner, monkeypat
         return 0
 
     monkeypatch.setattr(calendar, "_execute_step", execute)
-    monkeypatch.setattr(calendar, "report", lambda *_a: None)
+    monkeypatch.setattr(calendar, "report", lambda *_a, **kw: None)
     plan = calendar.calendar_steps(sys.executable, "/unused", runner.logs, NOW.date())
     assert (
         asyncio.run(
@@ -149,7 +149,7 @@ def test_aborted_calendar_recovers_and_failed_backup_retries(runner, monkeypatch
         return 0 if ok else 1
 
     monkeypatch.setattr(calendar, "_execute_step", execute)
-    monkeypatch.setattr(calendar, "report", lambda key, reason: notices.append((key, reason)))
+    monkeypatch.setattr(calendar, "report", lambda key, reason, **kw: notices.append((key, reason)))
     plan = calendar.calendar_steps(sys.executable, "/unused", runner.logs, NOW.date())
 
     def new_guard(*_a, **_k):

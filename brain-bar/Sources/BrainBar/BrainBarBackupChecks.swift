@@ -63,7 +63,8 @@ struct BrainBarBackupChecks: Equatable, Sendable {
         if idle { upload = lines.upload.text }
         let invalidUploadTimestamp = backups.lastVerifiedUpload.map { $0.at > now } == true
         if invalidUploadTimestamp { upload = "Invalid timestamp" }
-        let job: String = if let jobStatus { jobStatus.text }
+        let job: String = if lines.scheduleOff { "Off" }
+            else if let jobStatus { jobStatus.text }
             else if backups.launchd?.bootstrapped == true { "Scheduled" }
             else if backups.launchd?.disabledDirPresent == true { "Paused by a safety stop" }
             else { "Not scheduled" }
@@ -93,10 +94,11 @@ struct BrainBarBackupChecks: Equatable, Sendable {
         let summary: String = if failing == 0 && lines.error?.tone == .amber { "Backup waiting" }
             else if failing == 0 && lines.error?.tone == .red { "Backup alert needs attention" }
             else if failing == 0 && statusNotice != nil { "Backup status needs a fresh check" }
+            else if failing == 0 && lines.scheduleOff { "Backup schedule is off" }
             else if failing == 0 && lines.uploadUnconfirmed { "Upload activity unknown" }
             else if failing == 0 && lines.uploadInProgress { lines.uploadQueued ? "Upload queued" : "Upload in progress" }
             else if failing == 0 && idle { "Idle — no new transcripts" }
-            else if jobStatus?.tone == .neutral { jobStatus?.text.hasPrefix("Skipped") == true ? "Skipped"
+            else if !lines.scheduleOff && jobStatus?.tone == .neutral { jobStatus?.text.hasPrefix("Skipped") == true ? "Skipped"
             : jobStatus?.text.hasPrefix("Deferred") == true ? "Deferred" : "Job schedule unknown" } else { switch failing {
         case 0: "All \(checks.count) checks pass"
         case 1: "1 of \(checks.count) checks needs attention"
@@ -206,7 +208,7 @@ struct BrainBarBackupChecksCard: View {
         case .green: Color(nsColor: BrainBarDesignTokens.Colors.statusOK)
         case .red: Color(nsColor: BrainBarDesignTokens.Colors.statusError)
         case .amber: Color(nsColor: BrainBarDesignTokens.Colors.statusAttention)
-        case .neutral: Color(nsColor: BrainBarDesignTokens.Colors.statusUnknown)
+        case .neutral: .secondary
         }
     }
 

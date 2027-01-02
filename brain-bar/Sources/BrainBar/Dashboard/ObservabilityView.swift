@@ -147,6 +147,7 @@ enum BadgeStateReader {
                 )
             }
             let document = try decoder.decode(BadgeStateDocument.self, from: data)
+            let verdict = try? decoder.decode(BadgeVerdictEnvelope.self, from: data)
             func legacyPresentation() -> BadgeStatePresentation {
                 let age = BrainBarSleepHistory.shared.elapsed(since: document.generatedAt, now: now)
                 guard age >= 0 else {
@@ -187,17 +188,17 @@ enum BadgeStateReader {
                     issue.episode?.allows(issue, now: now) != true
                 }
                 let visible = active + restored
+                let messages = visible.map { BrainBarPublicCoverage.message($0.message, code: $0.code, gap: verdict?.verdict?.hasGap == true) }
                 return .init(
                     badgeOn: visible.contains { $0.severity != "warning" },
-                    reason: visible.map(\.message).joined(separator: "; "),
+                    reason: messages.joined(separator: "; "),
                     activeCodes: visible.map(\.code),
-                    activeMessages: visible.map(\.message),
+                    activeMessages: messages,
                     activeSeverities: visible.map(\.severity),
                     vectorScan: BrainBarVectorScan.read(beside: url)
                 )
             }
             var result = legacyPresentation()
-            let verdict = try? decoder.decode(BadgeVerdictEnvelope.self, from: data)
             result.healthVerdict = verdict?.verdict
             result.healthVerdictUnreadable = verdict?.unreadable ?? false
             return result
@@ -214,7 +215,7 @@ private struct BadgeVerdictEnvelope: Decodable {
     enum CodingKeys: String, CodingKey { case verdict }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        verdict = try? values.decode(BrainBarHealthVerdict.self, forKey: .verdict)
+        verdict = (try? values.decode(BrainBarHealthVerdict.self, forKey: .verdict))?.withPublicCoverage
         unreadable = values.contains(.verdict) && verdict == nil
     }
 }
@@ -338,6 +339,7 @@ struct ObservabilityDocument: Codable, Sendable {
     struct Launchd: Codable, Sendable {
         let label: String
         let bootstrapped, disabledDirPresent: Bool
+        var scheduleState: String? = nil
     }
     struct Input: Codable, Sendable { let path: String, status: String }
 }
@@ -495,6 +497,7 @@ enum ObservabilityCardTone: String, Equatable, Sendable { case standard, neutral
 enum ObservabilityStatusTone: String, Equatable, Hashable, Sendable { case green, amber, red, neutral }
 
 struct ObservabilityStatusLine: Equatable, Sendable {
+    static let scheduleOff = Self(text: "Backup schedule: Off", tone: .neutral)
     let text: String
     let tone: ObservabilityStatusTone
 }
@@ -507,7 +510,7 @@ struct ObservabilityStatusRows: View {
         ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
             HStack(alignment: .firstTextBaseline, spacing: 7) {
                 BrainBarStatusDot(color: color(line.tone))
-                Text(line.text).foregroundStyle(textColor)
+                Text(line.text).foregroundStyle(line == .scheduleOff ? Color.secondary : textColor)
             }
         }
     }
@@ -534,6 +537,7 @@ struct ObservabilityBackupStatus: Equatable, Sendable {
     var uploadUnconfirmed = false
     var freshnessCheckTitle = "Up to date"
     var freshnessCheckValue = "Unknown"
+    var scheduleOff = false
 
     var lines: [ObservabilityStatusLine] {
         [upload, snapshot] + [snapshotUpload].compactMap { $0 } + [job, freshness, retention, archives] + [error].compactMap { $0 }
@@ -738,7 +742,11 @@ enum ObservabilityPresentation {
 
         let job: ObservabilityStatusLine
         let jobLabel = backups.launchd?.label ?? "com.brainlayer.jsonl-backup"
-        if let jobStatus {
+        let scheduleOff = backups.launchd?.scheduleState == "off" && backups.launchd?.bootstrapped == true &&
+            jobStatus?.tone != .red && jobStatus?.tone != .amber
+        if scheduleOff {
+            job = .scheduleOff
+        } else if let jobStatus {
             job = jobStatus
         } else if backups.launchd?.bootstrapped == true {
             job = .init(text: "Transcript backup (\(jobLabel)): loaded", tone: .green)
@@ -840,7 +848,7 @@ enum ObservabilityPresentation {
             errorIsJobAlert: backups.errorType?.hasPrefix(jobAlertPrefix) == true, snapshotUpload: snapshotUpload, uploadInProgress: verifying || (backups.localUploadPending(now: now) && backups.localSnapshot?.uploadState == "pending"),
             uploadQueued: backups.localSnapshot?.uploadState == "pending" && !verifying,
             uploadUnconfirmed: backups.localUploadPending(now: now) && backups.localSnapshot?.uploadState == "in_progress",
-            freshnessCheckTitle: freshnessCheckTitle, freshnessCheckValue: freshnessCheckValue
+            freshnessCheckTitle: freshnessCheckTitle, freshnessCheckValue: freshnessCheckValue, scheduleOff: scheduleOff
         )
     }
 

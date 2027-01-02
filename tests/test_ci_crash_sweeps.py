@@ -50,12 +50,14 @@ def test_marker_partition_preserves_every_exhaustive_shard_and_unit_control():
 
 def test_ci_separates_sweeps_with_independent_deadlines_without_sampling():
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
-    unit = next(step["run"] for step in jobs["test"]["steps"] if step.get("name") == "Unit tests")
+    unit = next(step["run"] for step in jobs["test-part"]["steps"] if step.get("name") == "Unit tests")
     args = shlex.split(unit)
-    # Sweeps stay out of the unit job (asserted below). The unit bound rose to 3000s on
-    # 2026-11-21 after #1837's 3.12 suite passed in 2390.11s but hit the 2400s deadline.
-    assert args[args.index("--seconds") + 1] == "3000"
-    assert args[args.index("-m") + 1] == "not integration and not live and not crash_sweep"
+    # Sweeps stay out of the unit parts (asserted below). 1500s bounds one of four parts: the whole
+    # suite took up to 3155s in one process on main (2026-12-25).
+    assert args[args.index("--seconds") + 1] == "1500"
+    assert jobs["test-part"]["timeout-minutes"] * 60 >= 1500 + 600 + 120  # deadline, setup, later gates
+    selection = args[args.index("tests/") :]
+    assert selection[selection.index("-m") + 1] == "not integration and not live and not crash_sweep"
     crash = jobs["crash-sweeps"]
     assert crash["name"] == "crash sweeps" and crash["if"] == "always()"
     assert "matrix" not in crash.get("strategy", {})  # One Python, all shards via xdist.

@@ -25,7 +25,7 @@ fi
 
 if [ ! -f "$ENV_FILE" ]; then
     echo "ERROR: BrainLayer env file not found at $ENV_FILE" >&2
-    echo "Run 'brainlayer init' or create it from scripts/launchd/brainlayer.env.example." >&2
+    echo "Run 'brainlayer setup' or create it from scripts/launchd/brainlayer.env.example." >&2
     exit 78
 fi
 

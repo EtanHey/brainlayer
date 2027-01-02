@@ -79,8 +79,12 @@ extension BrainBarMenuPresenter {
         private static func drive(_ c: Capture, missing: Bool) -> Bool { red(c, "drive_auth") && (c.driveAuthModel == .missing) == missing }
         /// F07's truth: an `embedding` check red, or amber within its threshold (above it, progress was seen: F06).
         private static func stalled(_ c: Capture, _ ok: (BrainBarHealthVerdict.Check) -> Bool = { _ in true }) -> Bool {
-            c.verdict?.checks.contains { k in
-                k.name == "embedding" && (k.state == .red || (k.state == .amber && valid(k.ageS) && k.thresholdS.map { k.ageS! <= $0 } == true)) && ok(k)
+            c.verdict?.checks.contains { check in
+                guard check.name == "embedding" else { return false }
+                if check.state == .red { return ok(check) }
+                guard check.state == .amber, let age = check.ageS, valid(age),
+                      let threshold = check.thresholdS, age <= threshold else { return false }
+                return ok(check)
             } == true
         }
         /// R02: green or amber ingest lag under the app's escalation limit is being handled.
@@ -131,7 +135,7 @@ extension BrainBarMenuPresenter {
             for name in (codes + alerts).compactMap(provider) where !names.contains(name) { names.append(name) }
             return names
         }
-        static let providerNames = ["claude": "Claude", "codex": "Codex", "cursor": "Cursor", "gemini": "Antigravity"]
+        static let providerNames = Dictionary(uniqueKeysWithValues: AgentFamily.allCases.map { ($0.rawValue, NDProvider.name($0)) })
         /// C2, C3: Drive is signed in, so a late Drive copy is not a Reconnect.
         static func driveSignedIn(_ c: Capture) -> Bool {
             let drive = c.verdict?.checks.filter { $0.name == "drive_auth" } ?? []
@@ -155,9 +159,9 @@ extension BrainBarMenuPresenter {
         /// older one, L55’s approximation: the lag is the watcher’s only alert (R10’s quarantined records aside).
         static func lagDraining(_ c: Capture) -> Bool {
             guard c.watcher?.alertReasons.allSatisfy({ ["offset_lag", "quarantined_record"].contains($0) }) == true,
-                  states(c, "ingest", [.red, .amber]).allSatisfy({
-                      $0.blind != true && ($0.blindCodes ?? []).isEmpty
-                          && ($0.contextCodes ?? []).allSatisfy { ["offset_lag", "quarantined_record"].contains($0) }
+                  states(c, "ingest", [.red, .amber]).allSatisfy({ check in
+                      check.blind != true && (check.blindCodes ?? []).isEmpty
+                          && (check.contextCodes ?? []).allSatisfy { ["offset_lag", "quarantined_record"].contains($0) }
                   }) else { return false }
             if c.watcher?.catchUp != nil { return producerCatchingUp(c) }
             return lagShown(c) && c.watcher?.alertReasons.allSatisfy { ["offset_lag", "quarantined_record"].contains($0) } == true
@@ -178,7 +182,8 @@ extension BrainBarMenuPresenter {
             allGoodProven(c) && p.headline == allGood.text && allGoodDate(c).map { at($0, c) } == v[0]
         }
         static let checkSoon = S("R31", .claim, "Check soon") { c, p, _ in
-            p.count == 0 && appEscalationCauses(c).isEmpty && (c.verdict?.checks.contains { $0.state.uiKind == .notice } == true
+            let attentionCount = p.count
+            return attentionCount == 0 && appEscalationCauses(c).isEmpty && (c.verdict?.checks.contains { $0.state.uiKind == .notice } == true
                 || c.watcher.map { w in w.readable && w.fresh && w.alertReasons.contains { !["offset_lag", "quarantined_record"].contains($0) && !($0 == "coverage_drop" && w.dbProbeFailed) } } == true)
         }
         static let checkingMemory = S("X01", .neutral, "Checking on your memory…")
@@ -268,7 +273,33 @@ extension BrainBarMenuPresenter {
         static let localLate = S("C1.local", .claim, "The local copy is late", .safe) { c, _, _ in red(c, "backup_local") }
         static let driveLate = S("C1.drive", .claim, "The Google Drive copy is late", .safe) { c, _, _ in red(c, "backup_offsite") && driveSignedIn(c) }
         static let conversationsLate = S("C1.conversations", .claim, "The conversations copy in Google Drive is late", .safe) { c, _, _ in
-            red(c, "transcripts") && driveSignedIn(c)
+            driveSignedIn(c) && states(c, "transcripts", [.red]).contains(where: copyIsLate)
+        }
+        static let conversationsLateToo = S("C1.conversationsToo", .claim, "The conversations copy is late too.") { c, _, _ in
+            driveSignedIn(c) && states(c, "transcripts", [.red]).contains(where: copyIsLate)
+        }
+        static let conversationsNone = S("C1.none", .claim, "No verified copy of your conversations on record", .safe) { c, _, _ in
+            states(c, "transcripts", [.red]).contains(where: noCopy)
+        }
+        static let conversationsNoneToo = S("C1.noneToo", .claim, "There is also no verified copy of your conversations.") { c, _, _ in
+            states(c, "transcripts", [.red]).contains(where: noCopy)
+        }
+        /// C2: `transcripts` is red because files are in no backup, which is not a late copy. Its files and tools come from
+        /// the verdict's `gap`; with neither, the check could not look everywhere, and that is what the row says.
+        static let someMissing = S("C2.missing", .claim, "Some conversations aren’t in the backup yet", .safe) { c, _, _ in
+            gaps(c).contains { missingWords($0) != nil }
+        }
+        static let missingFiles = S("C2.files", .claim, "{missing}.") { c, _, v in
+            gaps(c).contains { missingWords($0).map(capitalised) == v[0] }
+        }
+        static let alsoMissing = S("C2.also", .claim, "Not in any backup yet: {missing}.") { c, _, v in
+            gaps(c).contains { missingWords($0) == v[0] }
+        }
+        static let missingUnconfirmed = S("C2.unconfirmed", .claim, "BrainBar can’t confirm that every conversation is backed up", .safe) { c, _, _ in
+            states(c, "transcripts", [.red]).contains(where: unconfirmed)
+        }
+        static let alsoUnconfirmed = S("C2.alsoUnconfirmed", .claim, "BrainBar also can’t confirm that every conversation is backed up.") { c, _, _ in
+            states(c, "transcripts", [.red]).contains(where: unconfirmed)
         }
         static let newestIs = S("C1.newest", .claim, "The newest is {age}.") { c, _, v in
             ["backup_local", "backup_offsite", "transcripts"].contains { age(c, [$0], v[0]) }
@@ -367,7 +398,8 @@ extension BrainBarMenuPresenter {
             s13Missing, s13Detail, s13DetailMissing, d13, d13Missing, reconnect, connect, copyReport, storage, settings, quit, restart,
             lagBehind, lagLeftFor, lagLeft, lagFor, byItself, byItselfEta, notCatchingUp, stopped, lastRead, coverage, coverageLine, unreadFiles, unreadFilesLine,
             providerUnread, providerUnreadLine, savesStuck, savesStuckLine, savesSlow, savesSlowLine, searchDown, searchFails, searchCheck,
-            searchOneOff, localLate, driveLate, conversationsLate, newestIs, localRunningLate, driveRunningLate, conversationsRunningLate,
+            searchOneOff, localLate, driveLate, conversationsLate, conversationsLateToo, conversationsNone, conversationsNoneToo, newestIs, localRunningLate, driveRunningLate, conversationsRunningLate,
+            someMissing, missingFiles, alsoMissing, missingUnconfirmed, alsoUnconfirmed,
             noRoom, roomTight, checksStopped, checksLastRan, unknownCheck, newerLayer, updateNames, asOf,
         ]
         static let exact = Dictionary(uniqueKeysWithValues: all.filter { !$0.template.contains("{") }.map { ($0.template, $0) })
@@ -375,12 +407,46 @@ extension BrainBarMenuPresenter {
 
         // MARK: the words a placeholder can take
 
+        /// What each red `transcripts` check says about files in no backup.
+        static func gaps(_ c: Capture) -> [BrainBarHealthVerdict.Check.Gap] { states(c, "transcripts", [.red]).compactMap(\.gap) }
+
+        /// A copy is late only when its age proves it: it has one, past its limit, and BrainLayer does not say otherwise. A red
+        /// check with no date, or with a fresh one, is red for another reason.
+        static func copyIsLate(_ k: BrainBarHealthVerdict.Check) -> Bool {
+            guard k.state == .red, let age = k.ageS, age.isFinite, age >= 0, k.gap?.late != false else { return false }
+            return k.thresholdS.map { age > $0 } ?? (k.gap?.late == true)
+        }
+        /// BrainLayer says that no copy was ever verified. A missing date alone does not: an older one sent none for other reasons too.
+        static func noCopy(_ k: BrainBarHealthVerdict.Check) -> Bool { k.state == .red && k.ageS == nil && k.cause == "no_copy" }
+        /// Red with no known missing file, and either the check says it could not look everywhere or nothing says why it is red.
+        static func unconfirmed(_ k: BrainBarHealthVerdict.Check) -> Bool {
+            k.state == .red && k.gap.flatMap(missingWords) == nil && (k.gap != nil || !(copyIsLate(k) || noCopy(k)))
+        }
+
+        /// "12 files from Codex and Cursor", "some files from Codex" (no count), "7 files" (no tool). Four tools or more: two
+        /// names and how many others. Nil when no file is known to be missing.
+        static func missingWords(_ gap: BrainBarHealthVerdict.Check.Gap) -> String? {
+            let known = Set(gap.tools.map(BrainBarPublicCoverage.tool))
+            var names = known.subtracting([BrainBarPublicCoverage.anotherTool]).sorted()
+            if known.contains(BrainBarPublicCoverage.anotherTool) { names.append(BrainBarPublicCoverage.anotherTool) }
+            guard gap.files.map(BrainBarHealthVerdict.Check.Gap.counts.contains) ?? !names.isEmpty else { return nil }
+            let count = gap.files.map { $0 == 1 ? "1 file" : "\($0) files" } ?? "some files"
+            if names.count > 3 { names = Array(names.prefix(2)) + ["\(names.count - 2) others"] }
+            return names.isEmpty ? count : count + " from " + joined(names)
+        }
+
+        static func capitalised(_ words: String) -> String { words.prefix(1).uppercased() + words.dropFirst() }
+
         /// A thing's noun in a Behind or Can't-tell headline, and in a "… fine." line.
         static let behindNoun: [Thing: String] = [.remembering: "new conversations", .finding: "search", .safe: "backups", .upkeep: "upkeep"]
         static let fineNoun: [Thing: String] = [.remembering: "saving", .finding: "search", .safe: "backups", .upkeep: "upkeep"]
 
         /// "saving, search and upkeep": the words joined; `list` capitalises the first.
-        static func joined(_ words: [String]) -> String { words.count < 2 ? words.joined() : words.dropLast().joined(separator: ", ") + " and " + words.last! }
+        static func joined(_ words: [String]) -> String {
+            let leading = words.dropLast()
+            guard !leading.isEmpty, let last = words.last else { return words.joined() }
+            return leading.joined(separator: ", ") + " and " + last
+        }
         static func list(_ words: [String]) -> String { let s = joined(words); return s.prefix(1).uppercased() + s.dropFirst() }
 
         /// The things a list of nouns names, distinct and in the things' order, read leniently (any case, any order, repeats).
@@ -409,30 +475,56 @@ extension BrainBarMenuPresenter {
             case "age":
                 let hours = value.split(separator: " ").first.flatMap { Double($0) }.map { [c.now.addingTimeInterval(-$0 * 3600)] } ?? []
                 return (spoken(c) + hours + (value.hasPrefix("from ") ? moments(String(value.dropFirst(5)), c) : [])).contains { copyAge(since: $0, c) == value }
-            case "over":
-                // A stall's age: just over the count of units the words name. The empty form is the formatter's for no age over a minute.
-                let words = value.split(separator: " "), unit = words.last.map { $0.hasPrefix("hour") ? 3600.0 : $0.hasPrefix("minute") ? 60 : 0 } ?? 0
-                let n = words.count < 2 ? nil : ["a", "an"].contains(words[words.count - 2]) ? 1 : Double(words[words.count - 2])
-                return value.isEmpty || n.map { over($0 * unit + 1).map { " " + $0 } == value } == true
-            // R1.11: the words its formatter makes for a quantity the capture holds, byte for byte.
-            // Read back to the quantity the words name, said again, byte for byte; whether it is the capture's is the condition's.
-            case "size":
-                let parts = value.split(separator: "\u{00A0}")
-                guard parts.count == 2, let n = Double(parts[0]), n.isFinite, n > 0, n < 1e9 else { return false }
-                let bytes = Int((n * (parts[1] == "GB" ? 1_073_741_824 : parts[1] == "MB" ? 1_048_576 : .nan)).rounded(.down))
-                return size(bytes) == value
-            case "span":
-                let parts = value.split(separator: "\u{00A0}")
-                guard parts.count == 2, let n = Int(parts[0]), n > 0, n < 1_000_000,
-                      let unit = ["min": 60.0, "h": 3600, "d": 86_400][String(parts[1])] else { return false }
-                return span(Double(n) * unit) == value
+            case "over": return fitsOver(value)
+            case "size": return fitsSize(value)
+            case "span": return fitsSpan(value)
             case "provider": return providerNames.values.contains(value)  // L38's names; whether one is named is the condition's
-            case "thing", "two", "fine", "fines":
-                let nouns = slot.hasPrefix("fine") ? fineNoun : behindNoun, named = things(value, nouns)
-                let said = (slot.hasPrefix("fine") ? list : joined)(named.compactMap { nouns[$0] })
-                return said == value && (slot == "two" ? named.count == 2 : slot == "fines" ? named.count >= 2 : named.count == 1)
+            case "missing": return fitsMissing(value)
+            case "thing", "two", "fine", "fines": return fitsThings(slot, value)
             default: return false
             }
+        }
+
+        private static func fitsOver(_ value: String) -> Bool {
+            // A stall's age: just over the count of units the words name. The empty form is the formatter's for no age over a minute.
+            let words = value.split(separator: " "), unit = words.last.map { $0.hasPrefix("hour") ? 3600.0 : $0.hasPrefix("minute") ? 60 : 0 } ?? 0
+            let n = words.count < 2 ? nil : ["a", "an"].contains(words[words.count - 2]) ? 1 : Double(words[words.count - 2])
+            return value.isEmpty || n.map { over($0 * unit + 1).map { " " + $0 } == value } == true
+        }
+
+        // R1.11: read the quantity back and require exactly the formatter's words.
+        private static func fitsSize(_ value: String) -> Bool {
+            let parts = value.split(separator: "\u{00A0}")
+            guard parts.count == 2, let n = Double(parts[0]), n.isFinite, n > 0, n < 1e9 else { return false }
+            let bytes = Int((n * (parts[1] == "GB" ? 1_073_741_824 : parts[1] == "MB" ? 1_048_576 : .nan)).rounded(.down))
+            return size(bytes) == value
+        }
+
+        private static func fitsSpan(_ value: String) -> Bool {
+            let parts = value.split(separator: "\u{00A0}")
+            guard parts.count == 2, let n = Int(parts[0]), n > 0, n < 1_000_000,
+                  let unit = ["min": 60.0, "h": 3600, "d": 86_400][String(parts[1])] else { return false }
+            return span(Double(n) * unit) == value
+        }
+
+        // C2: read the count and the tools back and require exactly the formatter's words, or the same words opening a sentence.
+        private static func fitsMissing(_ value: String) -> Bool {
+            let halves = value.components(separatedBy: " from "), count = halves[0].split(separator: " ").first.flatMap { Int($0) }
+            var tools = halves.count < 2 ? [] : halves.dropFirst().joined(separator: " from ")
+                .replacingOccurrences(of: " and ", with: ", ").components(separatedBy: ", ")
+            // "Claude, Codex and 3 others": three more names from the list, whichever they are.
+            if tools.count == 3, let others = Int(tools[2].replacingOccurrences(of: " others", with: "")), others > 1 {
+                tools = Array(tools.prefix(2)) + (BrainBarPublicCoverage.publicTools + [BrainBarPublicCoverage.anotherTool]).filter { $0 > tools[1] }.prefix(others)
+            }
+            guard tools.allSatisfy({ BrainBarPublicCoverage.tool($0) == $0 }),
+                  let said = missingWords(.init(late: false, files: count, tools: tools)) else { return false }
+            return said == value || capitalised(said) == value
+        }
+
+        private static func fitsThings(_ slot: String, _ value: String) -> Bool {
+            let nouns = slot.hasPrefix("fine") ? fineNoun : behindNoun, named = things(value, nouns)
+            let said = (slot.hasPrefix("fine") ? list : joined)(named.compactMap { nouns[$0] })
+            return said == value && (slot == "two" ? named.count == 2 : slot == "fines" ? named.count >= 2 : named.count == 1)
         }
 
         /// Every moment the presenter says as `{at}`, `{HH:mm}` or `{age}`: the last known backup, the all-good copy, the running
@@ -443,8 +535,13 @@ extension BrainBarMenuPresenter {
             // dates), and only a moment the formatter has words for (CI on #1790).
             let last = c.lastKnownBackupAt.flatMap { $0 <= c.now && sayable($0) ? $0 : nil }
             let eta = runningUpload(c)?.onSchedule?.eta.flatMap { calendar(c).isDate(minute($0, c), inSameDayAs: c.now) ? $0 : nil }
-            let copies = (c.verdict?.checks ?? []).filter { ["backup_local", "backup_offsite"].contains($0.name) && valid($0.ageS) }
-                .map { c.verdict!.evaluatedAt.addingTimeInterval(-$0.ageS!) }.filter { copyAge(since: $0, c) != nil }
+            let copies = c.verdict.map { verdict in
+                verdict.checks.compactMap { check -> Date? in
+                    guard ["backup_local", "backup_offsite"].contains(check.name),
+                          let age = check.ageS, valid(age) else { return nil }
+                    return verdict.evaluatedAt.addingTimeInterval(-age)
+                }.filter { copyAge(since: $0, c) != nil }
+            } ?? []
             // R1.11: the watcher's last read (A4) and the verdict's own time (D2, D4), each at or before now.
             let read = c.watcher?.lastReadAt.flatMap { $0 <= c.now && sayable($0) ? $0 : nil }
             let evaluated = c.verdict.flatMap { $0.evaluatedAt <= c.now && sayable($0.evaluatedAt) ? $0.evaluatedAt : nil }
@@ -653,7 +750,6 @@ extension BrainBarMenuPresenter {
         static func turnOn(_ job: String) -> String { "Turn on \(job)" }
         /// Review polish 5 (lead's copy ruling L7, approved): the Jobs switch column's header, and an always-running job's
         /// state in place of "always on".
-        static let onHeader = "On"
         static let running = "running"
         /// Lead's ruling L5/L7 (approved): the Agents column's caption. It counts every memory attributed to an agent family
         /// in 24 h (observability emitters), the same noun as the title bar's count, not saves.
@@ -688,17 +784,14 @@ extension BrainBarMenuPresenter {
             guard let count else { return "Reads by agents unavailable." }
             return "\(count) reads by agents."
         }
-        /// w315: what each half's full height stands for, for VoiceOver (the gutter numbers' words).
-        static func activityScaleAccessibility(up: String?, down: String?) -> String {
-            switch (up, down) {
-            case let (up?, down?): "Full height above the line is \(up) saved or read by agents, below it \(down) session lines."
-            case let (up?, nil): "Full height above the line is \(up) saved or read by agents."
-            case let (nil, down?): "Full height below the line is \(down) session lines."
-            case (nil, nil): ""
-            }
+        /// w487: what the chart's full height stands for, for VoiceOver (the gutter's words): one count, one span, for all
+        /// three series.
+        static func activityScaleAccessibility(_ count: String, minutes: Int = 1) -> String {
+            let per = minutes == 1 ? "a minute" : "per \(minutes) minutes"
+            return "One scale for saves, session lines and reads by agents: full height is \(count) \(per)."
         }
-        static let saved = "saved"
-        static let sessionLinesWord = "lines"
+        /// w487: the gutter's second line, under the full-height count: the one scale is the legend's three series'.
+        static let activityAxisName = "all three"
         static let now = "now"
         static let pipeline = "Pipeline"
         static let goesIn = "Goes in"
@@ -752,7 +845,7 @@ extension BrainBarMenuPresenter {
         static func lastCheckWas(_ age: String) -> String { "The last check was \(age) ago, so this may be out of date." }
 
         // Backups
-        static let backupsDetail = "Copies of your memory, on this Mac and in Google Drive."
+        static let backupsDetail = "A copy of your memory database and your chat sessions."
         static let copied = "copied"
         static let nextRun = "next run"
         static let lateLine = "a copy older than this line is late"
@@ -767,7 +860,7 @@ extension BrainBarMenuPresenter {
         static let laneConversations = "Sessions in Google Drive"  // R1.12 (I 1)
         /// R1.12 (E1, I 5): the row checks the local COPY (`local_integrity`); the nightly check-up checks memory itself.
         static let laneCheck = "Local copy check"
-        static let laneCheckHelp = "Checks that last night\u{2019}s local copy opens and is complete. The nightly check-up checks memory itself."
+        static let laneCheckHelp = "Checks that the latest local copy opens and is complete. The nightly check-up checks memory itself."
         static let passed = "passed"
         static let signedIn = "Signed in"
         static let signedOutValue = "Signed out"
@@ -778,7 +871,9 @@ extension BrainBarMenuPresenter {
         static let enough = "Enough", tight = "Tight", full = "Full"
 
         // Jobs
-        static let jobsDetail = "The scheduled work that keeps memory read, searchable and backed up."
+        static let jobsDetail = "The services and scheduled jobs that keep memory searchable and backed up."
+        static let legacyScheduleUpdate = "Update BrainLayer to change each job’s schedule."
+        static func scheduleSafetyCheck(every interval: String) -> String { "Safety check every \(interval)." }
         static let ran = "ran"
         static let runsAllTheTime = "runs all the time"
         static let everyFewMinutes = "every few minutes"
@@ -807,12 +902,12 @@ extension BrainBarMenuPresenter {
             "hotlane": "Keeps search by meaning loaded.",
             "drain": "Writes saves that had to wait.",
             "walCheckpoint": "Folds the write log into the database.",
-            "backupDaily": "Copies memory to this Mac, then to Google Drive. Nightly at 03:15.",
-            "jsonlBackup": "Copies your agents\u{2019} conversations to Google Drive. Nightly.",
-            "maintenanceNightly": "Checks memory can still save, and tidies the log. Nightly at 04:00.",
-            "maintenanceWeekly": "Compacts the database. Sundays at 04:00.",
+            "backupDaily": "Saves a copy of your memory database on this Mac, then in Google Drive.",
+            "jsonlBackup": "Copies your chat sessions to Google Drive.",
+            "maintenanceNightly": "Checks that memory can still save and tidies the log.",
+            "maintenanceWeekly": "Compacts the database.",
             "decay": "Lowers the weight of memories nobody uses.",
-            "repairFTS": "Rebuilds the word index. Weekly.",
+            "repairFTS": "Rebuilds the word index.",
         ]
 
         // Station popovers
@@ -845,14 +940,14 @@ extension BrainBarMenuPresenter {
         static func lastRead(_ age: String) -> String { "last read \(age) ago" }
         static func lastBackup(_ age: String) -> String { "last backup \(age) ago" }
         static func lastCheckUp(_ age: String) -> String { "last check-up \(age) ago" }
-        static func driveAgo(_ age: String) -> String { "Drive \(age) ago" }
         static func macAgo(_ age: String) -> String { "Local copy \(age) ago" }  // R1.12 (§ C): the dropdown's Backups value
         static let lastKnown = "last known"
-        /// Each half's scale names the real bucket span, not a bare number that reads like an axis floor.
-        static func upTo(_ value: String, minutes: Int) -> String { minutes == 1 ? "up to \(value)/min" : "up to \(value)/\(minutes) min" }
+        /// w435: each chart's scale names the real bucket span under its count, not a bare number that reads like an axis floor.
+        static func perSpan(minutes: Int) -> String { minutes == 1 ? "/min" : "/\(minutes) min" }
         // Revision 1.2 (L23, L24, L26).
         static let checkSoon = "Check soon"
-        static func lastDriveUpload(_ age: String) -> String { "Last Drive upload \(age) ago." }
+        /// Under "Google Drive is signed out": the database copy's own age, the one the Backups row shows.
+        static func lastDatabaseUpload(_ age: String) -> String { "Last database upload \(age) ago." }
         static func statusChecked(_ age: String) -> String { "Status checked \(age) ago" }
         static func nextStatusCheck(_ age: String) -> String { "Next status check in \(age)" }
         static func valuesLastKnownAt(_ time: String) -> String { "not confirmed: values last known at \(time)" }
@@ -905,7 +1000,7 @@ extension BrainBarMenuPresenter {
         static let theseThreeHours = "these 3 hours"
         static let today = "today"
         static let waitingRow = "Waiting"
-        static let none = "none"
+        static let noneWord = "none"
         static let lastCheck = "Last check"
         static let railTitle = "Session files, copied as they are"
         static let railLine = "The agents\u{2019} session files go to your Google Drive as they are."
@@ -927,7 +1022,7 @@ extension BrainBarMenuPresenter {
         static let agentsOtherMacNeedsT3 = "Other Mac: needs T3 Code."
         static let otherMacName = "Other Mac"
         static let thisMacName = "This Mac"
-        /// "MacBook Pro, this Mac: Claude 2 running, Codex none running, Cursor none running, Antigravity none running."
+        /// "MacBook Pro, this Mac: Claude 2 running, Codex none running, Grok Build none running, Antigravity none running."
         static func agentsRunning(mac: String, isThisMac: Bool, _ running: [AgentFamily: Int]?) -> String {
             let who = isThisMac ? "\(mac), \(thisMac)" : mac
             guard let running else { return "\(who): \(notReachable)." }
@@ -944,7 +1039,14 @@ extension BrainBarMenuPresenter {
         }
         static let keptSafeLine = "A local copy every night, and a copy in your Google Drive."
         // Round 2a decisions (R2A-DECISIONS.md, taken 3, 6, 8, 9).
-        static func lastUpload(_ age: String) -> String { "last upload \(age) ago" }
+        /// Google Drive holds two copies, and its one line names the one it means, by the names its panel gives them
+        /// (`databaseCopy`, `conversationsCopy`): "last upload 39 h ago" left him to guess.
+        static func databaseAgo(_ age: String) -> String { "database \(age) ago" }
+        static func sessionsAgo(_ age: String) -> String { "sessions \(age) ago" }
+        /// Files are in no backup; and nobody could tell, or no copy has a date.
+        static let sessionsIncomplete = "not all sessions"
+        static let sessionsUnconfirmed = "sessions unchecked"
+        static let sessionsNone = "no sessions copy"
         static func readAt(_ time: String) -> String { "read at \(time)" }
         static func backupAt(_ time: String) -> String { "backup at \(time)" }
         static func memoriesCount(_ n: String) -> String { "\(n) \(memoriesWord)" }
@@ -1012,7 +1114,7 @@ extension BrainBarMenuPresenter {
         /// E2: last-known values as clock times (in `t3`).
         static func lastReadClock(_ time: String) -> String { "last read \(time)" }
         static func keptNewestClock(_ n: Int, _ time: String) -> String { "\(n) kept, newest \(time)" }
-        static func lastUploadClock(_ time: String) -> String { "last upload \(time)" }
+        static func databaseClock(_ time: String) -> String { "database \(time)" }
         static func lastRunClock(_ time: String) -> String { "last run \(time)" }
         /// R1.10.1: Google Drive's station status while it waits for the browser: the approved word "Waiting" (the row
         /// label), lower case as every station status is.

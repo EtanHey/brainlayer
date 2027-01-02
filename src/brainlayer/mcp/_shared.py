@@ -8,9 +8,10 @@ import re
 import subprocess
 import threading
 from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 
 import apsw
-from mcp.types import CallToolResult, TextContent
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +102,8 @@ def _read_pool_size() -> int:
     return value if value > 0 else _detected_default_read_pool_size()
 
 
-def _assert_read_pool_ram_clamp(pool_size: int) -> None:
+def _assert_read_pool_ram_clamp(pool_size: int) -> int:
+    """Return the page cache budget left for optional text readers."""
     from ..vector_store import _read_cache_size_kb
 
     read_cache_kb = abs(_read_cache_size_kb())
@@ -112,22 +114,45 @@ def _assert_read_pool_ram_clamp(pool_size: int) -> None:
             f"pool_size={pool_size} * read_cache_kb={read_cache_kb} = {total_kb}KB "
             f"> {_READ_POOL_RAM_CLAMP_KB}KB. Lower BRAINLAYER_READ_POOL_SIZE or BRAINLAYER_READ_CACHE_KB."
         )
+    return _READ_POOL_RAM_CLAMP_KB - total_kb
+
+
+def _open_search_reader(db_path):
+    """Bind the pool entry to the file SQLite actually opened, even during a restore."""
+    from pathlib import Path
+
+    from ..readonly_snapshot import _source_matches
+    from ..runtime_store import ReadonlyStore
+
+    store = ReadonlyStore(db_path)
+    try:
+        identity = db_path.stat()
+        if not _source_matches(store.conn, Path(store.conn.filename), (identity.st_dev, identity.st_ino)):
+            raise RuntimeError("Cannot verify database identity while opening a search reader")
+        store._pool_stat = identity
+        return store
+    except BaseException:
+        store.close()
+        raise
 
 
 def _initialize_search_vector_store_pool() -> None:
     """Pre-open the fixed readonly VectorStore pool."""
     global _search_vector_store, _search_vector_store_pool, _search_vector_store_pool_handles
 
+    from ..fts_readers import Readers
     from ..paths import get_db_path
-    from ..runtime_store import ReadonlyStore
 
     db_path = get_db_path()
     pool_size = _read_pool_size()
-    _assert_read_pool_ram_clamp(pool_size)
+    # The helper rotates through this pool. Keep only one set of extra readers
+    # across all slots, even when several callers check out stores at once.
+    readers = Readers(_assert_read_pool_ram_clamp(pool_size))
     handles = []
     try:
         for _ in range(pool_size):
-            handles.append(ReadonlyStore(db_path))
+            handles.append(_open_search_reader(db_path))
+            handles[-1]._fts_readers = readers
     except Exception:
         for store in handles:
             store.close()
@@ -171,7 +196,8 @@ def _get_search_vector_store():
 
 @contextmanager
 def _search_store_checkout():
-    """Checkout a bounded readonly VectorStore handle and return it to the pool."""
+    """Validate each borrowed reader before any query, including a cache hit."""
+    global _search_vector_store
     if _search_vector_store_pool is None:
         with _search_store_lock:
             if _search_vector_store_pool is None:
@@ -185,6 +211,22 @@ def _search_store_checkout():
         raise apsw.BusyError("timed out waiting for read pool checkout") from exc
 
     try:
+        if not os.path.samestat(store._pool_stat, store.db_path.stat()):
+            # Only this slot is ours. Other borrowers finish on their own handles.
+            # On failure the old slot goes back for a retry, never to the caller.
+            try:
+                replacement = _open_search_reader(store.db_path)
+            except Exception as exc:
+                raise RuntimeError(f"Cannot reopen replaced search database: {exc}") from exc
+            old = store
+            replacement._fts_readers = old._fts_readers
+            with _search_store_lock:
+                index = _search_vector_store_pool_handles.index(old)
+                _search_vector_store_pool_handles[index] = replacement
+                if _search_vector_store is old:
+                    _search_vector_store = replacement
+                store = replacement
+            old.close()
         yield store
     finally:
         _search_vector_store_pool.put(store)
@@ -267,9 +309,56 @@ def _normalize_project_name(project: str | None) -> str | None:
     return name
 
 
+@dataclass
+class PlainText:
+    """The part of mcp's ``TextContent`` that the search helper reads."""
+
+    text: str
+    type: str = "text"
+
+
+@dataclass
+class PlainResult:
+    """The part of mcp's ``CallToolResult`` that the search helper reads."""
+
+    content: list[PlainText]
+    is_error: bool
+
+
+_plain_results: ContextVar[bool] = ContextVar("brainlayer_plain_results", default=False)
+
+
+@contextmanager
+def plain_results():
+    """Inside this block the handlers answer with ``PlainText`` and ``PlainResult``.
+
+    For the search helper: it sends text over its own socket, and importing mcp's types costs it
+    0.35 s before its first answer. Every other caller gets mcp's own types.
+    """
+    token = _plain_results.set(True)
+    try:
+        yield
+    finally:
+        _plain_results.reset(token)
+
+
+def _text_content(text: str):
+    """One block of answer text, as mcp's ``TextContent``."""
+    if _plain_results.get():
+        return PlainText(text)
+    from mcp.types import TextContent
+
+    return TextContent(type="text", text=text)
+
+
 def _error_result(message: str):
     """Create an error CallToolResult."""
-    return CallToolResult(content=[TextContent(type="text", text=message)], is_error=True)
+    content = [_text_content(message)]
+    if _plain_results.get():
+        return PlainResult(content=content, is_error=True)
+    from mcp.types import CallToolResult
+
+    return CallToolResult(content=content, is_error=True)
 
 
 def _memory_to_dict(item: dict) -> dict:

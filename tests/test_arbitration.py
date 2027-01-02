@@ -1016,6 +1016,9 @@ def test_drain_daemon_serializes_three_concurrent_producers(tmp_path, monkeypatc
                 worker.join(timeout=5)
             assert not worker.is_alive(), f"test producer pid={worker.pid} survived cleanup"
 
+    # All producers have exited, so there is no competing writer to yield to.
+    monkeypatch.setenv("BRAINLAYER_DRAIN_POST_COMMIT_YIELD_MS", "0")
+
     # Poll-until-drained with a generous deadline. The completion signal is the
     # DB end-state (3000 rows + FTS + empty queue), NOT a fixed time window: under
     # machine saturation (many concurrent agents + enrichment competing for the
@@ -1962,10 +1965,11 @@ def test_drain_lock_does_not_depend_on_deletable_lock_file(tmp_path, monkeypatch
 def test_flush_migrates_legacy_pending_stores_idempotently(tmp_path, monkeypatch):
     from brainlayer.cli import flush
     from brainlayer.paths import get_db_path
+    from brainlayer.vector_store import VectorStore
 
     db_path = tmp_path / "brainlayer.db"
     queue_dir = tmp_path / "queue"
-    _create_minimal_db(db_path)
+    VectorStore(db_path).close()
     pending_path = db_path.parent / "pending-stores.jsonl"
     pending_path.write_text('{"content":"legacy pending memory","memory_type":"note","project":"arbitration-test"}\n')
 
@@ -1988,10 +1992,11 @@ def test_flush_migrates_legacy_pending_stores_under_shared_lock(tmp_path, monkey
     from contextlib import contextmanager
 
     from brainlayer.cli import flush
+    from brainlayer.vector_store import VectorStore
 
     db_path = tmp_path / "brainlayer.db"
     queue_dir = tmp_path / "queue"
-    _create_minimal_db(db_path)
+    VectorStore(db_path).close()
     pending_path = db_path.parent / "pending-stores.jsonl"
     pending_path.write_text('{"content":"locked pending memory","memory_type":"note","project":"arbitration-test"}\n')
     locked_paths = []
@@ -2011,16 +2016,17 @@ def test_flush_migrates_legacy_pending_stores_under_shared_lock(tmp_path, monkey
     assert locked_paths == [pending_path]
 
 
-def test_flush_preserves_malformed_legacy_pending_store_lines(tmp_path, monkeypatch):
+def test_flush_preserves_malformed_legacy_pending_store_lines(tmp_path, monkeypatch, capsys):
     from brainlayer.cli import flush
+    from brainlayer.vector_store import VectorStore
 
     db_path = tmp_path / "brainlayer.db"
     queue_dir = tmp_path / "queue"
-    _create_minimal_db(db_path)
+    VectorStore(db_path).close()
     pending_path = db_path.parent / "pending-stores.jsonl"
     valid = '{"content":"valid pending memory","memory_type":"note","project":"arbitration-test"}'
     malformed = '{"content":'
-    pending_path.write_text(f"{valid}\n{malformed}\n")
+    pending_path.write_text(f"{valid}\n{malformed}\n5\n")
 
     monkeypatch.setenv("BRAINLAYER_DB", str(db_path))
     monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue_dir))
@@ -2029,7 +2035,8 @@ def test_flush_preserves_malformed_legacy_pending_store_lines(tmp_path, monkeypa
     flush()
 
     remaining = pending_path.read_text().splitlines()
-    assert remaining == [malformed]
+    assert remaining == [malformed, "5"]
+    assert "skipped 2" in " ".join(capsys.readouterr().out.split())
 
 
 def test_flush_pending_only_migrates_legacy_pending_stores_without_draining_queue(tmp_path, monkeypatch):
@@ -2039,7 +2046,9 @@ def test_flush_pending_only_migrates_legacy_pending_stores_without_draining_queu
     queue_dir = tmp_path / "queue"
     _create_minimal_db(db_path)
     pending_path = db_path.parent / "pending-stores.jsonl"
-    pending_path.write_text('{"content":"pending only memory","memory_type":"note","project":"arbitration-test"}\n')
+    content = "pending\u2028only\u2029memory"
+    item = {"content": content, "memory_type": "note", "project": "arbitration-test", "conversation_id": "session"}
+    pending_path.write_text(json.dumps(item, ensure_ascii=False) + "\n")
 
     def fail_drain_once(**kwargs):
         raise AssertionError("pending-only flush must not drain the unified queue")
@@ -2051,4 +2060,7 @@ def test_flush_pending_only_migrates_legacy_pending_stores_without_draining_queu
     flush(pending_only=True)
 
     assert not pending_path.exists()
-    assert len(list(queue_dir.glob("pending-*.jsonl"))) == 1
+    (queued,) = queue_dir.glob("pending-*.jsonl")
+    event = json.loads(queued.read_text())
+    assert event["content"] == content
+    assert event["conversation_id"] == "session"

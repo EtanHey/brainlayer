@@ -22,12 +22,14 @@ from unittest.mock import MagicMock, patch
 import apsw
 import pytest
 
+from brainlayer import drain as drain_module
 from brainlayer.drain import _open_connection, burn_drain_once, drain_once
 from brainlayer.mcp.store_handler import (
     _flush_pending_stores,
     _queue_store,
 )
 from brainlayer.queue_io import enqueue_enrichment_updates, enqueue_hook_chunk, enqueue_store, enqueue_watcher_chunk
+from tests._clock import patch_clock
 
 
 def _clean_git_env() -> dict[str, str]:
@@ -699,7 +701,7 @@ class TestQueueStore:
         queue_dir.mkdir()
         (queue_dir / "watcher-duplicate.jsonl").write_text(json.dumps(event) + "\n")
 
-        monkeypatch.setattr("brainlayer.drain.time.time", lambda: 2000)
+        patch_clock(monkeypatch, drain_module, time=lambda: 2000)
         drained = drain_once(db_path=db_path, queue_dir=queue_dir, batch_size=1, log_path=tmp_path / "drain.log")
 
         with sqlite3.connect(db_path) as conn:
@@ -752,7 +754,7 @@ class TestQueueStore:
         queue_dir.mkdir()
         (queue_dir / "watcher-manual-canonical.jsonl").write_text(json.dumps(event) + "\n")
 
-        monkeypatch.setattr("brainlayer.drain.time.time", lambda: 2000)
+        patch_clock(monkeypatch, drain_module, time=lambda: 2000)
         drained = drain_once(db_path=db_path, queue_dir=queue_dir, batch_size=1, log_path=tmp_path / "drain.log")
 
         with sqlite3.connect(db_path) as conn:
@@ -832,7 +834,7 @@ class TestQueueStore:
         """Merged hook events should embed the canonical row, not the duplicate ID."""
         from brainlayer import drain
 
-        def fake_insert_or_merge(_conn, _row):
+        def fake_insert_or_merge(_conn, _row, _probe):
             return "rt-canonical"
 
         monkeypatch.setattr(drain, "_insert_or_merge_chunk", fake_insert_or_merge)
@@ -857,6 +859,7 @@ class TestQueueStore:
 
         queue_dir = tmp_path / "queue"
         queue_dir.mkdir()
+        (tmp_path / "db.sqlite").touch()  # the drain waits for a missing store
         (queue_dir / "noop.jsonl").write_text(json.dumps({"kind": "noop"}) + "\n", encoding="utf-8")
         checkpoint_sql: list[str] = []
 
@@ -905,7 +908,7 @@ class TestQueueStore:
         monkeypatch.setenv("BRAINLAYER_WAL_RESTART_HIGH_WATER_BYTES", "1")
         monkeypatch.setenv("BRAINLAYER_WAL_RESTART_MIN_INTERVAL_SECONDS", "60")
         monkeypatch.setattr(drain, "_wal_size_bytes", lambda _path: 100)
-        monkeypatch.setattr(drain.time, "monotonic", lambda: 1_000.0)
+        patch_clock(monkeypatch, drain, monotonic=lambda: 1_000.0)
         drain._LAST_RESTART_ATTEMPT.clear()
 
         first = drain._post_commit_checkpoint(FakeConnection(), tmp_path / "brainlayer.db")
@@ -940,6 +943,7 @@ class TestQueueStore:
 
         queue_dir = tmp_path / "queue"
         queue_dir.mkdir()
+        (tmp_path / "db.sqlite").touch()  # the drain waits for a missing store
         (queue_dir / "noop.jsonl").write_text(json.dumps({"kind": "noop"}) + "\n", encoding="utf-8")
         events: list[str] = []
 
@@ -1283,7 +1287,7 @@ class TestFlushPendingStores:
             encoding="utf-8",
         )
         monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
-        monkeypatch.setattr(drain, "_insert_or_merge_chunk", lambda _conn, _values: "canonical-existing")
+        monkeypatch.setattr(drain, "_insert_or_merge_chunk", lambda _conn, _values, _probe: "canonical-existing")
 
         assert drain.drain_once(db_path=db_path, queue_dir=queue_dir, batch_size=1, log_path=log_path) == 1
 
@@ -1292,14 +1296,15 @@ class TestFlushPendingStores:
         assert updated_entry.frontmatter["chunk_id"] == fallback_chunk_id
         assert "queued_chunk_id" not in updated_entry.frontmatter
 
-    def test_drain_deletes_queue_after_post_commit_fallback_marker_failure(self, tmp_path, monkeypatch):
+    def test_drain_deletes_queue_after_post_commit_fallback_marker_failure(self, tmp_path, monkeypatch, fallback_repo):
         from brainlayer import drain
 
         db_path = tmp_path / "brainlayer.db"
         queue_dir = tmp_path / "queue"
         log_path = tmp_path / "drain.log"
-        fallback_path = tmp_path / "repo" / "docs.local" / "decisions" / "pending.md"
+        fallback_path = fallback_repo / "docs.local" / "decisions" / "pending.md"
         fallback_path.parent.mkdir(parents=True)
+        fallback_path.write_text("---\nintended_brain_store: true\n---\nPending note.\n")
         queued = enqueue_store(
             content="fallback marker commit body",
             memory_type="note",
@@ -1330,13 +1335,13 @@ class TestFlushPendingStores:
             conn.close()
         assert "post-commit fallback replay marker update failed" in log_path.read_text(encoding="utf-8")
 
-    def test_drain_keeps_fallback_marker_pending_when_queue_cleanup_fails(self, tmp_path, monkeypatch):
+    def test_drain_keeps_fallback_marker_pending_when_queue_cleanup_fails(self, tmp_path, monkeypatch, fallback_repo):
         from brainlayer import drain
 
         db_path = tmp_path / "brainlayer.db"
         queue_dir = tmp_path / "queue"
         log_path = tmp_path / "drain.log"
-        fallback_path = tmp_path / "repo" / "docs.local" / "decisions" / "pending.md"
+        fallback_path = fallback_repo / "docs.local" / "decisions" / "pending.md"
         fallback_path.parent.mkdir(parents=True)
         fallback_path.write_text(
             "---\n"
@@ -1564,14 +1569,16 @@ class TestFlushPendingStores:
     def test_flush_defaults_brainbar_pending_line_without_memory_type_to_note(self, tmp_path):
         """BrainBar pending-store lines omit memory_type but must still replay through Python."""
         pending_path = tmp_path / "pending-stores.jsonl"
+        content = "queued\u2028from\u2029BrainBar"
         pending_path.write_text(
             json.dumps(
                 {
                     "chunk_id": "manual-brainbar1234",
-                    "content": "queued from BrainBar",
+                    "content": content,
                     "project": "brainlayer",
                     "source": "manual",
-                }
+                },
+                ensure_ascii=False,
             )
             + "\n"
         )
@@ -1586,6 +1593,7 @@ class TestFlushPendingStores:
 
         assert flushed == 1
         assert mock_store_memory.call_args.kwargs["memory_type"] == "note"
+        assert mock_store_memory.call_args.kwargs["content"] == content
         assert not pending_path.exists()
 
     def test_flush_preserves_legacy_pending_created_at_and_project(self, tmp_path):
@@ -1642,36 +1650,8 @@ class TestFlushPendingStores:
                 flushed = _flush_pending_stores(mock_store, MagicMock())
 
         assert flushed == 1
-        mock_store.supersede_chunk.assert_called_once_with("manual-old1234", "manual-new1234")
-
-    def test_flush_does_not_requeue_after_durable_store_when_legacy_supersedes_fails(self, tmp_path):
-        """A failed supersede must not replay an already stored replacement."""
-        pending_path = tmp_path / "pending-stores.jsonl"
-        pending_path.write_text(
-            json.dumps(
-                {
-                    "chunk_id": "manual-new1234",
-                    "content": "replacement item",
-                    "memory_type": "note",
-                    "supersedes": "manual-old1234",
-                }
-            )
-            + "\n"
-        )
-
-        mock_store = MagicMock()
-        mock_store.supersede_chunk.return_value = False
-        with patch(
-            "brainlayer.mcp.store_handler._get_pending_store_path",
-            return_value=pending_path,
-        ):
-            with patch("brainlayer.store.store_memory") as mock_store_memory:
-                mock_store_memory.return_value = {"id": "manual-new1234", "related": []}
-                flushed = _flush_pending_stores(mock_store, MagicMock())
-
-        assert flushed == 1
-        assert not pending_path.exists()
-        mock_store.supersede_chunk.assert_called_once_with("manual-old1234", "manual-new1234")
+        assert mock_store_memory.call_args.kwargs["pending_supersedes"] == "manual-old1234"
+        mock_store.supersede_chunk.assert_not_called()  # retirement belongs inside store_memory's transaction
 
     def test_flush_keeps_failed_items(self, tmp_path):
         """Items that fail to flush are kept in the queue."""
@@ -2833,14 +2813,15 @@ def test_burn_drain_preserves_queue_file_when_batch_rolls_back(tmp_path, monkeyp
     assert summary is None
 
 
-def test_burn_drain_deletes_queue_after_post_commit_fallback_marker_failure(tmp_path, monkeypatch):
+def test_burn_drain_deletes_queue_after_post_commit_fallback_marker_failure(tmp_path, monkeypatch, fallback_repo):
     from brainlayer import drain
 
     db_path = tmp_path / "brainlayer.db"
     queue_dir = tmp_path / "queue"
     log_path = tmp_path / "burn.log"
-    fallback_path = tmp_path / "repo" / "docs.local" / "decisions" / "pending.md"
+    fallback_path = fallback_repo / "docs.local" / "decisions" / "pending.md"
     fallback_path.parent.mkdir(parents=True)
+    fallback_path.write_text("---\nintended_brain_store: true\n---\nPending note.\n")
     queued = enqueue_store(
         content="burn fallback marker commit body",
         memory_type="note",
@@ -2875,14 +2856,14 @@ def test_burn_drain_deletes_queue_after_post_commit_fallback_marker_failure(tmp_
     assert "post-commit fallback replay marker update failed" in log_path.read_text(encoding="utf-8")
 
 
-def test_drain_once_does_not_mark_fallback_when_queue_file_remains(tmp_path, monkeypatch):
+def test_drain_once_does_not_mark_fallback_when_queue_file_remains(tmp_path, monkeypatch, fallback_repo):
     from brainlayer import drain
     from brainlayer.fallback_replay import parse_fallback_file
 
     db_path = tmp_path / "brainlayer.db"
     queue_dir = tmp_path / "queue"
     log_path = tmp_path / "drain.log"
-    repo = tmp_path / "repo"
+    repo = fallback_repo
     fallback_path = repo / "docs.local" / "decisions" / "pending.md"
     fallback_path.parent.mkdir(parents=True)
     fallback_path.write_text(
@@ -2900,7 +2881,7 @@ def test_drain_once_does_not_mark_fallback_when_queue_file_remains(tmp_path, mon
     monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
 
     def leave_queue_file(path, log_path):
-        assert path == queued
+        assert path == queued.with_suffix(".retiring.jsonl")
         log_path.write_text("synthetic unlink failure\n", encoding="utf-8")
 
     monkeypatch.setattr(drain, "_unlink_processed_file", leave_queue_file)
@@ -2936,7 +2917,9 @@ def test_fallback_replay_marker_anchors_relative_paths_to_origin_repo(tmp_path):
     assert marker.origin_repo_path == repo
 
 
-def test_burn_drain_marks_fallbacks_for_queue_files_deleted_before_cleanup_failure(tmp_path, monkeypatch):
+def test_burn_drain_marks_fallbacks_for_queue_files_deleted_before_cleanup_failure(
+    tmp_path, monkeypatch, fallback_repo
+):
     from pathlib import Path
 
     from brainlayer import drain
@@ -2944,8 +2927,11 @@ def test_burn_drain_marks_fallbacks_for_queue_files_deleted_before_cleanup_failu
     db_path = tmp_path / "brainlayer.db"
     queue_dir = tmp_path / "queue"
     log_path = tmp_path / "burn.log"
-    first_fallback = tmp_path / "repo" / "docs.local" / "decisions" / "first.md"
-    second_fallback = tmp_path / "repo" / "docs.local" / "decisions" / "second.md"
+    first_fallback = fallback_repo / "docs.local" / "decisions" / "first.md"
+    second_fallback = fallback_repo / "docs.local" / "decisions" / "second.md"
+    first_fallback.parent.mkdir(parents=True)
+    for path in (first_fallback, second_fallback):
+        path.write_text("---\nintended_brain_store: true\n---\nPending note.\n")
     first = enqueue_store(
         content="first committed fallback body",
         memory_type="note",
@@ -2965,13 +2951,13 @@ def test_burn_drain_marks_fallbacks_for_queue_files_deleted_before_cleanup_failu
     monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
     marked_paths: list[Path] = []
 
-    def record_markers(markers, _log_path):
+    def record_markers(markers, _log_path, *, git_cache):
         marked_paths.extend(marker.path for marker in markers)
 
     real_unlink = Path.unlink
 
     def fail_second_unlink(self, *args, **kwargs):
-        if self == second:
+        if self == second.with_suffix(".retiring.jsonl"):
             raise OSError("synthetic second unlink failure")
         return real_unlink(self, *args, **kwargs)
 

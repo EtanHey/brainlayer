@@ -26,6 +26,8 @@ from types import SimpleNamespace
 import pytest
 from typer.testing import CliRunner
 
+from brainlayer import cli as cli_module
+
 # Imported at module scope BEFORE any patching, on purpose. `index_new` binds
 # `open_writer_store` at ITS import time; if that import first happens inside a test that has
 # already monkeypatched `brainlayer.runtime_store.open_writer_store`, index_new captures the
@@ -34,6 +36,7 @@ from typer.testing import CliRunner
 from brainlayer import index_new, index_watchdog
 from brainlayer.alarm import BrainLayerAlarm
 from brainlayer.cli import app
+from tests._clock import patch_clock
 
 # Real wall-clock budgets. The cap is what we assert on; the ceiling only keeps a
 # regressed build from hanging the suite instead of failing it.
@@ -312,7 +315,7 @@ def test_a_slow_discovery_shares_the_one_deadline(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAINLAYER_INDEX_MAX_RUNTIME_S", "7")
 
     clock = {"now": 1000.0}
-    monkeypatch.setattr("brainlayer.cli.time.monotonic", lambda: clock["now"])
+    patch_clock(monkeypatch, cli_module, monotonic=lambda: clock["now"])
 
     real_rglob = Path.rglob
 
@@ -349,7 +352,7 @@ def test_a_discovery_that_outruns_the_cap_is_stopped_and_named(tmp_path, monkeyp
     alarms: list[BrainLayerAlarm] = []
 
     clock = {"now": 1000.0}
-    monkeypatch.setattr("brainlayer.cli.time.monotonic", lambda: clock["now"])
+    patch_clock(monkeypatch, cli_module, monotonic=lambda: clock["now"])
 
     real_rglob = Path.rglob
 

@@ -13,7 +13,7 @@ env, relay = core.env, core.relay
 
 
 # Mechanics tests escalate backup-daily, so pin a class list that includes it; the shipped
-# defaults are covered by test_default_escalation_is_outages_only.
+# defaults are covered by test_default_escalation_job_alerts and test_health_relay_lifecycle.py.
 MECHANICS_ISSUES = ["job-alert:backup-daily", "job-alert:mcp-transport", "badge:brain-search-canary-failed"]
 
 
@@ -23,7 +23,7 @@ def tiered(env):
     env["escalation"].write_text("# escalation\n")
     env["raw"].update(
         first_run_grace_seconds=1000000,
-        escalation={"inbox": str(env["escalation"]), "issues": MECHANICS_ISSUES},
+        escalation={"inbox": str(env["escalation"]), "after_seconds": 1800, "issues": MECHANICS_ISSUES},
     )
     env["config"].write_text(json.dumps(env["raw"]))
     _alerts(env, {"backup-daily": "private reason"})
@@ -272,11 +272,11 @@ def test_corrupt_ack_cache_blocks_both_destinations(relay, tiered, value):
 
 @pytest.mark.parametrize(
     "key,expected",
-    [("mcp-transport", 1), ("brainbar-activation", 1)]
-    + [(key, 0) for key in ("backup-daily", "jsonl-backup", "backup-snapshot")],
+    [("mcp-transport", 1), ("brainbar-activation", 1), ("backup-daily", 1), ("jsonl-backup", 1)]
+    + [("backup-snapshot-deferral-alarm", 1), ("backup-snapshot", 0)],
 )
-def test_default_escalation_is_outages_only(relay, tiered, key, expected):
-    # orc, 2026-10-30: orc-inbox gets real outages only; backup-protection alerts stay in the collab.
+def test_default_escalation_job_alerts(relay, tiered, key, expected):
+    # Owner, 2026-12-24: failed backups are forwarded too. backup-snapshot fires on ordinary waits.
     del tiered["raw"]["escalation"]["issues"]
     tiered["config"].write_text(json.dumps(tiered["raw"]))
     _alerts(tiered, {key: "private reason"})

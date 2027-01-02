@@ -20,11 +20,21 @@ Install note: commit `launchd/com.brainlayer.jsonl-backup.plist`, render its
 then install it after merge with the repo's launchd flow; this module
 intentionally does not install the agent itself.
 
-Source format policy: Claude/Codex/Cursor/Gemini JSONL files are backed up as
-plain transcript files. Antigravity has no stable text export contract, so this
-job backs up its raw restore units: conversation SQLite DB/WAL/SHM files,
-opaque `.pb` implicit records, and per-session `.system_generated` /
-`.tempmediaStorage` artifacts.
+What is backed up: every row of ``backup_sources``, the one table this job and
+the coverage check share. Transcripts are stored as they are on disk, a
+``.jsonl.zst`` under its own name. The first twelve rows store SQLite
+conversation stores as raw restore units (database, WAL and shared-memory file
+together); every later row stores one checked file per store, made from a
+private copy, with the WAL's rows in it and without login tables
+(``session_stores``). One file or store that cannot be read is left out and
+counted; it never costs the others their night.
+
+Old files of sources added to the table never travel with the nightly files: a
+run takes them afterwards, in bounded parts, each its own archive
+(``claude-jsonl-backlog-...``), each recorded in state before the next and
+logged in ``jsonl-backup-backlog.log``. The run's own log row says how many
+were still waiting when it finished. A finished part that Drive did not confirm
+stays on disk, and the next run sends that same file first.
 """
 
 from __future__ import annotations
@@ -49,14 +59,19 @@ import tempfile
 import time
 import traceback
 import uuid
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
+from contextlib import AbstractContextManager, ExitStack
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import monotonic as _monotonic
 from time import sleep as _sleep
 from typing import Any
 
-from . import backup_daily
+from . import backup_daily, backup_sources, session_coverage, session_stores
+from .backup_sources import BackupSourceRoot
+from .paths import mkdir_runtime_directory
 from .queue_io import enqueue_store
+from .store_rules import StoreRules
 
 DEFAULT_FOLDER_PARTS = ["Brain Drive", "06_ARCHIVE", "backups", "claude-jsonl"]
 DEFAULT_FOREVER_FOLDER_PARTS = ["Brain Drive", "06_ARCHIVE", "backups", "claude-jsonl-forever"]
@@ -70,6 +85,36 @@ DEFAULT_ICLOUD_DIR = (
 DEFAULT_ACTIVE_SKIP_SECONDS = 10 * 60
 DEFAULT_TIMEOUT_SECONDS = 7200
 DEFAULT_ICLOUD_TIMEOUT_SECONDS = 300
+# Old files of newly added sources go up after the nightly run, in parts of this size (before
+# compression). The Drive upload cannot resume in a later run, so a part has to be small enough to
+# finish; each finished part is durable on its own.
+BACKLOG_PART_BYTES_ENV = "BRAINLAYER_JSONL_BACKUP_BACKLOG_PART_BYTES"
+DEFAULT_BACKLOG_PART_BYTES = 1024**3
+BACKLOG_PARTS_PER_RUN = 3
+# Set for one run by hand: the weekly stores go up although their week is not over.
+WEEKLY_NOW_ENV = "BRAINLAYER_JSONL_BACKUP_WEEKLY_NOW"
+BACKLOG_MAX_SECONDS = 75 * 60  # A weekly copy of a 38 GB T3 store took 30 min, its upload about 10.
+BACKLOG_NIGHT_SECONDS = 45 * 60  # 20:00 to 06:00: later jobs wait behind this one and have a window around 04:00.
+BACKLOG_MIN_SECONDS = 10 * 60
+# Left of the job's time limit for the coverage measurement and the exit.
+BACKLOG_END_MARGIN_SECONDS = 5 * 60
+BACKLOG_RAW_FLOOR_BYTES = 2 * 1024**3
+# Free space a part must leave: the database backup's own reserve on an M4, a working margin elsewhere.
+BACKLOG_DISK_RESERVE_BYTES = {"m4": 45 * 1024**3}
+BACKLOG_DEFAULT_DISK_RESERVE_BYTES = 15 * 1024**3
+BACKLOG_PREFIX = "claude-jsonl-backlog-"
+# Finished parts Drive has not confirmed are kept. With this many on disk no new one is made.
+BACKLOG_MAX_UNSENT_PARTS = 3
+# A store in use changes all day; one archive a night is enough.
+STORE_REST_SECONDS = 12 * 60 * 60
+IN_USE = "in use"
+PARKED = "in an archive that is not sent yet"
+# Kept beside a store's member, so an archive can be sent by a later run without any other record.
+LIVE_STORE_HEADER = "BRAINLAYER.live"
+# A member's own digest from bundling, so that a later run can tell an archive that was damaged since.
+DIGEST_HEADER = "BRAINLAYER.sha256"
+# Added to the name of a part that failed its own check: kept, never sent, its files go into another part.
+FAILED_SUFFIX = ".failed"
 # 20 MiB/s is a conservative local iCloud Drive floor. It keeps a large seed
 # from receiving only the fixed five-minute budget while avoiding optimistic
 # network throughput assumptions in the deadline calculation.
@@ -86,52 +131,13 @@ JSONL_RETENTION = backup_daily.DriveRetentionPolicy(
 )
 
 
-@dataclass(frozen=True)
-class BackupSourceRoot:
-    path: Path
-    include_globs: tuple[str, ...] = ("**/*.jsonl",)
-
-
 def default_source_roots() -> list[BackupSourceRoot]:
-    home = Path.home()
-    return [
-        BackupSourceRoot(home / ".claude" / "projects"),
-        BackupSourceRoot(home / ".claude-archive"),
-        BackupSourceRoot(home / ".codex" / "sessions"),
-        BackupSourceRoot(home / ".cursor" / "sessions", ("**/*.jsonl", "**/*.json")),
-        BackupSourceRoot(
-            home / ".cursor" / "projects",
-            ("**/agent-transcripts/**/*.jsonl", "**/agent-transcripts/**/*.json"),
-        ),
-        BackupSourceRoot(home / ".cursor" / "acp-sessions", ("**/*.json",)),
-        BackupSourceRoot(home / ".cursor" / "plans", ("**/*.md",)),
-        BackupSourceRoot(home / ".gemini" / "sessions"),
-        # Antigravity has no stable text export contract; back up its raw restore units.
-        BackupSourceRoot(
-            home / ".gemini" / "antigravity-cli" / "conversations",
-            ("**/*.db", "**/*.db-wal", "**/*.db-shm"),
-        ),
-        BackupSourceRoot(home / ".gemini" / "antigravity-cli" / "implicit", ("**/*.pb",)),
-        BackupSourceRoot(
-            home / ".gemini" / "antigravity-cli" / "brain",
-            (
-                "**/.system_generated/**/*.jsonl",
-                "**/.system_generated/**/*.json",
-                "**/.system_generated/**/*.log",
-                "**/.system_generated/**/*.md",
-                "**/.system_generated/**/*.png",
-                "**/.system_generated/**/*.jpg",
-                "**/.system_generated/**/*.mp4",
-                "**/.tempmediaStorage/**/*.png",
-                "**/.tempmediaStorage/**/*.jpg",
-                "**/.tempmediaStorage/**/*.mp4",
-            ),
-        ),
-        BackupSourceRoot(home / ".gemini" / "antigravity-cli" / "cache", ("last_conversations.json", "projects.json")),
-    ]
+    """The shared source table. The job keeps no list of its own: ``backup_sources`` is the only one."""
+    return backup_sources.source_roots()
 
 
-DEFAULT_SOURCE_ROOTS = default_source_roots()
+class BacklogRoomError(RuntimeError):
+    """Too little free disk for the next part. Nothing was written; a later run tries again."""
 
 
 @dataclass(frozen=True)
@@ -141,12 +147,14 @@ class JsonlCandidate:
     root_index: int
     mtime: float
     size: int
-
-
-def _source_root_config(root: Path | BackupSourceRoot) -> BackupSourceRoot:
-    if isinstance(root, BackupSourceRoot):
-        return root
-    return BackupSourceRoot(Path(root))
+    tool: str = ""
+    added: bool = False
+    # Archived as a clean private copy. ``mtime`` and ``size`` are the live store's, with its log.
+    store: bool = False
+    rules: StoreRules | None = None  # of this store only what they name
+    weekly: bool = False
+    own_files: bool = False  # never a database, whatever it is called
+    identity: tuple[int, ...] = ()  # Absent when resuming an archive from an earlier run.
 
 
 def _today() -> str:
@@ -162,6 +170,17 @@ def _configured_backup_timeout_seconds() -> int | None:
     except ValueError as exc:
         raise ValueError(f"{backup_daily.BACKUP_TIMEOUT_ENV} must be an integer number of seconds") from exc
     return seconds if seconds > 0 else None
+
+
+def _backlog_part_bytes() -> int:
+    raw = os.environ.get(BACKLOG_PART_BYTES_ENV, "").strip()
+    try:
+        size = int(raw) if raw else DEFAULT_BACKLOG_PART_BYTES
+    except ValueError as exc:
+        raise ValueError(f"{BACKLOG_PART_BYTES_ENV} must be a whole number of bytes") from exc
+    if size < 1:
+        raise ValueError(f"{BACKLOG_PART_BYTES_ENV} must be positive")
+    return size
 
 
 def _configured_icloud_dir() -> Path | None:
@@ -209,7 +228,7 @@ def _load_state(path: Path) -> dict[str, Any]:
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path = Path(path).expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(path.parent)
     temp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         with temp_path.open("w", encoding="utf-8") as handle:
@@ -228,47 +247,50 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 def _append_json_log(path: Path, payload: dict[str, Any]) -> None:
     path = Path(path).expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(path.parent)
     with path.open("a", encoding="utf-8") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         handle.write(json.dumps(payload, sort_keys=True) + "\n")
         handle.flush()  # Flush before close releases the lock shared with log_cap.
 
 
-def _discover_jsonl_candidates(source_roots: list[Path | BackupSourceRoot]) -> list[JsonlCandidate]:
-    candidates: list[JsonlCandidate] = []
-    seen: set[Path] = set()
-    for index, root in enumerate(source_roots):
-        config = _source_root_config(root)
-        expanded_root = config.path.expanduser()
-        if not expanded_root.exists():
-            continue
-        for include_glob in config.include_globs:
-            for path in sorted(expanded_root.glob(include_glob)):
-                if not path.is_file():
-                    continue
-                resolved = path.resolve()
-                if resolved in seen:
-                    continue
-                seen.add(resolved)
-                stat = path.stat()
-                candidates.append(
-                    JsonlCandidate(
-                        path=path,
-                        root=expanded_root,
-                        root_index=index,
-                        mtime=stat.st_mtime,
-                        size=stat.st_size,
-                    )
-                )
+def _discover_jsonl_candidates(
+    source_roots: Sequence[Path | BackupSourceRoot], skipped: backup_sources.Skipped | None = None
+) -> list[JsonlCandidate]:
+    candidates = [
+        JsonlCandidate(
+            path=source.path,
+            root=source.root.path,
+            root_index=source.root_index,
+            mtime=source.mtime,
+            size=source.size,
+            tool=source.tool,
+            added=source.root.added,
+            store=source.store,
+            rules=source.root.rules,
+            weekly=source.root.weekly,
+            own_files=source.root.own_files,
+            identity=source.identity,
+        )
+        for source in backup_sources.iter_source_files(source_roots, skipped)
+        if source.first
+    ]
     candidates.sort(key=lambda item: item.path.as_posix())
     return candidates
+
+
+def _source_sha256(candidate: JsonlCandidate) -> str:
+    """The digest of what is on disk now, to compare with the digest recorded when it was archived."""
+    if candidate.store:
+        return session_stores.live_digest(candidate.path)
+    return _sha256_file(candidate.path)
 
 
 def _state_matches(
     entry: Any,
     candidate: JsonlCandidate,
     surviving_archives: dict[str, str | None] | None = None,
+    receipts: Mapping[str, Any] | None = None,
 ) -> bool:
     """A file is covered only while a SURVIVING archive object holds its exact bytes.
 
@@ -277,7 +299,8 @@ def _state_matches(
     them and its recorded content hash must still match the file on disk. Entries
     written before archive provenance was recorded name no archive, so they cannot
     prove survival and are deliberately treated as uncovered -- re-bundling costs a
-    night of upload, trusting them can cost the only remaining copy.
+    night of upload, trusting them can cost the only remaining copy. An archive whose
+    receipt says that Drive's checksum was wrong proves nothing either.
     """
     if not isinstance(entry, dict):
         return False
@@ -295,11 +318,15 @@ def _state_matches(
         # re-bundling, the cost of the other direction is the only remaining copy.
         if not isinstance(live_md5, str) or live_md5 != recorded_md5:
             return False
+    if not backup_sources.archive_holds(entry, receipts or {}, surviving_archives):
+        return False
     recorded_hash = entry.get("sha256")
     if not isinstance(recorded_hash, str) or not recorded_hash:
         return False
     try:
-        return recorded_hash == _sha256_file(candidate.path)
+        return recorded_hash == _source_sha256(candidate)
+    except backup_daily.BackupTimeoutError:
+        raise
     except OSError:
         # The source vanished between discovery and hashing. It cannot prove coverage, and it
         # must not abort the run: this job is what PREVENTS data loss, so a single unreadable
@@ -309,11 +336,214 @@ def _state_matches(
 
 
 def _backup_unit_key(candidate: JsonlCandidate) -> tuple[int, str]:
-    path = candidate.path.as_posix()
-    for sidecar_suffix in ("-wal", "-shm"):
-        if path.endswith(f".db{sidecar_suffix}"):
-            return (candidate.root_index, path[: -len(sidecar_suffix)])
-    return (candidate.root_index, path)
+    return (candidate.root_index, backup_sources.sqlite_main(candidate.path.as_posix()))
+
+
+def _backup_units(candidates: Sequence[JsonlCandidate]) -> list[list[JsonlCandidate]]:
+    grouped: dict[tuple[int, str], list[JsonlCandidate]] = {}
+    for candidate in candidates:
+        grouped.setdefault(_backup_unit_key(candidate), []).append(candidate)
+    return list(grouped.values())
+
+
+def _unit_mtime(unit: Sequence[JsonlCandidate]) -> float:
+    return max(candidate.mtime for candidate in unit)
+
+
+def _unit_bytes(unit: Sequence[JsonlCandidate]) -> int:
+    return sum(candidate.size for candidate in unit)
+
+
+def _count_by_tool(reasons: Mapping[str, str], candidates: Sequence[JsonlCandidate]) -> dict[str, dict[str, int]]:
+    """{tool: {reason: files}} for a log row, which names no file. A store and its sidecars count once."""
+    units: dict[str, tuple[str, str]] = {}
+    for candidate in candidates:
+        path = candidate.path.as_posix()
+        if path in reasons:
+            units.setdefault(backup_sources.sqlite_main(path), (candidate.tool or "sessions", reasons[path]))
+    counted: dict[str, dict[str, int]] = {}
+    for tool, reason in units.values():
+        row = counted.setdefault(tool, {})
+        row[reason] = row.get(reason, 0) + 1
+    return counted
+
+
+def _waits_for_its_own_part(unit: Sequence[JsonlCandidate], state: Mapping[str, Any], *, now: float) -> bool:
+    """A store with an older archive that tonight's nightly archive had no room for."""
+    if not unit[0].store:
+        return False
+    candidate = unit[0]
+    entry = state["files"][candidate.path.as_posix()]
+    if 0 <= now - entry.get("archived_at", 0) < STORE_REST_SECONDS:
+        return False
+    return (entry.get("mtime"), entry.get("size")) != (
+        candidate.mtime,
+        candidate.size,
+    ) or not backup_sources.archive_holds(entry, state.get("drive_archives") or {}, state.get("drive_listing") or {})
+
+
+def _split_backlog(
+    candidates: list[JsonlCandidate],
+    state: Mapping[str, Any],
+    *,
+    now: float,
+    room: int | None,
+    old_files_first: bool = False,
+) -> tuple[list[JsonlCandidate], list[list[JsonlCandidate]]]:
+    """Separate tonight's files from the old, never-archived files of sources added to the table.
+
+    A file of an added source with no state entry can wait. Tonight's run still takes, up to
+    ``room`` bytes, each tool's newest finished file, so every source has one in an archive from the
+    first run, and the files written in the last two days. A backlog part has no ``room``: all of them
+    wait, and so do the changed stores that did not fit into the nightly archive. Those come first, the
+    one with the oldest archive before the others, then T3's provider folders, then the rest; newest first.
+    ``old_files_first`` puts the stores last: a night's first part is for the old files.
+    """
+    state_files = state.get("files") or {}
+    tonight: list[JsonlCandidate] = []
+    fresh: list[list[JsonlCandidate]] = []
+    newest: dict[str, list[JsonlCandidate]] = {}
+    known: list[list[JsonlCandidate]] = []
+    waiting: list[list[JsonlCandidate]] = []
+    for unit in sorted(_backup_units(candidates), key=_unit_mtime, reverse=True):
+        if not unit[0].added or any(candidate.path.as_posix() in state_files for candidate in unit):
+            tonight.extend(unit)
+            if room is None and unit[0].added and _waits_for_its_own_part(unit, state, now=now):
+                known.append(unit)
+        elif now - _unit_mtime(unit) < backup_sources.SETTLED_SECONDS:
+            fresh.append(unit)
+        elif unit[0].tool not in newest:
+            newest[unit[0].tool] = unit
+        else:
+            waiting.append(unit)
+    for unit in [*newest.values(), *fresh]:
+        size = _unit_bytes(unit)
+        if room is not None and size <= room:
+            tonight.extend(unit)
+            room -= size
+        else:
+            waiting.append(unit)
+    # A store with rules can take all of a night's time, so it never goes before files that only need their turn.
+    waiting.sort(
+        key=lambda unit: (
+            unit[0].rules is not None,
+            not unit[0].tool.startswith(backup_sources.T3_PROVIDER),
+            -_unit_mtime(unit),
+        )
+    )
+    known.sort(key=lambda unit: state_files[unit[0].path.as_posix()].get("archived_at", 0))
+    return tonight, [*waiting, *known] if old_files_first else [*known, *waiting]
+
+
+def _postpone_large_stores(
+    changed: list[JsonlCandidate], room: int
+) -> tuple[list[JsonlCandidate], list[list[JsonlCandidate]]]:
+    """Changed stores beyond ``room`` bytes go up after the nightly archive, so none can cost it the night."""
+    tonight = [candidate for candidate in changed if not candidate.store]
+    postponed = []
+    for candidate in sorted((item for item in changed if item.store), key=lambda item: item.size):
+        if candidate.size <= room:
+            tonight.append(candidate)
+            room -= candidate.size
+        else:
+            postponed.append([candidate])
+    return tonight, postponed
+
+
+def _files_in_use(
+    candidates: Sequence[JsonlCandidate], state: Mapping[str, Any], *, now: float, active_skip_seconds: int
+) -> dict[str, float]:
+    """{path: when a run first passed it over} for the files their tools are writing right now."""
+    before = state.get("in_use") or {}
+    return {
+        candidate.path.as_posix(): before.get(candidate.path.as_posix(), now)
+        for unit in _backup_units(candidates)
+        if not unit[0].store and now - _unit_mtime(unit) < active_skip_seconds
+        for candidate in unit
+    }
+
+
+def _backlog_part(
+    waiting: list[list[JsonlCandidate]],
+    part_bytes: int,
+    *,
+    disk_room: int,
+    busy_since: float,
+    left_out: dict[str, str],
+    not_again: Set[str] = frozenset(),
+) -> list[JsonlCandidate]:
+    """The next units that fit one part; a unit larger than a part goes alone.
+
+    A unit that cannot go now (in use, no disk space, already left out tonight) is passed over, with its
+    reason in ``left_out``, before the part is filled: it must not hold up the ones behind it. A file in
+    ``not_again`` was passed over on an earlier night and is taken although it is in use.
+    """
+    part: list[JsonlCandidate] = []
+    room = part_bytes
+    archive = tarfile.RECORDSIZE + 2 * tarfile.BLOCKSIZE  # end blocks and final record padding
+    largest_copy = 0
+    for unit in waiting:
+        if any(candidate.path.as_posix() in left_out for candidate in unit):
+            continue
+        size = _unit_bytes(unit)
+        # Tar header, PAX headers (path, digest, live store), and block padding per member.
+        packed = archive + size + sum(4096 + len(os.fsencode(_archive_name(c))) for c in unit)
+        scratch = max(largest_copy, *(2 * c.size if c.store else c.size for c in unit))
+        # Allow 1% for expansion of already compressed data plus filesystem block rounding.
+        staging = packed + packed // 100 + scratch + 16 * 1024
+        # A selective copy can clone a large input and bounds its output against actual free space.
+        if unit[0].rules is not None and not part:
+            staging = archive + 16 * 1024
+        reason = None
+        if (
+            not unit[0].store
+            and _unit_mtime(unit) > busy_since
+            and not_again.isdisjoint(candidate.path.as_posix() for candidate in unit)
+        ):
+            reason = IN_USE
+        elif not part and staging > disk_room:
+            reason = session_stores.NO_ROOM
+        if reason:
+            left_out.update({candidate.path.as_posix(): reason for candidate in unit})
+            continue
+        if part and (size > room or staging > disk_room):
+            break
+        part.extend(unit)
+        room -= size
+        archive, largest_copy = packed, scratch
+    return part
+
+
+def _backlog_disk_room(staging_dir: Path) -> int:
+    """Bytes a part may take: what stays free is the database backup's own reserve."""
+    from .backup_heavy_gate import _host
+    from .disk_space import measure_disk_space
+
+    space = measure_disk_space(staging_dir)
+    reserve = BACKLOG_DISK_RESERVE_BYTES.get(_host(), BACKLOG_DEFAULT_DISK_RESERVE_BYTES)
+    return min(space.free_now_bytes - BACKLOG_RAW_FLOOR_BYTES, space.available_bytes - reserve)
+
+
+class _ReserveWriter:
+    """Recheck raw free bytes before allocating each block of snapshot or gzip output."""
+
+    def __init__(self, handle: Any, staging_dir: Path) -> None:
+        self.handle = handle
+        self.staging_dir = staging_dir
+        self.remaining = 0
+
+    def write(self, data: bytes) -> int:
+        if len(data) > self.remaining:
+            from .disk_space import measure_disk_space
+
+            # A raw probe needs no macOS capacity subprocess. Check at most 256 KiB ahead.
+            space = measure_disk_space(self.staging_dir, include_available=False)
+            room = space.free_now_bytes - BACKLOG_RAW_FLOOR_BYTES - 16 * 1024
+            if len(data) > room:
+                raise BacklogRoomError("not enough free disk space for the next part")
+            self.remaining = min(256 * 1024, room)
+        self.remaining -= len(data)
+        return self.handle.write(data)
 
 
 def _select_backup_candidates(
@@ -323,7 +553,13 @@ def _select_backup_candidates(
     now: float,
     active_skip_seconds: int,
     surviving_archives: dict[str, str | None] | None = None,
+    not_again: Set[str] = frozenset(),
 ) -> tuple[list[JsonlCandidate], list[JsonlCandidate], int, int]:
+    """(to archive, passed over because they are in use, already covered, gone).
+
+    A file in ``not_again`` was passed over by the last run and is taken in use: the archive holds what was
+    written until then, and the file goes again once it has grown.
+    """
     grouped: dict[tuple[int, str], list[JsonlCandidate]] = {}
     for candidate in candidates:
         grouped.setdefault(_backup_unit_key(candidate), []).append(candidate)
@@ -333,16 +569,33 @@ def _select_backup_candidates(
     covered = 0
     vanished = 0
     state_files = state.get("files", {})
+    receipts = state.get("drive_archives") or {}
     for backup_unit in grouped.values():
-        if any(now - candidate.mtime < active_skip_seconds for candidate in backup_unit):
+        # A store is archived from a private copy, so its tool may have it open.
+        in_use = any(now - candidate.mtime < active_skip_seconds for candidate in backup_unit)
+        if (
+            in_use
+            and not backup_unit[0].store
+            and not_again.isdisjoint(candidate.path.as_posix() for candidate in backup_unit)
+        ):
             active.extend(backup_unit)
             continue
         if all(
-            _state_matches(state_files.get(candidate.path.as_posix()), candidate, surviving_archives)
+            _state_matches(state_files.get(candidate.path.as_posix()), candidate, surviving_archives, receipts)
             for candidate in backup_unit
         ):
+            # Reuse the digest check just made, including on the first night with pre-identity state.
+            if surviving_archives is not None:
+                for candidate in backup_unit:
+                    state_files[candidate.path.as_posix()]["identity"] = list(candidate.identity)
             covered += len(backup_unit)
             continue
+        for candidate in backup_unit:
+            entry = state_files.get(candidate.path.as_posix())
+            if surviving_archives and _state_matches(entry, candidate):
+                # Same time and size but other bytes, or an archive that is gone.
+                if not _state_matches(entry, candidate, surviving_archives, receipts):
+                    entry["mtime"] = None
         readable = [c for c in backup_unit if c.path.exists()]
         vanished += len(backup_unit) - len(readable)
         changed.extend(readable)
@@ -399,6 +652,30 @@ def _archive_name(candidate: JsonlCandidate) -> str:
     except ValueError:
         relative = Path(candidate.path.name)
     return f"source-{candidate.root_index}/{relative.as_posix()}"
+
+
+def _without_resting(candidates: list[JsonlCandidate], state: Mapping[str, Any], *, now: float) -> list[JsonlCandidate]:
+    """The candidates less the weekly stores whose week is not over, unless a run by hand asks for them."""
+    if os.environ.get(WEEKLY_NOW_ENV, "").strip().lower() in {"1", "true", "yes", "on"}:
+        return candidates
+    files = state.get("files") or {}
+    return [
+        candidate
+        for candidate in candidates
+        if not (candidate.weekly and backup_sources.is_resting(files.get(candidate.path.as_posix()), state, now=now))
+    ]
+
+
+def _stores_dated_ahead(candidates: list[JsonlCandidate], state: Mapping[str, Any], *, now: float) -> list[str]:
+    """Tools with a store whose last upload has a date still to come. It is due now, and the check says why."""
+    files = state.get("files") or {}
+    return sorted(
+        {
+            candidate.tool
+            for candidate in candidates
+            if candidate.store and backup_sources.is_dated_ahead(files.get(candidate.path.as_posix()), state, now=now)
+        }
+    )
 
 
 def _forever_enabled() -> bool:
@@ -709,7 +986,8 @@ def _prune_drive_backups_to_trash(
     *,
     folder_parts: list[str],
     retention_policy: backup_daily.DriveRetentionPolicy,
-) -> list[str]:
+    before_trash: Callable[[set[str]], set[str]],
+) -> list[tuple[str, str]]:
     """Move old JSONL Drive archives to trash without hard-deleting them."""
     folder_id = backup_daily.ensure_drive_folder_chain(service, folder_parts)
     files: list[dict[str, Any]] = []
@@ -744,16 +1022,17 @@ def _prune_drive_backups_to_trash(
 
     dated.sort(key=lambda pair: pair[0], reverse=True)
     keep_ids = {item["id"] for _, item in dated[: retention_policy.keep_latest]}
-    trashed: list[str] = []
+    approved = before_trash({item["id"] for _, item in dated if item["id"] not in keep_ids})
+    trashed: list[tuple[str, str]] = []
     for _, item in dated:
-        if item["id"] in keep_ids:
+        if item["id"] not in approved:
             continue
         service.files().update(
             fileId=item["id"],
             body={"trashed": True},
             supportsAllDrives=True,
         ).execute()
-        trashed.append(item["name"])
+        trashed.append((item["id"], item["name"]))
     return trashed
 
 
@@ -1466,14 +1745,24 @@ def _upload_forever_files(
     machine_id: str,
 ) -> list[dict[str, Any]]:
     staging_dir = Path(staging_dir).expanduser()
-    staging_dir.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(staging_dir)
     uploaded: list[dict[str, Any]] = []
     folder_ids_by_root_index: dict[int, str] = {}
     for candidate in candidates:
         with tempfile.TemporaryDirectory(prefix=".forever-", dir=staging_dir) as tmp_dir:
-            suffix = candidate.path.suffix or ".bin"
+            suffix = backup_sources.session_suffix(candidate.path) or ".bin"
             temp_path = Path(tmp_dir) / f"payload{suffix}"
-            shutil.copyfile(candidate.path, temp_path)
+            if candidate.store:
+                try:
+                    with _clean_copy(candidate, staging_dir) as copy:
+                        os.replace(copy.path, temp_path)
+                except (session_stores.LeftOut, FileNotFoundError):
+                    continue  # Its archive is already on Drive.
+            else:
+                shutil.copyfile(candidate.path, temp_path)
+                with temp_path.open("rb") as copy:
+                    if _hides_store(candidate, copy):
+                        continue  # The next run leaves it out by name.
             sha256 = _sha256_file(temp_path)
             forever_name = f"{sha256}{suffix}"
             forever_path = Path(tmp_dir) / forever_name
@@ -1511,6 +1800,19 @@ def _upload_forever_files(
     return uploaded
 
 
+class _HashingWriter:
+    """Identify the exact gzip bytes for the queue without another pass over the archive."""
+
+    def __init__(self, handle: Any) -> None:
+        self.handle = handle
+        self.digest = hashlib.sha256()
+
+    def write(self, data: bytes) -> int:
+        written = self.handle.write(data)
+        self.digest.update(data[:written])
+        return written
+
+
 class _HashingReader:
     """File wrapper that digests exactly the bytes handed to tarfile.
 
@@ -1532,46 +1834,148 @@ class _HashingReader:
         return self._digest.hexdigest()
 
 
+def _hides_store(candidate: JsonlCandidate, copy: Any) -> bool:
+    """Look again at the bytes that would go up: the file may have changed, or been unreadable, when it was found."""
+    copy.seek(0)
+    found = candidate.own_files and copy.read(16).startswith(backup_sources.SQLITE_HEADS)
+    copy.seek(0)
+    return found
+
+
+def _add_plain_member(
+    tar: tarfile.TarFile, candidate: JsonlCandidate, snapshot: Any, *, reserve: Path | None = None
+) -> tuple[tarfile.TarInfo, str]:
+    """Snapshot one source on disk and describe it; the caller adds it to the archive."""
+    # Open before fstat so unlink/rotation cannot invalidate the metadata.
+    # Snapshot one member on disk before writing its tar header: an ENOENT
+    # even partway through a read must leave no partial member in the gzip.
+    # Hash exactly the snapshot bytes, at O(buffer) memory. Following links
+    # and dereferencing hardlinks keeps every source a regular member.
+    with candidate.path.open("rb") as handle:
+        info = tar.gettarinfo(fileobj=handle, arcname=_archive_name(candidate))
+        reader = _HashingReader(handle)
+        tarfile.copyfileobj(reader, _ReserveWriter(snapshot, reserve) if reserve else snapshot, info.size)
+    if _hides_store(candidate, snapshot):
+        raise session_stores.LeftOut(session_stores.HIDDEN_STORE)
+    info.pax_headers = {DIGEST_HEADER: reader.hexdigest()}
+    return info, reader.hexdigest()
+
+
+def _add_store_member(
+    tar: tarfile.TarFile, candidate: JsonlCandidate, copy: session_stores.CleanCopy
+) -> tuple[int, str]:
+    """Add a store's clean copy; its header says what the live store was, for a later run."""
+    digest = _sha256_file(copy.path)
+    with copy.path.open("rb") as handle:
+        info = tar.gettarinfo(fileobj=handle, arcname=_archive_name(candidate))
+        info.mtime = copy.mtime
+        info.pax_headers = {
+            DIGEST_HEADER: digest,
+            LIVE_STORE_HEADER: json.dumps(
+                {
+                    "mtime": copy.mtime,
+                    "size": copy.size,
+                    "sha256": copy.live_sha256,
+                    "login_tables": copy.login_tables,
+                    "login_values": copy.login_values,
+                    "not_copied": copy.not_copied,
+                    "new_names": copy.new_names,
+                }
+            ),
+        }
+        tar.addfile(info, handle)
+    return info.size, digest
+
+
+def _clean_copy(candidate: JsonlCandidate, folder: Path) -> AbstractContextManager[session_stores.CleanCopy]:
+    """A store with rules can be larger than what is free, so its copy asks for room the way an archive does."""
+    room = None if candidate.rules is None else lambda: _backlog_disk_room(folder)
+    return session_stores.clean_copy(candidate.path, folder, rules=candidate.rules, room=room)
+
+
 def create_jsonl_bundle_with_digests(
-    candidates: list[JsonlCandidate], staging_dir: Path, *, date_stamp: str
+    candidates: list[JsonlCandidate],
+    staging_dir: Path,
+    *,
+    date_stamp: str,
+    left_out: dict[str, str] | None = None,
+    copies: dict[str, session_stores.CleanCopy] | None = None,
+    queue_nightly: bool = False,
+    backlog: bool = False,
 ) -> tuple[Path | None, dict[str, str], dict[str, int]]:
-    """Bundle completed source snapshots; return no archive when every source vanished."""
+    """Bundle completed source snapshots; return no archive when every source vanished.
+
+    With ``left_out``, a source that cannot be read or copied is recorded there with its reason and the
+    others go on; without it, the error is raised. A full or read-only disk of our own always is.
+    ``copies`` receives what each store was when it was copied.
+    """
     if not candidates:
         raise ValueError("create_jsonl_bundle requires at least one candidate")
     staging_dir = Path(staging_dir).expanduser()
-    staging_dir.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(staging_dir)
     archive_path = staging_dir / f"claude-jsonl-{date_stamp}.tar.gz"
+    if not queue_nightly and not backlog and archive_path in _pending_nights(staging_dir, {}):
+        raise FileExistsError(f"local bundle would replace a pending upload: {archive_path.name}")
     with tempfile.NamedTemporaryFile(
         prefix=f".{archive_path.name}.", suffix=".tmp", dir=staging_dir, delete=False
     ) as tmp:
         temp_path = Path(tmp.name)
     digests: dict[str, str] = {}
     sizes: dict[str, int] = {}
+    stream: _ReserveWriter | _HashingWriter | None = None
     try:
-        with tarfile.open(temp_path, "w:gz") as tar:
+        with ExitStack() as output:
+            if backlog or queue_nightly:
+                handle = output.enter_context(temp_path.open("wb"))
+                stream = _ReserveWriter(handle, staging_dir) if backlog else _HashingWriter(handle)
+                tar = output.enter_context(tarfile.open(temp_path, "w:gz", fileobj=stream))
+            else:
+                tar = output.enter_context(tarfile.open(temp_path, "w:gz"))
             tar.dereference = True
             for candidate in candidates:
-                # Open before fstat so unlink/rotation cannot invalidate the metadata.
-                # Snapshot one member on disk before writing its tar header: an ENOENT
-                # even partway through a read must leave no partial member in the gzip.
-                # Hash exactly the snapshot bytes, at O(buffer) memory. Following links
-                # and dereferencing hardlinks keeps every source a regular member.
-                with tempfile.TemporaryFile(dir=staging_dir) as snapshot:
+                key = candidate.path.as_posix()
+                with ExitStack() as opened:
                     try:
-                        with candidate.path.open("rb") as handle:
-                            info = tar.gettarinfo(fileobj=handle, arcname=_archive_name(candidate))
-                            reader = _HashingReader(handle)
-                            tarfile.copyfileobj(reader, snapshot, info.size)
-                    except OSError as exc:
-                        if isinstance(exc, FileNotFoundError) or exc.errno == errno.ENOENT:
-                            continue
+                        if candidate.store:
+                            copy = opened.enter_context(_clean_copy(candidate, staging_dir))
+                        else:
+                            snapshot = opened.enter_context(tempfile.TemporaryFile(dir=staging_dir))
+                            info, digest = _add_plain_member(
+                                tar, candidate, snapshot, reserve=staging_dir if backlog else None
+                            )
+                    except backup_daily.BackupTimeoutError:
                         raise
-                    snapshot.seek(0)
-                    tar.addfile(info, snapshot)
-                digests[candidate.path.as_posix()] = reader.hexdigest()
-                sizes[candidate.path.as_posix()] = info.size
+                    except (OSError, session_stores.LeftOut) as exc:
+                        if getattr(exc, "errno", None) == errno.ENOENT or isinstance(exc, FileNotFoundError):
+                            continue
+                        if left_out is None or getattr(exc, "errno", None) in session_stores.OWN_DISK_ERRORS:
+                            raise
+                        # tarfile reports a file that shrank while it was read without an error number.
+                        shrank = isinstance(exc, OSError) and exc.errno is None
+                        left_out[key] = (
+                            str(exc)
+                            if isinstance(exc, session_stores.LeftOut)
+                            else session_stores.CHANGING
+                            if shrank
+                            else session_stores.UNREADABLE
+                        )
+                        continue
+                    if isinstance(stream, _ReserveWriter):
+                        stream.remaining = 0  # The copy just consumed space.
+                    if candidate.store:
+                        sizes[key], digests[key] = _add_store_member(tar, candidate, copy)
+                        if copies is not None:
+                            copies[key] = copy
+                    else:
+                        tar.addfile(info, snapshot)
+                        sizes[key], digests[key] = info.size, digest
         if not digests:
             return None, digests, sizes
+        if isinstance(stream, _HashingWriter):
+            # Publish the intent first. An interruption after the rename must leave a retry,
+            # even on a first run with no state file or on a date with an older receipt.
+            marker = _pending_marker(archive_path, stream.digest.hexdigest())
+            marker.touch(mode=0o600, exist_ok=False)
         os.replace(temp_path, archive_path)
     finally:
         temp_path.unlink(missing_ok=True)
@@ -1585,7 +1989,7 @@ def create_jsonl_bundle(candidates: list[JsonlCandidate], staging_dir: Path, *, 
 
 
 def _partial_bundle_date(name: str) -> dt.date | None:
-    match = re.fullmatch(r"\.claude-jsonl-(\d{4}-\d{2}-\d{2})\.tar\.gz\.[^.]+\.tmp", name)
+    match = re.fullmatch(r"\.claude-jsonl-(?:backlog-)?(\d{4}-\d{2}-\d{2})(?:-\d{12}-\d+)?\.tar\.gz\.[^.]+\.tmp", name)
     if match is None:
         return None
     try:
@@ -1605,6 +2009,36 @@ def _audit_staging_temps(staging_dir: Path) -> None:
             print(f"JSONL forever crash remnant: name={path.name} bytes={size}", file=sys.stderr)
 
 
+_LEFTOVER = "a leftover store copy could not be removed"
+
+
+def _cleanup_locked(staging_dir: Path, older_than_days: int = 7) -> bool:
+    """The same lock must cover both this sweep and all subsequent copies."""
+    ready = True
+    cutoff = time.time() - older_than_days * 86400
+    for path in staging_dir.iterdir():
+        if path.name.startswith(session_stores.CHAT_PREFIX):
+            if not session_stores.remove_copy(path):
+                ready = False
+            continue
+        if path.name.startswith((session_stores.COPY_PREFIX, session_stores.COVERAGE_PREFIX)):
+            session_stores.remove_copy(path, older_than=time.time() - 86400)
+            continue
+        if _partial_bundle_date(path.name) is None:
+            continue
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_mtime >= cutoff:
+                continue
+            if not os.path.samestat(info, path.lstat()):
+                continue
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        print(f"JSONL old temp removed: name={path.name} bytes={info.st_size}", file=sys.stderr)
+    return ready
+
+
 def _cleanup_stale_staging_temps(staging_dir: Path, *, older_than_days: int = 7) -> None:
     """Remove only this job's old bundle temps while holding its lock, if free."""
     staging_dir = Path(staging_dir).expanduser()
@@ -1614,26 +2048,14 @@ def _cleanup_stale_staging_temps(staging_dir: Path, *, older_than_days: int = 7)
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            for path in staging_dir.glob(".store-*"):
+                print(f"Left in staging, backup lock held: {path.name!r}", file=sys.stderr)
             return
-        try:
-            cutoff = time.time() - older_than_days * 86400
-            for path in staging_dir.iterdir():
-                if _partial_bundle_date(path.name) is None or path.is_symlink():
-                    continue
-                try:
-                    info = path.lstat()
-                    if not stat.S_ISREG(info.st_mode) or info.st_mtime >= cutoff:
-                        continue
-                    # A replaced candidate cannot inherit the prior file's age proof.
-                    current = path.lstat()
-                    if current.st_ino != info.st_ino or current.st_dev != info.st_dev:
-                        continue
-                    path.unlink()
-                except FileNotFoundError:
-                    continue
-                print(f"JSONL old temp removed: name={path.name} bytes={info.st_size}", file=sys.stderr)
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        _cleanup_locked(staging_dir, older_than_days)
+
+
+def _sha256_stream(handle: Any) -> str:
+    return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def _compare_member_to_source(extracted: Any, source_path: Path, *, bundle_digest: str | None = None) -> str:
@@ -1643,10 +2065,9 @@ def _compare_member_to_source(extracted: Any, source_path: Path, *, bundle_diges
     except FileNotFoundError:
         if bundle_digest is None:
             raise
-        digest = hashlib.sha256()
-        while member_chunk := extracted.read(1024 * 1024):
-            digest.update(member_chunk)
-        return "vanished" if digest.hexdigest() == bundle_digest else "diverged"
+        return "vanished" if _sha256_stream(extracted) == bundle_digest else "diverged"
+    except PermissionError:
+        return "diverged"
     with source:
         while member_chunk := extracted.read(1024 * 1024):
             if source.read(len(member_chunk)) != member_chunk:
@@ -1661,8 +2082,16 @@ def verify_jsonl_bundle(
     expected_candidates: list[JsonlCandidate] | None = None,
     expected_digests: dict[str, str] | None = None,
     expected_sizes: dict[str, int] | None = None,
+    sealed: bool = False,
+    rewritten: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Verify a bundle; production callers should supply expected_candidates for content proof."""
+    """Verify a bundle; production callers should supply expected_candidates for content proof.
+
+    A store's member, and every member of a ``sealed`` archive from an earlier run, is compared with its
+    digest from bundling: the live file is a different one. With ``rewritten``, a source that was
+    rewritten after it was bundled is named there instead of failing the whole archive, provided the
+    archive still holds exactly the bytes that were bundled.
+    """
     if expected_candidates is not None:
         candidate_count = len(expected_candidates)
         if expected_file_count is not None and expected_file_count != candidate_count:
@@ -1717,11 +2146,15 @@ def verify_jsonl_bundle(
                     if extracted is None:
                         result["verification_error"] = f"archive member cannot be read: {member.name}"
                         return result
-                    comparison = _compare_member_to_source(
-                        extracted,
-                        candidate.path,
-                        bundle_digest=(expected_digests or {}).get(candidate.path.as_posix()),
-                    )
+                    bundle_digest = (expected_digests or {}).get(candidate.path.as_posix())
+                    if sealed or candidate.store:
+                        comparison = "exact" if _sha256_stream(extracted) == bundle_digest else "diverged"
+                    else:
+                        comparison = _compare_member_to_source(extracted, candidate.path, bundle_digest=bundle_digest)
+                        if comparison == "diverged" and rewritten is not None:
+                            if _sha256_stream(archive.extractfile(member)) == bundle_digest:
+                                rewritten.append(candidate.path.as_posix())
+                                comparison = "rewritten"
                     if comparison == "diverged":
                         result["verification_error"] = f"archive member differs from source bytes: {member.name}"
                         return result
@@ -1747,6 +2180,8 @@ def _update_state_for_uploaded(
     archive_id: str | None = None,
     archive_md5: str | None = None,
     digests: dict[str, str] | None = None,
+    archived_at: float | None = None,
+    logins: Mapping[str, Mapping[str, Any]] | None = None,
     icloud_dir: Path | None = None,
     icloud_copy: dict[str, Any] | None = None,
     clear_icloud_verification: bool = False,
@@ -1775,7 +2210,12 @@ def _update_state_for_uploaded(
             if archive_md5:
                 entry["archive_md5"] = archive_md5
             digest = (digests or {}).get(candidate.path.as_posix())
-            entry["sha256"] = digest if digest else _sha256_file(candidate.path)
+            entry["sha256"] = digest if digest else _source_sha256(candidate)
+            if candidate.identity:
+                entry["identity"] = list(candidate.identity)
+            if archived_at is not None:
+                entry["archived_at"] = archived_at
+            entry.update((logins or {}).get(candidate.path.as_posix(), {}))
         if icloud_archive_name is not None:
             entry["icloud_archive"] = icloud_archive_name
         elif isinstance(existing_icloud_directory, str) and existing_icloud_directory:
@@ -1787,6 +2227,18 @@ def _update_state_for_uploaded(
         "local_retention_revoke_pending": state.get("local_retention_revoke_pending", False),
         "updated_at": dt.datetime.now(dt.UTC).isoformat(),
     }
+    if "weekly_copies" in state:
+        updated["weekly_copies"] = state["weekly_copies"]
+    listing = dict(state.get("drive_listing") or {})
+    if archive_id:
+        listing[archive_id] = archive_md5
+    if listing:
+        updated["drive_listing"] = listing
+        # Before there was anything to list, the first confirmed upload says what Drive holds.
+        updated["drive_listed_at"] = state.get("drive_listed_at") or archived_at
+        updated["drive_listing_failed"] = state.get("drive_listing_failed", False)
+    done = {candidate.path.as_posix() for candidate in candidates}
+    updated["in_use"] = {path: since for path, since in (state.get("in_use") or {}).items() if path not in done}
 
     archives = dict(state.get("icloud_archives") or {})
     if icloud_archive_name is not None and icloud_receipt is not None:
@@ -1841,17 +2293,280 @@ def _enqueue_run_summary(result: dict[str, Any], *, queue_dir: Path | None) -> N
     )
 
 
+def backlog_log_path(log_path: Path) -> Path:
+    """Beside the nightly log, whose last line has to stay the nightly run's own row."""
+    return log_path.with_name(f"{log_path.stem}-backlog{log_path.suffix}")
+
+
+def _record_run(result: dict[str, Any], *, log_path: Path, queue_dir: Path | None, backlog: bool) -> None:
+    if not backlog:
+        _append_json_log(log_path, result)
+        _enqueue_run_summary(result, queue_dir=queue_dir)
+        return
+    _append_json_log(backlog_log_path(log_path), result)
+
+
+@dataclass
+class _Bundle:
+    """What one archive holds: made by this run, or read back from an archive an earlier run could not send."""
+
+    path: Path | None = None
+    sources: list[JsonlCandidate] = field(default_factory=list)
+    digests: dict[str, str] = field(default_factory=dict)  # of the members
+    sizes: dict[str, int] = field(default_factory=dict)
+    live_digests: dict[str, str] = field(default_factory=dict)  # of the sources, where these are other bytes
+    logins: dict[str, dict[str, Any]] = field(default_factory=dict)  # what the copies of the stores do not have
+
+    def add_live(
+        self,
+        path: str,
+        *,
+        sha256: str,
+        login_tables: Sequence[str],
+        login_values: int,
+        not_copied: Mapping[str, int],
+        new_names: Sequence[str],
+    ) -> None:
+        self.live_digests[path] = sha256
+        removed = {
+            "login_tables": list(login_tables),
+            "login_values": login_values,
+            "not_copied": dict(not_copied),
+            "new_names": list(new_names),
+        }
+        self.logins[path] = {name: value for name, value in removed.items() if value}
+
+    def count(self, what: str) -> int:
+        found = [removed[what] for removed in self.logins.values() if what in removed]
+        return sum(len(value) if isinstance(value, list) else value for value in found)
+
+
+def _new_bundle(
+    changed: list[JsonlCandidate],
+    staging_dir: Path,
+    *,
+    date_stamp: str,
+    left_out: dict[str, str],
+    queue_nightly: bool,
+    backlog: bool,
+) -> _Bundle:
+    copies: dict[str, session_stores.CleanCopy] = {}
+    path, digests, sizes = create_jsonl_bundle_with_digests(
+        changed,
+        staging_dir,
+        date_stamp=date_stamp,
+        left_out=left_out,
+        copies=copies,
+        queue_nightly=queue_nightly,
+        backlog=backlog,
+    )
+    bundle = _Bundle(path, digests=digests, sizes=sizes)
+    for candidate in changed:
+        key = candidate.path.as_posix()
+        if copy := copies.get(key):
+            # The state remembers the store as it was copied: a later write makes it a changed file again.
+            candidate = replace(candidate, mtime=copy.mtime, size=copy.size)
+            bundle.add_live(
+                key,
+                sha256=copy.live_sha256,
+                login_tables=copy.login_tables,
+                login_values=copy.login_values,
+                not_copied=copy.not_copied,
+                new_names=copy.new_names,
+            )
+        if key in digests:
+            bundle.sources.append(candidate)
+    return bundle
+
+
+def _read_bundle(path: Path, roots: Sequence[Path | BackupSourceRoot]) -> _Bundle:
+    """An archive says itself which files it holds: a member's folder is the row, its header the live store.
+
+    The digests are the ones from bundling. Only an archive of an older version has none; its bytes as they
+    are now have to do.
+    """
+    bundle = _Bundle(path)
+    with tarfile.open(path, "r:gz") as archive:
+        for member in archive:
+            folder, _, relative = member.name.partition("/")
+            index = int(folder.removeprefix("source-"))
+            given = roots[index]
+            root = given if isinstance(given, BackupSourceRoot) else BackupSourceRoot(Path(given))
+            root = replace(root, path=root.path.expanduser())
+            live = json.loads(member.pax_headers.get(LIVE_STORE_HEADER, "null"))
+            source = JsonlCandidate(
+                path=root.path / relative,
+                root=root.path,
+                root_index=index,
+                mtime=live["mtime"] if live else member.mtime,
+                size=live["size"] if live else member.size,
+                tool=root.label(root.path / relative),
+                added=root.added,
+                store=live is not None,
+                rules=root.rules,
+                weekly=root.weekly,
+                own_files=root.own_files,
+            )
+            key = source.path.as_posix()
+            bundle.sources.append(source)
+            digest = member.pax_headers.get(DIGEST_HEADER)
+            bundle.digests[key] = digest or _sha256_stream(archive.extractfile(member))
+            bundle.sizes[key] = member.size
+            if live:
+                bundle.add_live(
+                    key,
+                    **{name: live[name] for name in ("sha256", "login_tables", "login_values")},
+                    # An archive from before there were rules has neither.
+                    not_copied=live.get("not_copied", {}),
+                    new_names=live.get("new_names", ()),
+                )
+    return bundle
+
+
+def _proven_sources(
+    bundle: _Bundle, state: Mapping[str, Any], incomplete: Mapping[str, str], *, resumed: bool
+) -> list[JsonlCandidate]:
+    """The sources this archive may vouch for.
+
+    A raw store whose log could not be read, or that was rewritten meanwhile, is only half a copy, so its
+    whole unit stays unproven. A ``resumed`` archive, from an earlier run, never replaces a newer record.
+    """
+    # SQLite rebuilds a -shm itself, so that file alone never spoils a copy.
+    half = {backup_sources.sqlite_main(path) for path in incomplete if not path.endswith("-shm")}
+    packed_at = bundle.path.stat().st_mtime if resumed and bundle.path else None
+    proven = []
+    for source in bundle.sources:
+        path = source.path.as_posix()
+        recorded = (state.get("files") or {}).get(path) or {}
+        # Rotation can preserve or even roll back a source mtime. A newer archive wins too.
+        superseded = packed_at is not None and (
+            (recorded.get("archived_at") or 0) > packed_at or (recorded.get("mtime") or 0) > source.mtime
+        )
+        if backup_sources.sqlite_main(path) not in half and not superseded:
+            proven.append(source)
+    return proven
+
+
+def _is_proven(path: Path, state: Mapping[str, Any]) -> bool:
+    receipt = (state.get("drive_archives") or {}).get(path.name)
+    return isinstance(receipt, dict) and receipt.get("verified") is True
+
+
+def _pending_marker(path: Path, digest: str) -> Path:
+    return path.with_name(f".{path.name}.{digest}.pending")
+
+
+def _is_pending_marker(marker: Path) -> bool:
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size == 0 and info.st_nlink == 1
+
+
+def _forget_pending(path: Path, digest: str) -> None:
+    marker = _pending_marker(path, digest)
+    if _is_pending_marker(marker):
+        marker.unlink(missing_ok=True)
+
+
+def _night_markers(staging_dir: Path) -> Iterator[tuple[Path, str]]:
+    for marker in staging_dir.glob(".claude-jsonl-*.tar.gz.*.pending"):
+        match = re.fullmatch(r"\.(claude-jsonl-\d{4}-\d{2}-\d{2}\.tar\.gz)\.([a-f0-9]{64})\.pending", marker.name)
+        if not match or not _is_pending_marker(marker):
+            continue
+        name, digest = match.groups()
+        yield staging_dir / name, digest
+
+
+def _clear_orphan_markers(staging_dir: Path, date_stamp: str) -> None:
+    """Under the staging lock, discard markers left by interrupted publishes, even on a quiet night."""
+    markers: dict[Path, list[str]] = {}
+    for path, digest in _night_markers(staging_dir):
+        markers.setdefault(path, []).append(digest)
+    for path, digests in markers.items():
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if path.name != f"claude-jsonl-{date_stamp}.tar.gz":
+                continue
+            current = None
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            try:
+                current = _sha256_file(path)
+            except backup_daily.BackupTimeoutError:
+                raise
+            except OSError as exc:
+                print(f"Keeping pending markers for {path.name}: {exc}", file=sys.stderr)
+                continue
+        for digest in digests:
+            if digest != current:
+                _forget_pending(path, digest)
+
+
+def _pending_nights(staging_dir: Path, state: Mapping[str, Any]) -> Iterator[Path]:
+    # Never infer upload permission from a dated filename alone (shared folders, local-only runs).
+    for path, digest in _night_markers(staging_dir):
+        if path.is_symlink() or not path.is_file():
+            continue
+        if _is_proven(path, state) and state["drive_archives"][path.name].get("sha256") == digest:
+            continue
+        yield path
+
+
+def unsent_parts(staging_dir: Path, state: Mapping[str, Any]) -> list[Path]:
+    """Finished archives Drive has not confirmed, smallest first. They are kept until it has."""
+    staging_dir = Path(staging_dir)
+    parts = set(_pending_nights(staging_dir, state))
+    parts.update(
+        path
+        for path in staging_dir.glob(f"{BACKLOG_PREFIX}*.tar.gz")
+        if not path.is_symlink() and path.is_file() and not _is_proven(path, state)
+    )
+    return sorted(parts, key=lambda path: (path.stat().st_size, path.name))
+
+
+def failed_parts(staging_dir: Path) -> list[Path]:
+    """Archives that failed their own check. Nothing removes them; a person has to look."""
+    return sorted(Path(staging_dir).glob(f"claude-jsonl-*.tar.gz{FAILED_SUFFIX}"))
+
+
+def _keep_unproven_archive(
+    staging_dir: Path, date_stamp: str, state: Mapping[str, Any], listing: Mapping[str, str | None], *, now: float
+) -> None:
+    """A second run on one date reuses the archive's name, so the first archive is moved aside and sent again.
+
+    It is replaced only when tonight's ``listing`` has that same archive: an earlier night's proof says
+    nothing about an archive that is gone from Drive since, and a failed listing is empty.
+    """
+    path = staging_dir / f"claude-jsonl-{date_stamp}.tar.gz"
+    if not path.is_file():
+        return
+    digest = _sha256_file(path)
+    if not _is_proven(path, state) or listing.get(state["drive_archives"][path.name].get("archive_id")) != _md5_file(
+        path
+    ):
+        saved = staging_dir / f"{BACKLOG_PREFIX}{dt.datetime.fromtimestamp(now):%Y-%m-%d-%H%M%S%f}-0.tar.gz"
+        if os.path.lexists(saved):
+            raise FileExistsError(saved)
+        os.replace(path, saved)
+    _forget_pending(path, digest)
+
+
 def _serialized_by_staging_dir(function):
     """Serialize discovery through state persistence for one staging directory."""
 
     @functools.wraps(function)
     def wrapper(*args, **kwargs):
         staging_dir = Path(kwargs.get("staging_dir", DEFAULT_STAGING_DIR)).expanduser()
-        staging_dir.mkdir(parents=True, exist_ok=True)
-        _cleanup_stale_staging_temps(staging_dir)
+        mkdir_runtime_directory(staging_dir)
         lock_path = staging_dir / ".jsonl-backup.lock"
         with lock_path.open("a") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            if not _cleanup_locked(staging_dir):
+                kwargs["_stores_blocked"] = True
             return function(*args, **kwargs)
 
     return wrapper
@@ -1860,6 +2575,8 @@ def _serialized_by_staging_dir(function):
 @_serialized_by_staging_dir
 def run_backup(
     *,
+    run_id: str | None = None,
+    unreadable_roots: set[str] | None = None,
     source_roots: list[Path | BackupSourceRoot] | None = None,
     state_path: Path = DEFAULT_STATE_PATH,
     staging_dir: Path = DEFAULT_STAGING_DIR,
@@ -1872,25 +2589,103 @@ def run_backup(
     active_skip_seconds: int = DEFAULT_ACTIVE_SKIP_SECONDS,
     forever_folder_parts: list[str] = DEFAULT_FOREVER_FOLDER_PARTS,
     icloud_dir: Path | None = None,
+    backlog: bool = False,
+    backlog_part_bytes: int | None = None,
+    old_files_first: bool = False,
+    resume: Path | None = None,
+    left_out: dict[str, str] | None = None,
+    _stores_blocked: bool = False,
 ) -> dict[str, Any]:
+    """Back up tonight's changed files or, with ``backlog``, one part of the old files still waiting.
+
+    ``resume`` sends a finished part an earlier run could not send, instead of making one. ``left_out``
+    is shared by the runs of one night: every file or store that could not go, with the reason. A
+    backlog part passes over what is already in it.
+
+    A backlog part runs after a finished nightly run. It repeats none of that run's Drive listing,
+    retention or iCloud inventory work, and logs beside the nightly log, whose last row stays the run's.
+    """
     date_stamp = date_stamp or _today()
     _audit_staging_temps(Path(staging_dir).expanduser())
     now = time.time() if now is None else now
     attempted_at = dt.datetime.fromtimestamp(now, dt.UTC).isoformat()
-    retention_enabled = _retention_enabled()
+    retention_enabled = _retention_enabled() and not backlog
     retention_receipt = {
         "retention": "enabled" if retention_enabled else "disabled",
         "retention_mode": "trash",
         "retention_deleted": [],
     }
-    roots = source_roots or DEFAULT_SOURCE_ROOTS
+    if run_id is not None:
+        retention_receipt["run_id"] = run_id
+    roots = source_roots or default_source_roots()
     state_path = Path(state_path).expanduser()
     state = _load_state(state_path)
-    candidates = _discover_jsonl_candidates(roots)
+    part_bytes = _backlog_part_bytes() if backlog_part_bytes is None else backlog_part_bytes
+    staging_dir = Path(staging_dir).expanduser()
+    left_out = {} if left_out is None else left_out
+    if not backlog:
+        _clear_orphan_markers(staging_dir, date_stamp)
+    already_left_out = set(left_out)
+    skipped = backup_sources.Skipped()
+    found = _discover_jsonl_candidates(roots, skipped)
+    discovered = _without_resting(found, state, now=now)
+    # Random staging names do not identify the store. Stop private copies for this night only.
+    if _stores_blocked:
+        left_out.update({c.path.as_posix(): _LEFTOVER for c in discovered if c.store})
+    eligible = [c for c in discovered if left_out.get(c.path.as_posix()) != _LEFTOVER]
+    if unreadable_roots is not None:
+        unreadable_roots.update(skipped.unreadable_roots)
+    if skipped.unreadable_roots:
+        retention_receipt["unreadable_roots"] = sorted(skipped.unreadable_roots)
+    candidates, waiting = _split_backlog(
+        eligible, state, now=now, room=None if backlog else part_bytes, old_files_first=old_files_first
+    )
+    bundle = _Bundle()
+    if resume is not None:
+        if resume.is_symlink() or resume not in unsent_parts(staging_dir, state):
+            raise ValueError("archive is no longer pending")
+        if not resume.name.startswith(BACKLOG_PREFIX) and not _is_pending_marker(
+            _pending_marker(resume, _sha256_file(resume))
+        ):
+            raise ValueError("pending nightly archive has changed")
+        bundle = _read_bundle(resume, roots)
+        # Whether or not it can be sent now, its files must not go into another part tonight.
+        for source in bundle.sources:
+            left_out.setdefault(source.path.as_posix(), PARKED)
+        already_left_out.update(left_out)
+        candidates = bundle.sources
+    elif backlog:
+        candidates = _backlog_part(
+            waiting,
+            part_bytes,
+            disk_room=_backlog_disk_room(staging_dir),
+            busy_since=now - active_skip_seconds,
+            left_out=left_out,
+            # Tonight's nightly run has just written down what it passed over; that does not count yet.
+            not_again={p for p, since in (state.get("in_use") or {}).items() if now - since >= STORE_REST_SECONDS},
+        )
+
+    def files_left_out() -> dict[str, dict[str, int]]:
+        new = {path: reason for path, reason in left_out.items() if path not in already_left_out}
+        return _count_by_tool(new, discovered)
+
+    retention_receipt.update(
+        {
+            session_coverage.DUE_FIELD: session_coverage.SCHEMA_VERSION,
+            "backlog_remaining_file_count": sum(map(len, waiting)),
+            "backlog_remaining_bytes": sum(map(_unit_bytes, waiting)),
+            "left_out": files_left_out(),
+            "left_out_by_name": dict(skipped.login_names),
+            "left_out_by_folder": dict(skipped.folder_names),
+            "links_outside_home": dict(skipped.links_outside),
+            "links_and_databases": dict(skipped.links_and_stores),
+            "stores_dated_ahead": _stores_dated_ahead(found, state, now=now),
+        }
+    )
     selection_state = state
     icloud_bootstrap_pending = False
     pending_icloud_sources: set[str] = set()
-    if upload and icloud_dir is not None:
+    if upload and icloud_dir is not None and not backlog:
         if _resolve_pending_icloud_receipts(state, icloud_dir):
             _atomic_write_json(state_path, state)
         validated_icloud_sources: set[str] = set()
@@ -1916,8 +2711,11 @@ def run_backup(
     credentials = None
     service = None
     surviving_archives: dict[str, str | None] | None = None
+    listed = False  # An empty folder is an answer; a failed listing is none.
     drive_objects: dict[str, list[dict[str, Any]]] = {}
-    if upload:
+    if backlog:
+        surviving_archives = state.get("drive_listing") or {}  # The nightly run just asked.
+    elif upload:
         # 2026-09-09 retention incident / PR #815: 22 uploaded+verified daily bundles
         # later disappeared under retention while unchanged files still read as covered.
         # The live Drive inventory must be fetched BEFORE coverage is decided; otherwise
@@ -1927,15 +2725,23 @@ def run_backup(
         # archive-backed coverage there is nothing to verify, so a run that would be a
         # clean no-op does not touch Drive. Once entries DO claim coverage the listing is
         # unavoidable -- survival cannot be proven without asking.
-        if state.get("drive_archives") or any(
-            isinstance(e, dict) and e.get("archive_id") for e in (state.get("files") or {}).values()
+        if (
+            state.get("drive_archives")
+            or any(_pending_nights(staging_dir, state))
+            or any(isinstance(e, dict) and e.get("archive_id") for e in (state.get("files") or {}).values())
         ):
             try:
                 credentials = backup_daily.get_drive_credentials()
                 service = backup_daily.build_drive_service()
                 surviving_archives = _list_surviving_archives(service, folder_parts, drive_objects)
+                state["drive_listing"] = dict(surviving_archives)
+                state["drive_listed_at"] = now
+                state["drive_listing_failed"] = False
+                listed = True
             except Exception as exc:
                 surviving_archives = {}
+                # The check may still count by the last listing that worked, and says so. Nothing else may.
+                state["drive_listing_failed"] = retention_receipt["drive_listing_failed"] = True
                 # A listing that failed mid-pagination already filled drive_objects in part.
                 drive_objects.clear()
                 retention_receipt["local_retention_error"] = f"Drive inventory unavailable: {exc}"
@@ -1961,7 +2767,9 @@ def run_backup(
         except Exception as exc:
             retention_receipt["local_retention_error"] = f"receipt reconciliation failed: {exc}"
             _retention_warning(log_path, retention_receipt["local_retention_error"])
-    if upload and "local_retention_error" not in retention_receipt:
+    if backlog:
+        pass  # The nightly run just swept the local archives.
+    elif upload and "local_retention_error" not in retention_receipt:
         try:
             retention_receipt["local_retention_deleted"] = prune_local_archives(
                 Path(staging_dir).expanduser(),
@@ -1984,12 +2792,20 @@ def run_backup(
         except Exception as exc:
             _retention_warning(log_path, f"Blocked sweep reporting failed: {exc}")
     changed, active, covered, vanished = _select_backup_candidates(
-        candidates,
+        candidates if resume is None else [],
         state=selection_state,
         now=now,
         active_skip_seconds=active_skip_seconds,
         surviving_archives=surviving_archives,
+        not_again=(state.get("in_use") or {}).keys(),
     )
+    if upload and not backlog:
+        # What Drive holds tonight decides what the coverage check may count, also if nothing is sent. What
+        # is in use stays written down until an archive has it.
+        in_use = _files_in_use(discovered, state, now=now, active_skip_seconds=active_skip_seconds)
+        if in_use or state.get("in_use") or "drive_listing_failed" in state:
+            state["in_use"] = in_use
+            _atomic_write_json(state_path, state)
 
     # A byte-stable pending iCloud copy is deliberately neither covered nor
     # eligible for a replacement bundle. Its existing upload gets another run
@@ -1997,17 +2813,26 @@ def run_backup(
     pending_candidates = [candidate for candidate in changed if candidate.path.as_posix() in pending_icloud_sources]
     if pending_candidates:
         changed = [candidate for candidate in changed if candidate.path.as_posix() not in pending_icloud_sources]
+    if not backlog:
+        changed, postponed = _postpone_large_stores(changed, part_bytes)
+        waiting = [*postponed, *waiting]
+        retention_receipt["backlog_remaining_file_count"] = sum(map(len, waiting))
+        retention_receipt["backlog_remaining_bytes"] = sum(map(_unit_bytes, waiting))
 
-    archive_path = None
-    bundle_digests: dict[str, str] = {}
-    bundle_sizes: dict[str, int] = {}
     if changed:
-        archive_path, bundle_digests, bundle_sizes = create_jsonl_bundle_with_digests(
-            changed, staging_dir, date_stamp=date_stamp
+        if upload:
+            _keep_unproven_archive(staging_dir, date_stamp, state, surviving_archives if listed else {}, now=now)
+        bundle = _new_bundle(
+            changed,
+            staging_dir,
+            date_stamp=date_stamp,
+            left_out=left_out,
+            queue_nightly=upload and not backlog,
+            backlog=backlog,
         )
-        bundled = [candidate for candidate in changed if candidate.path.as_posix() in bundle_digests]
-        vanished += len(changed) - len(bundled)
-        changed = bundled
+        retention_receipt["left_out"] = files_left_out()
+        vanished += len(changed) - len(bundle.sources) - sum(c.path.as_posix() in left_out for c in changed)
+    changed, archive_path = bundle.sources, bundle.path
 
     if archive_path is None and pending_candidates:
         error = (
@@ -2028,8 +2853,7 @@ def run_backup(
             "message": error,
             **retention_receipt,
         }
-        _append_json_log(log_path, result)
-        _enqueue_run_summary(result, queue_dir=queue_dir)
+        _record_run(result, log_path=log_path, queue_dir=queue_dir, backlog=backlog)
         return result
 
     if archive_path is None and icloud_bootstrap_pending and active:
@@ -2051,11 +2875,13 @@ def run_backup(
             "message": error,
             **retention_receipt,
         }
-        _append_json_log(log_path, result)
-        _enqueue_run_summary(result, queue_dir=queue_dir)
+        _record_run(result, log_path=log_path, queue_dir=queue_dir, backlog=backlog)
         return result
 
     if archive_path is None:
+        if backlog and waiting and session_stores.NO_ROOM in left_out.values():
+            _append_json_log(backlog_log_path(log_path), {"attempted_at": attempted_at, **retention_receipt})
+            raise BacklogRoomError("not enough free disk space for the next part")
         result: dict[str, Any] = {
             "attempted_at": attempted_at,
             "status": "no-op",
@@ -2068,8 +2894,7 @@ def run_backup(
             "message": f"no-op, {covered} files already covered",
             **retention_receipt,
         }
-        _append_json_log(log_path, result)
-        _enqueue_run_summary(result, queue_dir=queue_dir)
+        _record_run(result, log_path=log_path, queue_dir=queue_dir, backlog=backlog)
         return result
 
     archive_size = archive_path.stat().st_size
@@ -2081,6 +2906,9 @@ def run_backup(
         "uploaded": False,
         "verified": False,
         "bundled_file_count": len(changed),
+        "bundled_source_bytes": _unit_bytes(changed),
+        "login_tables_left_out": bundle.count("login_tables"),
+        "login_values_left_out": bundle.count("login_values"),
         "skipped_active_count": len(active),
         "already_covered_files": covered,
         "vanished_source_count": vanished,
@@ -2090,12 +2918,18 @@ def run_backup(
         **retention_receipt,
     }
 
+    if backlog:
+        result["resumed"] = resume is not None
+        result["larger_than_one_part"] = _unit_bytes(changed) > part_bytes
+    rewritten: list[str] = []
     result.update(
         verify_jsonl_bundle(
             archive_path,
             expected_candidates=changed,
-            expected_digests=bundle_digests,
-            expected_sizes=bundle_sizes,
+            expected_digests=bundle.digests,
+            expected_sizes=bundle.sizes,
+            sealed=resume is not None,
+            rewritten=rewritten,
         )
     )
     if result["verified"] and upload:
@@ -2112,8 +2946,7 @@ def run_backup(
                     "error_code": exc.error_code,
                 }
             )
-            _append_json_log(log_path, result)
-            _enqueue_run_summary(result, queue_dir=queue_dir)
+            _record_run(result, log_path=log_path, queue_dir=queue_dir, backlog=backlog)
             return result
         # iCloud goes first: a failed iCloud verification must not create an
         # unrecorded duplicate Drive object that consumes the retention window.
@@ -2151,8 +2984,38 @@ def run_backup(
                 "md5Checksum": uploaded.get("md5Checksum"),
             }
         )
-        state.setdefault("drive_archives", {})[archive_path.name] = _drive_archive_receipt(
-            archive_path, uploaded, now=time.time()
+        receipt = _drive_archive_receipt(archive_path, uploaded, now=time.time())
+        receipt["contains_app_chats"] = any(
+            source.rules is not None or source.tool == "t3 attachments" for source in bundle.sources
+        )
+        state.setdefault("drive_archives", {})[archive_path.name] = receipt
+        if receipt["verified"] is not True:
+            # Drive holds other bytes than were sent. No file counts as backed up, so the next run sends
+            # them again, and the local archive stays.
+            _atomic_write_json(state_path, state)
+            error = "Drive's checksum of the uploaded archive is wrong"
+            result.update({"status": "failed", "uploaded": False, "verified": False, "error": error, "message": error})
+            _record_run(result, log_path=log_path, queue_dir=queue_dir, backlog=backlog)
+            return result
+        # Drive permits duplicate filenames. Keep each verified weekly member by object ID.
+        for source in bundle.sources:
+            if source.weekly:
+                state.setdefault("weekly_copies", {})[file_id] = {
+                    "md5": receipt["archive_md5"],
+                    "bytes": bundle.sizes[source.path.as_posix()],
+                }
+        left_out.update({path: session_stores.CHANGING for path in rewritten})
+        result["left_out"] = files_left_out()
+        proven = _proven_sources(bundle, state, {} if resume is not None else left_out, resumed=resume is not None)
+        if backlog:
+            sent = {source.path.as_posix() for source in proven}
+            waiting = [unit for unit in waiting if not sent.issuperset(c.path.as_posix() for c in unit)]
+            result["backlog_remaining_file_count"] = sum(map(len, waiting))
+            result["backlog_remaining_bytes"] = sum(map(_unit_bytes, waiting))
+        # Only a nightly run can finish the iCloud seed; a backlog part leaves an unfinished one unfinished.
+        icloud_seed_incomplete = bool(
+            (icloud_bootstrap_pending and (active or left_out or any(unit[0].store for unit in waiting)))
+            or (backlog and state.get("icloud_verified") is not True)
         )
         # The same incident was two individually reasonable deletions composed together:
         # successful upload removed local staging, then Drive retention removed the remote
@@ -2162,18 +3025,22 @@ def run_backup(
             state_path,
             _update_state_for_uploaded(
                 state,
-                changed,
+                proven,
                 archive_path.name,
                 archive_id=file_id,
                 archive_md5=uploaded.get("md5Checksum"),
-                digests=bundle_digests,
+                digests={**bundle.digests, **bundle.live_digests},
+                archived_at=now if resume is None else resume.stat().st_mtime,
+                logins=bundle.logins,
                 # An active source was deliberately omitted from this bootstrap.
                 # Leave the global marker unset so the next run seeds that source.
                 icloud_dir=icloud_dir,
                 icloud_copy=result.get("icloud_copy"),
-                clear_icloud_verification=bool(icloud_bootstrap_pending and active),
+                clear_icloud_verification=icloud_seed_incomplete,
             ),
         )
+        if not archive_path.name.startswith(BACKLOG_PREFIX):
+            _forget_pending(archive_path, receipt["sha256"])
         try:
             # Do not move this ahead of the provenance write or loosen `_state_matches` to
             # mtime/size. That exact shape left 22 successful nights with no surviving bundle.
@@ -2183,25 +3050,55 @@ def run_backup(
                 retained_state["drive_archives"] = {}
                 retained_state["local_retention_revoke_pending"] = True
                 _atomic_write_json(state_path, retained_state)
-            deleted = (
+
+            def revoke_coverage(ids: set[str]) -> set[str]:
+                # With chat sources, only a verified ordinary archive can be pruned. Missing receipts,
+                # including same-name replacements and interrupted uploads, cannot authorize removal.
+                if any(isinstance(root, BackupSourceRoot) and (root.rules or root.own_files) for root in roots):
+                    ids &= {
+                        item["archive_id"]
+                        for item in authorized.values()
+                        if item.get("contains_app_chats") is False
+                        and item.get("verified") is True
+                        and item.get("archive_md5")
+                        and retained_state.get("drive_listing", {}).get(item.get("archive_id")) == item["archive_md5"]
+                    }
+                # Legacy files prove coverage by listing and checksum alone. A trash
+                # request can succeed even if its reply never reaches this process.
+                listing = retained_state.get("drive_listing", {})
+                if not ids.isdisjoint(listing):
+                    for archive_id in ids:
+                        listing.pop(archive_id, None)
+                    _atomic_write_json(state_path, retained_state)
+                return ids
+
+            trashed = (
                 _prune_drive_backups_to_trash(
                     service,
                     folder_parts=folder_parts,
                     retention_policy=JSONL_RETENTION,
+                    before_trash=revoke_coverage,
                 )
                 if retention_enabled
                 else []
             )
             if retention_enabled:
+                # Drive allows multiple uploads with the same name. The receipt may belong
+                # to a survivor even when another upload of that night was trashed.
+                trashed_ids = {archive_id for archive_id, _ in trashed}
                 retained_state["drive_archives"] = {
-                    name: receipt for name, receipt in authorized.items() if name not in deleted
+                    name: receipt
+                    for name, receipt in authorized.items()
+                    if receipt.get("archive_id") not in trashed_ids
                 }
+                for trashed_id in trashed_ids:
+                    retained_state.get("drive_listing", {}).pop(trashed_id, None)
                 retained_state["local_retention_revoke_pending"] = False
                 _atomic_write_json(state_path, retained_state)
-            result["retention_deleted"] = deleted
+            result["retention_deleted"] = [name for _, name in trashed]
             if _forever_enabled():
                 forever_files = _upload_forever_files(
-                    changed,
+                    [c for c in changed if not (c.store and _stores_blocked)],
                     service=service,
                     credentials=credentials,
                     staging_dir=staging_dir,
@@ -2227,13 +3124,18 @@ def run_backup(
     elif not result["verified"]:
         result["status"] = "failed"
         result["message"] = f"local bundle verification failed: {result.get('verification_error', 'unknown error')}"
-        _append_json_log(log_path, result)
-        _enqueue_run_summary(result, queue_dir=queue_dir)
+        if backlog:
+            os.replace(archive_path, archive_path.with_name(archive_path.name + FAILED_SUFFIX))
+        _record_run(result, log_path=log_path, queue_dir=queue_dir, backlog=backlog)
         return result
 
-    _append_json_log(log_path, result)
-    _enqueue_run_summary(result, queue_dir=queue_dir)
+    _record_run(result, log_path=log_path, queue_dir=queue_dir, backlog=backlog)
     return result
+
+
+def _start_time_limit(seconds: float) -> None:
+    """It fires again: the standard library drops errors in places, and the time limit's is an ``OSError``."""
+    signal.setitimer(signal.ITIMER_REAL, seconds, 30)
 
 
 def _raise_backup_timeout(signum, frame) -> None:  # noqa: ARG001
@@ -2248,26 +3150,17 @@ def _append_terminal_failure(log_path: Path, result: dict[str, Any]) -> None:
         result["attempt_log_error"] = str(exc)
 
 
-def main() -> int:
+def _run_nightly(settings: dict[str, Any], timeout_seconds: int | None) -> tuple[int, dict[str, Any]]:
     from .job_alerts import report
 
-    timeout_seconds = _configured_backup_timeout_seconds()
-    log_path = Path(os.environ.get("BRAINLAYER_JSONL_BACKUP_LOG_PATH", str(DEFAULT_LOG_PATH)))
+    log_path = settings["log_path"]
     previous_alarm_handler = None
     if timeout_seconds is not None:
         previous_alarm_handler = signal.getsignal(signal.SIGALRM)
         signal.signal(signal.SIGALRM, _raise_backup_timeout)
-        signal.setitimer(signal.ITIMER_REAL, timeout_seconds)
+        _start_time_limit(timeout_seconds)
     try:
-        result = run_backup(
-            staging_dir=Path(os.environ.get("BRAINLAYER_JSONL_BACKUP_STAGING_DIR", str(DEFAULT_STAGING_DIR))),
-            state_path=Path(os.environ.get("BRAINLAYER_JSONL_BACKUP_STATE_PATH", str(DEFAULT_STATE_PATH))),
-            log_path=log_path,
-            folder_parts=os.environ.get("BRAINLAYER_JSONL_BACKUP_DRIVE_FOLDER", "/".join(DEFAULT_FOLDER_PARTS)).split(
-                "/"
-            ),
-            icloud_dir=_configured_icloud_dir(),
-        )
+        result = run_backup(**settings)
     except backup_daily.BackupTimeoutError:
         result = {
             "attempted_at": dt.datetime.now(dt.UTC).isoformat(),
@@ -2275,11 +3168,14 @@ def main() -> int:
             "uploaded": False,
             "verified": False,
             "error": f"timed out after {timeout_seconds}s",
+            "exit_code": 124,
+            "run_id": settings["run_id"],
+            session_coverage.DUE_FIELD: session_coverage.SCHEMA_VERSION,
         }
         _append_terminal_failure(log_path, result)
         report("jsonl-backup", "Transcript backup timed out; check the backup log")
         print(json.dumps(result, sort_keys=True), flush=True)
-        return 124
+        return 124, result
     except Exception as exc:
         result = {
             "attempted_at": dt.datetime.now(dt.UTC).isoformat(),
@@ -2288,11 +3184,13 @@ def main() -> int:
             "verified": False,
             "error": str(exc),
             "traceback": traceback.format_exc(),
+            "run_id": settings["run_id"],
+            session_coverage.DUE_FIELD: session_coverage.SCHEMA_VERSION,
         }
         _append_terminal_failure(log_path, result)
         report("jsonl-backup", "Transcript backup failed; check the backup log")
         print(json.dumps(result, sort_keys=True), flush=True)
-        return 1
+        return 1, result
     finally:
         if timeout_seconds is not None:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -2301,6 +3199,163 @@ def main() -> int:
     report("jsonl-retention", result.get("local_retention_error"))
     code = 0 if result.get("verified", True) else 1
     report("jsonl-backup", None if code == 0 else "Transcript backup failed verification; check the backup log")
+    return code, result
+
+
+@dataclass
+class _Drain:
+    waiting: int  # old files without an archive
+    parts: int = 0  # archives sent
+    problem: str | None = None  # what stopped it
+
+
+def _drain_backlog(settings: dict[str, Any], *, waiting: int, seconds: float) -> _Drain:
+    """Send old files in bounded parts, after the parts an earlier run could not send.
+
+    Runs only after tonight's own files are safe, and never raises: whatever goes wrong here leaves
+    the nightly result alone, and the files stay in line for the next run. A finished archive is never
+    removed here. Earlier parts get at most half of the time, so one that cannot be sent never keeps
+    the files behind it waiting; ``BACKLOG_MAX_UNSENT_PARTS`` and the disk reserve bound what stays.
+    """
+    staging_dir, state_path = Path(settings["staging_dir"]).expanduser(), Path(settings["state_path"]).expanduser()
+    started = _monotonic()
+    longest = 0.0
+    drain = _Drain(waiting)
+
+    def left_of(budget: float) -> float:
+        return budget - (_monotonic() - started)
+
+    def attempt(budget: float, archive_name: str, **options: Any) -> dict[str, Any] | None:
+        """One archive; None after a fault, which is in the log and in ``drain.problem``."""
+        try:
+            _start_time_limit(max(1.0, left_of(budget)))
+            part = run_backup(**settings, backlog=True, **options)
+        except BacklogRoomError as exc:
+            drain.problem = str(exc)
+        except Exception as exc:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            timed_out = isinstance(exc, backup_daily.BackupTimeoutError)
+            drain.problem = "ran out of time" if timed_out else f"stopped by {type(exc).__name__}"
+            archive = staging_dir / archive_name
+            row = {"attempted_at": dt.datetime.now(dt.UTC).isoformat(), "status": "failed", "error": str(exc)}
+            if archive.is_file():  # Finished but not confirmed: kept, and the next run sends it first.
+                row.update({"archive": str(archive), "bytes": archive.stat().st_size, "kept": True})
+            _append_terminal_failure(backlog_log_path(settings["log_path"]), row)
+        else:
+            drain.waiting = part["backlog_remaining_file_count"]
+            if part.get("uploaded") is True:
+                drain.parts += 1
+                return part
+            if part["verified"]:
+                return part  # Nothing could go: every file of the part was left out or is gone.
+            drain.problem = "an archive part failed its check"
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        return None
+
+    previous_handler = signal.signal(signal.SIGALRM, _raise_backup_timeout)
+    try:
+        for archive in unsent_parts(staging_dir, _load_state(state_path)):
+            if left_of(seconds / 2) < 1:
+                drain.problem = "ran out of time"
+                break
+            attempt(seconds / 2, archive.name, resume=archive)
+        date = dt.datetime.now()
+        for number in range(1, 2 * BACKLOG_PARTS_PER_RUN + 1):
+            if drain.waiting <= 0 or drain.parts >= BACKLOG_PARTS_PER_RUN:
+                break
+            kept = len(unsent_parts(staging_dir, _load_state(state_path))) + len(failed_parts(staging_dir))
+            if kept >= BACKLOG_MAX_UNSENT_PARTS:
+                drain.problem = f"{BACKLOG_MAX_UNSENT_PARTS} finished archives are not sent yet"
+                break
+            if left_of(seconds) < max(BACKLOG_MIN_SECONDS, 1.5 * longest):
+                break
+            part_started, left_out = _monotonic(), len(settings["left_out"])
+            stamp = f"backlog-{date:%Y-%m-%d-%H%M%S%f}-{number}"
+            # The first part is for the old files, so several large stores never take every turn.
+            part = attempt(seconds, f"claude-jsonl-{stamp}.tar.gz", date_stamp=stamp, old_files_first=number == 1)
+            if part is None or (part.get("uploaded") is not True and len(settings["left_out"]) == left_out):
+                break
+            longest = max(longest, _monotonic() - part_started)
+    except Exception as exc:
+        drain.problem = f"stopped by {type(exc).__name__}"
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+    return drain
+
+
+def _write_coverage(settings: dict[str, Any], drain: _Drain, dated_ahead: Sequence[str] = ()) -> None:
+    """Measure what is covered and leave it for the health sweep. A failure here never fails the backup.
+
+    ``dated_ahead`` comes from the start of the night: a good upload since then has replaced the wrong date.
+    """
+    from .job_alerts import report
+
+    try:
+        path = session_coverage.coverage_path()
+        staging_dir = Path(settings["staging_dir"]).expanduser()
+        state: dict[str, Any] = {}
+        try:
+            state = _load_state(Path(settings["state_path"]).expanduser())
+            document = session_coverage.measure(
+                state,
+                left_out=settings["left_out"],
+                unreadable_roots=settings["unreadable_roots"],
+                memory_path=path.with_name(session_coverage.MEMORY_FILE),
+                scratch=staging_dir,
+            )
+            document["stores_dated_ahead"] = list(dated_ahead)
+        except Exception as exc:
+            document = session_coverage.not_measured(exc)
+        document["run_id"] = settings["run_id"]
+        document["backlog"] = session_coverage.backlog_progress(
+            session_coverage.read(path),
+            waiting=drain.waiting,
+            parts=drain.parts,
+            problem=drain.problem,
+            unsent=[part.stat().st_mtime for part in unsent_parts(staging_dir, state)],
+            failed=len(failed_parts(staging_dir)),
+        )
+        session_coverage.write(path, document)
+        report("session-coverage", None)
+    except Exception as exc:
+        report("session-coverage", f"Session coverage could not be saved ({type(exc).__name__})")
+
+
+def main() -> int:
+    started = _monotonic()
+    timeout_seconds = _configured_backup_timeout_seconds()
+    settings = {
+        "run_id": uuid.uuid4().hex,
+        "unreadable_roots": set(),
+        "staging_dir": Path(os.environ.get("BRAINLAYER_JSONL_BACKUP_STAGING_DIR", str(DEFAULT_STAGING_DIR))),
+        "state_path": Path(os.environ.get("BRAINLAYER_JSONL_BACKUP_STATE_PATH", str(DEFAULT_STATE_PATH))),
+        "log_path": Path(os.environ.get("BRAINLAYER_JSONL_BACKUP_LOG_PATH", str(DEFAULT_LOG_PATH))),
+        "folder_parts": os.environ.get("BRAINLAYER_JSONL_BACKUP_DRIVE_FOLDER", "/".join(DEFAULT_FOLDER_PARTS)).split(
+            "/"
+        ),
+        "icloud_dir": _configured_icloud_dir(),
+        "left_out": {},
+    }
+    with session_coverage.publishing(settings["log_path"], settings["run_id"]):
+        return _run_and_measure(settings, started, timeout_seconds)
+
+
+def _run_and_measure(settings: dict[str, Any], started: float, timeout_seconds: int | None) -> int:
+    session_coverage.announce_first_measurement()
+    code, result = _run_nightly(settings, timeout_seconds)
+    drain = _Drain(result.get("backlog_remaining_file_count", 0))
+    if result.get("drive_listing_failed"):
+        drain.problem = "Drive could not be listed"
+    elif code == 0:
+        left = BACKLOG_MAX_SECONDS if 6 <= dt.datetime.now().hour < 20 else BACKLOG_NIGHT_SECONDS
+        if timeout_seconds is not None:
+            left = min(left, timeout_seconds - (_monotonic() - started) - BACKLOG_END_MARGIN_SECONDS)
+        if left > 0:
+            drain = _drain_backlog(settings, waiting=drain.waiting, seconds=left)
+    if code != 124:  # Out of time: the supervisor is about to stop this process.
+        _write_coverage(settings, drain, result.get("stores_dated_ahead", ()))
     return code
 
 

@@ -158,7 +158,7 @@ def test_real_run_revoke_restore_and_interrupted_receipt_note(tmp_path, monkeypa
         assert revoked["local_retention_revoke_pending"]
         if crash:
             raise OSError("interrupted prune")
-        return ["old"]
+        return [("old-id", "old")]
 
     monkeypatch.setattr(b, "_prune_drive_backups_to_trash", prune)
     args = dict(
