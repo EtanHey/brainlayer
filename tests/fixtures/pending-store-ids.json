@@ -1,0 +1,26 @@
+[
+  {
+    "line": "{\"content\":\"orchid\"}",
+    "expected": "brainbar-pending-ef9ae465c415408e"
+  },
+  {
+    "line": "{\"content\":\"orchid\"}",
+    "expected": "brainbar-pending-0e95ab6ecf048aaf"
+  },
+  {
+    "line": "{\"content\":\"quote \\\" / \\\\ \\n \\u05d0\",\"tags\":[\"two\",\"one\"],\"importance\":-2,\"source\":\"local\"}",
+    "expected": "brainbar-pending-2534f5c8adff6574"
+  },
+  {
+    "line": "{\"content\":\"שלום\",\"tags\":[\"ב\",\"א\"]}",
+    "expected": "brainbar-pending-89c57c30ac05bba0"
+  },
+  {
+    "line": "{\"content\":\"שלום\",\"tags\":[\"א\",\"ב\"]}",
+    "expected": "brainbar-pending-445d50b1c35cf27b"
+  },
+  {
+    "line": "{\"content\":\"x\",\"queue_id\":\"  saved-123  \"}",
+    "expected": "saved-123"
+  }
+]

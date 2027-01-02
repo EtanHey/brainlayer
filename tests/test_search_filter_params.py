@@ -408,7 +408,7 @@ class TestKgDegradeObservability:
             patch("brainlayer.mcp.search_handler._kg_facts_sql", return_value=fact_items),
             patch("brainlayer.mcp.search_handler._normalize_project_name", return_value=None),
         ):
-            result = asyncio.run(_brain_search(query="Etan BrainLayer context"))
+            result = asyncio.run(_brain_search(query="Etan quartzmarker context"))
 
         store.hybrid_search.assert_called_once()
         store.kg_hybrid_search.assert_not_called()
@@ -424,7 +424,7 @@ class TestKgDegradeObservability:
         assert structured["kg_degrade_reason"] == "embedding_or_model"
 
     def test_kg_degrade_emits_log_line(self, caplog):
-        """Every degrade log includes reason, entity, and query for operators."""
+        """Operators get the reason without the question or entity."""
         caplog.set_level(logging.WARNING, logger="brainlayer.mcp._shared")
 
         self._run_entity_search_with_degraded_hybrid(
@@ -433,11 +433,7 @@ class TestKgDegradeObservability:
 
         messages = [record.getMessage() for record in caplog.records]
         assert any(
-            "KG hybrid search degraded" in message
-            and "reason=embedding_or_model" in message
-            and "entity=Etan" in message
-            and "query='Etan BrainLayer context'" in message
-            for message in messages
+            "KG hybrid search degraded" in message and "reason=embedding_or_model" in message for message in messages
         )
 
     def test_kg_degrade_without_facts_preserves_error_and_logs(self, caplog):
@@ -449,10 +445,7 @@ class TestKgDegradeObservability:
         assert result.is_error is True
         messages = [record.getMessage() for record in caplog.records]
         assert any(
-            "KG hybrid search degraded" in message
-            and "reason=embedding_or_model" in message
-            and "entity=Etan" in message
-            for message in messages
+            "KG hybrid search degraded" in message and "reason=embedding_or_model" in message for message in messages
         )
 
     def test_sqlite_vec_knn_sqLError_does_not_run_second_hybrid_search(self):
@@ -484,7 +477,7 @@ class TestKgDegradeObservability:
         assert structured["kg_degrade_reason"] == "sqlite_vec_knn"
         assert structured["total"] == 0
 
-    def test_kg_degrade_axiom_emit_attempted(self, monkeypatch):
+    def test_kg_degrade_axiom_emit_attempted(self, monkeypatch, caplog):
         """Axiom degrade telemetry is attempted when AXIOM_TOKEN is configured."""
         monkeypatch.setenv("AXIOM_TOKEN", "test-token")
 
@@ -498,8 +491,9 @@ class TestKgDegradeObservability:
         assert dataset == "brainlayer-search-degrade"
         assert event["_type"] == "kg_degraded"
         assert event["reason"] == "embedding_or_model"
-        assert event["entity"] == "Etan"
-        assert event["query_preview"] == "Etan BrainLayer context"
+        for word in ("Etan", "quartzmarker"):
+            assert word not in repr(event)
+            assert all(word not in record.getMessage() for record in caplog.records)
 
 
 # ── Input schema validation ──────────────────────────────────────────────────

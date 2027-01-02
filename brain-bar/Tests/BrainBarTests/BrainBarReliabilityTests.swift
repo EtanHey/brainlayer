@@ -121,6 +121,214 @@ final class BrainBarReliabilityTests: XCTestCase {
         XCTAssertEqual(attributes[.type] as? FileAttributeType, .typeDirectory)
     }
 
+    func testKnownStoreFirstSaveAndWritableReopenMarkOnlyTheirOwnPath() throws {
+        let root = makeReliabilityTempDirectory()
+        let path = root.appendingPathComponent("custom.db").path
+        let marker = path + ".drain-seen"
+        let files = FileManager.default
+        let db = BrainDatabase(path: path)
+        XCTAssertTrue(db.isOpen)
+        XCTAssertFalse(files.fileExists(atPath: marker))
+        _ = try db.store(content: "invented note", tags: [], importance: 5, source: "mcp")
+        db.close()
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: marker)), Data())
+        try files.removeItem(atPath: marker) // A database from before the marker existed.
+        let reader = BrainDatabase(path: path, openConfiguration: .init(readOnly: true))
+        XCTAssertTrue(reader.isOpen)
+        reader.close()
+        XCTAssertFalse(files.fileExists(atPath: marker))
+        let writer = BrainDatabase(path: path)
+        XCTAssertTrue(writer.isOpen)
+        writer.close()
+        XCTAssertTrue(files.fileExists(atPath: marker))
+        try files.moveItem(atPath: path, toPath: path + ".saved")
+        let refused = BrainDatabase(path: path)
+        XCTAssertFalse(refused.isOpen)
+        XCTAssertFalse(files.fileExists(atPath: path))
+        let other = BrainDatabase(path: root.appendingPathComponent("other.db").path)
+        XCTAssertTrue(other.isOpen)
+        other.close()
+        try files.moveItem(atPath: marker, toPath: marker + ".saved")
+        refused.reopenIfNeeded()
+        XCTAssertTrue(refused.isOpen)
+        refused.close()
+    }
+
+    func testKnownStoreRejectsEmptyAndUnrelatedFilesBeforeWALOrMenuCounts() throws {
+        let root = makeReliabilityTempDirectory()
+        for name in ["zero.db", "other.db"] {
+            let path = root.appendingPathComponent(name).path
+            try Data().write(to: URL(fileURLWithPath: path + ".drain-seen"))
+            try Data().write(to: URL(fileURLWithPath: path))
+            if name == "other.db" {
+                let handle = try openReliabilitySQLiteConnection(path: path)
+                XCTAssertEqual(sqlite3_exec(handle, "CREATE TABLE unrelated(id)", nil, nil, nil), SQLITE_OK)
+                sqlite3_close(handle)
+            }
+            let original = try Data(contentsOf: URL(fileURLWithPath: path))
+            for readOnly in [false, true] {
+                let db = BrainDatabase(path: path, openConfiguration: .init(readOnly: readOnly))
+                XCTAssertFalse(db.isOpen)
+                XCTAssertTrue(db.lastOpenError?.localizedDescription.contains(path) == true)
+                let reason = name == "zero.db" ? "is empty" : "is not a BrainLayer store"
+                XCTAssertTrue(db.lastOpenError?.localizedDescription.contains(reason) == true)
+                db.close()
+            }
+            let menu = BrainDatabase.MenuStatsReader(path: path, openConfiguration: .init(readOnly: true),
+                                                     activityWindowMinutes: 60, bucketCount: 12)
+            XCTAssertThrowsError(try menu.refresh())
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), original)
+        }
+    }
+
+    func testKnownStoreUsesLayerPathUnlessBarOverridesIt() {
+        let root = makeReliabilityTempDirectory()
+        let layer = root.appendingPathComponent("layer.db").path
+        let bar = root.appendingPathComponent("bar.db").path
+        let previous = ProcessInfo.processInfo.environment.filter { ["BRAINLAYER_DB", "BRAINBAR_DB_PATH"].contains($0.key) }
+        defer {
+            for key in ["BRAINLAYER_DB", "BRAINBAR_DB_PATH"] {
+                if let value = previous[key] { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
+        unsetenv("BRAINBAR_DB_PATH")
+        setenv("BRAINLAYER_DB", layer, 1)
+        XCTAssertEqual(BrainBarServer.defaultDBPath(), layer)
+        setenv("BRAINBAR_DB_PATH", bar, 1)
+        XCTAssertEqual(BrainBarServer.defaultDBPath(), bar)
+    }
+
+    func testKnownStoreUnwritableFolderKeepsExistingNotesAvailableButGuardsFirstCommit() throws {
+        let root = makeReliabilityTempDirectory()
+        let path = root.appendingPathComponent("existing.db").path
+        // Keep both WAL and SHM open so SQLite can still write to existing files.
+        let seed = BrainDatabase(path: path)
+        let empty = BrainDatabase(path: root.appendingPathComponent("empty.db").path)
+        defer { seed.close(); empty.close() }
+        let old = try seed.store(content: "existing", tags: [], importance: 5, source: "mcp")
+        let marker = path + ".drain-seen"
+        try FileManager.default.removeItem(atPath: marker)
+        XCTAssertEqual(chmod(root.path, 0o500), 0)
+        defer { XCTAssertEqual(chmod(root.path, 0o700), 0) }
+        let reopened = BrainDatabase(path: path, openConfiguration: .init(runMigrations: false))
+        defer { reopened.close() }
+        XCTAssertTrue(reopened.isOpen)
+        XCTAssertNotNil(try reopened.getChunk(id: old.chunkID))
+        _ = try reopened.store(content: "second", tags: [], importance: 5, source: "mcp")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker))
+        XCTAssertThrowsError(try empty.store(content: "first", tags: [], importance: 5, source: "mcp", chunkID: "first"))
+        XCTAssertNil(try empty.getChunk(id: "first"))
+        XCTAssertEqual(chmod(root.path, 0o700), 0)
+        _ = try reopened.store(content: "third", tags: [], importance: 5, source: "mcp")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker))
+    }
+
+    func testKnownStoreNotificationsQueueSilentlyBeforePing() throws {
+        let root = makeReliabilityTempDirectory()
+        let path = root.appendingPathComponent("missing.db").path
+        let socket = root.appendingPathComponent("notify.sock").path
+        try Data().write(to: URL(fileURLWithPath: path + ".drain-seen"))
+        let queue = root.appendingPathComponent("pending-stores.jsonl")
+        let previous = ProcessInfo.processInfo.environment["BRAINBAR_PENDING_STORES_PATH"]
+        setenv("BRAINBAR_PENDING_STORES_PATH", queue.path, 1)
+        defer {
+            if let previous { setenv("BRAINBAR_PENDING_STORES_PATH", previous, 1) }
+            else { unsetenv("BRAINBAR_PENDING_STORES_PATH") }
+        }
+        let server = BrainBarServer(socketPath: socket, dbPath: path, enableHybridSearchHelper: false)
+        server.start()
+        defer {
+            XCTAssertEqual(server.stopAndDrainForTesting(), .finished)
+            DeferredStoreTelemetry.waitForWritesForTesting()
+        }
+        let fd = try connectReliabilitySocket(path: socket, timeout: 3)
+        defer { close(fd) }
+        let messages: [[String: Any]] = [
+            ["jsonrpc": "2.0", "method": "tools/call", "params": ["name": "brain_recall"]],
+            ["jsonrpc": "2.0", "method": "tools/call",
+             "params": ["name": "brain_store", "arguments": ["content": "silent save"]] as [String: Any]],
+            ["jsonrpc": "2.0", "method": "ping", "id": 99]
+        ]
+        var frames = Data()
+        for message in messages {
+            let data = try JSONSerialization.data(withJSONObject: message)
+            frames.append(Data("Content-Length: \(data.count)\r\n\r\n".utf8))
+            frames.append(data)
+        }
+        XCTAssertEqual(frames.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }, frames.count)
+        XCTAssertEqual(try readReliabilityFramedMessage(from: fd, timeout: 3)["id"] as? Int, 99)
+        XCTAssertTrue(try String(contentsOf: queue, encoding: .utf8).contains("silent save"))
+    }
+
+    func testKnownStoreWaitsOnSocketAndReplaysAfterOlderSnapshotReturns() throws {
+        let root = makeReliabilityTempDirectory()
+        let path = root.appendingPathComponent("missing.db").path
+        let socket = root.appendingPathComponent("test.sock").path
+        let queue = root.appendingPathComponent("pending-stores.jsonl")
+        let previousQueue = ProcessInfo.processInfo.environment["BRAINBAR_PENDING_STORES_PATH"]
+        let previousProfile = ProcessInfo.processInfo.environment["BRAINLAYER_MCP_PROFILE"]
+        setenv("BRAINLAYER_MCP_PROFILE", "core", 1)
+        setenv("BRAINBAR_PENDING_STORES_PATH", queue.path, 1)
+        defer {
+            if let previousProfile { setenv("BRAINLAYER_MCP_PROFILE", previousProfile, 1) }
+            else { unsetenv("BRAINLAYER_MCP_PROFILE") }
+            if let previousQueue { setenv("BRAINBAR_PENDING_STORES_PATH", previousQueue, 1) }
+            else { unsetenv("BRAINBAR_PENDING_STORES_PATH") }
+        }
+        let snapshot = BrainDatabase(path: path + ".older")
+        let old = try snapshot.store(content: "old note", tags: [], importance: 5, source: "mcp")
+        snapshot.close()
+        try Data().write(to: URL(fileURLWithPath: path + ".drain-seen"))
+        let ready = expectation(description: "reopened without a restart")
+        let server = BrainBarServer(socketPath: socket, dbPath: path, enableHybridSearchHelper: false,
+                                    databaseRecoveryPolicy: .init(initialRetryDelayMillis: 25, maximumRetryDelayMillis: 50))
+        server.onDatabaseReady = { _ in ready.fulfill() }
+        server.start()
+        defer {
+            XCTAssertEqual(server.stopAndDrainForTesting(), .finished)
+            DeferredStoreTelemetry.waitForWritesForTesting()
+        }
+        func call(_ name: String, _ arguments: [String: Any] = [:]) throws -> [String: Any] {
+            let reply = try sendReliabilityMCPRequest(to: socket, request: [
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": ["name": name, "arguments": arguments] as [String: Any]
+            ], timeout: 3)
+            return try XCTUnwrap(reply["result"] as? [String: Any])
+        }
+        func text(_ result: [String: Any]) -> String {
+            (result["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+        }
+        XCTAssertEqual(try call("expand_palette")["expanded"] as? Bool, true)
+        for name in ["brain_recall", "brain_search", "brain_subscribe", "brain_backup_vacuum_into"] {
+            let result = try call(name)
+            XCTAssertEqual(result["isError"] as? Bool, true)
+            XCTAssertTrue(text(result).contains(path))
+            XCTAssertTrue(text(result).contains("is missing"))
+            XCTAssertTrue(text(result).contains("restore"))
+            XCTAssertTrue(text(result).contains("docs/backup-strategy.md"))
+            XCTAssertTrue(text(result).contains("-wal and -shm"))
+        }
+        let queued = try call("brain_store", ["content": "waiting note"])
+        XCTAssertEqual(queued["status"] as? String, "DEFERRED")
+        XCTAssertTrue(text(queued).contains(path))
+        let id = try XCTUnwrap(queued["chunk_id"] as? String)
+        for phrase in ["STORED (deferred)", id, "it WILL be stored", "Do NOT re-store"] {
+            XCTAssertTrue(text(queued).contains(phrase), phrase)
+        }
+        XCTAssertTrue(try String(contentsOf: queue, encoding: .utf8).contains(id))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        guard !FileManager.default.fileExists(atPath: path) else { return }
+        try FileManager.default.moveItem(atPath: path + ".older", toPath: path)
+        wait(for: [ready], timeout: 5)
+        let reader = BrainDatabase(path: path, openConfiguration: .init(readOnly: true))
+        defer { reader.close() }
+        XCTAssertNotNil(try reader.getChunk(id: old.chunkID))
+        let deadline = Date().addingTimeInterval(5)
+        while try reader.getChunk(id: id) == nil, Date() < deadline { Thread.sleep(forTimeInterval: 0.025) }
+        XCTAssertEqual(try reader.getChunk(id: id)?["content"] as? String, "waiting note")
+        XCTAssertNil(try call("brain_recall", ["mode": "stats"])["isError"])
+    }
+
     func testInitializeReturnsImmediatelyWhileStartupDatabaseIsWriteLocked() throws {
         let directory = makeReliabilityTempDirectory()
         let dbPath = directory.appendingPathComponent("brainbar.db").path

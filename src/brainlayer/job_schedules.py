@@ -6,6 +6,7 @@ import os
 import uuid
 from pathlib import Path
 
+from .backup_budget import SNAPSHOT_RECEIPT_RESERVE_SECONDS, expected_phase_seconds
 from .backup_schedule import PLIST, ScheduleError, parse_time, read_setting, shipped_setting
 from .launcher_policy_reconcile import dispatch_launcher
 from .maintenance_control import DEFAULT_WINDOW, HOLD_WINDOW_RESERVE_S, hold_budget
@@ -27,6 +28,11 @@ HELD_STEPS = frozenset({"maintenance-nightly", "maintenance-weekly", "repair-fts
 WEEKLY = {"maintenance-weekly", "decay", "repair-fts"}
 RESIDENT = {"watch": "Read", "hotlane": "Keep search ready", "drain": "Save queue"}
 INTERNAL = {"index", "p0-counter"}
+# Retries after a cut, per occurrence. The upload recovery uses it for attempts without progress.
+RECOVERY_ATTEMPTS = 2
+SNAPSHOT_RETRY_MINUTES = (15, 60)
+# Not run again after a cut: a batch committed before its progress was saved would be counted twice.
+NO_RETRY = {"index"}
 INDEPENDENT_REASON = "Jobs have independent schedules. Use the updated Jobs page to change them."
 
 
@@ -162,6 +168,57 @@ def hold_retry_at(row, now):
     return retry
 
 
+def owner_gone(entry):
+    """True only if the runner that claimed this entry cannot still be alive. Unknown is False."""
+    from .supervisor_guard import start_time
+
+    pid, birth = entry.get("pid"), entry.get("birth")
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        actual = start_time(pid)
+    except (OSError, RuntimeError):
+        return False
+    if actual is not None:
+        return bool(birth) and actual != birth
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        # No such process, or one of another user: after a restart a root daemon can hold the
+        # pid, and its birth is unreadable to us. The runner had our uid, so it is gone too.
+        return True
+    except (OSError, OverflowError):
+        return False
+    return False
+
+
+def interrupted(entry):
+    """The last attempt was cut off (restart, kill, stop signal) before it could finish."""
+    return bool(entry) and (entry["state"] == "stopped" or (entry["state"] == "running" and owner_gone(entry)))
+
+
+def _interruptions(entry):
+    count = entry.get("interruptions", 0)
+    return count if type(count) is int and count >= 0 else RECOVERY_ATTEMPTS  # Damage never adds attempts.
+
+
+def _snapshot_attempts(entry, key="snapshot_attempts"):
+    if key not in entry:
+        return 0
+    count = entry[key]
+    return count if type(count) is int and count > 0 else len(SNAPSHOT_RETRY_MINUTES) + 1
+
+
+def _retryable(name, last, date, *, upload_only=False):
+    if last.get("upload_pending") or last.get("snapshot_pending") or last["due_at"] != date.isoformat():
+        return False
+    if name == DATABASE and not upload_only and _snapshot_attempts(last) > len(SNAPSHOT_RETRY_MINUTES):
+        return False
+    if last["state"] == "deferred":
+        return True
+    return name not in NO_RETRY and _interruptions(last) < RECOVERY_ATTEMPTS and interrupted(last)
+
+
 def due_jobs(rows, entries, now):
     due = {}
     for name, row in rows.items():
@@ -172,19 +229,74 @@ def due_jobs(rows, entries, now):
         if row.get("legacy_quiet_window") and not legacy_hold_eligible(row, now):
             continue
         last = entries.get(name)
-        if (
-            last
-            and dt.date.fromisoformat(last["due_at"][:10]) >= date.date()
-            and (
-                last.get("upload_pending")
-                or last.get("snapshot_pending")
-                or last["state"] != "deferred"
-                or last["due_at"] != date.isoformat()
-            )
-        ):
+        if last and dt.date.fromisoformat(last["due_at"][:10]) >= date.date() and not _retryable(name, last, date):
             continue
         due[name] = date
     return due
+
+
+def interrupted_upload_due(rows, entries, now):
+    """Only a verified upload can proceed once the snapshot budget is spent."""
+    last = entries.get(DATABASE)
+    if (
+        not last
+        or _snapshot_attempts(last) <= len(SNAPSHOT_RETRY_MINUTES)
+        or last["state"] not in {"running", "stopped"}
+    ):
+        return None
+    due = occurrence(rows[DATABASE], now, future=False)
+    if due and due.date() == now.date() and _retryable(DATABASE, last, due, upload_only=True):
+        return due
+    return None
+
+
+SNAPSHOT_TOO_LATE = "Too little time before midnight. Waiting for the next scheduled backup."
+
+
+def snapshot_stop(due, shutdown_timeout):
+    # Subtract elapsed time in UTC even when this local day changes offset.
+    midnight = dt.datetime.combine(due.date() + dt.timedelta(days=1), dt.time(), due.tzinfo)
+    return midnight.astimezone(dt.UTC) - dt.timedelta(seconds=shutdown_timeout + 1)
+
+
+def last_snapshot_start(due, shutdown_timeout):
+    return snapshot_stop(due, shutdown_timeout) - dt.timedelta(
+        seconds=expected_phase_seconds("snapshot") + SNAPSHOT_RECEIPT_RESERVE_SECONDS
+    )
+
+
+# A launchd wake can fall anywhere in the minute. Leave another 15s for admission.
+SNAPSHOT_DISPATCH_RESERVE = dt.timedelta(seconds=60 + 15)
+
+
+def _snapshot_retry_at(due, failed, attempts):
+    from .supervisor_jobs import CALENDAR_SHUTDOWN_TIMEOUT
+
+    if not 1 <= attempts <= len(SNAPSHOT_RETRY_MINUTES):
+        return None
+    last = last_snapshot_start(due, CALENDAR_SHUTDOWN_TIMEOUT)
+    start = failed.astimezone(dt.UTC)
+    if start >= last:
+        return None
+    backoff = start + dt.timedelta(minutes=SNAPSHOT_RETRY_MINUTES[attempts - 1])
+    return max(start, min(backoff, last - SNAPSHOT_DISPATCH_RESERVE)).astimezone(due.tzinfo)
+
+
+def snapshot_room_retry(due, refused_at, previous):
+    count = _snapshot_attempts(previous, "snapshot_room_refusals") + 1
+    return count, _snapshot_retry_at(due, refused_at, min(count, len(SNAPSHOT_RETRY_MINUTES)))
+
+
+def dated_room_wait(occurrence, now, shutdown_timeout):
+    if "snapshot_room_refusals" not in occurrence:
+        return False
+    if now.astimezone(dt.UTC) >= last_snapshot_start(now, shutdown_timeout):
+        return True
+    try:
+        remaining = dt.datetime.fromisoformat(occurrence["retry_at"]).timestamp() - now.timestamp()
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return False
+    return 0 < remaining <= 60 * max(SNAPSHOT_RETRY_MINUTES)
 
 
 def mark(
@@ -198,12 +310,46 @@ def mark(
     upload_pending=False,
     snapshot_pending=False,
     retry_at=None,
+    claim_snapshot=False,
+    snapshot_deferred=False,
+    snapshot_room_at=None,
+    snapshot_failed_at=None,
 ):
     from .drive_credentials import _atomic_write
     from .migration_journal import sync_directory
     from .supervisor_guard import start_time
 
+    # Count a cut when its entry is replaced, by whatever comes next, so a deferral cannot reset it.
+    last, interruptions, attempts = entries.get(name), 0, 0
+    refusals = 0
+    if last and last["due_at"] == due.isoformat():
+        interruptions = _interruptions(last) + interrupted(last)
+        attempts = _snapshot_attempts(last)
+        if name == DATABASE:
+            refusals = _snapshot_attempts(last, "snapshot_room_refusals")
+    # Reserve before spawn so a restart cannot give back a start. Only a child
+    # admission deferral returns its reservation. A pre-spawn guard never took one.
+    if claim_snapshot:
+        attempts += 1
+    elif snapshot_deferred:
+        attempts -= 1
+        if snapshot_room_at is not None:
+            refusals, retry_at = snapshot_room_retry(due, snapshot_room_at, last)
+            if retry_at is None:
+                status, reason = "failed", SNAPSHOT_TOO_LATE
+    elif snapshot_failed_at is not None:
+        retry_at = _snapshot_retry_at(due, snapshot_failed_at, attempts)
+        if retry_at is None:
+            status = "failed"
+            if 1 <= attempts <= len(SNAPSHOT_RETRY_MINUTES):
+                reason = SNAPSHOT_TOO_LATE
     entries[name] = {"due_at": due.isoformat(), "state": status, "reason": reason}
+    if attempts:
+        entries[name]["snapshot_attempts"] = attempts
+    if refusals:
+        entries[name]["snapshot_room_refusals"] = refusals
+    if interruptions:
+        entries[name]["interruptions"] = interruptions
     if retry_at is not None:
         entries[name]["retry_at"] = retry_at.isoformat()
     if name == DATABASE:
@@ -232,19 +378,31 @@ def dispatch_inputs(home, directory, now):
     if read_owned(path) != raw:
         raise ScheduleError("The installed maintenance launcher differs from its dispatch record.")
     entries = ledger(directory)
+    return rows, entries, dispatch_due(rows, entries, now)
+
+
+def dispatch_due(rows, entries, now):
     # Keep the Jobs view of delayed work intact. Only dispatch waits, and only for
     # this occurrence. Older ledgers without retry_at remain immediately eligible.
     due = due_jobs(rows, entries, now)
-    for name in HELD_STEPS.intersection(due):
+    for name in (HELD_STEPS | {DATABASE}).intersection(due):
         last = entries.get(name, {})
         if last.get("due_at") == due[name].isoformat() and last.get("retry_at"):
             try:
                 retry = dt.datetime.fromisoformat(last["retry_at"]).timestamp()
             except (TypeError, ValueError, OverflowError, OSError):
                 continue  # An unreadable optional delay must not block the other jobs.
+            if name == DATABASE:
+                from .supervisor_jobs import CALENDAR_SHUTDOWN_TIMEOUT
+
+                if retry - now.timestamp() > 60 * max(SNAPSHOT_RETRY_MINUTES):
+                    continue
+                # Also admit a retry saved by an older runner at the rounded-down minute.
+                last = last_snapshot_start(due[name], CALENDAR_SHUTDOWN_TIMEOUT)
+                retry = min(retry, (last - SNAPSHOT_DISPATCH_RESERVE).timestamp())
             if now.timestamp() < retry:
                 del due[name]
-    return rows, entries, due
+    return due
 
 
 def selected_steps(plan, due):
@@ -274,6 +432,18 @@ def overlaps_database_slot(row, now, maximum_seconds):
     )
 
 
+def overlaps_snapshot_retry(row, entries, now, maximum_seconds, shutdown_timeout):
+    """Leave a wake for today's failed snapshot even while its backoff hides it from dispatch."""
+    last = entries.get(DATABASE, {})
+    if last.get("state") != "deferred" or not last.get("snapshot_attempts"):
+        return False
+    due = occurrence(row, now, future=False)
+    if not due or due.date() != now.date() or not _retryable(DATABASE, last, due):
+        return False
+    remaining = last_snapshot_start(due, shutdown_timeout) - now.astimezone(dt.UTC)
+    return dt.timedelta() < remaining <= dt.timedelta(seconds=maximum_seconds) + SNAPSHOT_DISPATCH_RESERVE
+
+
 def scheduled_row(name, row, now, entries, due):
     next_date = occurrence(row, now, future=True)
     last = entries.get(name, {})
@@ -281,11 +451,8 @@ def scheduled_row(name, row, now, entries, due):
         # Moving an already attempted row later today does not create another occurrence.
         next_date = occurrence(row, next_date, future=True)
     state = last.get("state", "scheduled")
-    if state == "running":
-        from .supervisor_guard import start_time
-
-        if not last.get("birth") or start_time(last["pid"]) != last["birth"]:
-            state = "interrupted"
+    if state == "running" and owner_gone(last):
+        state = "interrupted"
     if not row["enabled"]:
         state = "off"
     elif name in due:

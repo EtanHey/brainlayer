@@ -153,13 +153,19 @@ WRITE_SQL = re.compile(
 )
 
 
+def read_only_address(node):
+    """The address says read-only itself, or comes straight from the shared helper that always does."""
+    direct = isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "readonly_uri"
+    return direct or "mode=ro" in ast.unparse(node)
+
+
 def writable_opens(source):
     """Places where Python code opens a database it could write to."""
     tree, found = ast.parse(source), []
-    read_only = {  # names assigned a "mode=ro" address
+    read_only = {  # names assigned a read-only address
         target.id
         for node in ast.walk(tree)
-        if isinstance(node, ast.Assign) and "mode=ro" in ast.unparse(node.value)
+        if isinstance(node, ast.Assign) and read_only_address(node.value)
         for target in node.targets
         if isinstance(target, ast.Name)
     }
@@ -172,7 +178,7 @@ def writable_opens(source):
         if name.endswith("sqlite3.connect"):
             address = node.args[0] if node.args else None
             named = isinstance(address, ast.Name) and address.id in read_only
-            if not (named or "mode=ro" in ast.unparse(address)) or "uri=True" not in call:
+            if not (named or (address is not None and read_only_address(address))) or "uri=True" not in call:
                 found.append((node.lineno, call))
         elif name.endswith(("VectorStore", "apsw.Connection")) and not re.search(
             r"readonly=True|SQLITE_OPEN_READONLY", call
@@ -202,6 +208,11 @@ def test_a_job_listed_as_reader_opens_nothing_for_writing(source):
     [
         "sqlite3.connect(path)",
         "sqlite3.connect(f'file:{path}', uri=True)",
+        "sqlite3.connect(readonly_uri(path))",
+        "sqlite3.connect(not_readonly_uri(path), uri=True)",
+        "sqlite3.connect(readonly_uri(path).split('?')[0], uri=True)",
+        "sqlite3.connect(readonly_uri(path).replace('ro', 'rw'), uri=True)",
+        "address = readonly_uri(path).replace('ro', 'rw')\nsqlite3.connect(address, uri=True)",
         "VectorStore(path)",
         "apsw.Connection(path)",
         "c.execute('BEGIN IMMEDIATE')",
@@ -209,6 +220,14 @@ def test_a_job_listed_as_reader_opens_nothing_for_writing(source):
 )
 def test_the_reader_check_notices_a_writer(code):
     assert writable_opens(code)
+
+
+def test_the_shared_address_the_reader_check_trusts_is_read_only(tmp_path):
+    from brainlayer.sqlite_uri import readonly_uri
+
+    path = tmp_path / "a#b?mode=rw.db"
+    assert writable_opens("sqlite3.connect(readonly_uri(path), uri=True)") == []
+    assert readonly_uri(path).partition("?")[2] == "mode=ro"
 
 
 def old_install(label):

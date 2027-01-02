@@ -39,15 +39,15 @@ from typing import Any, Callable, Dict, List, Optional
 
 import apsw
 
+from . import pending_store
 from .chunk_origin import CHUNK_ORIGIN_PRECOMPACT_CHECKPOINT, detect_chunk_origin
-from .chunk_write import canonical_content_hash, insert_canonical_chunk, scrub_chunk_values
+from .chunk_write import canonical_content_hash, insert_canonical_chunk, scrub_chunk_values, sqlite_text
 from .content_class import classify_content_class
 from .dedupe import find_duplicate, merge_duplicate_chunk, merge_existing_chunk_content, merge_existing_chunk_seen
-from .ingest_guard import reject_recursive_mcp_output
+from .ingest_guard import deliberate_refusal
 from .memory_types import VALID_MEMORY_TYPES
 from .number_mask import masked_fields
 from .source_visibility import is_hidden_source_class
-from .system_prompt_guard import looks_like_system_prompt
 from .vector_store import VectorStore
 from .writer_telemetry import start_writer_span
 
@@ -109,6 +109,10 @@ def store_memory(
     chunk_origin: Optional[str] = None,
     busy_deadline: Optional[float] = None,
     retry_on_busy: bool = True,
+    secret_scrub_redactions: list[str] | None = None,
+    pending_queue_id: str | None = None,
+    pending_supersedes: str | None = None,
+    pending_distinct: bool = False,
 ) -> Dict[str, Any]:
     """Persistently store a memory into BrainLayer.
 
@@ -142,6 +146,7 @@ def store_memory(
         replayed_by: Optional replay worker identifier.
         chunk_origin: Optional explicit origin classification preserved from queued fallback metadata.
         busy_deadline: Optional monotonic deadline for internal BusyError retries.
+        secret_scrub_redactions: Providers already removed from a queued note.
         retry_on_busy: Whether store_memory should run its own synchronous BusyError retry loop.
 
     Returns:
@@ -157,13 +162,12 @@ def store_memory(
         raise ValueError(f"type must be one of: {', '.join(VALID_MEMORY_TYPES)}")
 
     content = content.strip()
-    reject_recursive_mcp_output(content)
-    if looks_like_system_prompt(content):
-        raise ValueError("system prompt content is not stored in BrainLayer")
+    if refusal := deliberate_refusal(content, {"chunk_id": chunk_id}):
+        raise ValueError(refusal)
 
     # Before embedding/dedupe/merge: insertion alone cannot guard UPDATE paths.
     scrubbed = scrub_chunk_values({"content": content, "tags": tags})
-    content = scrubbed["content"]
+    content = sqlite_text(scrubbed["content"])
     tags = scrubbed["tags"]
 
     # Clamp importance
@@ -185,6 +189,10 @@ def store_memory(
 
     # Build metadata dict
     meta = {"memory_type": memory_type, **scrubbed.get("metadata", {})}
+    if secret_scrub_redactions:
+        from .pipeline.secret_scrub import merge_scrub_metadata
+
+        meta = merge_scrub_metadata(meta, {"secret_scrub_redactions": secret_scrub_redactions})
     if confidence_score is not None:
         meta["confidence_score"] = confidence_score
     if outcome is not None:
@@ -212,6 +220,8 @@ def store_memory(
         meta["replayed_by"] = replayed_by
 
     meta = scrub_chunk_values({"metadata": meta})["metadata"]
+    if pending_queue_id:
+        meta["brainbar_queue_id"] = pending_queue_id
     resolved_chunk_origin = detect_chunk_origin(content, chunk_origin)
     content_class = classify_content_class(content, content_type=memory_type, tags=tags, source="manual")
     tags_json = json.dumps(tags) if tags else None
@@ -245,7 +255,28 @@ def store_memory(
             cursor.execute("BEGIN IMMEDIATE")
             transaction_started = True
             pending_reembed = None
+            if pending_queue_id:
+                prior = pending_store.delivered(cursor, pending_queue_id)
+                if (
+                    not prior
+                    and cursor.execute(
+                        "SELECT 1 FROM chunks WHERE id=? AND content=?", (incoming_chunk_id, content)
+                    ).fetchone()
+                ):
+                    # Older writers could commit before retirement hit a busy writer.
+                    prior = incoming_chunk_id
+                    if pending_supersedes:
+                        pending_store.retire(store, pending_supersedes, prior)
+                if prior:
+                    cursor.execute("COMMIT")
+                    transaction_started = False
+                    telemetry_span.finish("commit")
+                    return {"id": prior, "related": [], "outcome": "duplicate"}
+                if pending_store.receipt_target(cursor, incoming_chunk_id) != incoming_chunk_id:
+                    raise ValueError("pending chunk ID already reserved by a receipt")
             if cursor.execute("SELECT 1 FROM chunks WHERE id = ?", (incoming_chunk_id,)).fetchone():
+                if pending_queue_id:
+                    raise ValueError("pending chunk ID already belongs to another delivery")
                 stored_chunk_id = incoming_chunk_id
                 content_changed = False
                 if not merge_existing_chunk_seen(store.conn, chunk_id=incoming_chunk_id, incoming=incoming):
@@ -278,7 +309,9 @@ def store_memory(
                     content_type=memory_type,
                     hidden=is_hidden_source_class(incoming.get("source_class")),
                 )
-                if duplicate is not None:
+                # Legacy lines without a session can represent distinct notes even
+                # when their text is identical, as in BrainDatabase.store.
+                if duplicate is not None and not pending_distinct:
                     content_changed = merge_duplicate_chunk(
                         store.conn,
                         canonical_id=duplicate.canonical_chunk_id,
@@ -353,6 +386,17 @@ def store_memory(
                     if embedding is not None:
                         store._upsert_chunk_vector(cursor, stored_chunk_id, embedding)
 
+            if pending_queue_id and stored_chunk_id != incoming_chunk_id:
+                pending_store.link_receipt(cursor, pending_queue_id, incoming_chunk_id, stored_chunk_id)
+            retirement = {}
+            if pending_supersedes:
+                retired, reason = pending_store.retire(store, pending_supersedes, stored_chunk_id)
+                retirement["superseded"] = retired
+                if reason:
+                    retirement["supersede_reason"] = reason
+                    if reason == "personal":
+                        # Explicit confirmation needs a row id, not the deferred receipt.
+                        retirement["confirmation_target"] = pending_store.receipt_target(cursor, pending_supersedes)
             if entity_id:
                 entity = store.get_entity(entity_id)
                 if entity is None:
@@ -427,6 +471,7 @@ def store_memory(
 
     return {
         "id": stored_chunk_id,
+        **retirement,
         "related": related,
         # Which write actually happened. The MCP layer turns this into the
         # STORED / DUPLICATE / MERGED wording an agent branches on; without it

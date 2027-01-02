@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from ._helpers import _escape_fts5_query, serialize_f32
+from .archive_lifecycle import lifecycle_active_clauses_present
 from .number_mask import mask_for_storage, mask_metadata_for_storage
 from .phonetic import phonetic_key, phonetic_tokens
 
@@ -188,12 +189,19 @@ class KGMixin:
             return self.get_entity(keep["id"])
 
         if len(matches) > 1:
-            from .pipeline.entity_resolution import merge_entities
+            from .pipeline.entity_resolution import EntityFactCollision, merge_entities
 
+            skipped = False
             for match in matches:
                 if match["id"] == keep["id"]:
                     continue
-                merge_entities(self, keep["id"], match["id"])
+                try:
+                    merge_entities(self, keep["id"], match["id"])
+                except EntityFactCollision:
+                    logger.warning("Skipping entity merge %r <- %r", keep["id"], match["id"])
+                    skipped = True
+            if skipped:
+                return keep
 
         self.conn.cursor().execute(
             "UPDATE kg_entities SET canonical_name = ?, updated_at = ? WHERE id = ?",
@@ -603,6 +611,14 @@ class KGMixin:
             (parent_id, entity_id),
         )
 
+    def _entity_evidence_where(self, cursor, *, include_audit: bool) -> str:
+        clauses = ["ec.entity_id = ?"]
+        columns = {row[0] for row in cursor.execute("SELECT name FROM pragma_table_info('chunks')")}
+        clauses.extend(lifecycle_active_clauses_present(columns, alias="c"))
+        if not include_audit:
+            clauses.append(self._audit_recursion_exclusion_sql("c.id", "c.tags", "c.content"))
+        return " AND ".join(clauses)
+
     def get_entity_chunks(
         self,
         entity_id: str,
@@ -612,10 +628,7 @@ class KGMixin:
     ) -> List[Dict[str, Any]]:
         """Get chunks linked to an entity, ordered by relevance."""
         cursor = self._read_cursor()
-        where_clauses = ["ec.entity_id = ?"]
-        if not include_audit:
-            where_clauses.append(self._audit_recursion_exclusion_sql("c.id", "c.tags", "c.content"))
-        where_sql = " AND ".join(where_clauses)
+        where_sql = self._entity_evidence_where(cursor, include_audit=include_audit)
         rows = list(
             cursor.execute(
                 f"""
@@ -653,10 +666,7 @@ class KGMixin:
     ) -> List[Dict[str, Any]]:
         """Aggregate deterministic facts for an entity from linked chunk metadata."""
         cursor = self._read_cursor()
-        where_clauses = ["ec.entity_id = ?"]
-        if not include_audit:
-            where_clauses.append(self._audit_recursion_exclusion_sql("c.id", "c.tags", "c.content"))
-        where_sql = " AND ".join(where_clauses)
+        where_sql = self._entity_evidence_where(cursor, include_audit=include_audit)
         rows = list(
             cursor.execute(
                 f"""
@@ -1534,6 +1544,7 @@ class KGMixin:
             entity_id=entity_id,
             **kwargs,
         )
+        chunk_results.pop("_primary_incomplete", None)  # For a combined search only.
 
         search_term = entity_name or query_text
         kg_facts = self.kg_search(

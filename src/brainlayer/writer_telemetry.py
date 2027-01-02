@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -14,16 +15,17 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import apsw
 
+from .paths import mkdir_runtime_directory
+
 _MONOTONIC = time.monotonic
 _WALL_TIME = time.time
-_INGEST_STAGES = (
-    "encode open prepare begin apply commit checkpoint candidate write provenance classify chunk scrub publish".split()
-)
+_INGEST_STAGES = "encode open prepare duplicate_probe begin apply commit checkpoint candidate write provenance classify chunk scrub publish".split()
 _FALSE_VALUES = {"0", "false", "no", "off"}
 _DEFAULT_MAX_BYTES = 10 * 1024 * 1024
 _DEFAULT_BACKUPS = 3
@@ -43,7 +45,7 @@ _BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _LINE_COMMENT_RE = re.compile(r"--[^\n]*")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SqlFingerprint:
     digest: str
     normalized: str
@@ -87,12 +89,23 @@ def heartbeat_dir() -> Path:
 
 def fingerprint_sql(sql: str) -> SqlFingerprint:
     """Return a stable SQL shape without literal values."""
-    stripped = _LINE_COMMENT_RE.sub(" ", _BLOCK_COMMENT_RE.sub(" ", str(sql)))
+    text = str(sql)
+    # Cache keys retain raw SQL, which may include inline values or large blobs.
+    if len(text) > 4096:
+        return _compute_fingerprint(text)
+    return _cached_fingerprint(text)
+
+
+def _compute_fingerprint(sql: str) -> SqlFingerprint:
+    stripped = _LINE_COMMENT_RE.sub(" ", _BLOCK_COMMENT_RE.sub(" ", sql))
     without_strings = _QUOTED_LITERAL_RE.sub("?", stripped)
     without_numbers = _NUMBER_LITERAL_RE.sub("?", without_strings)
     normalized = " ".join(without_numbers.split())
     digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
     return SqlFingerprint(digest=digest, normalized=normalized)
+
+
+_cached_fingerprint = lru_cache(maxsize=256)(_compute_fingerprint)
 
 
 def _rotate(path: Path, backups: int) -> None:
@@ -229,7 +242,7 @@ def append_event(event: dict[str, Any]) -> bool:
         if not _SINK_LOCK.acquire(blocking=False):
             return False
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            mkdir_runtime_directory(path.parent)
             with path.with_name(f".{path.name}.lock").open("ab") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if len(encoded) > max_bytes:
@@ -440,7 +453,7 @@ def _heartbeat_path(db_path: Path) -> Path:
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> bool:
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        mkdir_runtime_directory(path.parent)
         temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp")
         temporary.write_text(json.dumps(payload, ensure_ascii=True, sort_keys=True) + "\n", encoding="utf-8")
         temporary.replace(path)
@@ -534,6 +547,16 @@ class _NoopWriterSpan:
         error: str | None = None,
     ) -> None:
         return
+
+
+@lru_cache(maxsize=1)
+def _warn_trace_removal_failed() -> None:
+    try:
+        logging.getLogger(__name__).warning(
+            "Writer trace removal failed. Finished listeners may slow subsequent writes."
+        )
+    except Exception:
+        pass  # A failing log handler must not interrupt the writer.
 
 
 class _WriterSpan:
@@ -757,11 +780,7 @@ class _WriterSpan:
         if self._finished:
             return
         self._finished = True
-        if self._trace_installed:
-            try:
-                self.conn.trace_v2(_TRACE_MASK, None, id=self._trace_id)
-            except Exception:
-                pass
+        # Keep the final FTS probe in the span's historical statement counts.
         if self.sample_fts:
             try:
                 fts_segments = _fts_segment_counts(self.conn, self.db_path)
@@ -769,6 +788,13 @@ class _WriterSpan:
                 fts_segments = dict(self.fts_segments_before)
         else:
             fts_segments = {}
+        if self._trace_installed:
+            try:
+                self.conn.trace_v2(0, None, id=self._trace_id)
+            except apsw.ConnectionClosedError:
+                pass  # Closing the connection already released its listeners.
+            except Exception:
+                _warn_trace_removal_failed()
         wal_bytes_after, wal_frames_after = _wal_metrics(self.db_path)
         changed_rows = max(0, self._total_changes() - self._total_changes_before)
         with self._lock:

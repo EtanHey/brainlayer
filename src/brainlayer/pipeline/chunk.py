@@ -35,6 +35,8 @@ class Chunk:
     value: ContentValue
     metadata: dict[str, Any]
     char_count: int
+    # Original character range before sentence whitespace is normalized. Never persisted.
+    source_span: tuple[int, int] | None = None
 
 
 # Bump when parsing, classification, chunking, or admission changes positional output.
@@ -244,62 +246,55 @@ def _ast_chunk(code: str, language: str) -> list[str] | None:
 
 
 def _line_based_chunk(text: str) -> list[str]:
-    """Simple line-based chunking with overlap."""
-    lines = text.split("\n")
-    chunks = []
-    current_chunk = []
-    current_size = 0
+    return [text[start:end] for start, end in line_spans(text)]
 
-    for line in lines:
-        line_size = len(line) + 1  # +1 for newline
 
-        if current_size + line_size > TARGET_CHUNK_SIZE and current_chunk:
-            chunks.append("\n".join(current_chunk))
-            # Keep last 2 lines for overlap
-            current_chunk = current_chunk[-2:] if len(current_chunk) > 2 else []
-            current_size = sum(len(l) + 1 for l in current_chunk)
-
-        current_chunk.append(line)
-        current_size += line_size
-
-    if current_chunk:
-        chunks.append("\n".join(current_chunk))
-
-    return chunks
+def line_spans(text: str) -> list[tuple[int, int]]:
+    """Keep the two-line overlap in source coordinates, even for identical lines."""
+    spans = []
+    starts = []
+    offset = 0
+    for line in text.split("\n"):
+        if starts and offset - starts[0] + len(line) + 1 > TARGET_CHUNK_SIZE:
+            spans.append((starts[0], offset - 1))
+            starts = starts[-2:] if len(starts) > 2 else []
+        starts.append(offset)
+        offset += len(line) + 1
+    spans.append((starts[0], len(text)))
+    return spans
 
 
 def _split_at_sentences(text: str, target_size: int = TARGET_CHUNK_SIZE) -> list[str]:
-    """Split text at sentence boundaries, respecting target chunk size.
+    return [piece for piece, _, _ in _sentence_pieces(text, target_size)]
 
-    Falls back to line boundaries if no sentences found.
-    """
-    # Match sentence endings: period/question/exclamation followed by space or newline
-    sentence_pattern = re.compile(r"(?<=[.!?])\s+")
-    sentences = sentence_pattern.split(text)
 
-    if len(sentences) <= 1:
-        # No sentence boundaries found, fall back to line-based
-        return _line_based_chunk(text)
+def _sentence_pieces(text: str, target_size: int):
+    """Yield normalized text and its original start and end offsets."""
+    separators = re.compile(r"(?<=[.!?])\s+")
+    if not separators.search(text):
+        for start, end in line_spans(text):
+            yield text[start:end], start, end
+        return
 
-    chunks = []
     current = []
-    current_size = 0
-
-    for sent in sentences:
-        sent_size = len(sent) + 1  # +1 for space separator
-
-        if current_size + sent_size > target_size and current:
-            chunks.append(" ".join(current))
+    size = start = sentence_start = previous_end = 0
+    for boundary in separators.finditer(text):
+        sentence = text[sentence_start : boundary.start()]
+        if current and size + len(sentence) + 1 > target_size:
+            yield " ".join(current), start, previous_end
             current = []
-            current_size = 0
-
-        current.append(sent)
-        current_size += sent_size
-
-    if current:
-        chunks.append(" ".join(current))
-
-    return chunks
+            size = 0
+            start = sentence_start
+        current.append(sentence)
+        size += len(sentence) + 1
+        previous_end = boundary.start()
+        sentence_start = boundary.end()
+    last = text[sentence_start:]
+    if size + len(last) + 1 > target_size:
+        yield " ".join(current), start, previous_end
+        current = []
+        start = sentence_start
+    yield " ".join([*current, last]), start, len(text)
 
 
 def _chunk_text(classified: ClassifiedContent) -> list[Chunk]:
@@ -317,71 +312,24 @@ def _chunk_text(classified: ClassifiedContent) -> list[Chunk]:
             )
         ]
 
-    # Chunk by paragraphs first
-    paragraphs = content.split("\n\n")
     chunks = []
-    current_chunk = []
-    current_size = 0
 
-    for para in paragraphs:
-        para_size = len(para) + 2  # +2 for paragraph separator
+    def append(piece, start, end, count):
+        chunks.append(Chunk(piece, classified.content_type, classified.value, classified.metadata, count, (start, end)))
 
-        # If a single paragraph exceeds target, split it at sentence boundaries
+    start = offset = 0
+    for para in content.split("\n\n"):
+        para_size = len(para) + 2
+        if offset > start and offset - start + para_size > TARGET_CHUNK_SIZE:
+            append(content[start : offset - 2], start, offset - 2, offset - start)
+            start = offset
         if para_size > TARGET_CHUNK_SIZE:
-            # Flush current chunk first
-            if current_chunk:
-                chunks.append(
-                    Chunk(
-                        content="\n\n".join(current_chunk),
-                        content_type=classified.content_type,
-                        value=classified.value,
-                        metadata=classified.metadata,
-                        char_count=current_size,
-                    )
-                )
-                current_chunk = []
-                current_size = 0
-
-            # Split the oversized paragraph at sentence boundaries
-            sub_chunks = _split_at_sentences(para)
-            for sub in sub_chunks:
-                chunks.append(
-                    Chunk(
-                        content=sub,
-                        content_type=classified.content_type,
-                        value=classified.value,
-                        metadata=classified.metadata,
-                        char_count=len(sub),
-                    )
-                )
-            continue
-
-        if current_size + para_size > TARGET_CHUNK_SIZE and current_chunk:
-            chunks.append(
-                Chunk(
-                    content="\n\n".join(current_chunk),
-                    content_type=classified.content_type,
-                    value=classified.value,
-                    metadata=classified.metadata,
-                    char_count=current_size,
-                )
-            )
-            current_chunk = []
-            current_size = 0
-
-        current_chunk.append(para)
-        current_size += para_size
-
-    if current_chunk:
-        chunks.append(
-            Chunk(
-                content="\n\n".join(current_chunk),
-                content_type=classified.content_type,
-                value=classified.value,
-                metadata=classified.metadata,
-                char_count=current_size,
-            )
-        )
+            for piece, left, right in _sentence_pieces(para, TARGET_CHUNK_SIZE):
+                append(piece, offset + left, offset + right, len(piece))
+            start = offset + para_size
+        offset += para_size
+    if offset > start:
+        append(content[start:], start, len(content), offset - start)
 
     return chunks
 

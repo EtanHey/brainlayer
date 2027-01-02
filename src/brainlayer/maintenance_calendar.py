@@ -35,7 +35,8 @@ from .index_budget import CALENDAR_INDEX_UNWIND_S, calendar_index_budget_s
 from .job_alerts import active_alerts, report
 from .launchd_calendar import local_now
 from .maintenance_control import MAINTENANCE_RUN_ID_ENV, MaintenanceHold
-from .queue_io import get_queue_dir, recent_queue_writes
+from .paths import mkdir_runtime_directory
+from .queue_io import QueueUnreadable, get_queue_dir, maintenance_queue_files, recent_queue_writes
 from .supervisor_guard import (
     MAX_STALL_GRACE_S,
     Custody,
@@ -704,8 +705,8 @@ def _bounded_snapshot_step(step, now, shutdown_timeout, plan=None):
     # Keep snapshot work and shutdown inside the next configured calendar reservation.
     seconds = _snapshot_work_budget(requested, now, shutdown_timeout, plan)
     if OCCURRENCE_ENV in step.env:
-        midnight = dt.datetime.combine(now.date() + dt.timedelta(days=1), dt.time()).astimezone(dt.UTC)
-        seconds = min(seconds, int((midnight - now.astimezone(dt.UTC)).total_seconds() - shutdown_timeout - 1))
+        stop = job_schedules.snapshot_stop(now, shutdown_timeout)
+        seconds = min(seconds, int((stop - now.astimezone(dt.UTC)).total_seconds()))
     # The backup's own deadline fires first, so its timeout receipt is written before this kill.
     # The full reserve always applies (#1422): a shrunken one cannot hold the 10 s grace plus the
     # receipt, so a window without a positive work budget beside it defers instead of spawning.
@@ -804,8 +805,19 @@ async def pulse(guard, stop, interval, operations=None, operation_timeout=120, d
         await asyncio.sleep(interval)
 
 
-def _index_deferral_reason(path, offset):
-    """Only this invocation's bounded stdout tail can explain an index exit 75."""
+def _snapshot_log_offset(path):
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return None
+
+
+def _invocation_lines(path, offset):
+    """Only this invocation's bounded stdout tail can explain an exit 75."""
+    if offset is None:
+        return []
     try:
         with path.open("rb") as handle:
             end = handle.seek(0, 2)
@@ -814,16 +826,20 @@ def _index_deferral_reason(path, offset):
             data = handle.read(64 * 1024)
         if start > offset:
             data = data.partition(b"\n")[2]  # Never accept a truncated line.
-        lines = data.decode("utf-8", errors="replace").splitlines()
-        last = next((line for line in reversed(lines) if line.startswith("INDEX_DEFERRED ")), "")
-        fields = last.split()
-        token = fields[1] if len(fields) > 1 else ""
-        return {
-            "resident_writer_busy": "resident-writer-busy",
-            "maintenance_window=04:00-06:00": "maintenance-window",
-        }.get(token)
+        return data.decode("utf-8", errors="replace").splitlines()
     except OSError:
-        return None
+        return []
+
+
+def _index_deferral_reason(path, offset):
+    lines = _invocation_lines(path, offset)
+    last = next((line for line in reversed(lines) if line.startswith("INDEX_DEFERRED ")), "")
+    fields = last.split()
+    token = fields[1] if len(fields) > 1 else ""
+    return {
+        "resident_writer_busy": "resident-writer-busy",
+        "maintenance_window=04:00-06:00": "maintenance-window",
+    }.get(token)
 
 
 async def _execute_step(
@@ -938,7 +954,10 @@ def finish(
             count = prior.get("count", 0) + 1 if gap == 1 else max(1, prior.get("count", 0)) if gap == 0 else 1
             state["deferrals"][key] = dict(date=date.isoformat(), count=count)
             if missed or count >= defer_after:
-                notice = (key, f"BrainLayer {step.name}: quiet window missed" if missed else f"Deferred {count} nights")
+                message = f"BrainLayer {step.name}: quiet window missed" if missed else f"Deferred {count} nights"
+                if not missed and reason and reason.startswith("queue-unreadable:"):
+                    message += ": queue-unreadable"
+                notice = (key, message)
         else:
             state["deferrals"].pop(key, None)
             notice = (key, None if code == 0 else f"BrainLayer {step.name} exited {code}; see its log")
@@ -951,7 +970,8 @@ def finish(
     _atomic_write(directory / "state.json", state)
     if notice is not None and not (preserve_abandonment_alerts and protected and key in _abandonment_alerts(protected)):
         try:
-            report(*notice)
+            # The count and reason of an open deferral follow each night; an open failure keeps its own.
+            report(*notice, replace_reason="Deferred " if (notice[1] or "").startswith("Deferred ") else False)
         except OSError as exc:
             # An alert-file failure does not undo a completed step or imply lost custody.
             record(directory, event="alert-error", step=step.name, error=type(exc).__name__)
@@ -1024,7 +1044,7 @@ def _check_queue(env, now_fn, *, warned=False):
             LOG.warning("Queue check skipped for %s (%s)", key, type(exc).__name__)
         return True
     queue = get_queue_dir(override=configured if configured is not None else env.get(key))
-    if any(recent_queue_writes(queue.glob("*.jsonl"), now_fn().timestamp())):
+    if any(recent_queue_writes(maintenance_queue_files(queue), now_fn().timestamp())):
         raise QueueBusy
     return warned
 
@@ -1100,7 +1120,7 @@ async def _admit_calendar(steps, directory, date, transcript_recovery, guard_tim
     full = isinstance(steps, CalendarPlan) and not transcript_recovery
     try:
         if full or transcript_recovery:
-            await _blocking(directory.mkdir, mode=0o700, parents=True, exist_ok=True)
+            await _blocking(mkdir_runtime_directory, directory, mode=0o700)
         if full:
             # Only full invocations touch this singleton: a recovery's short admission
             # probe must never make a scheduled full invocation look like a duplicate.
@@ -1221,8 +1241,11 @@ async def run_calendar(
     dispatch = per_job and not (transcript_recovery or failed_recovery or snapshot_recovery)
     if dispatch:
         # Read again under custody before selecting any child.
-        _, _, due = await _blocking(job_schedules.dispatch_inputs, Path.home(), directory, now_fn())
-        if not due:
+        now = now_fn()
+        rows, entries, due = await _blocking(job_schedules.dispatch_inputs, Path.home(), directory, now)
+        if not due and (
+            snapshot_schedule or not await _blocking(job_schedules.interrupted_upload_due, rows, entries, now)
+        ):
             return 0
     if failed_recovery and recovery_status:
         return await _failed_recovery_probe(
@@ -1266,7 +1289,7 @@ async def run_calendar(
     # Recovery owes only its selected steps; a nightly owes its plan even if startup fails.
     expected_steps = () if recovery or dispatch else (steps.candidates if planned else steps)
     dated_snapshot = snapshot_schedule or snapshot_recovery
-    occurrence = None
+    occurrence, finished_snapshot = None, None
     loop = asyncio.get_running_loop()
     try:
         await _blocking(custody.recover, min(1, shutdown_timeout / 2))
@@ -1274,6 +1297,14 @@ async def run_calendar(
         if per_job:
             now = now_fn()
             rows, entries, due = await _blocking(job_schedules.dispatch_inputs, Path.home(), directory, now)
+            if dispatch and not dated_snapshot and job_schedules.DATABASE not in due:
+                # Keep the proof we admitted against. A second lookup could lose it
+                # and turn an upload-only retry into a fourth snapshot.
+                upload_due = await _blocking(job_schedules.interrupted_upload_due, rows, entries, now)
+                if upload_due is not None:
+                    finished_snapshot = await _blocking(backup_occurrence.finished_snapshot, upload_due, now)
+                    if finished_snapshot is not None:
+                        due[job_schedules.DATABASE] = upload_due
             if dispatch and not due:
                 return 0
             if dispatch and job_schedules.DATABASE not in due:
@@ -1330,9 +1361,20 @@ async def run_calendar(
         elif snapshot_recovery:
             if occurrence is None or occurrence["snapshot_created_at"]:
                 return 0
+            if job_schedules.dated_room_wait(occurrence, now_fn(), shutdown_timeout):
+                return 0
             steps = tuple(step for step in steps.candidates if step.name == "backup-snapshot")
         elif dispatch:
             steps = job_schedules.selected_steps(plan, due)
+            database = job_schedules.DATABASE
+            if (
+                not dated_snapshot
+                and finished_snapshot is None
+                and database in due
+                and job_schedules.interrupted(entries.get(database))
+            ):
+                # The dated occurrence proves this on the primary host. Elsewhere, read the receipts.
+                finished_snapshot = await _blocking(backup_occurrence.finished_snapshot, due[database], now_fn())
         elif planned and not failed_recovery:
             marker = dt.date.fromisoformat(state["last_weekly"]) if state.get("last_weekly") else None
             steps = steps.select(marker)
@@ -1390,12 +1432,18 @@ async def run_calendar(
                 return False
             current = now_fn()
             db = rows[job_schedules.DATABASE]
-            return job_schedules.overlaps_database_slot(db, current, step.timeout + shutdown_timeout) or (
+            maximum = step.timeout + shutdown_timeout
+            if job_schedules.overlaps_snapshot_retry(db, entries, current, maximum, shutdown_timeout):
+                return True
+            return job_schedules.overlaps_database_slot(db, current, maximum) or (
                 (not dispatch or job_schedules.DATABASE not in due)
-                and job_schedules.DATABASE in job_schedules.due_jobs({job_schedules.DATABASE: db}, entries, current)
+                and job_schedules.DATABASE in job_schedules.dispatch_due({job_schedules.DATABASE: db}, entries, current)
             )
 
-        for step in steps:
+        snapshot_recorded = False
+        pending = list(reversed(steps))
+        while pending:
+            candidate = step = pending.pop()
             active_step = step.name
             if stop.is_set():
                 await _blocking(record, directory, event="finished", step=step.name, status="skipped", returncode=None)
@@ -1426,7 +1474,11 @@ async def run_calendar(
                 await _blocking(job_schedules.mark, directory, entries, job_id, job_due, "ok", "satisfied-by-weekly")
                 continue
             tracked = dated_snapshot and step.name == "backup-snapshot"
-            reused = tracked and occurrence is not None and occurrence["snapshot_created_at"] is not None
+            claimed_snapshot = False
+            room_at = None
+            snapshot_expired = False
+            captured = occurrence if tracked else finished_snapshot if step.name == "backup-snapshot" else None
+            reused = captured is not None and captured["snapshot_created_at"] is not None
             try:
                 if failed_recovery:
                     blocked, window, window_reason = await _blocking(
@@ -1449,20 +1501,34 @@ async def run_calendar(
                                 RECOVERY_ENV: str(int(snapshot_recovery)),
                             },
                         )
+                    elif job_due:
+                        # The non-primary dispatcher keeps its ledger retries. Pass the
+                        # same local wall time and midnight bound to its snapshot child.
+                        due_wall = job_due.replace(tzinfo=None).isoformat()
+                        step = replace(step, env=step.env | {OCCURRENCE_ENV: due_wall, RECOVERY_ENV: "0"})
                     if not reused:
-                        bounded = await _blocking(_bounded_snapshot_step, step, now_fn(), shutdown_timeout, plan)
+                        now = now_fn()
+                        if job_due and not tracked:
+                            snapshot_expired = now.astimezone(dt.UTC) >= job_schedules.last_snapshot_start(
+                                job_due, shutdown_timeout
+                            )
+                        bounded = await _blocking(_bounded_snapshot_step, step, now, shutdown_timeout, plan)
                 if reused:
                     await _blocking(
                         record,
                         directory,
                         event="snapshot-reused",
                         scheduled_date=date.isoformat(),
-                        snapshot_created_at=occurrence["snapshot_created_at"],
-                        offsite_verified=occurrence["offsite_verified"],
+                        snapshot_created_at=captured["snapshot_created_at"],
+                        offsite_verified=captured["offsite_verified"],
                     )
                     code = 0
                 elif tracked and occurrence is None:
                     code, reason = 75, "snapshot-not-due"
+                elif tracked and job_schedules.dated_room_wait(occurrence, now_fn(), shutdown_timeout):
+                    code, reason = 75, "snapshot-room-wait"
+                elif snapshot_expired:
+                    code, reason = 75, job_schedules.SNAPSHOT_TOO_LATE
                 elif reserved_for_database(job_id, step):
                     code, reason = 75, "database-reservation"
                 elif client is None or _snapshot_upload_dependency(step, steps, results):
@@ -1537,14 +1603,35 @@ async def run_calendar(
                                         step_started_at=time.time(),
                                         results=dict(results),
                                     )
-                                    if reserved_for_database(job_id, step):
+                                    if (
+                                        step.name == "backup-snapshot"
+                                        and (
+                                            (job_due and not tracked)
+                                            or (tracked and "snapshot_room_refusals" in occurrence)
+                                        )
+                                        and now_fn().astimezone(dt.UTC)
+                                        >= job_schedules.last_snapshot_start(job_due or now, shutdown_timeout)
+                                    ):
+                                        snapshot_expired = not tracked
+                                        code, reason = 75, job_schedules.SNAPSHOT_TOO_LATE
+                                    elif reserved_for_database(job_id, step):
                                         code, reason = 75, "database-reservation"
                                     else:
                                         if job_due:
-                                            # Claim before spawn. A vanished child may have effected the change.
+                                            # Claim before spawn. If this runner vanishes, due_jobs retries, with a limit.
+                                            claimed_snapshot = step.name == "backup-snapshot" and not dated_snapshot
                                             await _blocking(
-                                                job_schedules.mark, directory, entries, job_id, job_due, "running"
+                                                job_schedules.mark,
+                                                directory,
+                                                entries,
+                                                job_id,
+                                                job_due,
+                                                "running",
+                                                claim_snapshot=claimed_snapshot,
                                             )
+                                        if step.name == "backup-snapshot":
+                                            snapshot_log = logs / "backup-snapshot.out.log"
+                                            snapshot_offset = await _blocking(_snapshot_log_offset, snapshot_log)
                                         code = await _execute_step(
                                             step,
                                             held_env,
@@ -1560,6 +1647,10 @@ async def run_calendar(
                                             else None,
                                         )
                                         ended = now_fn()
+                                        if step.name == "backup-snapshot" and code == 75:
+                                            lines = await _blocking(_invocation_lines, snapshot_log, snapshot_offset)
+                                            if "SNAPSHOT_ROOM_DEFERRED" in lines:
+                                                room_at = ended
                                         if step.name == "index":
                                             if code == 75:
                                                 reason = await _blocking(
@@ -1573,6 +1664,8 @@ async def run_calendar(
                             code, reason = 75, "maintenance-window"
                         except QueueBusy:
                             code, reason = 75, "recent-queue-write"
+                        except QueueUnreadable as exc:
+                            code, reason = 75, str(exc)
                         except HoldBusy as exc:
                             holders = getattr(exc, "holders", [])
                             code, reason = 75, "maintenance-hold-busy"
@@ -1584,6 +1677,12 @@ async def run_calendar(
             # Receipt fsync, alert locking and osascript must not starve the guard heartbeat.
             stopped = stop.is_set() and not step_failed
             if tracked and occurrence is not None and not reused:
+                if room_at is not None:
+                    # finish_snapshot saves this occurrence with its refreshed proof.
+                    due_wall = dt.datetime.fromisoformat(occurrence["due"]).replace(tzinfo=room_at.tzinfo)
+                    count, retry = job_schedules.snapshot_room_retry(due_wall, room_at, occurrence)
+                    occurrence["snapshot_room_refusals"] = count
+                    occurrence["retry_at"] = retry.isoformat() if retry else None
                 confirmed = await _blocking(
                     backup_occurrence.finish_snapshot, directory, occurrence, now_fn(), code, reason
                 )
@@ -1621,7 +1720,37 @@ async def run_calendar(
                 maintenance_run_id=run_id,
                 preserve_abandonment_alerts=(transcript_recovery or failed_recovery) and not upload_recovery,
             )
-            if job_due and step.name != "backup-snapshot":
+            if snapshot_expired:
+                # A missed wake must not spawn a refusal over the original failure alert.
+                await _blocking(job_schedules.mark, directory, entries, job_id, job_due, "failed", reason)
+                snapshot_recorded = True
+            elif claimed_snapshot and results[step.name] in {"failed", "deferred"}:
+                # Other jobs may run for hours before the skipped upload. Persist the
+                # snapshot outcome now, and don't replace it with that dependency miss.
+                await _blocking(
+                    job_schedules.mark,
+                    directory,
+                    entries,
+                    job_id,
+                    job_due,
+                    "deferred",
+                    "snapshot-incomplete",
+                    snapshot_failed_at=now_fn() if results[step.name] == "failed" else None,
+                    snapshot_deferred=results[step.name] == "deferred",
+                    snapshot_room_at=room_at,
+                )
+                snapshot_recorded = True
+                # If another wake cannot fit, retry under this custody. Re-enter all
+                # admission checks with the original step and a fresh time budget.
+                if results[step.name] == "failed" and entries[job_id].get("retry_at"):
+                    if job_id in job_schedules.dispatch_due({job_id: rows[job_id]}, entries, now_fn()):
+                        pending.append(candidate)
+                        snapshot_recorded = False
+            if (
+                job_due
+                and step.name != "backup-snapshot"
+                and not (snapshot_recorded and job_id == job_schedules.DATABASE)
+            ):
                 # #1965 owns bounded same-day retries on the primary host. A one-minute
                 # dispatcher wake cannot start a second full snapshot admission.
                 tracked_snapshot_failed = dated_snapshot and results.get("backup-snapshot") in {

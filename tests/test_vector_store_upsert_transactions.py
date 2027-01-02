@@ -5,6 +5,7 @@ import pytest
 
 import brainlayer.vector_store as vector_store
 from brainlayer.vector_store import VectorStore
+from tests._clock import patch_clock
 
 
 @pytest.fixture
@@ -109,7 +110,7 @@ def test_upsert_chunks_deadline_stops_after_committed_sub_batch(isolated_store, 
     monkeypatch.setenv("BRAINLAYER_INDEX_TXN_BATCH", "2")
     monkeypatch.setattr(vector_store, "_INDEX_DEADLINE_PROGRESS_STEPS", 1_000_000_000)
     monotonic_values = iter([100.0, 101.0])
-    monkeypatch.setattr(vector_store.time, "monotonic", lambda: next(monotonic_values))
+    patch_clock(monkeypatch, vector_store, monotonic=lambda: next(monotonic_values))
 
     with pytest.raises(RuntimeError, match="index deadline exceeded") as exc_info:
         isolated_store.upsert_chunks(
@@ -140,7 +141,7 @@ def test_upsert_chunks_deadline_interrupts_and_rolls_back_active_sub_batch(isola
         return True
 
     isolated_store.conn.setexectrace(trace)
-    monkeypatch.setattr(vector_store.time, "monotonic", lambda: 101.0 if inside_insert else 100.0)
+    patch_clock(monkeypatch, vector_store, monotonic=lambda: 101.0 if inside_insert else 100.0)
 
     with pytest.raises(RuntimeError, match="index deadline exceeded") as exc_info:
         isolated_store.upsert_chunks(
@@ -169,7 +170,7 @@ def test_upsert_chunks_clears_deadline_handler_before_error_rollback(isolated_st
         return True
 
     isolated_store.conn.setexectrace(trace)
-    monkeypatch.setattr(vector_store.time, "monotonic", lambda: 101.0 if deadline_expired else 100.0)
+    patch_clock(monkeypatch, vector_store, monotonic=lambda: 101.0 if deadline_expired else 100.0)
 
     with pytest.raises(RuntimeError, match="simulated non-interrupt write failure"):
         isolated_store.upsert_chunks(

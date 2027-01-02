@@ -38,7 +38,13 @@ def require_runner():
 def labels(namespace):
     if not re.fullmatch(r"com\.brainlayer\.ratchettest\.[a-zA-Z0-9-]+", namespace):
         raise ValueError("only an isolated ratchettest namespace is allowed")
-    return {"brainbar-daemon": f"{namespace}.subject", "fleet-watchdog": f"{namespace}.watchdog"}
+
+    class TestLabels(dict):
+        def __missing__(self, service):
+            # Probe additional jobs without adding them to the replay's install list.
+            return f"{namespace}.{service}"
+
+    return TestLabels({"brainbar-daemon": f"{namespace}.subject", "fleet-watchdog": f"{namespace}.watchdog"})
 
 
 def cleanup(home, mapping, *, command=launchctl):

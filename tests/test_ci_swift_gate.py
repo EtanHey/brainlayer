@@ -5,7 +5,6 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -156,7 +155,7 @@ def test_swift_wrapper_executes_tests_and_preserves_failure_gates(monkeypatch, s
     spec.loader.exec_module(wrapper)
     calls = []
 
-    def run(command, *, env):
+    def run(command, env):
         root = Path(env["BRAINBAR_TEST_TMP_ROOT"])
         assert root.is_absolute() and root.is_dir()
         assert root.name.endswith(".noindex")
@@ -165,14 +164,77 @@ def test_swift_wrapper_executes_tests_and_preserves_failure_gates(monkeypatch, s
         calls.append(command)
         if leak:
             (root / "brainbar-unremoved-fixture").write_text("owned test fixture")
-        return SimpleNamespace(returncode=swift_exit)
+        return swift_exit, []
 
-    monkeypatch.setattr(wrapper.subprocess, "run", run)
+    monkeypatch.setattr(wrapper, "run_and_collect", run)
     monkeypatch.setattr(wrapper.sys, "argv", [str(path), "--filter", "FixtureTest"])
     assert wrapper.main() == expected
     assert calls == [
         ["swift", "test", "--scratch-path", str(REPO_ROOT / ".build.noindex/swift"), "--filter", "FixtureTest"]
     ]
+
+
+def test_swift_wrapper_names_failed_tests_last_and_leaves_a_leftover_process_behind(tmp_path):
+    import signal
+    import subprocess
+    import sys
+
+    swift = tmp_path / "swift"
+    swift.write_text(
+        "#!/bin/sh\n"
+        'echo "/x/A.swift:7: error: -[BrainBarTests.A testLate] : XCTAssertTrue failed" >&2\n'
+        "echo \"Test Case '-[BrainBarTests.A testLate]' failed (0.1 seconds).\"\n"
+        "echo \"Test Case '-[BrainBarTests.A testFine]' passed (0.1 seconds).\"\n"
+        f"sleep 60 & echo $! > {tmp_path}/leftover\n"
+        "printf '/x/B.swift:9: error: -[BrainBarTests.B testCut] : no newline'\n"
+        "exit 1\n"
+    )
+    swift.chmod(0o755)
+    runner = REPO_ROOT / "brain-bar/Tests/BrainBarTests/Scripts/run_swift_tests.py"
+    try:
+        with (tmp_path / "out").open("w") as out:
+            result = subprocess.run(
+                [sys.executable, str(runner)],
+                env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                timeout=40,
+            )
+    finally:
+        os.kill(int((tmp_path / "leftover").read_text()), signal.SIGTERM)
+    output = (tmp_path / "out").read_text()
+    assert result.returncode == 1
+    assert "testFine" in output
+    assert output.split("Failed Swift tests:\n")[1].splitlines() == [
+        "/x/A.swift:7: error: -[BrainBarTests.A testLate] : XCTAssertTrue failed",
+        "Test Case '-[BrainBarTests.A testLate]' failed (0.1 seconds).",
+        "/x/B.swift:9: error: -[BrainBarTests.B testCut] : no newline",
+    ]
+
+
+def test_swift_wrapper_ends_when_nobody_reads_its_output(tmp_path):
+    import subprocess
+    import sys
+
+    swift = tmp_path / "swift"
+    swift.write_text(f"#!/bin/sh\nyes line | head -c 3000000\ntouch {tmp_path}/finished\nexit 1\n")
+    swift.chmod(0o755)
+    runner = REPO_ROOT / "brain-bar/Tests/BrainBarTests/Scripts/run_swift_tests.py"
+    child = subprocess.Popen(
+        [sys.executable, str(runner)],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    child.stdout.close()
+    try:
+        assert child.wait(timeout=30) != 0
+    finally:
+        if child.poll() is None:
+            os.killpg(child.pid, 9)
+            child.wait()
+    assert (tmp_path / "finished").exists()
 
 
 def test_swift_job_runs_only_for_brain_bar_changes():
@@ -257,7 +319,7 @@ def test_linux_skip_path_runs_only_os_neutral_steps():
         for step in job["steps"]
         if step.get("if") in (None, "needs.changes.outputs.brain_bar != 'true'")
     ]
-    assert on_skip_path == ["actions/checkout@v4", 'echo "no brain-bar changes — swift build/test skipped"']
+    assert on_skip_path == ['echo "no brain-bar changes — swift build/test skipped"']
 
 
 def test_swift_required_gate_has_a_bounded_job_timeout():
@@ -293,6 +355,23 @@ def _filter_matches(path: str, pattern: str) -> bool:
 )
 def test_filter_glob_directory_boundaries(path, pattern, expected):
     assert _filter_matches(path, pattern) == expected
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("tests/fixtures/personal_numbers/golden.json", True),
+        ("tests/fixtures/secret_scrub/golden.json", True),
+        ("tests/fixtures/observability/golden.json", True),
+        ("tests/fixtures/badge-state/golden.json", True),
+        ("tests/fixtures/lexical_casefold.json", True),
+        ("tests/fixtures/unrelated/golden.json", False),
+    ],
+)
+def test_swift_filter_for_a_single_changed_fixture(path, expected):
+    changes = _load_workflow()["jobs"]["changes"]
+    filters = yaml.safe_load(next(s for s in changes["steps"] if s.get("id") == "filter")["with"]["filters"])
+    assert any(_filter_matches(path, pattern) for pattern in filters["brain_bar"]) == expected
 
 
 def test_menu_function_filter_covers_dependencies_and_future_menu_sources():
@@ -433,7 +512,7 @@ def test_swift_wrapper_split_owns_temp_roots_and_reuses_build(monkeypatch, leaki
     spec.loader.exec_module(wrapper)
     roots, commands = [], []
 
-    def run(command, *, env):
+    def run(command, env):
         root = Path(env["BRAINBAR_TEST_TMP_ROOT"])
         assert root.is_dir() and not list(root.iterdir())
         assert env["TMPDIR"] == str(root) + "/"
@@ -441,9 +520,9 @@ def test_swift_wrapper_split_owns_temp_roots_and_reuses_build(monkeypatch, leaki
         commands.append(command)
         if len(roots) - 1 == leaking_call:
             (root / "brainbar-leaked-fixture").write_text("owned fixture")
-        return SimpleNamespace(returncode=0)
+        return 0, []
 
-    monkeypatch.setattr(wrapper.subprocess, "run", run)
+    monkeypatch.setattr(wrapper, "run_and_collect", run)
     results = []
     for option in ("--skip", "--filter"):
         monkeypatch.setattr(wrapper.sys, "argv", [str(path), option, "BrainBarMenuInvariantTests"])
@@ -468,9 +547,7 @@ def test_swift_wrapper_forwards_skip_and_preserves_default(monkeypatch, argument
     wrapper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(wrapper)
     calls = []
-    monkeypatch.setattr(
-        wrapper.subprocess, "run", lambda command, **kwargs: calls.append(command) or SimpleNamespace(returncode=0)
-    )
+    monkeypatch.setattr(wrapper, "run_and_collect", lambda command, env: calls.append(command) or (0, []))
     monkeypatch.setattr(wrapper.sys, "argv", [str(path), *arguments])
     assert wrapper.main() == 0
     assert calls == [["swift", "test", "--scratch-path", str(REPO_ROOT / ".build.noindex/swift"), *arguments]]

@@ -165,7 +165,7 @@ def seed_card(store):
     store.add_relation("employment", "person-z", "org-g", "works_at")
 
 
-def fail_optional_read(store, monkeypatch, sql_fragment, *, after=0):
+def fail_optional_read(store, monkeypatch, sql_fragment, *, after=0, error=None):
     """Fault only the selected SQL statement, leaving retrieval on the real store."""
     read_cursor = store._read_cursor
     calls = []
@@ -177,7 +177,7 @@ def fail_optional_read(store, monkeypatch, sql_fragment, *, after=0):
             if sql_fragment in sql:
                 calls.append(sql_fragment)
                 if len(calls) > after:
-                    raise apsw.SQLError("fixture-error-detail")
+                    raise error or apsw.SQLError("fixture-error-detail")
             return cursor.execute(sql, *args, **kwargs)
 
         return Mock(wraps=cursor, execute=execute)
@@ -189,7 +189,8 @@ def fail_optional_read(store, monkeypatch, sql_fragment, *, after=0):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("detail", ["compact", "full"])
 @pytest.mark.parametrize("card", [False, True])
-async def test_session_read_failure_preserves_page(store, monkeypatch, detail, card):
+@pytest.mark.parametrize("error", [None, UnicodeDecodeError("utf-8", b"\xff", 0, 1, "fixture-error-detail")])
+async def test_session_read_failure_preserves_page(store, monkeypatch, detail, card, error):
     monkeypatch.delenv("AXIOM_TOKEN", raising=False)
     store.upsert_chunks(
         [
@@ -207,7 +208,10 @@ async def test_session_read_failure_preserves_page(store, monkeypatch, detail, c
     assert [row["chunk_id"] for row in baseline["results"]] == [NOTE, OTHER]
     assert "session_enrichment_degraded" not in baseline
     store.upsert_session_enrichment({"session_id": NOTE, "session_summary": "partial enrichment"})
-    calls = fail_optional_read(store, monkeypatch, "FROM session_enrichments WHERE", after=1)
+    if detail == "full":
+        _, healthy = await search_handler._brain_search(**args)
+        assert healthy["results"][0]["session_summary"] == "partial enrichment"
+    calls = fail_optional_read(store, monkeypatch, "FROM session_enrichments WHERE", after=1, error=error)
     ranked = Mock(wraps=store.hybrid_search)
     monkeypatch.setattr(store, "hybrid_search", ranked)
 
@@ -265,7 +269,7 @@ async def test_fact_read_failure_is_not_a_clean_miss(store, monkeypatch, linked,
     assert data["kg_degraded"] and data["kg_degrade_reason"] == "facts_unavailable"
     assert content[0].text.count("KG search degraded") == 1 and "blue glass prism" in content[0].text
     assert "fixture-error-detail" not in content[0].text + str(data)
-    report.assert_called_once_with("facts_unavailable", "Zinnia Quill", QUERY)
+    report.assert_called_once_with("facts_unavailable")
     if linked:
         assert data["facts"] == [] and data["results"][0]["entity"] == "Zinnia Quill"
     if fallback:

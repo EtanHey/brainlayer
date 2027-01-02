@@ -6,6 +6,21 @@ import XCTest
 /// and Backups. Every case below feeds one fixture to every surface and asserts they agree.
 @MainActor
 final class BrainBarStatusSnapshotTests: XCTestCase {
+    func testAbsoluteDateMatchesFreshFormatterAcrossSettingsAndThreads() {
+        DispatchQueue.concurrentPerform(iterations: 48) { index in
+            var calendar = Calendar(identifier: index.isMultiple(of: 2) ? .gregorian : .buddhist)
+            calendar.locale = Locale(identifier: index.isMultiple(of: 3) ? "he_IL" : "en_US")
+            calendar.timeZone = TimeZone(identifier: index.isMultiple(of: 4) ? "Asia/Jerusalem" : "America/New_York")!
+            let fresh = DateFormatter()
+            fresh.calendar = calendar
+            fresh.timeZone = calendar.timeZone
+            fresh.locale = Locale(identifier: "en_US_POSIX")
+            fresh.dateFormat = "yyyy-MM-dd HH:mm z"
+            let date = Self.now.addingTimeInterval(Double(index) * 86_400)
+            XCTAssertEqual(BrainBarStatusSnapshot.absoluteDate(date, calendar: calendar), fresh.string(from: date))
+        }
+    }
+
     nonisolated static let now = ISO8601DateFormatter().date(from: "2026-10-26T14:10:00Z")!
     /// 03:15 local (UTC+2) tomorrow morning: the real calendar trigger.
     nonisolated static let nextRun = ISO8601DateFormatter().date(from: "2026-10-27T01:15:00Z")!

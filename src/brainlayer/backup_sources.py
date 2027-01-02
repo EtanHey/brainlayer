@@ -19,13 +19,17 @@ from typing import Any
 
 from .backup_daily import BackupTimeoutError
 from .session_stores import live_stat, login_words, name_words
+from .store_rules import CURSOR_RULES, T3_RULES, StoreRules
 
 # A session file untouched this long is finished: from then on it must be in an archive.
 SETTLED_SECONDS = 2 * 24 * 60 * 60
+# A weekly store goes again this long after its last good upload: seven days, less the hours by which one
+# night's run can start earlier than the last one's.
+WEEKLY_SECONDS = 7 * 24 * 60 * 60 - 12 * 60 * 60
 
 JSONL = ("**/*.jsonl",)
 JSONL_ZST = ("**/*.jsonl.zst",)
-SQLITE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
+SQLITE_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".vscdb")
 SQLITE_SIDECARS = ("-wal", "-shm")
 
 
@@ -46,6 +50,12 @@ class BackupSourceRoot:
     per_folder: bool = False
     # An added row follows no link that leaves this folder.
     home: Path | None = None
+    # Of these stores only what the rules name is archived (``store_rules``).
+    rules: StoreRules | None = None
+    # Goes up once a week, however often it changes (``is_resting``).
+    weekly: bool = False
+    # Every name in this folder matches, so only its own files count: no link, and no database (``_is_own_file``).
+    own_files: bool = False
 
     def label(self, path: Path) -> str:
         """The tool's name in counts and messages. Never a file name."""
@@ -105,6 +115,9 @@ class _Added:
     root: str
     globs: tuple[str, ...]
     per_folder: bool = False
+    rules: StoreRules | None = None
+    weekly: bool = False
+    own_files: bool = False
 
 
 # ``*/**/`` also enters a linked first-level folder, which ``**/`` alone does not.
@@ -133,7 +146,11 @@ _ADDED: tuple[_Added, ...] = (
     _Added("cursor chats", ".cursor/chats", ("**/*.db", "**/*.json", "**/*.jsonl")),
     # Databases only: the JSON beside them is tool descriptions and MCP login files.
     _Added("cursor project databases", ".cursor/projects", ("**/*.db", "**/*.sqlite")),
-    _Added("grok", ".grok", (*JSONL, "**/*.sqlite", "**/*.db", "sessions/**/*.json")),
+    _Added(
+        "grok",
+        ".grok",
+        (*JSONL, "**/*.sqlite", "**/*.db", "sessions/**/*.json", "agent-host-daemon/sessions/*/meta.json"),
+    ),
     _Added("gemini cli chats", ".gemini/tmp", ("**/*.json", "**/*.jsonl")),
     _Added(
         "antigravity app",
@@ -173,6 +190,7 @@ _ADDED: tuple[_Added, ...] = (
             ".codex/session_index.jsonl",
             ".codex-*/history.jsonl",
             ".codex-*/session_index.jsonl",
+            ".gemini/antigravity-cli/history.jsonl",
         ),
     ),
     _Added("zed", f"{_APP_SUPPORT}/Zed", ("threads/*.db", "conversations/**/*.json")),
@@ -199,6 +217,11 @@ _ADDED: tuple[_Added, ...] = (
         ),
         per_folder=True,
     ),
+    _Added("antigravity cli summaries", ".gemini/antigravity-cli", ("conversation_summaries.db",)),
+    _Added("t3 database", ".t3/userdata", ("statev2.sqlite",), rules=T3_RULES, weekly=True),
+    # The files people and agents put into T3's conversations, as they are.
+    _Added("t3 attachments", ".t3/userdata/attachments", ("**/*",), own_files=True),
+    _Added("cursor app database", f"{_APP_SUPPORT}/Cursor/User/globalStorage", ("state.vscdb",), rules=CURSOR_RULES),
 )
 
 
@@ -206,7 +229,18 @@ def source_roots(home: Path | None = None) -> list[BackupSourceRoot]:
     """Every row, in archive-index order."""
     home = Path.home() if home is None else home
     return [BackupSourceRoot(home / root, globs, tool) for tool, root, globs in _ORIGINAL] + [
-        BackupSourceRoot(home / row.root, row.globs, row.tool, True, row.per_folder, home) for row in _ADDED
+        BackupSourceRoot(
+            home / row.root,
+            row.globs,
+            row.tool,
+            added=True,
+            per_folder=row.per_folder,
+            home=home,
+            rules=row.rules,
+            weekly=row.weekly,
+            own_files=row.own_files,
+        )
+        for row in _ADDED
     ]
 
 
@@ -363,6 +397,18 @@ def session_suffix(path: Path) -> str:
     return ".jsonl.zst" if path.name.endswith(".jsonl.zst") else path.suffix
 
 
+def source_identity(path: Path, info: os.stat_result, *, store: bool) -> tuple[int, ...]:
+    """A replacement or a rewrite with restored mtime invalidates the cheap comparison."""
+    identity = (info.st_dev, info.st_ino, info.st_ctime_ns)
+    if store:
+        try:
+            wal = Path(f"{path}-wal").stat()
+        except FileNotFoundError:
+            return identity
+        identity += (wal.st_dev, wal.st_ino, wal.st_ctime_ns)
+    return identity
+
+
 @dataclass(frozen=True)
 class SourceFile:
     root_index: int
@@ -373,6 +419,7 @@ class SourceFile:
     size: int
     # The first row to reach these bytes archives them; a second path to them is only counted.
     first: bool
+    identity: tuple[int, ...]
 
     @property
     def tool(self) -> str:
@@ -391,11 +438,44 @@ class Skipped:
     login_names: Counter[str] = field(default_factory=Counter)
     links_outside: Counter[str] = field(default_factory=Counter)
     folder_names: Counter[str] = field(default_factory=Counter)  # below one of PRUNED_FOLDERS
+    links_and_stores: Counter[str] = field(default_factory=Counter)  # another way to a store, or into a folder
     paths: set[str] = field(default_factory=set)
+    unreadable_roots: set[str] = field(default_factory=set)
 
     def add(self, kind: Counter[str], tool: str, path: Path, resolved: Path) -> None:
         kind[tool] += 1
         self.paths.update((str(path.parent.resolve() / path.name), str(resolved)))
+
+
+# The first bytes of a database, and of its write-ahead file.
+SQLITE_HEADS = (b"SQLite format 3\0", b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83")
+
+
+def _stores_with_rules(roots: Sequence[Path | BackupSourceRoot]) -> set[tuple[int, int]]:
+    """The files of these stores, by what they are on disk: no other row may archive one, whatever it is called."""
+    found = set()
+    for root in roots:
+        if isinstance(root, BackupSourceRoot) and root.rules is not None:
+            for pattern in root.include_globs:
+                for store in root.path.expanduser().glob(pattern):
+                    for end in ("", *SQLITE_SIDECARS, "-journal"):
+                        try:
+                            info = os.stat(f"{store.resolve()}{end}")
+                        except OSError:
+                            continue
+                        found.add((info.st_dev, info.st_ino))
+    return found
+
+
+def _is_own_file(root: BackupSourceRoot, path: Path, resolved: Path) -> bool:
+    """Whether a file really lies in the row's folder, with no link on the way, and is no database."""
+    if root.home is None or resolved != Path(os.path.realpath(root.home)) / path.relative_to(root.home):
+        return False
+    try:
+        with resolved.open("rb") as handle:
+            return not handle.read(16).startswith(SQLITE_HEADS)
+    except OSError:
+        return True  # The archive run says that it cannot be read.
 
 
 def iter_source_files(roots: Sequence[Path | BackupSourceRoot], skipped: Skipped | None = None) -> Iterator[SourceFile]:
@@ -403,20 +483,36 @@ def iter_source_files(roots: Sequence[Path | BackupSourceRoot], skipped: Skipped
     skipped = Skipped() if skipped is None else skipped
     seen_paths: set[Path] = set()
     seen_bytes: set[Path] = set()
+    stores = _stores_with_rules(roots)
     for index, given in enumerate(roots):
         root = given if isinstance(given, BackupSourceRoot) else BackupSourceRoot(Path(given))
         base = root.path.expanduser()
-        if not base.exists():
+        try:
+            base.stat()  # exists() can turn a denied parent into an absent root.
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except BackupTimeoutError:
+            raise
+        except OSError:
+            skipped.unreadable_roots.add(root.tool)
             continue
         root = replace(root, path=base)
         home = Path(os.path.realpath(root.home)) if root.home is not None else None
         real_base = Path(os.path.realpath(base))
         for pattern in root.include_globs:
-            for path in sorted(base.glob(pattern)):
+            try:
+                matches = sorted(base.glob(pattern))
+            except BackupTimeoutError:
+                raise
+            except OSError:
+                skipped.unreadable_roots.add(root.tool)
+                continue
+            for path in matches:
                 if path in seen_paths:
                     continue
                 try:
                     if not path.is_file():
+                        skipped.links_and_stores[root.label(path)] += root.own_files and path.is_symlink()
                         continue
                     if root.added and _in_pruned_folder(root, path):
                         seen_paths.add(path)
@@ -425,6 +521,7 @@ def iter_source_files(roots: Sequence[Path | BackupSourceRoot], skipped: Skipped
                     resolved = path.resolve()
                     store = root.added and path.name.endswith(SQLITE_SUFFIXES)
                     info = resolved.stat()
+                    identity = source_identity(resolved, info, store=store)
                     mtime, size = live_stat(resolved) if store else (info.st_mtime, info.st_size)
                 except BackupTimeoutError:
                     raise
@@ -434,10 +531,17 @@ def iter_source_files(roots: Sequence[Path | BackupSourceRoot], skipped: Skipped
                 if home is not None and home not in resolved.parents:
                     skipped.add(skipped.links_outside, root.label(path), path, resolved)
                     continue
+                if (root.rules is None and (info.st_dev, info.st_ino) in stores) or (
+                    root.own_files and not _is_own_file(root, path, resolved)
+                ):
+                    # Not what it leads to: that file is looked for under its own name.
+                    skipped.links_and_stores[root.label(path)] += 1
+                    skipped.paths.add(str(path.parent.resolve() / path.name))
+                    continue
                 if _holds_logins(root, path, resolved, linked=real_base not in resolved.parents):
                     skipped.add(skipped.login_names, root.label(path), path, resolved)
                     continue
-                yield SourceFile(index, root, path, resolved, mtime, size, resolved not in seen_bytes)
+                yield SourceFile(index, root, path, resolved, mtime, size, resolved not in seen_bytes, identity)
                 seen_bytes.add(resolved)
 
 
@@ -471,10 +575,41 @@ def archive_holds(
     return True
 
 
+def uploaded_at(entry: Mapping[str, Any], receipts: Mapping[str, Any]) -> float:
+    """When Drive confirmed a file's recorded archive. An archive can be made on one night and sent on another."""
+    receipt = receipts.get(entry.get("archive") or "")
+    if isinstance(receipt, Mapping) and receipt.get("archive_id") == entry.get("archive_id"):
+        return receipt.get("verified_at") or entry.get("archived_at") or 0
+    return entry.get("archived_at") or 0
+
+
+def is_resting(entry: Any, state: Mapping[str, Any], *, now: float) -> bool:
+    """Whether a weekly store had a good upload less than a week ago.
+
+    A failed upload leaves no entry of its own, so the store stays due until one arrives. One whose archive
+    is gone from Drive is due from the run after the one whose listing showed it, because this goes by the
+    last listing that worked. An upload dated in the future does not count (``is_dated_ahead``).
+    """
+    receipts = state.get("drive_archives") or {}
+    return (
+        isinstance(entry, Mapping)
+        and archive_holds(entry, receipts, state.get("drive_listing") or {})
+        and 0 <= now - uploaded_at(entry, receipts) < WEEKLY_SECONDS
+    )
+
+
+def is_dated_ahead(entry: Any, state: Mapping[str, Any], *, now: float) -> bool:
+    """Whether a file's last upload has a date still to come: the clock ran ahead then, or runs behind now."""
+    return isinstance(entry, Mapping) and uploaded_at(entry, state.get("drive_archives") or {}) > now
+
+
 def second_account_link(home: Path | None = None) -> str:
     """Whether the second Claude account's session folder is a link: ``yes``, ``no`` or ``absent``."""
     home = Path(os.path.realpath(Path.home() if home is None else home))
     second = home / ".claude-secondary" / "projects"
-    if not second.exists():
-        return "absent"
+    try:
+        if not second.exists():
+            return "absent"
+    except PermissionError:
+        return "unknown"
     return "no" if os.path.realpath(second) == str(second) else "yes"

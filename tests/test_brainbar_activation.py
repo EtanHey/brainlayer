@@ -1,5 +1,10 @@
 import json
+import os
 import plistlib
+import shutil
+import signal
+import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -319,9 +324,22 @@ def test_concurrent_activations_launch_once(installed, monkeypatch):
     """The in-app helper and the supervisor may activate together; the flock lets one launch."""
     import threading
 
+    from brainlayer import brainbar_stray_copy
+    from tests._clock import patch_clock
+
+    monkeypatch.setattr(brainbar_stray_copy, "all_pids", lambda: [])
     agents, calls, _ = installed
     launchctl = activation.subprocess.run
     second = {}
+    contended = threading.Event()
+    released = threading.Event()
+
+    def wait_for_release(seconds):
+        assert threading.current_thread() is second["thread"]
+        contended.set()
+        assert released.wait(timeout=5), "first activation did not release the lock"
+
+    patch_clock(monkeypatch, activation, sleep=wait_for_release)
 
     def racing(args, **kwargs):
         if args[1] == "bootstrap" and "thread" not in second:
@@ -329,12 +347,174 @@ def test_concurrent_activations_launch_once(installed, monkeypatch):
                 target=lambda: second.update(report=activation.activate(agents, timeout_seconds=30))
             )
             second["thread"].start()
-            time.sleep(0.3)  # The second caller is now waiting on the activation flock.
+            assert contended.wait(timeout=2), "second activation never retried the busy lock"
         return launchctl(args, **kwargs)
 
     monkeypatch.setattr(activation.subprocess, "run", racing)
-    first = activation.activate(agents, timeout_seconds=30)
-    second["thread"].join(timeout=10)
+    try:
+        first = activation.activate(agents, timeout_seconds=30)
+    finally:
+        released.set()
+        if "thread" in second:
+            second["thread"].join(timeout=10)
+            assert not second["thread"].is_alive()
     assert first["ok"] and first["stage"] == "verified"
     assert second["report"]["ok"] and second["report"]["stage"] == "already_running"
     assert [call[0] for call in calls].count("bootstrap") == len(activation.JOBS)
+
+
+def _reopened(installed, monkeypatch, copy):
+    """Our own app exits while another copy runs, so the identity check fails until that copy is gone."""
+    _, calls, _ = installed
+
+    def matches(*args, **kwargs):
+        if not any(call[0] == "bootstrap" for call in calls):
+            return False
+        try:
+            copy.wait(timeout=1)  # The kernel hides an exiting process a moment before its parent sees the exit.
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+
+    monkeypatch.setattr(activation, "running_bundle_matches", matches)
+    run = activation.subprocess.run
+    unloaded = {label for label, _ in activation.JOBS}  # `brew upgrade --cask` removed both jobs.
+
+    def launchctl(args, **kwargs):
+        if args[1] == "bootstrap":
+            unloaded.discard(Path(args[3]).stem)
+        if args[1] == "print" and args[2].split("/")[-1] in unloaded:
+            calls.append(args[1:])
+            return SimpleNamespace(returncode=113, stdout="", stderr="")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(activation.subprocess, "run", launchctl)
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("cc"), reason="needs macOS and a C compiler")
+def test_app_reopened_by_homebrew_does_not_block_activation(installed, brainbar_copy, monkeypatch):
+    agents, _, verified = installed
+    copy = brainbar_copy.start()
+    _reopened(installed, monkeypatch, copy)
+    report = activation.activate(agents, timeout_seconds=30)
+    assert report["ok"] and report["service_ready"] and verified, json.dumps(report)
+    assert report["stray_copies_ended"] == [copy.pid]
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("cc"), reason="needs macOS and a C compiler")
+def test_copy_that_does_not_quit_leaves_the_running_service_alone(installed, brainbar_copy, monkeypatch):
+    """Both jobs are loaded, and the app's job runs the same file as the copy."""
+    agents, calls, _ = installed
+    service, copy = brainbar_copy.start(stubborn=True), brainbar_copy.start()
+    run, kill, signals = activation.subprocess.run, os.kill, []
+
+    def launchctl(args, **kwargs):
+        result = run(args, **kwargs)
+        if args[1] == "print":
+            result.stdout = f"\tstate = running\n\tpid = {service.pid}\n"
+        return result
+
+    def record(pid, number):
+        signals.append((pid, number))
+        kill(pid, number)
+
+    monkeypatch.setattr(activation.subprocess, "run", launchctl)
+    monkeypatch.setattr(os, "kill", record)
+    report = activation.activate(agents, timeout_seconds=3)
+    assert not report["ok"] and report["stage"] == "stray_copy"
+    assert f"PID {copy.pid}. Quit it, then try again" in report["reason"]
+    assert signals == [(copy.pid, signal.SIGTERM)]
+    assert {call[0] for call in calls} == {"print-disabled", "print"}
+    assert service.poll() is None and copy.poll() is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("cc"), reason="needs macOS and a C compiler")
+def test_automatic_activation_leaves_a_copy_opened_by_hand_alone(installed, brainbar_copy, monkeypatch):
+    """Both jobs are absent and no brew runs: the supervisor's tick must not close the app a person opened."""
+    from brainlayer import brainbar_auto_activation
+
+    agents, _, _ = installed
+    monkeypatch.setattr(brainbar_auto_activation, "brew_active", lambda: False)
+    copy = brainbar_copy.start()
+    _reopened(installed, monkeypatch, copy)
+    report = activation.activate(agents, timeout_seconds=30, automatic=True)
+    assert copy.poll() is None, json.dumps(report)
+    assert report["stage"] == "running_identity" and "stray_copies_ended" not in report
+
+
+def test_copies_are_ended_before_any_launchd_change(installed, monkeypatch):
+    agents, calls, _ = installed
+    seen = []
+
+    def end(executable, label, *, timeout):
+        seen.append((executable, label, [call[0] for call in calls]))
+        return [10]
+
+    monkeypatch.setattr(activation, "end_stray_copies", end)
+    report = activation.activate(agents)
+    app = agents.parent / "BrainBar.app/Contents/MacOS/BrainBar"
+    assert report["ok"] and report["stray_copies_ended"] == [10]
+    assert seen == [(app, "com.brainlayer.brainbar", ["print-disabled"])]
+
+
+@pytest.mark.parametrize("quits", [True, False])
+def test_activation_waits_for_partial_cleanup(installed, monkeypatch, quits):
+    from brainlayer import brainbar_stray_copy as copies
+
+    agents, calls, verified = installed
+    assert activation.end_stray_copies is copies.end_stray_copies
+    executable = agents.parent / "BrainBar.app/Contents/MacOS/BrainBar"
+    table = {pid: copies.Process(pid, os.getuid(), (100, 1), "BrainBar") for pid in (10, 11)}
+    signals = []
+    elapsed = 0.0
+
+    def process(pid):
+        if signals and pid == 11:
+            raise copies.IdentityUnknown("PID 11 unreadable")
+        return table.get(pid)
+
+    def sleep(seconds):
+        nonlocal elapsed
+        assert [call[0] for call in calls] == ["print-disabled"]
+        elapsed += seconds
+        if quits:
+            table.pop(10)
+
+    monkeypatch.setattr(copies, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    monkeypatch.setattr(copies, "all_pids", lambda: list(table))
+    monkeypatch.setattr(copies, "process", process)
+    monkeypatch.setattr(copies, "executable_path", lambda pid: os.path.realpath(executable))
+    monkeypatch.setattr(copies, "job_pids", lambda label, timeout: set())
+    monkeypatch.setattr(copies.os, "kill", lambda pid, number: signals.append((pid, number)))
+    report = activation.activate(agents, timeout_seconds=30)
+    assert signals == [(10, signal.SIGTERM)]
+    if quits:
+        assert 10 not in table and report["ok"]
+        assert report["stray_copies_ended"] == [10]
+        assert any(call[0] == "bootstrap" for call in calls)
+    else:
+        assert not report["ok"] and report["stage"] == "stray_copy"
+        assert elapsed == 10 and "PID 10" in report["reason"]
+        assert [call[0] for call in calls] == ["print-disabled"] and not verified
+    assert report["stray_copies_unknown"] == "PID 11 unreadable"
+
+
+def test_unknown_copies_change_nothing_about_activation(installed, monkeypatch):
+    agents, calls, _ = installed
+
+    def unknown(*args, **kwargs):
+        raise activation.IdentityUnknown("the process list could not be read")
+
+    monkeypatch.setattr(activation, "end_stray_copies", unknown)
+    report = activation.activate(agents)
+    assert report["ok"] and report["stray_copies_unknown"] == "the process list could not be read"
+    assert [call[0] for call in calls].count("bootstrap") == len(activation.JOBS)
+
+
+def test_automatic_activation_never_looks_for_a_copy(installed, monkeypatch):
+    from brainlayer import brainbar_auto_activation
+
+    agents, _, _ = installed
+    monkeypatch.setattr(brainbar_auto_activation, "brew_active", lambda: False)
+    monkeypatch.setattr(activation, "end_stray_copies", lambda *a, **k: pytest.fail("a copy was asked to quit"))
+    assert activation.activate(agents, automatic=True)["ok"]

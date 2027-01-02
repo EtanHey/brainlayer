@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from unittest.mock import patch
 
 import apsw
 import pytest
@@ -40,6 +41,23 @@ def test_pidfile_created_on_rw_init(tmp_path, monkeypatch):
         pidfile = _expected_pidfile(pidfile_dir, db_path)
         assert pidfile.exists()
         assert _pidfile_pid(pidfile) == str(os.getpid())
+    finally:
+        store.close()
+
+
+def test_writer_pidfile_keeps_start_time_after_one_ps_timeout(tmp_path, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_WRITER_PIDFILE_DIR", str(tmp_path))
+    store = VectorStore(tmp_path / "writer.db")
+    try:
+        # No /proc entry for this synthetic PID, even on Linux.
+        answers = [
+            subprocess.TimeoutExpired("ps", 1),
+            subprocess.CompletedProcess("ps", 0, "Sun Dec  6 01:02:03 2026\n"),
+        ]
+        with patch("subprocess.run", side_effect=answers) as probe:
+            payload = store._writer_pidfile_payload(99999999)
+        assert probe.call_count == 2
+        assert b"start_time=Sun Dec 6 01:02:03 2026\n" in payload
     finally:
         store.close()
 
@@ -173,6 +191,173 @@ def test_same_process_pidfile_reuse_registers_atexit_release(tmp_path, monkeypat
     finally:
         second.close()
         first.close()
+
+
+def test_a_dropped_store_frees_its_files_but_keeps_its_claim_until_exit(tmp_path):
+    db_path = tmp_path / "writer.db"
+    pidfile = _expected_pidfile(tmp_path / "pidfiles", db_path)
+    script = """
+import gc, os, weakref
+from pathlib import Path
+from brainlayer.vector_store import VectorStore
+
+path = Path(os.environ["DB_PATH"])
+pidfile = Path(os.environ["PIDFILE"])
+store = VectorStore(path)
+store.close()
+closed = weakref.ref(store)
+del store
+gc.collect()
+print("closed store in memory:", closed() is not None)
+before = len(os.listdir("/dev/fd"))
+for _ in range(5):
+    VectorStore(path)
+gc.collect()
+print("left open:", len(os.listdir("/dev/fd")) - before)
+print("claims:", list(VectorStore._PIDFILE_REFS.values()), pidfile.exists())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env={
+            **os.environ,
+            "BRAINLAYER_WRITER_PIDFILE_DIR": str(tmp_path / "pidfiles"),
+            "DB_PATH": str(db_path),
+            "PIDFILE": str(pidfile),
+            "PYTHONPATH": f"{Path(__file__).resolve().parents[1] / 'src'}:{os.environ.get('PYTHONPATH', '')}",
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["closed store in memory: False", "left open: 0", "claims: [5] True"]
+    assert not pidfile.exists()
+
+
+def test_exit_and_a_late_close_give_up_a_claim_once(tmp_path, monkeypatch):
+    pidfile_dir = tmp_path / "pidfiles"
+    db_path = tmp_path / "writer.db"
+    monkeypatch.setenv("BRAINLAYER_WRITER_PIDFILE_DIR", str(pidfile_dir))
+    pidfile = _expected_pidfile(pidfile_dir, db_path)
+    at_exit = []
+    monkeypatch.setattr("atexit.register", at_exit.append)
+
+    first = VectorStore(db_path)
+    second = VectorStore(db_path)
+    try:
+        at_exit[1]()
+        second.close()
+        assert VectorStore._PIDFILE_REFS[pidfile.resolve()] == 1
+        assert pidfile.exists()
+    finally:
+        second.close()
+        first.close()
+    assert not pidfile.exists()
+
+
+def test_a_close_that_could_not_remove_the_pidfile_can_be_repeated(tmp_path, monkeypatch):
+    pidfile_dir = tmp_path / "pidfiles"
+    db_path = tmp_path / "writer.db"
+    monkeypatch.setenv("BRAINLAYER_WRITER_PIDFILE_DIR", str(pidfile_dir))
+    pidfile = _expected_pidfile(pidfile_dir, db_path)
+
+    store = VectorStore(db_path)
+    real_unlink = Path.unlink
+
+    def refuse(self, *args, **kwargs):
+        if self.name == pidfile.name:
+            raise PermissionError(self)
+        return real_unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", refuse)
+        with pytest.raises(PermissionError):
+            store.close()
+    assert pidfile.exists()
+
+    store.close()
+    assert not pidfile.exists()
+    assert pidfile.resolve() not in VectorStore._PIDFILE_REFS
+
+
+@pytest.mark.parametrize("sibling", [True, False])
+def test_an_interrupted_open_gives_its_claim_back_and_can_be_retried(tmp_path, monkeypatch, sibling):
+    pidfile_dir = tmp_path / "pidfiles"
+    db_path = tmp_path / "writer.db"
+    monkeypatch.setenv("BRAINLAYER_WRITER_PIDFILE_DIR", str(pidfile_dir))
+    pidfile = _expected_pidfile(pidfile_dir, db_path)
+    first = VectorStore(db_path) if sibling else None
+
+    def interrupt(self):
+        raise KeyboardInterrupt
+
+    store = object.__new__(VectorStore)
+    try:
+        for _ in range(2):  # the second time the object already carries a used claim
+            with monkeypatch.context() as patch:
+                patch.setattr(VectorStore, "_release_pidfile_at_exit", interrupt)
+                with pytest.raises(KeyboardInterrupt):
+                    store.__init__(db_path)
+            assert VectorStore._PIDFILE_REFS.get(pidfile.resolve(), 0) == sibling
+            assert pidfile.exists() == sibling
+            store.__init__(db_path)
+            assert VectorStore._PIDFILE_REFS[pidfile.resolve()] == sibling + 1
+            store.close()
+    finally:
+        if first is not None:
+            first.close()
+    assert not pidfile.exists()
+
+
+@pytest.mark.parametrize("opener", ["sibling", "create", "same-owner"])
+def test_interrupted_pidfile_claim_publication(tmp_path, monkeypatch, opener):
+    source = Path(sys.modules[VectorStore.__module__].__file__).resolve()
+    assert source == Path(__file__).resolve().parents[1] / "src/brainlayer/vector_store.py"
+    pidfile_dir = tmp_path / "pidfiles"
+    db_path = tmp_path / "writer.db"
+    monkeypatch.setenv("BRAINLAYER_WRITER_PIDFILE_DIR", str(pidfile_dir))
+    monkeypatch.setattr(VectorStore, "_pid_start_time", staticmethod(lambda _pid: "test-start"))
+    monkeypatch.setattr(VectorStore, "_pid_is_alive", staticmethod(lambda pid: pid == os.getpid()))
+    pidfile = _expected_pidfile(pidfile_dir, db_path).resolve()
+    if opener == "same-owner":
+        pidfile_dir.mkdir()
+        pidfile.write_text(f"{os.getpid()}\nstart_time=test-start\n", encoding="utf-8")
+
+    def assert_owners(count):
+        assert VectorStore._PIDFILE_REFS.get(pidfile) == (count or None)
+        assert VectorStore._PIDFILE_REF_PIDS.get(pidfile) == (os.getpid() if count else None)
+        assert pidfile.exists() == bool(count)
+
+    store = object.__new__(VectorStore)
+    original_setattr = VectorStore.__setattr__
+    interrupted = []
+
+    def interrupt_once(self, name, value):
+        if self is store and name == "_writer_pidfile_claim" and not interrupted:
+            interrupted.append(VectorStore._PIDFILE_REFS[pidfile])
+            raise KeyboardInterrupt("publishing claim")
+        original_setattr(self, name, value)
+
+    first = VectorStore(db_path) if opener == "sibling" else None
+    siblings = int(first is not None)
+    try:
+        monkeypatch.setattr(VectorStore, "__setattr__", interrupt_once)
+        with pytest.raises(KeyboardInterrupt, match="publishing claim"):
+            store.__init__(db_path)
+        assert interrupted == [siblings + 1]
+        assert_owners(siblings)
+        assert not store._writer_pidfile_acquired
+        store.__init__(db_path)
+        assert_owners(siblings + 1)
+        store._pidfile_exit_release()
+        store.close()
+        assert_owners(siblings)
+    finally:
+        store.close()
+        if first is not None:
+            first.close()
+    assert_owners(0)
 
 
 def test_inherited_pidfile_ref_must_match_current_pid(tmp_path, monkeypatch):
@@ -648,7 +833,7 @@ def test_readonly_init_skips_pidfile(tmp_path, monkeypatch):
         pidfile = _expected_pidfile(pidfile_dir, db_path)
         assert not pidfile.exists()
         assert reader._writer_pidfile_acquired is False
-        assert not hasattr(reader, "_writer_pidfile_path_value")
+        assert not hasattr(reader, "_writer_pidfile_claim")
     finally:
         reader.close()
 
@@ -688,6 +873,7 @@ def test_init_retry_zero_budget_reraises_original_busy(monkeypatch):
 def test_drain_busy_timeout_30s(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAINLAYER_DRAIN_BUSY_TIMEOUT_MS", "30000")
 
+    (tmp_path / "drain.db").touch()
     conn = drain._open_connection(tmp_path / "drain.db")
     try:
         busy_timeout_ms = conn.cursor().execute("PRAGMA busy_timeout").fetchone()[0]
@@ -738,14 +924,16 @@ def test_drain_open_configures_one_connection_without_retry_loop(tmp_path, monke
         def loadextension(self, path: str) -> None:
             self.loaded_extensions.append(path)
 
-    def open_connection(path: str):
+    def open_connection(path: str, *, flags: int):
         nonlocal attempts
+        assert flags == apsw.SQLITE_OPEN_READWRITE
         attempts += 1
         return FakeConnection(path)
 
     monkeypatch.setattr(drain.apsw, "Connection", open_connection)
     monkeypatch.setattr(drain.sqlite_vec, "loadable_path", lambda: "sqlite_vec")
 
+    (tmp_path / "drain.db").touch()
     conn = drain._open_connection(tmp_path / "drain.db")
 
     assert attempts == 1
@@ -763,6 +951,7 @@ def test_drain_open_configures_one_connection_without_retry_loop(tmp_path, monke
 def test_drain_busy_timeout_invalid_env_falls_back_to_30s(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAINLAYER_DRAIN_BUSY_TIMEOUT_MS", "not-an-int")
 
+    (tmp_path / "drain.db").touch()
     conn = drain._open_connection(tmp_path / "drain.db")
     try:
         busy_timeout_ms = conn.cursor().execute("PRAGMA busy_timeout").fetchone()[0]
@@ -774,6 +963,7 @@ def test_drain_busy_timeout_invalid_env_falls_back_to_30s(tmp_path, monkeypatch)
 def test_drain_busy_timeout_non_positive_env_falls_back_to_30s(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAINLAYER_DRAIN_BUSY_TIMEOUT_MS", "0")
 
+    (tmp_path / "drain.db").touch()
     conn = drain._open_connection(tmp_path / "drain.db")
     try:
         busy_timeout_ms = conn.cursor().execute("PRAGMA busy_timeout").fetchone()[0]
@@ -785,6 +975,7 @@ def test_drain_busy_timeout_non_positive_env_falls_back_to_30s(tmp_path, monkeyp
 def test_drain_busy_timeout_overflow_env_falls_back_to_30s(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAINLAYER_DRAIN_BUSY_TIMEOUT_MS", "3000000000")
 
+    (tmp_path / "drain.db").touch()
     conn = drain._open_connection(tmp_path / "drain.db")
     try:
         busy_timeout_ms = conn.cursor().execute("PRAGMA busy_timeout").fetchone()[0]

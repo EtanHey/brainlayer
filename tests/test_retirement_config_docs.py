@@ -28,3 +28,23 @@ def test_restore_does_not_restart_retired_writer_and_preserves_legacy_stop():
     assert not re.search(r"launchctl load[^\n]*com\.brainlayer\.enrichment", text)
     assert "launchctl unload ~/Library/LaunchAgents/com.brainlayer.enrichment.plist" in text
     assert "retired" in text.lower()
+
+
+def test_restore_drill_helpers_and_checkpoint_command_exist():
+    from typer.testing import CliRunner
+
+    from brainlayer.cli import app
+    from brainlayer.launchd_consolidation import _acquire_maintenance_idle, wait_custody
+    from brainlayer.migration_runtime import LaunchdRuntime
+
+    drill = (ROOT / "docs/backup-strategy.md").read_text().split("## Restore Drill")[1].split("## Monthly Drill")[0]
+    # Check the documented calls without stopping any services or opening a store.
+    assert "from brainlayer.launchd_consolidation import _acquire_maintenance_idle, wait_custody" in drill
+    assert "from brainlayer.migration_runtime import LaunchdRuntime" in drill
+    helpers = (_acquire_maintenance_idle, wait_custody, LaunchdRuntime, LaunchdRuntime.observe, LaunchdRuntime.stop)
+    for helper in helpers:
+        assert callable(helper)
+        assert f"{helper.__name__}(" in drill
+    assert "brainlayer wal-checkpoint --mode TRUNCATE" in drill
+    result = CliRunner().invoke(app, ["wal-checkpoint", "--help"])
+    assert result.exit_code == 0, result.output

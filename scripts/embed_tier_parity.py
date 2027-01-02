@@ -19,13 +19,15 @@ import json
 import sys
 from pathlib import Path
 
+from brainlayer.sqlite_uri import readonly_uri
+
 CANONICAL = Path.home() / ".local" / "share" / "brainlayer" / "brainlayer.db"
 
 
 def sample_queries(db: Path, per_bucket: int) -> list[tuple[str, str]]:
     import apsw
 
-    conn = apsw.Connection(f"file:{db}?mode=ro", flags=apsw.SQLITE_OPEN_READONLY | apsw.SQLITE_OPEN_URI)
+    conn = apsw.Connection(readonly_uri(db), flags=apsw.SQLITE_OPEN_READONLY | apsw.SQLITE_OPEN_URI)
     buckets = {
         "short": ("user_message", 8, 40),
         "medium": ("user_message", 41, 300),
@@ -83,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     store = VectorStore(args.db, readonly=True)
     import apsw
 
-    conn = apsw.Connection(f"file:{args.db}?mode=ro", flags=apsw.SQLITE_OPEN_READONLY | apsw.SQLITE_OPEN_URI)
+    conn = apsw.Connection(readonly_uri(args.db), flags=apsw.SQLITE_OPEN_READONLY | apsw.SQLITE_OPEN_URI)
 
     rows = []
     for bucket, query in queries:

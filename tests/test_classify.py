@@ -23,6 +23,14 @@ class TestClassifyContent:
         result = classify_content(entry)
         assert result is None
 
+    def test_malformed_blocks_leave_valid_text_intact(self):
+        text = "The garden log records which vegetable beds needed irrigation this morning."
+        blocks = [{"type": "text", "text": value} for value in (None, 7, text)]
+        for role in ("user", "assistant"):
+            result = classify_content({"type": role, "message": {"role": role, "content": blocks}})
+            assert result is not None
+            assert result.content == text
+
     def test_classifies_user_message(self):
         """User messages should be classified as HIGH value."""
         entry = {"type": "user", "message": {"role": "user", "content": "How do I implement auth?"}}

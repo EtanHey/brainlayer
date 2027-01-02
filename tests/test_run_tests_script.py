@@ -1,6 +1,8 @@
 """Contract tests for scripts/run_tests.sh."""
 
+import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -486,6 +488,82 @@ def test_changed_only_transaction_sources_require_both_complete_sweeps(tmp_path:
         assert f"{test_root}/ -v" not in unit
 
 
+def test_scoped_gate_rejects_an_undecided_insert_in_a_mapped_module(tmp_path: Path) -> None:
+    tests = tmp_path / "tests"
+    fixtures = tests / "fixtures/personal_numbers"
+    shutil.copytree(SCRIPT_PATH.parents[1] / "tests/fixtures/personal_numbers", fixtures)
+    shutil.copy2(SCRIPT_PATH.parents[1] / "tests/test_number_mask.py", tests)
+    inventory = fixtures / "writers.json"
+    writers = json.loads(inventory.read_text())
+    writers["decisions"] = {}
+    inventory.write_text(json.dumps(writers))
+    module = tmp_path / "src/brainlayer/new_writer.py"
+    module.parent.mkdir(parents=True)
+    module.write_text('SQL = "INSERT INTO notes VALUES (?)"\n')
+    (tests / "test_new_writer.py").write_text("def test_owner(): pass\n")
+    env, log = _cli_root_env(tmp_path, tests)
+    env["BRAINLAYER_CHANGED_FILES"] = str(module.relative_to(tmp_path))
+    assert _run_cli_root_script(env).returncode == 0
+    unit = log.read_text().splitlines()[0]
+    assert "test_new_writer.py" in unit
+    guard = f"{tests}/test_number_mask.py::test_every_table_a_file_writes_has_a_decision"
+    assert guard in unit
+    # Execute the selected node against the miniature source tree and empty decisions.
+    result = subprocess.run([sys.executable, "-m", "pytest", "-q", guard], capture_output=True, text=True, env=env)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "new_writer.py notes" in result.stdout
+
+
+@pytest.mark.parametrize("directory", ["hooks", "scripts/nested", "src/brainlayer"])
+@pytest.mark.parametrize("operation", ["delete", "rename"])
+def test_scoped_gate_scans_removed_writers(tmp_path, directory, operation):
+    repo = _repo_with_an_empty_head_commit(tmp_path)
+    writer = repo / directory / "old writer.py"
+    writer.parent.mkdir(parents=True, exist_ok=True)
+    writer.write_text("pass\n")
+    _git(repo, "add", directory)
+    _git(repo, "commit", "-qm", "add writer")
+    if operation == "rename":
+        writer.rename(repo / "outside.py")
+    else:
+        writer.unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", operation)
+    tests = repo / "tests"
+    tests.mkdir()
+    env, log = _cli_root_env(tmp_path, tests)
+    del env["BRAINLAYER_CHANGED_FILES"]
+    result = subprocess.run(["bash", str(repo / "scripts/run_tests.sh")], capture_output=True, text=True, env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "test_number_mask.py::test_every_table_a_file_writes_has_a_decision" in log.read_text()
+    if directory == "src/brainlayer":
+        assert "unmapped: src/brainlayer/old writer.py" in result.stdout
+
+
+def test_writer_scan_alone_cannot_narrow_a_release(tmp_path):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    env, log = _cli_root_env(tmp_path, tests)
+    env.update(BRAINLAYER_CHANGED_FILES="scripts/unowned.py", BRAINLAYER_PREPUSH_TAG="v9.0.0")
+    _expose_pytest_stub_as_module(tmp_path, env)
+    result = _run_cli_root_script(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "mapped no pytest targets" in result.stdout
+    assert f"{tests}/ -v" in log.read_text()
+
+
+def test_scoped_conftest_change_runs_both_fixture_repositories(tmp_path):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "conftest.py").touch()
+    env, log = _cli_root_env(tmp_path, tests)
+    env["BRAINLAYER_CHANGED_FILES"] = "tests/conftest.py"
+    assert _run_cli_root_script(env).returncode == 0
+    unit = log.read_text().splitlines()[0]
+    assert "test_app_bundle_hygiene.py" in unit
+    assert "test_git_env_containment.py" in unit
+
+
 def test_changed_only_scope_maps_changed_source_to_targeted_tests(tmp_path: Path) -> None:
     test_root = tmp_path / "tests"
     test_root.mkdir()
@@ -834,6 +912,7 @@ def test_changed_only_scope_maps_source_class_storage_pipeline_to_safe_tests(tmp
         "test_vector_store_readonly.py",
         "test_search_trigram_fts.py",
         "test_precompact_chunk_origin.py",
+        "test_search_repo.py",
         "test_ingest_t3.py",
         "test_t3_ingest_deferred_embedding.py",
         "test_context_pipeline.py",
@@ -937,6 +1016,31 @@ def test_changed_only_vector_paths_run_the_t3_deferred_embedding_suites(
     assert not ({str(test_root), f"{test_root}/"} & set(args))
 
 
+def test_changed_only_tag_with_only_the_installer_runs_the_past_fault_checks(tmp_path: Path) -> None:
+    test_root = tmp_path / "tests"
+    test_root.mkdir()
+    (test_root / "test_launchd_hygiene.py").write_text("test placeholder\n")
+    pytest_log, bun_log = _make_stub_bin(tmp_path, pytest_exit=0, bun_exit=0)
+    env = _script_env()
+    env.update(
+        PATH=f"{tmp_path / 'bin'}:{env['PATH']}",
+        BRAINLAYER_TEST_ROOT=str(test_root),
+        BRAINLAYER_USE_UV="0",
+        BRAINLAYER_PREPUSH="1",
+        BRAINLAYER_PREPUSH_SCOPE="changed-only",
+        BRAINLAYER_PREPUSH_TAG="v9.0.0",
+        BRAINLAYER_CHANGED_FILES="scripts/launchd/install.sh",
+        PYTEST_LOG=str(pytest_log),
+        BUN_LOG=str(bun_log),
+    )
+    result = subprocess.run(["bash", str(SCRIPT_PATH)], capture_output=True, text=True, env=env)
+    assert result.returncode == 0
+    unit_calls = [line for line in pytest_log.read_text().splitlines() if " -m " in line]
+    assert len(unit_calls) == 1
+    targets = [arg for arg in unit_calls[0].split(" -v", 1)[0].split() if not arg.startswith("--")]
+    assert targets == [f"{test_root}/test_launchd_hygiene.py", f"{test_root}/test_past_fault_lints.py"]
+
+
 def test_changed_only_tag_with_mapped_sources_runs_exact_targeted_set(tmp_path: Path) -> None:
     test_root = tmp_path / "tests"
     test_root.mkdir()
@@ -959,7 +1063,18 @@ def test_changed_only_tag_with_mapped_sources_runs_exact_targeted_set(tmp_path: 
     assert result.returncode == 0
     unit_calls = [line for line in pytest_log.read_text().splitlines() if " -m " in line]
     assert len(unit_calls) == 1
-    assert [arg for arg in unit_calls[0].split(" -v", 1)[0].split() if not arg.startswith("--")] == [str(target)]
+    targets = [arg for arg in unit_calls[0].split(" -v", 1)[0].split() if not arg.startswith("--")]
+    assert targets == [
+        str(target),
+        f"{test_root}/test_number_mask.py::test_every_table_a_file_writes_has_a_decision",
+        f"{test_root}/test_chunk_write_contract.py::test_production_inserts_go_through_chunk_write",
+        f"{test_root}/test_chunk_write_contract.py::test_only_one_content_hash_implementation_exists",
+        f"{test_root}/test_chunk_write_contract.py::test_no_unstripped_sha256_is_written_to_content_hash",
+        f"{test_root}/test_chunk_write_contract.py::test_no_truncated_content_hash_schemes_remain_in_production_code",
+        f"{test_root}/test_db_shrink.py::test_no_physical_delete_mechanism_anywhere_in_production_code",
+        f"{test_root}/test_past_fault_lints.py",
+        f"{test_root}/test_retirement_import_sweep.py",
+    ]
     assert "FULL pytest unit suite" not in result.stdout
     assert "mapped tests plus fixed smoke" not in result.stdout
 
@@ -1336,7 +1451,11 @@ def test_changed_only_scope_maps_package_init_to_version_consistency_tests(
     [
         ("src/brainlayer/__main__.py", "test_hook_python.py"),
         ("src/brainlayer/personal_numbers.py", "test_scrub_cli.py"),
+        ("src/brainlayer/cli_question_record.py", "test_question_record.py"),
+        ("src/brainlayer/question_record.py", "test_question_record.py"),
         ("scripts/launchd/install.sh", "test_launchd_hygiene.py"),
+        ("scripts/brainbar-update.sh", "test_past_fault_lints.py"),
+        ("brain-bar/Sources/BrainBar/BrainDatabase.swift", "test_past_fault_lints.py"),
     ],
 )
 def test_changed_only_module_map(tmp_path, source, suite):
@@ -2343,7 +2462,28 @@ IDX_FOCUSED_MAPPINGS = (
             "test_index_convergence.py",
         ),
     ),
-    ("embeddings", ("test_embedding_truncation.py", "test_embedding_device.py", "test_index_completion.py")),
+    (
+        "embeddings",
+        (
+            "test_embedding_truncation.py",
+            "test_embedding_device.py",
+            "test_index_completion.py",
+            "test_bge_direct.py",
+        ),
+    ),
+    ("bge_direct", ("test_bge_direct.py", "test_helper_start.py")),
+    ("bge_folder", ("test_bge_direct.py", "test_helper_start.py")),
+    (
+        "mcp/tools",
+        (
+            "test_mcp_package.py",
+            "test_mcp_palette.py",
+            "test_mcp_input_schema_limits.py",
+            "test_mcp_timeout.py",
+            "test_tool_count_drift.py",
+            "test_retire_python_mcp.py",
+        ),
+    ),
     ("index_budget", ("test_index_calendar_custody.py", "test_cli_index_calendar.py")),
 )
 
@@ -2595,7 +2735,11 @@ def test_pre_push_hook_gives_a_tag_push_the_release_gate_budget(
 )
 def test_hook_budget_follows_resolved_selection(tmp_path: Path, kind: str, changed: str, seconds: str) -> None:
     repo, env_log = _repo_with_the_pre_push_hook(tmp_path)
-    (repo / "scripts/run_tests.sh").write_text(SCRIPT_PATH.read_text())
+    # Put map calls on the same timeline as both deadlines, before any receipt lock.
+    runner = SCRIPT_PATH.read_text().replace(
+        "map_changed_files_to_pytests() {", 'map_changed_files_to_pytests() { echo map >> "$DEADLINE_LOG"'
+    )
+    (repo / "scripts/run_tests.sh").write_text(runner)
     test_root = tmp_path / "tests"
     test_root.mkdir()
     (test_root / "test_small.py").write_text("def test_small(): pass\n")
@@ -2618,12 +2762,14 @@ def test_hook_budget_follows_resolved_selection(tmp_path: Path, kind: str, chang
             "BRAINLAYER_USE_UV": "0",
             "BRAINLAYER_PREPUSH_SCOPE": "changed-only",
             "BRAINLAYER_CHANGED_FILES": changed,
+            "DEADLINE_LOG": str(record),
             "PYTEST_LOG": str(pytest_log),
             "BUN_LOG": str(bun_log),
         },
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert record.read_text().splitlines() == ["5400", seconds]
+    expected = ["5400", seconds, "map"] if kind == "tag" else ["5400", "map", seconds, "map"]
+    assert record.read_text().splitlines() == expected
 
 
 @pytest.mark.parametrize("source", ["backup_daily", "supervisor_guard"])
@@ -2860,8 +3006,9 @@ def test_changed_only_scope_runs_exactly_the_measured_owners_or_escalates(tmp_pa
     result = _run_cli_root_script(env)
     assert result.returncode == 0, result.stdout + result.stderr
     logged = pytest_log.read_text()
+    (unit_args,) = [args for args in _pytest_args(pytest_log) if "-m" in args]
     for name in expected:
-        assert str(test_root / name) in logged
+        assert str(test_root / name) in unit_args
     assert "test_unrelated.py" not in logged
     assert f"unmapped: {changed}" not in result.stdout
     assert f"{test_root}/ -v" not in logged
@@ -2877,3 +3024,80 @@ def test_changed_only_scope_runs_exactly_the_measured_owners_or_escalates(tmp_pa
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"unmapped: {changed}" in result.stdout
     assert f"{test_root}/ -v" in escalated_log.read_text()
+
+
+def test_changed_only_includes_nested_imports_and_patches(tmp_path):
+    root = tmp_path / "tests"
+    nested = root / "recovery_oracle"
+    nested.mkdir(parents=True)
+    (root / "test_write_queue.py").touch()
+    (nested / "test_import.py").write_text("from brainlayer import (\n    queue_io as queue,\n)\n")
+    (nested / "test_patch.py").write_text('patch("brainlayer.queue_io.enqueue_store")\n')
+    (nested / "test_other.py").write_text("from brainlayer import queue_io_other\n")
+    (root / "test_engine.py").write_text("import brainlayer.queue_io\n")
+    (root / "test_eval_framework.py").write_text("import brainlayer.queue_io\n")
+    env, log = _cli_root_env(tmp_path, root)
+    env["BRAINLAYER_CHANGED_FILES"] = "src/brainlayer/queue_io.py"
+    result = _run_cli_root_script(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    args = log.read_text()
+    assert str(nested / "test_import.py") in args
+    assert str(nested / "test_patch.py") in args
+    assert "test_other.py" not in args
+    assert str(root / "test_engine.py") not in args.split()
+    assert f"--ignore={root / 'test_engine.py'}" in args.split()
+    assert args.split().count(str(root / "test_eval_framework.py")) == 1
+    assert str(root / "test_eval_framework.py") not in args.splitlines()[0].split()
+
+
+@pytest.mark.parametrize(
+    ("module", "owners", "missing"),
+    [
+        (module, owners, missing)
+        for module, owners in [
+            (
+                "engine",
+                (
+                    "engine_synthetic",
+                    "engine_routes_flat_scan",
+                    "search_profile",
+                    "consumer_scoping",
+                    "think_recall_integration",
+                    "audit_recursion_filter",
+                    "phase2",
+                ),
+            ),
+            ("rerank", ("rerank", "helper_tiered_embedder", "brainbar_hybrid_helper")),
+            ("phonetic", ("hebrew_alias", "prompt_hook_work")),
+            ("mcp/_shared", ("vector_store_readonly", "mcp_format", "search_routing", "normalize_project", "phase5")),
+            ("pipeline/correction_detection", ("correction_detection_gate", "watcher_bridge")),
+            ("preview", ("script_readonly_uris",)),
+            ("backup_lock", ("backup_age",)),
+        ]
+        for missing in (None, *owners)
+    ],
+)
+def test_release_requires_every_module_owner(tmp_path, module, owners, missing):
+    root = tmp_path / "tests"
+    root.mkdir()
+    (root / "test_engine.py").write_text("import brainlayer.engine\n")
+    dotted = module.replace("/", ".")
+    (root / "test_importer.py").write_text(f"import brainlayer.{dotted}\n")
+    for owner in owners:
+        if owner != missing:
+            (root / f"test_{owner}.py").touch()
+    env, log = _cli_root_env(tmp_path, root)
+    _expose_pytest_stub_as_module(tmp_path, env)
+    changed = f"src/brainlayer/{module}.py"
+    env.update(BRAINLAYER_CHANGED_FILES=changed, BRAINLAYER_PREPUSH_TAG="v9.9.9")
+    result = _run_cli_root_script(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    args = log.read_text().split()
+    assert str(root / "test_engine.py") not in args
+    assert f"--ignore={root / 'test_engine.py'}" in args
+    if missing:
+        assert f"unmapped: {changed}" in result.stdout
+        assert f"{root}/" in args
+    else:
+        assert f"{root}/" not in args
+        assert all(str(root / f"test_{owner}.py") in args for owner in owners)

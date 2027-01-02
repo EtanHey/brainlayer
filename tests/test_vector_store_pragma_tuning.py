@@ -1,3 +1,6 @@
+from contextlib import closing
+
+import apsw
 import pytest
 
 from brainlayer.vector_store import VectorStore
@@ -25,14 +28,18 @@ def test_read_mmap_bytes_env_override_wins(monkeypatch, override):
 
 def test_read_connection_sets_mmap_size(tmp_path, monkeypatch):
     monkeypatch.delenv("BRAINLAYER_READ_MMAP_BYTES", raising=False)
+    # Probe the same SQLite build independently of the reader configuration.
+    with closing(apsw.Connection(str(tmp_path / "mmap-probe.db"))) as probe:
+        row = probe.execute("PRAGMA mmap_size = 1048576").fetchone()
+        if row is None or row[0] == 0:
+            pytest.skip("SQLite build does not support mmap_size")
+
     store = VectorStore(tmp_path / "pragma-read.db")
     store.close()
 
     reader = VectorStore(tmp_path / "pragma-read.db", readonly=True)
     try:
         mmap_size = _pragma_value(reader._get_read_conn(), "mmap_size")
-        if mmap_size == 0:
-            pytest.skip("SQLite build does not support mmap_size")
         assert mmap_size > 0
     finally:
         reader.close()

@@ -22,7 +22,9 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
 from .health_verdict import UNOBSERVED, Facts, Note, backup_facts, transcript_facts
+from .public_coverage import judge_in_public, missing_sessions
 from .session_coverage import GAP_CODE, is_measurement
+from .sqlite_uri import readonly_uri
 
 if TYPE_CHECKING:
     from .health_check import HealthCheckConfig, HealthCheckResult
@@ -72,6 +74,8 @@ CHECK_FOR_CODE = {
     ),
     **dict.fromkeys(
         (
+            "held_queue",
+            "held_queue_overdue",
             "queue_backed_up",
             "drain_no_progress",
             "drain_liveness_stalled",
@@ -85,6 +89,7 @@ CHECK_FOR_CODE = {
     ),
     "brain_search_canary_failed": "search",
     "brain_search_canary_embed_failed": "search",
+    "brain_search_canary_helper_failed": "search",
     **dict.fromkeys(
         (
             "jsonl_backup_attempt_missing",
@@ -380,7 +385,7 @@ def embedding_window_start(prior: Mapping[str, Any], now: datetime) -> datetime:
 
 def recent_unvectored(db_path: Path, window_start: datetime, deadline: float) -> int:
     """Eligible chunks created since ``window_start`` still waiting for a vector (``created_at`` is indexed)."""
-    conn = sqlite3.connect(f"file:{db_path.expanduser()}?mode=ro", uri=True, timeout=0.5)
+    conn = sqlite3.connect(readonly_uri(db_path.expanduser()), uri=True, timeout=0.5)
     try:
         conn.execute("PRAGMA query_only = ON")
         conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
@@ -444,22 +449,53 @@ def embedding_activity(cpu: Any, budget: Any, db: Path, now: datetime) -> tuple[
     ), f"{label}: {{count}} queued, last batch {clock}"
 
 
-def disk_fact(db_path: Path, staging_dir: Path) -> tuple[int, int, int, int]:
-    """(Available bytes, legacy-mode requirement, raw-reclaim-mode requirement, raw floor).
+def _staging_locked(path: Path) -> bool:
+    """Observe an exclusive flock. Even a momentary shared lock can refuse admission."""
+    import fcntl
+    import struct
 
-    Both requirements are backup_daily's own peak budget for the next backup; which one applies
-    is decided by ``reclaim_capability`` evidence, never by running the write-based probe here.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    try:
+        if sys.platform == "darwin":
+            # Darwin's F_GETLK sees flock. Query the whole file without requesting custody.
+            layout = struct.Struct("qqihh")  # start, length, pid, type, whence
+            query = layout.pack(0, 0, 0, fcntl.F_RDLCK, os.SEEK_SET)
+            return layout.unpack(fcntl.fcntl(fd, fcntl.F_GETLK, query))[3] != fcntl.F_UNLCK
+        # Linux keeps POSIX locks and flock separate. Match the held lock by device and inode.
+        info = os.fstat(fd)
+        key = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+        with Path("/proc/locks").open() as locks:
+            for line in locks:
+                fields = line.split()
+                if len(fields) >= 6 and fields[1] == "FLOCK" and fields[3] == "WRITE" and fields[5] == key:
+                    return True
+        return False
+    finally:
+        os.close(fd)
+
+
+def _backup_running(staging: Path) -> bool:
+    """Only the held lock says so: every clone is made under it, and a dead run's clone can name a live process."""
+    return _staging_locked(staging / ".backup.lock")
+
+
+def disk_fact(db_path: Path, staging_dir: Path) -> tuple[int, int, int, int]:
+    """Free bytes, scheduled need, need with raw reclamation, and the amber-band floor.
+
+    Show the gate's Available comparison unless free-now alone blocks admission.
+    Keep the two alternatives for the receipt reader and the four-value disk cache.
     """
     from . import backup_daily as bd
-    from .disk_space import measure_disk_space
+    from . import backup_heavy_gate as gate
 
-    db_size = bd._database_logical_size_bytes(db_path)
-    gzip_size = bd._estimated_gzip_bytes(staging_dir, db_size)
-    full = bd._should_run_full_verify(None)
-    legacy, reclaim = (
-        bd._peak_backup_required_bytes(db_size, gzip_size, full=full, reclaim_raw=r) for r in (False, True)
-    )
-    return measure_disk_space(staging_dir).available_bytes, legacy, reclaim, bd.MIN_RAW_FREE_BYTES
+    peak, reclaim, size = gate._snapshot_peaks(db_path, staging_dir, full=False, strict_probe=True)
+    _, required, raw, free, available = gate._measure_disk(staging_dir, peak, gate.host_free_gib(gate._host()), size)
+    if free < raw and available >= required:
+        return free, raw, raw, bd.MIN_RAW_FREE_BYTES
+    return available, required, required + (reclaim - peak), bd.MIN_RAW_FREE_BYTES
 
 
 def reclaim_capability(receipts: Iterable[Mapping[str, Any]], staging_dir: Path) -> bool | None:
@@ -532,20 +568,31 @@ def _pure(fn: Callable[[], Any]) -> Any:
         return UNOBSERVED
 
 
-def classify_issues(result: HealthCheckResult) -> tuple[tuple[str, ...], tuple[Note, ...], dict[str, str]]:
-    """Split health-check issues into blind codes, notes, and context for the check each one feeds."""
+def classify_issues(
+    result: HealthCheckResult, now: datetime | None = None
+) -> tuple[tuple[str, ...], tuple[Note, ...], dict[str, str]]:
+    """Split health-check issues into blind codes, notes, and context for the check each one feeds.
+
+    What session coverage says comes from ``judge_in_public``: the issue itself names folders.
+    """
     blind: list[str] = []
     notes: list[Note] = []
     context: dict[str, list[str]] = {}
+    coverage_faults, coverage_notes = judge_in_public(result.session_coverage, now=now)
     for issue in result.issues:
         if issue.code in BLIND_CODES:
             blind.append(issue.code)
+        elif issue.code == GAP_CODE:
+            if coverage_faults:
+                context.setdefault("transcripts", []).append("; ".join(coverage_faults)[:200])
         elif check := CHECK_FOR_CODE.get(issue.code):
             context.setdefault(check, []).append(issue.message[:200])
         else:
             notes.append(Note(issue.code, issue.message))
-    if result.session_coverage_notes:  # One note: readers tell alerts apart by code.
-        notes.append(Note("session_coverage", "; ".join(result.session_coverage_notes)))
+    if result.session_coverage_notes and coverage_notes:  # One note: readers tell alerts apart by code.
+        notes.append(Note("session_coverage", "; ".join(coverage_notes)))
+    if result.fast_search_note:
+        notes.append(Note("fast_search_limit", result.fast_search_note))
     from .health_check import HYBRID_SEARCH_BUDGET_SECONDS
 
     if result.canary_ok and result.canary_latency_seconds is not None:
@@ -601,9 +648,20 @@ def collect_facts(
     window_start = embedding_window_start(embedding_prior, now)
     staging = config.backup_staging_dir
 
-    def backup_job() -> tuple[Any, bool | None]:
+    def backup_job() -> tuple[Any, bool | None, str | None]:
         receipts = read_receipts(config.backup_log_path or _backup_log_path(None, db_path=config.db_path))
-        return backup_facts(receipts), reclaim_capability(receipts, staging)
+        return (
+            backup_facts(receipts),
+            reclaim_capability(receipts, staging),
+            _backup_floor_note(receipts, config.db_path),
+        )
+
+    def disk_job() -> tuple[int, int, int, int] | None:
+        # A run can start while the volume probe or the inventory is in progress.
+        if _backup_running(staging):
+            return None
+        reading = _pure(lambda: disk_fact(config.db_path, staging))
+        return None if _backup_running(staging) else reading
 
     wall_lag = (datetime.now(UTC) - now).total_seconds()
     awake_sample = time.monotonic() - wall_lag
@@ -628,12 +686,12 @@ def collect_facts(
             "hotlane_cpu": lambda: json.loads((config.db_path.parent / "hotlane-cpu.json").read_text()),
             "hotlane_budget": lambda: json.loads((config.db_path.parent / "hotlane-budget.json").read_text()),
             "unvectored": lambda: recent_unvectored(config.db_path, window_start, deadline),
-            "disk": lambda: disk_fact(config.db_path, staging),
+            "disk": disk_job,
         },
         deadline,
     )
     # Pure from here on: no reads, so the deadline above is the whole budget.
-    backup, capability = got["backup"] if got["backup"] is not UNOBSERVED else (UNOBSERVED, None)
+    backup, capability, floor_note = got["backup"] if got["backup"] is not UNOBSERVED else (UNOBSERVED, None, None)
     transcripts = got["transcripts"]
     drive_auth = (
         _pure(
@@ -681,21 +739,34 @@ def collect_facts(
     disk_state = prior.get("disk_measurement", {})
     disk_state = disk_state if isinstance(disk_state, Mapping) else {}
     measured_at = _aware(disk_state.get("measured_at"))
+    running = got["disk"] is None
+    age = (now - measured_at).total_seconds() if measured_at is not None else -1
     reused_age = None
-    if got["disk"] is not UNOBSERVED:
-        disk_state = {"measured_at": now.isoformat(), "values": list(got["disk"])}
-    elif measured_at is not None and 0 <= (now - measured_at).total_seconds() <= 1800:
-        values = disk_state.get("values")
-        if isinstance(values, list) and len(values) == 4 and all(type(v) is int and v >= 0 for v in values):
-            got["disk"] = tuple(values)
-            reused_age = int((now - measured_at).total_seconds())
-    if got["disk"] is not UNOBSERVED:
+    free = peak = floor = UNOBSERVED
+    if not running and got["disk"] is not UNOBSERVED:
         free, legacy_peak, reclaim_peak, floor = got["disk"]
         peak = disk_budget(legacy_peak, reclaim_peak, capability)
-    else:
-        free = peak = floor = UNOBSERVED
-    blind, notes, context = classify_issues(result)
-    if reused_age is not None:
+        disk_state = {"measured_at": now.isoformat(), "values": list(got["disk"]), "peak": peak}
+    elif age >= 0 and (running or age <= 1800):
+        values = disk_state.get("values")
+        if isinstance(values, list) and len(values) == 4 and all(type(v) is int and v >= 0 for v in values):
+            free, legacy_peak, reclaim_peak, floor = values
+            # A new receipt during the run must not reinterpret the pre-run measurement.
+            saved = disk_state.get("peak")
+            peak = (
+                saved
+                if running and type(saved) is int and saved in (legacy_peak, reclaim_peak)
+                else disk_budget(legacy_peak, reclaim_peak, capability)
+            )
+            reused_age = int(age)
+    blind, notes, context = classify_issues(result, now)
+    if floor_note:
+        context["backup_local"] = "; ".join(filter(None, (floor_note, context.get("backup_local"))))
+    if running:
+        context["disk"] = "a backup is running"
+        if reused_age is not None:
+            context["disk"] += f", using earlier measurement ({reused_age}s old)"
+    elif reused_age is not None:
         context["disk"] = f"using earlier measurement ({reused_age}s old; maximum age 1800s)"
     if drain_paused:
         context["stores"] = "; ".join(filter(None, ("drain paused by maintenance", context.get("stores"))))
@@ -725,6 +796,7 @@ def collect_facts(
             if is_measurement(result.session_coverage)
             else UNOBSERVED
         ),
+        transcripts_missing=missing_sessions(result.session_coverage, now),
         drive_auth=drive_auth,
         watcher_updated_at=heartbeat,
         watcher_stall_codes=stall_codes,
@@ -735,10 +807,14 @@ def collect_facts(
         unindexed_agents=tuple(result.unindexed_agents) if result.unindexed_agents is not None else UNOBSERVED,
         census_incomplete=tuple(result.agent_census_incomplete),
         stores_paused=drain_paused,
+        held_queue_severity=next(
+            (issue.severity for issue in result.issues if issue.code in ("held_queue", "held_queue_overdue")), None
+        ),
         pause_ends_at=_aware(pause_payload.get("expires_at")) if pause_active else None,
         oldest_pending_store_at=pending,
         store_canary_ok=canary,
         search_canary_ok=search_canary_fact(result, now),
+        search_helper_failed=any(issue.code == "brain_search_canary_helper_failed" for issue in result.issues),
         embedding_stalled_since=stalled_since,
         embedding_activity=activity,
         embedding_progress_recent=progress_at is not None,
@@ -750,7 +826,24 @@ def collect_facts(
         notes=notes,
         check_notes=context,
         check_codes=codes_by_check(result),
+        search_store_missing=result.canary_status in {"store_missing", "store_inaccessible", "store_not_file"},
     )
     state = {"store_canary_seen": canary_seen, "embedding": embedding_state, "drain_paused_seen_at": _iso(pause_seen)}
     state["disk_measurement"] = disk_state
     return facts, state
+
+
+def _backup_floor_note(receipts: list[dict[str, Any]], db: Path) -> str | None:
+    """Explain the refusal until a new snapshot passes, without moving the verified-copy clocks."""
+    for row in reversed(receipts):
+        if row.get("backup_log_provenance") != "real" or row.get("db") != str(db) or row.get("status") == "reused":
+            continue
+        if row.get("snapshot_floor") == "unmeasured":
+            return "Warning: backup note count could not be compared because the receipt journal was damaged"
+        if row.get("snapshot_floor") == "failed":
+            current, prior = row.get("sentinel_snapshot_chunks"), row.get("previous_verified_chunks")
+            if type(current) is int and type(prior) is int:
+                return f"Backup failed because the note count fell from {prior} to {current}"
+        if row.get("verified") is True or row.get("local_verified") is True:
+            break
+    return None

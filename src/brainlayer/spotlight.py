@@ -5,7 +5,7 @@ import stat
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
-from .paths import SPOTLIGHT_EXCLUSION_MARKER, get_canonical_db_path, resolve_db_path
+from .paths import SPOTLIGHT_EXCLUSION_MARKER, get_canonical_db_path, mkdir_runtime_directory, resolve_db_path
 
 _DATA_CHILDREN = (
     "backups",
@@ -135,7 +135,7 @@ def _validate_jsonl_staging_override(
 
 def _ensure_spotlight_excluded_root(root: Path, children: Tuple[str, ...] = ()) -> Path:
     resolved = root.expanduser()
-    resolved.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(resolved)
     marker = resolved / SPOTLIGHT_EXCLUSION_MARKER
     if not marker.is_file() and next(resolved.iterdir(), None) is not None:
         raise RuntimeError(f"existing runtime tree {resolved} requires the Spotlight exclusion migration runbook")

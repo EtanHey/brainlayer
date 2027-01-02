@@ -14,11 +14,11 @@ import logging
 import os
 import stat
 import struct
-import subprocess
 import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -61,9 +61,13 @@ from .dedupe import (
     resolve_chunk_id,
 )
 from .embeddings import embedding_input
+from .fts_readers import Readers
 from .ingest_guard import reject_recursive_mcp_output
 from .kg_repo import KGMixin
+from .kg_schema import KG_CURRENT_FACTS_SQL
 from .number_mask import mask_for_storage
+from .paths import mkdir_runtime_directory
+from .process_start import kernel_start_time, pid_start_time
 from .schema_ddl_ledger import RuntimeDDLAudit, atomic_ddl_step
 from .search_repo import SearchMixin
 from .session_repo import SessionMixin
@@ -388,6 +392,19 @@ class WriterInUseError(RuntimeError):
     """Raised when a live process already owns the writer pidfile."""
 
 
+@contextmanager
+def _open_cleanup_step():
+    """Log ordinary cleanup errors, but let a request to stop propagate."""
+    try:
+        yield
+    except Exception:
+        logger.warning("Failed store-open cleanup step", exc_info=True)
+
+
+class _NeedsWriter(Exception):
+    """A read-only schema pass found work. Recheck from scratch under BEGIN IMMEDIATE."""
+
+
 class VectorStore(SearchMixin, KGMixin, SessionMixin):
     """SQLite-vec based vector store.
 
@@ -403,36 +420,70 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
     _PIDFILE_REF_PIDS: dict[Path, int] = {}
     _PIDFILE_REFS_LOCK = threading.Lock()
     _PIDFILE_ACQUIRE_LOCK = threading.Lock()
+    _sole_writer = False  # True refuses a claim this process already holds (sole_writer_claim)
     _INIT_DB_LOCKS: dict[Path, threading.Lock] = {}
     _INIT_DB_LOCKS_LOCK = threading.Lock()
 
-    def __init__(self, db_path: Path, readonly: bool = False):
+    def __init__(self, db_path: Path, readonly: bool = False, *, create: bool = True):
+        self._create = create
         self._initialize_instance_state(db_path, readonly=readonly, create_parent=not readonly)
-        if self._readonly:
-            self._init_readonly_db()
-        else:
-            self._acquire_writer_pidfile()
-            try:
+        with self._guard_open():
+            if self._readonly:
+                self._init_readonly_db()
+            else:
+                self._acquire_writer_pidfile()
                 with self._init_db_thread_lock():
                     self._init_db_with_retry()
-            except Exception:
-                self._release_writer_pidfile()
-                raise
+                    # Repair checkpoints and starts its own transaction after init commits.
+                    if os.environ.get("BRAINLAYER_REPAIR") == "1":
+                        self.repair_fts(rebuild_trigram=True)
+
+    @contextmanager
+    def _guard_open(self):
+        """Release only this opener's resources, including on interruption."""
+        try:
+            yield
+        except BaseException:
+            try:
+                self._discard_open_connection()
+            finally:
+                with _open_cleanup_step():
+                    self._release_writer_pidfile()
+            raise
+
+    def _discard_open_connection(self) -> None:
+        conn = getattr(self, "conn", None)
+        if conn is None:
+            return
+        del self.conn
+        # The audit normally rolls back, but its own schema read or COMMIT can fail.
+        try:
+            with _open_cleanup_step():
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+        finally:
+            try:
+                conn.close()
+            except BaseException as close_error:
+                # A dependent cursor may itself fail during close.
+                with _open_cleanup_step():
+                    conn.close(force=True)
+                if not isinstance(close_error, Exception):
+                    raise
 
     def _initialize_instance_state(self, db_path: Path, *, readonly: bool, create_parent: bool) -> None:
         self.db_path = db_path
         self._writer_pidfile_acquired = False
         if create_parent:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            mkdir_runtime_directory(self.db_path.parent)
         self._fts5_health_cache: dict[str, Any] = {}
         self._retrieval_strengthening_pending: dict[str, dict[str, float]] = {}
         self._retrieval_strengthening_query_count = 0
         self._retrieval_strengthening_flush_threshold = 100
         self._retrieval_strengthening_lock = threading.Lock()
-        self._checkpoint_count_cache: int | None = None
-        self._checkpoint_count_cache_data_version: int | None = None
-        self._audit_recursion_count_cache: int | None = None
-        self._audit_recursion_count_cache_data_version: int | None = None
+        # Publish the reader state and bound together when a pooled store changes threads.
+        self._checkpoint_count_cache: tuple[tuple[object, int], int] | None = None
+        self._audit_recursion_count_cache: tuple[tuple[object, int], int] | None = None
         self._readonly = readonly or (self.db_path.exists() and not os.access(self.db_path, os.W_OK))
 
     def _init_db_thread_lock(self) -> threading.Lock:
@@ -467,41 +518,78 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                     if ref_pid is not None and ref_pid != pid:
                         self._PIDFILE_REFS.pop(pidfile, None)
                         self._PIDFILE_REF_PIDS.pop(pidfile, None)
+                    elif self._sole_writer:
+                        raise WriterInUseError(f"another writer is using {self.db_path} (pid {pid})")
                     else:
                         owner_pid, owner_start_time = self._read_writer_pidfile_owner(pidfile)
                         if owner_pid != pid or not self._pidfile_owner_matches(owner_pid, owner_start_time):
                             raise WriterInUseError(
                                 f"pidfile ref mismatch for {self.db_path}; refusing to clear active refs"
                             )
-                        self._PIDFILE_REFS[pidfile] += 1
-                        self._PIDFILE_REF_PIDS[pidfile] = pid
-                        self._writer_pidfile_acquired = True
-                        self._writer_pidfile_path_value = pidfile
-                        atexit.register(self._release_writer_pidfile)
+                        self._claim_writer_pidfile_locked(pidfile, pid, previous_pid=ref_pid)
+                        self._release_pidfile_at_exit()
                         return
 
             max_create_attempts = 4
             for attempt in range(max_create_attempts):
                 try:
                     fd = os.open(pidfile, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX)
-                        os.write(fd, self._writer_pidfile_payload(pid))
-                    finally:
-                        os.close(fd)
-                    with self._PIDFILE_REFS_LOCK:
-                        self._PIDFILE_REFS[pidfile] = self._PIDFILE_REFS.get(pidfile, 0) + 1
-                        self._PIDFILE_REF_PIDS[pidfile] = pid
-                    self._writer_pidfile_acquired = True
-                    self._writer_pidfile_path_value = pidfile
-                    atexit.register(self._release_writer_pidfile)
-                    return
                 except FileExistsError:
                     if self._handle_existing_writer_pidfile(pidfile, pid):
                         return
-                    if attempt == max_create_attempts - 1:
-                        raise
-                    _sleep(0.01 * (attempt + 1))
+                    if attempt < max_create_attempts - 1:
+                        _sleep(0.01 * (attempt + 1))
+                    continue
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    # A reaper can replace the empty file between exclusive create and flock.
+                    try:
+                        current = pidfile.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if not os.path.samestat(os.fstat(fd), current):
+                        continue
+                    os.write(fd, self._writer_pidfile_payload(pid))
+                    with self._PIDFILE_REFS_LOCK:
+                        self._claim_writer_pidfile_locked(pidfile, pid)
+                except BaseException:
+                    # Written but not yet counted: nobody would ever give this claim up.
+                    if not self._writer_pidfile_acquired:
+                        with _open_cleanup_step():
+                            self._unlink_owned_writer_pidfile(pidfile)
+                    raise
+                finally:
+                    os.close(fd)
+                self._release_pidfile_at_exit()
+                return
+            raise WriterInUseError(
+                f"could not acquire writer pidfile for {self.db_path} after {max_create_attempts} attempts"
+            )
+
+    def _claim_writer_pidfile_locked(self, pidfile: Path, pid: int, *, previous_pid: int | None = None) -> None:
+        """Publish one claim while holding _PIDFILE_REFS_LOCK."""
+        previous = self._PIDFILE_REFS.get(pidfile, 0)
+        claim = [pidfile]
+        try:
+            self._PIDFILE_REFS[pidfile] = previous + 1
+            self._PIDFILE_REF_PIDS[pidfile] = pid
+            self._writer_pidfile_claim = claim
+            self._writer_pidfile_acquired = True
+        except BaseException:
+            # Once acquired, _guard_open owns cleanup. Until then restore the
+            # snapshot here: the increment itself may never have completed.
+            if not self._writer_pidfile_acquired:
+                claim.clear()
+                if previous:
+                    self._PIDFILE_REFS[pidfile] = previous
+                    if previous_pid is None:
+                        self._PIDFILE_REF_PIDS.pop(pidfile, None)
+                else:
+                    self._PIDFILE_REFS.pop(pidfile, None)
+                    self._PIDFILE_REF_PIDS.pop(pidfile, None)
+                    with _open_cleanup_step():
+                        self._unlink_owned_writer_pidfile(pidfile)
+            raise
 
     def _reclaim_stale_writer_pidfiles(self, pidfile: Path) -> None:
         # Legacy pidfiles do not record the database path. Sweep sibling hashes
@@ -558,13 +646,10 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                     return False
                 raise WriterInUseError(f"writer pidfile is locked for {self.db_path}") from exc
             other_pid, other_start_time = self._read_writer_pidfile_owner_fd(fd)
-            if other_pid == pid and self._pidfile_owner_matches(other_pid, other_start_time):
+            if other_pid == pid and not self._sole_writer and self._pidfile_owner_matches(other_pid, other_start_time):
                 with self._PIDFILE_REFS_LOCK:
-                    self._PIDFILE_REFS[pidfile] = self._PIDFILE_REFS.get(pidfile, 0) + 1
-                    self._PIDFILE_REF_PIDS[pidfile] = pid
-                self._writer_pidfile_acquired = True
-                self._writer_pidfile_path_value = pidfile
-                atexit.register(self._release_writer_pidfile)
+                    self._claim_writer_pidfile_locked(pidfile, pid)
+                self._release_pidfile_at_exit()
                 return True
             if other_pid is not None and self._pidfile_owner_matches(other_pid, other_start_time):
                 raise WriterInUseError(f"another writer is using {self.db_path} (pid {other_pid})")
@@ -631,7 +716,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
     def _read_writer_pidfile_record_fd(fd: int) -> tuple[int | None, str | None, str | None]:
         try:
             os.lseek(fd, 0, os.SEEK_SET)
-            return VectorStore._parse_writer_pidfile_lines(os.read(fd, 512).decode("utf-8").splitlines())
+            return VectorStore._parse_writer_pidfile_lines(os.read(fd, 4096).decode("utf-8").splitlines())
         except (OSError, ValueError):
             return None, None, None
 
@@ -647,7 +732,9 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             if not separator:
                 continue
             if key == "start_time":
-                start_time = value.strip() or None
+                start_time = start_time or value.strip() or None
+            elif key == "kernel_start":  # says it surely; start_time depends on its writer's zone and language
+                start_time = value.strip() or start_time
             elif key == "db_path":
                 db_path = value.strip() or None
         return pid, start_time, db_path
@@ -658,6 +745,9 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         if start_time:
             lines.append(f"start_time={start_time}")
         lines.append(f"db_path={self.db_path.resolve()}")
+        # Last: 1.6.49 reads 512 bytes, which stay the ones it knows.
+        if kernel_start := kernel_start_time(pid):
+            lines.append(f"kernel_start={kernel_start}")
         return ("\n".join(lines) + "\n").encode("utf-8")
 
     def _pidfile_owner_matches(self, pid: int, start_time: str | None) -> bool:
@@ -665,7 +755,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             return False
         if not start_time:
             return True
-        current_start_time = self._pid_start_time(pid)
+        current_start_time = kernel_start_time(pid) if start_time.startswith("kernel:") else self._pid_start_time(pid)
         return current_start_time is None or current_start_time == start_time
 
     def _pidfile_db_path_matches(self, db_path: str) -> bool:
@@ -676,27 +766,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
 
     @staticmethod
     def _pid_start_time(pid: int) -> str | None:
-        try:
-            stat_path = Path("/proc") / str(pid) / "stat"
-            if stat_path.exists():
-                fields = stat_path.read_text(encoding="utf-8").split()
-                if len(fields) > 21:
-                    return fields[21]
-        except OSError:
-            pass
-        try:
-            result = subprocess.run(
-                ["ps", "-o", "lstart=", "-p", str(pid)],
-                capture_output=True,
-                check=False,
-                text=True,
-                timeout=1,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if result.returncode != 0:
-            return None
-        return " ".join(result.stdout.split()) or None
+        return pid_start_time(pid)
 
     @staticmethod
     def _pid_is_alive(pid: int) -> bool:
@@ -708,32 +778,62 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             return True
         return True
 
+    def _release_pidfile_at_exit(self) -> None:
+        # The exit list must not hold the store: one dropped without close() kept its
+        # database files open, and a closed one its memory, until the process ended.
+        # Exit and a late close() share one claim, so it is given up once.
+        self._pidfile_exit_release = partial(self._drop_pidfile_claim, self._writer_pidfile_claim)
+        atexit.register(self._pidfile_exit_release)
+
     def _release_writer_pidfile(self) -> None:
         if not self._writer_pidfile_acquired:
             return
-
-        pidfile = getattr(self, "_writer_pidfile_path_value", None)
-        if pidfile is None:
-            self._writer_pidfile_acquired = False
-            return
-
-        with self._PIDFILE_REFS_LOCK:
-            refs = self._PIDFILE_REFS.get(pidfile, 0)
-            if refs <= 1:
-                if self._read_writer_pidfile(pidfile) == os.getpid():
-                    try:
-                        pidfile.unlink()
-                    except FileNotFoundError:
-                        pass
-                self._PIDFILE_REFS.pop(pidfile, None)
-                self._PIDFILE_REF_PIDS.pop(pidfile, None)
-            else:
-                self._PIDFILE_REFS[pidfile] = refs - 1
-
+        self._drop_pidfile_claim(getattr(self, "_writer_pidfile_claim", []))
         self._writer_pidfile_acquired = False
+        atexit.unregister(getattr(self, "_pidfile_exit_release", None))
+
+    @classmethod
+    def _unlink_owned_writer_pidfile(cls, pidfile: Path, start_time: str | None = None) -> None:
+        if cls._read_writer_pidfile(pidfile) == os.getpid():
+            # A sole claim also knows its start time: another one is a reused pid's claim.
+            if start_time and cls._read_writer_pidfile_owner(pidfile)[1] not in (None, start_time):
+                return
+            try:
+                pidfile.unlink()
+            except FileNotFoundError:
+                pass
+
+    @classmethod
+    def _drop_pidfile_claim(cls, claim: list[Any]) -> None:
+        with cls._PIDFILE_REFS_LOCK:
+            if not claim:
+                return
+            pidfile = claim[0]
+            refs = cls._PIDFILE_REFS.get(pidfile, 0)
+            if refs <= 1:
+                # First: a file that could not go leaves the claim whole, so the release can be repeated.
+                cls._unlink_owned_writer_pidfile(*claim)
+            try:
+                cls._settle_pidfile_claim(claim, pidfile, refs - 1)
+            except BaseException:
+                # Stopped halfway. Under this lock the same values can be set again.
+                cls._settle_pidfile_claim(claim, pidfile, refs - 1)
+                raise
+
+    @classmethod
+    def _settle_pidfile_claim(cls, claim: list[Any], pidfile: Path, left: int) -> None:
+        # The claim goes first. A stop after that can leave the count too high, which keeps the file
+        # until the process ends; the other way round a repeat would take a sibling's claim.
+        claim.clear()
+        if left > 0:
+            cls._PIDFILE_REFS[pidfile] = left
+        else:
+            cls._PIDFILE_REFS.pop(pidfile, None)
+            cls._PIDFILE_REF_PIDS.pop(pidfile, None)
 
     def _init_readonly_db(self) -> None:
         """Open an existing DB in readonly mode without running migrations."""
+        self._fts_readers = Readers()
         self.conn = apsw.Connection(str(self.db_path), flags=apsw.SQLITE_OPEN_READONLY)
         self.conn.enableloadextension(True)
         self.conn.loadextension(sqlite_vec.loadable_path())
@@ -758,11 +858,9 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
 
     def _invalidate_checkpoint_count_cache(self) -> None:
         self._checkpoint_count_cache = None
-        self._checkpoint_count_cache_data_version = None
 
     def _invalidate_audit_recursion_count_cache(self) -> None:
         self._audit_recursion_count_cache = None
-        self._audit_recursion_count_cache_data_version = None
 
     def _invalidate_filtered_count_caches(self) -> None:
         self._invalidate_checkpoint_count_cache()
@@ -793,13 +891,22 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 self._record_runtime_ddl_success()
                 self._finish_init_writer_telemetry("completed")
                 self._restore_default_write_busy_timeout()
+                self._optimize_after_open()
                 return
-            except apsw.Error as e:
-                self._finish_init_writer_telemetry("error", error=f"{type(e).__name__}: {e}")
-                self._record_runtime_ddl_failure(e, retryable=_is_retryable_init_error(e))
-                if not _is_retryable_init_error(e):
+            except BaseException as exc:
+                retryable = _is_retryable_init_error(exc)
+                try:
+                    with _open_cleanup_step():
+                        self._finish_init_writer_telemetry("error", error=f"{type(exc).__name__}: {exc}")
+                    # Recording a failure would reacquire the write lock after rollback.
+                    if isinstance(exc, Exception):
+                        with _open_cleanup_step():
+                            self._record_runtime_ddl_failure(exc, retryable=retryable)
+                finally:
+                    self._discard_open_connection()
+                if not retryable:
                     raise
-                last_err = e
+                last_err = exc
                 delay = min(self._INIT_BASE_DELAY * (2**attempt), self._INIT_MAX_DELAY)
                 import sys
 
@@ -814,11 +921,6 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                     if remaining <= 0 or delay >= remaining:
                         raise last_err
                 _sleep(delay)
-            except BaseException as exc:
-                self._finish_init_writer_telemetry("error", error=f"{type(exc).__name__}: {exc}")
-                if isinstance(exc, Exception):
-                    self._record_runtime_ddl_failure(exc, retryable=False)
-                raise
         raise last_err  # type: ignore[misc]
 
     def _finish_init_writer_telemetry(self, outcome: str, *, error: str | None = None) -> None:
@@ -843,6 +945,23 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             return
         conn.setbusytimeout(_default_write_busy_timeout_ms())
 
+    def _optimize_after_open(self) -> None:
+        """Defer APSW's planner sampling until commit, without waiting for a writer."""
+        if getattr(_CONNECTION_HOOK_STATE, "skip_maintenance", False):
+            return
+        if "connection_optimize" in getattr(_CONNECTION_HOOK_STATE, "skip_hook_names", ()):
+            return
+        # The init deadline trace has been removed so it cannot reset this timeout.
+        try:
+            self.conn.setbusytimeout(0)
+            apsw.bestpractice.connection_optimize(self.conn)
+        except (apsw.BusyError, apsw.ReadOnlyError):
+            pass
+        except Exception:
+            logger.warning("Could not refresh SQLite planner statistics after open", exc_info=True)
+        finally:
+            self.conn.setbusytimeout(_default_write_busy_timeout_ms())
+
     def _record_runtime_ddl_success(self) -> None:
         audit = getattr(self, "_ddl_audit", None)
         if audit is not None:
@@ -864,7 +983,12 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         """Initialize database with vector extension."""
         self._ddl_audit = None
         self._init_needs_checkpoint = False
-        self.conn = apsw.Connection(str(self.db_path))
+        # optimize can acquire the writer inside Connection(), before our first check.
+        with skip_connection_hooks("connection_optimize"):
+            if self._create:
+                self.conn = apsw.Connection(str(self.db_path))
+            else:
+                self.conn = apsw.Connection(str(self.db_path), flags=apsw.SQLITE_OPEN_READWRITE)
 
         # Set busy timeout IMMEDIATELY via APSW native method — before any DDL.
         self.conn.setbusytimeout(_write_busy_timeout_ms())
@@ -885,16 +1009,46 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         )
 
         cursor = self.conn.cursor()
-        # Snapshot the schema before any DDL so the ensure pass can be recorded (#618).
-        self._ddl_audit = RuntimeDDLAudit.begin(
-            self.conn, path=f"{type(self).__module__}.{type(self).__qualname__}._init_db"
-        )
-
-        # WAL mode is persistent on the DB file — set it every time
         cursor.execute("PRAGMA journal_mode = WAL")
         _configure_writer_pragmas(self.conn)
 
+        # Use the very same schema pass for both snapshots. SQLite permits no-op
+        # CREATE IF NOT EXISTS in query_only mode, but refuses real DDL or DML.
+        # Never promote a stale WAL snapshot or carry a repair decision forward.
+        if cursor.execute("SELECT 1 FROM sqlite_schema WHERE name='chunks'").fetchall():
+            self.conn.execute("PRAGMA query_only = ON")
+            try:
+                self.conn.execute("BEGIN")
+                self._ensure_schema(check_only=True)
+            except (_NeedsWriter, apsw.ReadOnlyError):
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+            else:
+                self.conn.execute("COMMIT")
+                return
+            finally:
+                self.conn.execute("PRAGMA query_only = OFF")
+
         self.conn.execute("BEGIN IMMEDIATE")
+        self._ddl_audit = RuntimeDDLAudit.begin(
+            self.conn, path=f"{type(self).__module__}.{type(self).__qualname__}._init_db"
+        )
+        self._ensure_schema(check_only=False)
+
+    def _ensure_schema(self, *, check_only: bool) -> None:
+        cursor = self.conn.cursor()
+        definitions = dict(cursor.execute("SELECT name, sql FROM sqlite_schema WHERE type IN ('trigger', 'view')"))
+
+        def replace_definition(sql: str) -> None:
+            # SQLite omits IF NOT EXISTS and surrounding whitespace in sqlite_schema.
+            expected = sql.strip().replace(" IF NOT EXISTS", "", 1)
+            _, kind, name, _ = expected.split(None, 3)
+            if check_only:
+                if definitions.get(name) != expected:
+                    raise _NeedsWriter
+                return
+            cursor.execute(f"DROP {kind} IF EXISTS {name}")
+            cursor.execute(sql)
 
         # Create tables
         cursor.execute("""
@@ -1039,6 +1193,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             (migration_name,),
         ).fetchone()
         if migration_done is None:
+            if check_only:
+                raise _NeedsWriter
             self._init_needs_checkpoint = True
             cursor.execute(
                 """
@@ -1087,6 +1243,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             (enrich_status_migration_name,),
         ).fetchone()
         if enrich_status_migration_done is None:
+            if check_only:
+                raise _NeedsWriter
             cursor.execute(
                 """
                 UPDATE chunks
@@ -1130,6 +1288,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             )
 
         if needs_atomic_brick_backfill:
+            if check_only:
+                raise _NeedsWriter
             self._backfill_atomic_brick_columns(cursor)
             cursor.execute("""
                 INSERT OR REPLACE INTO schema_migrations(name, applied_at)
@@ -1182,6 +1342,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         }
         self._binary_index_available = "chunk_vectors_binary" in existing_tables
         if not self._binary_index_available:
+            if check_only:
+                raise _NeedsWriter
             try:
                 cursor.execute("""
                     CREATE VIRTUAL TABLE IF NOT EXISTS chunk_vectors_binary USING vec0(
@@ -1198,6 +1360,11 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         _FTS5_COLUMNS = "content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id UNINDEXED"
         _TRIGRAM_TOKENIZER = "trigram"
 
+        # Capture before even the legacy schema migration drops triggers. Compare
+        # SQLite's stored CREATE text on both sides so no second SQL copy can drift.
+        trigger_sql = "SELECT name, sql FROM sqlite_schema WHERE type='trigger' AND name GLOB 'chunks_fts_*'"
+        previous_triggers = dict(cursor.execute(trigger_sql))
+
         # Detect old single-column FTS5 schema and rebuild if needed.
         # FTS5 virtual tables can't be ALTERed — must drop and recreate.
         _needs_fts_rebuild = False
@@ -1209,6 +1376,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             pass  # Table doesn't exist yet, will be created below
 
         if _needs_fts_rebuild:
+            if check_only:
+                raise _NeedsWriter
             # Drop + recreate is all-or-nothing (#618): a failure part-way must not
             # leave chunks_fts missing or half-replaced with no record of it.
             _fts_targets = [
@@ -1271,24 +1440,9 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         rowid_cols = {row[1] for row in cursor.execute("PRAGMA table_info(chunk_fts_rowids)")}
         if "operational_rowid" not in rowid_cols:
             cursor.execute("ALTER TABLE chunk_fts_rowids ADD COLUMN operational_rowid INTEGER")
-        cursor.execute("""
-            INSERT OR IGNORE INTO chunk_fts_rowids(chunk_id, fts_rowid)
-            SELECT chunk_id, rowid FROM chunks_fts WHERE chunk_id IS NOT NULL
-        """)
-        cursor.execute("""
-            INSERT INTO chunk_fts_rowids(chunk_id, trigram_rowid)
-            SELECT chunk_id, rowid FROM chunks_fts_trigram WHERE chunk_id IS NOT NULL
-            ON CONFLICT(chunk_id) DO UPDATE SET trigram_rowid = excluded.trigram_rowid
-        """)
-        cursor.execute("""
-            INSERT INTO chunk_fts_rowids(chunk_id, operational_rowid)
-            SELECT chunk_id, rowid FROM chunks_fts_operational WHERE chunk_id IS NOT NULL
-            ON CONFLICT(chunk_id) DO UPDATE SET operational_rowid = excluded.operational_rowid
-        """)
 
         # FTS5 sync triggers — keep summary/tags/resolved_query in sync
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_insert")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunks_fts_insert AFTER INSERT ON chunks BEGIN
                 INSERT INTO chunks_fts(content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id)
                 SELECT
@@ -1306,8 +1460,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 ON CONFLICT(chunk_id) DO UPDATE SET fts_rowid = excluded.fts_rowid;
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_operational_insert")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunks_fts_operational_insert AFTER INSERT ON chunks BEGIN
                 INSERT INTO chunks_fts_operational(
                     content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id
@@ -1327,8 +1480,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 ON CONFLICT(chunk_id) DO UPDATE SET operational_rowid = excluded.operational_rowid;
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_trigram_insert")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunks_fts_trigram_insert AFTER INSERT ON chunks BEGIN
                 INSERT INTO chunks_fts_trigram(content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id)
                 SELECT
@@ -1346,8 +1498,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 ON CONFLICT(chunk_id) DO UPDATE SET trigram_rowid = excluded.trigram_rowid;
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_delete")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunks_fts_delete AFTER DELETE ON chunks BEGIN
                 DELETE FROM chunks_fts
                 WHERE rowid = (SELECT fts_rowid FROM chunk_fts_rowids WHERE chunk_id = old.id);
@@ -1358,8 +1509,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 DELETE FROM chunk_fts_rowids WHERE chunk_id = old.id;
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_trigram_delete")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunks_fts_trigram_delete AFTER DELETE ON chunks BEGIN
                 DELETE FROM chunks_fts
                 WHERE rowid = (SELECT fts_rowid FROM chunk_fts_rowids WHERE chunk_id = old.id);
@@ -1370,9 +1520,12 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 DELETE FROM chunk_fts_rowids WHERE chunk_id = old.id;
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_operational_delete")
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_update")
-        cursor.execute("""
+        for obsolete in ("chunks_fts_operational_delete", "chunks_fts_operational_update", "chunks_fts_trigram_update"):
+            if obsolete in definitions:
+                if check_only:
+                    raise _NeedsWriter
+                cursor.execute(f"DROP TRIGGER IF EXISTS {obsolete}")
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunks_fts_update
             AFTER UPDATE OF content, summary, tags, resolved_query, key_facts, resolved_queries, content_class ON chunks BEGIN
                 DELETE FROM chunks_fts
@@ -1430,12 +1583,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 ON CONFLICT(chunk_id) DO UPDATE SET trigram_rowid = excluded.trigram_rowid;
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_operational_update")
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_trigram_update")
 
         self._schema_user_version = cursor.execute("PRAGMA user_version").fetchone()[0]
-        if os.environ.get("BRAINLAYER_REPAIR") == "1":
-            self.repair_fts(rebuild_trigram=True)
 
         # ── Tag junction table (replaces json_each scanning) ──────────
         cursor.execute("""
@@ -1449,16 +1598,14 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         ensure_tag_tombstone_schema(self.conn)
 
         # Sync triggers: keep chunk_tags in sync with chunks.tags JSON
-        cursor.execute("DROP TRIGGER IF EXISTS chunk_tags_insert")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunk_tags_insert AFTER INSERT ON chunks
             WHEN new.tags IS NOT NULL AND json_valid(new.tags) = 1 BEGIN
                 INSERT OR IGNORE INTO chunk_tags(chunk_id, tag)
                 SELECT new.id, value FROM json_each(new.tags);
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunk_tags_update")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunk_tags_update
             AFTER UPDATE OF tags ON chunks
             WHEN new.tags IS NOT NULL AND json_valid(new.tags) = 1 BEGIN
@@ -1467,27 +1614,30 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 SELECT new.id, value FROM json_each(new.tags);
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunk_tags_update_clear")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunk_tags_update_clear
             AFTER UPDATE OF tags ON chunks
             WHEN new.tags IS NULL OR json_valid(new.tags) = 0 BEGIN
                 DELETE FROM chunk_tags WHERE chunk_id = new.id;
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunk_tags_delete")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunk_tags_delete AFTER DELETE ON chunks BEGIN
                 DELETE FROM chunk_tags WHERE chunk_id = old.id;
             END
         """)
 
-        # Backfill chunk_tags from existing data (detects partial fills from crashes)
-        tagged_chunks = cursor.execute(
-            "SELECT COUNT(*) FROM chunks WHERE tags IS NOT NULL AND json_valid(tags) = 1"
-        ).fetchone()[0]
-        backfilled_chunks = cursor.execute("SELECT COUNT(DISTINCT chunk_id) FROM chunk_tags").fetchone()[0]
-        if tagged_chunks > 0 and backfilled_chunks < tagged_chunks:
+        # Detect partial fills from crashes, even a single missing tag on a multi-tag note.
+        # Match INSERT OR IGNORE: json_each emits no rows for [], and tag rejects SQL NULL.
+        missing_tag = cursor.execute("""
+            SELECT 1 FROM chunks c, json_each(CASE WHEN json_valid(c.tags) THEN c.tags END) j
+            WHERE j.value IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM chunk_tags t WHERE t.chunk_id = c.id AND t.tag = CAST(j.value AS TEXT)
+            ) LIMIT 1
+        """).fetchone()
+        if missing_tag:
+            if check_only:
+                raise _NeedsWriter
             cursor.execute("""
                 INSERT OR IGNORE INTO chunk_tags(chunk_id, tag)
                 SELECT c.id, j.value FROM chunks c, json_each(c.tags) j
@@ -1688,21 +1838,18 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 content, commit_message, tags, git_memory_id UNINDEXED
             )
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS git_memories_fts_insert")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS git_memories_fts_insert AFTER INSERT ON git_memories BEGIN
                 INSERT INTO git_memories_fts(content, commit_message, tags, git_memory_id)
                 VALUES (new.content, new.commit_message, new.tags, new.id);
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS git_memories_fts_delete")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS git_memories_fts_delete AFTER DELETE ON git_memories BEGIN
                 DELETE FROM git_memories_fts WHERE git_memory_id = old.id;
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS git_memories_fts_update")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS git_memories_fts_update
             AFTER UPDATE OF content, commit_message, tags ON git_memories BEGIN
                 DELETE FROM git_memories_fts WHERE git_memory_id = old.id;
@@ -1973,7 +2120,12 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             ("skill", "concept", "Reusable AI skill or capability"),
             ("decision", "concept", "Architectural or design decision"),
         ]
+        seeded = {row[0] for row in cursor.execute("SELECT child_type FROM entity_type_hierarchy")}
         for child, parent, desc in _type_hierarchy_seed:
+            if child in seeded:
+                continue
+            if check_only:
+                raise _NeedsWriter
             cursor.execute(
                 "INSERT OR IGNORE INTO entity_type_hierarchy (child_type, parent_type, description) VALUES (?, ?, ?)",
                 (child, parent, desc),
@@ -2003,31 +2155,31 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             cursor.execute("ALTER TABLE kg_entity_aliases ADD COLUMN valid_from TEXT")
 
         # kg_current_facts view
-        cursor.execute("DROP VIEW IF EXISTS kg_current_facts")
-        cursor.execute("""
-            CREATE VIEW IF NOT EXISTS kg_current_facts AS
-            SELECT * FROM kg_relations
-            WHERE (valid_from IS NULL OR julianday(valid_from) <= julianday('now'))
-              AND (valid_until IS NULL OR julianday(valid_until) >= julianday('now'))
-              AND expired_at IS NULL
-        """)
+        replace_definition(KG_CURRENT_FACTS_SQL)
 
         # FTS5 backfill check — populate routed indexes if empty (fresh rebuild or first run).
-        fts_count = list(cursor.execute("SELECT COUNT(*) FROM chunks_fts"))[0][0]
-        operational_fts_count = list(cursor.execute("SELECT COUNT(*) FROM chunks_fts_operational"))[0][0]
-        visible_chunk_count = list(cursor.execute(f"SELECT COUNT(*) FROM chunks WHERE {_KNOWLEDGE_FTS_CLASS_SQL}"))[0][
-            0
-        ]
-        operational_chunk_count = list(
-            cursor.execute(f"SELECT COUNT(*) FROM chunks WHERE {_OPERATIONAL_FTS_CLASS_SQL}")
-        )[0][0]
-        if visible_chunk_count > 0 and fts_count == 0:
+        # One docsize row per indexed document, without loading FTS content.
+        fts_count = cursor.execute("SELECT COUNT(*) FROM chunks_fts_docsize").fetchone()[0]
+        operational_count = cursor.execute("SELECT COUNT(*) FROM chunks_fts_operational_docsize").fetchone()[0]
+        trigram_count = cursor.execute("SELECT COUNT(*) FROM chunks_fts_trigram_docsize").fetchone()[0]
+        if (
+            not fts_count
+            and cursor.execute(f"SELECT 1 FROM chunks WHERE {_KNOWLEDGE_FTS_CLASS_SQL} LIMIT 1").fetchone()
+        ):
+            if check_only:
+                raise _NeedsWriter
             cursor.execute("""
                 INSERT INTO chunks_fts(content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id)
                 SELECT content, summary, tags, resolved_query, key_facts, resolved_queries, id FROM chunks
                 WHERE COALESCE(content_class, 'knowledge') NOT IN ('operational', 'test', 'benchmark', 'cold')
             """)
-        if operational_chunk_count > 0 and operational_fts_count == 0:
+            fts_count = None  # Rebuild pointers even if stale rows happen to match the new count.
+        if (
+            not operational_count
+            and cursor.execute(f"SELECT 1 FROM chunks WHERE {_OPERATIONAL_FTS_CLASS_SQL} LIMIT 1").fetchone()
+        ):
+            if check_only:
+                raise _NeedsWriter
             cursor.execute("""
                 INSERT INTO chunks_fts_operational(
                     content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id
@@ -2035,16 +2187,31 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 SELECT content, summary, tags, resolved_query, key_facts, resolved_queries, id FROM chunks
                 WHERE COALESCE(content_class, 'knowledge') = 'operational'
             """)
-        cursor.execute("""
-            INSERT INTO chunk_fts_rowids(chunk_id, fts_rowid)
-            SELECT chunk_id, rowid FROM chunks_fts WHERE chunk_id IS NOT NULL
-            ON CONFLICT(chunk_id) DO UPDATE SET fts_rowid = excluded.fts_rowid
-        """)
-        cursor.execute("""
-            INSERT INTO chunk_fts_rowids(chunk_id, operational_rowid)
-            SELECT chunk_id, rowid FROM chunks_fts_operational WHERE chunk_id IS NOT NULL
-            ON CONFLICT(chunk_id) DO UPDATE SET operational_rowid = excluded.operational_rowid
-        """)
+            operational_count = None
+
+        # A different trigger may have renumbered an entire index without
+        # changing its size. Discard stale mappings, including dangling rows.
+        triggers_changed = previous_triggers != dict(cursor.execute(trigger_sql))
+        if triggers_changed:
+            cursor.execute("DELETE FROM chunk_fts_rowids")
+        pointers = cursor.execute("""
+            SELECT COUNT(fts_rowid), COUNT(trigram_rowid), COUNT(operational_rowid)
+            FROM chunk_fts_rowids
+        """).fetchone()
+        for table, column, indexed, mapped in (
+            ("chunks_fts", "fts_rowid", fts_count, pointers[0]),
+            ("chunks_fts_trigram", "trigram_rowid", trigram_count, pointers[1]),
+            ("chunks_fts_operational", "operational_rowid", operational_count, pointers[2]),
+        ):
+            if not triggers_changed and indexed == mapped:
+                continue
+            if check_only:
+                raise _NeedsWriter
+            cursor.execute(f"""
+                INSERT INTO chunk_fts_rowids(chunk_id, {column})
+                SELECT chunk_id, rowid FROM {table} WHERE chunk_id IS NOT NULL
+                ON CONFLICT(chunk_id) DO UPDATE SET {column} = excluded.{column}
+            """)
 
         existing_cols = {row[1] for row in cursor.execute("PRAGMA table_info(chunks)")}
         self._has_invalid_at = "invalid_at" in existing_cols
@@ -2198,21 +2365,6 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         except (apsw.ReadOnlyError, apsw.BusyError):
             return
 
-    def _get_fts5_counts(self) -> tuple[int, int]:
-        """Read FTS-eligible chunk and knowledge FTS counts using a single query."""
-        row = (
-            self._read_cursor()
-            .execute(
-                f"""
-                SELECT
-                    (SELECT COUNT(*) FROM chunks WHERE {_KNOWLEDGE_FTS_CLASS_SQL}),
-                    (SELECT COUNT(*) FROM chunks_fts)
-                """
-            )
-            .fetchone()
-        )
-        return int(row[0]), int(row[1])
-
     def _get_fts5_health_counts(self) -> tuple[int, int, int, int]:
         """Read expected/actual counts for both routed FTS indexes."""
         row = (
@@ -2231,6 +2383,13 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         return int(row[0]), int(row[1]), int(row[2]), int(row[3])
 
     @staticmethod
+    def _fts5_drift_pct(expected: int, actual: int) -> float:
+        # With no expected rows, every indexed row is an orphan.
+        if expected == 0:
+            return 100.0 if actual else 0.0
+        return abs(expected - actual) * 100.0 / expected
+
+    @staticmethod
     def _build_fts5_health_result(
         chunk_count: int,
         fts_count: int,
@@ -2240,15 +2399,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         operational_fts_count: int = 0,
     ) -> Dict[str, Any]:
         """Shape a health payload from count data."""
-        knowledge_desync_pct = 0.0
-        if chunk_count > 0:
-            knowledge_desync_pct = round(abs(chunk_count - fts_count) * 100.0 / chunk_count, 2)
-        operational_desync_pct = 0.0
-        if operational_chunk_count > 0:
-            operational_desync_pct = round(
-                abs(operational_chunk_count - operational_fts_count) * 100.0 / operational_chunk_count,
-                2,
-            )
+        knowledge_desync_pct = round(VectorStore._fts5_drift_pct(chunk_count, fts_count), 2)
+        operational_desync_pct = round(VectorStore._fts5_drift_pct(operational_chunk_count, operational_fts_count), 2)
         desync_pct = max(knowledge_desync_pct, operational_desync_pct)
         return {
             "synced": desync_pct <= 1.0,
@@ -2270,15 +2422,11 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             return dict(cache["result"])
 
         chunk_count, fts_count, operational_chunk_count, operational_fts_count = self._get_fts5_health_counts()
-        knowledge_desync_pct = 0.0 if chunk_count == 0 else abs(chunk_count - fts_count) * 100.0 / chunk_count
-        operational_desync_pct = (
-            0.0
-            if operational_chunk_count == 0
-            else abs(operational_chunk_count - operational_fts_count) * 100.0 / operational_chunk_count
-        )
+        knowledge_desync_pct = self._fts5_drift_pct(chunk_count, fts_count)
+        operational_desync_pct = self._fts5_drift_pct(operational_chunk_count, operational_fts_count)
         desync_pct = max(knowledge_desync_pct, operational_desync_pct)
 
-        if desync_pct > 20.0 and auto_rebuild:
+        if desync_pct > 20.0 and auto_rebuild and not self._readonly:
             self._log_health_event(
                 "fts5_desync_critical",
                 "emergency",
@@ -2427,11 +2575,46 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         """Rebuild the FTS5 table and verify post-rebuild counts."""
         self._log_health_event("fts5_rebuild", "emergency", {"db_path": str(self.db_path)})
         cursor = self.conn.cursor()
+        with self.conn:
+            self._rebuild_fts5_indexes(cursor)
+        try:
+            cursor.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except apsw.Error:
+            pass
+
+        self._fts5_health_cache = {}
+        chunk_count, fts_count, operational_chunk_count, operational_fts_count = self._get_fts5_health_counts()
+        trigram_count = None
+        fts_desync_pct = VectorStore._fts5_drift_pct(chunk_count, fts_count)
+        operational_desync_pct = VectorStore._fts5_drift_pct(operational_chunk_count, operational_fts_count)
+        trigram_desync_pct = 0.0
+        if getattr(self, "_trigram_fts_available", False):
+            trigram_count = cursor.execute("SELECT COUNT(*) FROM chunks_fts_trigram").fetchone()[0]
+            trigram_desync_pct = VectorStore._fts5_drift_pct(chunk_count, trigram_count)
+        desync_pct = round(max(fts_desync_pct, operational_desync_pct, trigram_desync_pct), 2)
+        return {
+            "success": (
+                chunk_count == fts_count
+                and operational_chunk_count == operational_fts_count
+                and (trigram_count is None or chunk_count == trigram_count)
+            ),
+            "chunk_count": chunk_count,
+            "fts_count": fts_count,
+            "operational_chunk_count": operational_chunk_count,
+            "operational_fts_count": operational_fts_count,
+            "trigram_count": trigram_count,
+            "desync_pct": desync_pct,
+        }
+
+    def _rebuild_fts5_indexes(self, cursor: apsw.Cursor) -> None:
+        """Rebuild routed indexes and their rowid mappings in the same transaction."""
         cursor.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
         cursor.execute("INSERT INTO chunks_fts_operational(chunks_fts_operational) VALUES('rebuild')")
         if getattr(self, "_trigram_fts_available", False):
             cursor.execute("INSERT INTO chunks_fts_trigram(chunks_fts_trigram) VALUES('rebuild')")
-        chunk_count, fts_count = self._get_fts5_counts()
+        chunk_count, fts_count = cursor.execute(
+            f"SELECT (SELECT COUNT(*) FROM chunks WHERE {_KNOWLEDGE_FTS_CLASS_SQL}), (SELECT COUNT(*) FROM chunks_fts)"
+        ).fetchone()
         if chunk_count != fts_count:
             cursor.execute("DELETE FROM chunks_fts")
             cursor.execute("""
@@ -2477,40 +2660,6 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 SELECT chunk_id, rowid FROM chunks_fts_trigram WHERE chunk_id IS NOT NULL
                 ON CONFLICT(chunk_id) DO UPDATE SET trigram_rowid = excluded.trigram_rowid
             """)
-        try:
-            cursor.execute("PRAGMA wal_checkpoint(PASSIVE)")
-        except apsw.Error:
-            pass
-
-        self._fts5_health_cache = {}
-        chunk_count, fts_count, operational_chunk_count, operational_fts_count = self._get_fts5_health_counts()
-        trigram_count = None
-        fts_desync_pct = 0.0 if chunk_count == 0 else round(abs(chunk_count - fts_count) * 100.0 / chunk_count, 2)
-        operational_desync_pct = (
-            0.0
-            if operational_chunk_count == 0
-            else round(abs(operational_chunk_count - operational_fts_count) * 100.0 / operational_chunk_count, 2)
-        )
-        trigram_desync_pct = 0.0
-        if getattr(self, "_trigram_fts_available", False):
-            trigram_count = cursor.execute("SELECT COUNT(*) FROM chunks_fts_trigram").fetchone()[0]
-            trigram_desync_pct = (
-                0.0 if chunk_count == 0 else round(abs(chunk_count - trigram_count) * 100.0 / chunk_count, 2)
-            )
-        desync_pct = max(fts_desync_pct, operational_desync_pct, trigram_desync_pct)
-        return {
-            "success": (
-                chunk_count == fts_count
-                and operational_chunk_count == operational_fts_count
-                and (trigram_count is None or chunk_count == trigram_count)
-            ),
-            "chunk_count": chunk_count,
-            "fts_count": fts_count,
-            "operational_chunk_count": operational_chunk_count,
-            "operational_fts_count": operational_fts_count,
-            "trigram_count": trigram_count,
-            "desync_pct": desync_pct,
-        }
 
     def build_binary_index(self) -> int:
         """Backfill binary-quantized vectors from existing float vectors."""
@@ -2594,10 +2743,15 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         embeddings: List[List[float]],
         *,
         deadline_monotonic: float | None = None,
+        replace_source_file: str | None = None,
     ) -> int:
         """Upsert chunks with embeddings, returning the number of input chunks processed.
 
-        Large calls commit in bounded sub-batches. If a later sub-batch fails after
+        With replace_source_file, replace one complete, nonempty source in one
+        transaction. Reject incomplete admission before removing any old rows.
+        Skip foreign SimHash matches without merging and return the accepted
+        count. If none qualify, leave the original source intact.
+        Ordinary calls commit in bounded sub-batches. If a later sub-batch fails after
         earlier sub-batches commit, the committed chunks are intentionally not
         replayed on retry; callers should retry the failed call with the same
         inputs to converge via the existing dedupe/replay-tolerant paths.
@@ -2632,8 +2786,24 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 continue
             valid_pairs.append((chunk, embedding))
             valid_inputs.append(input_index)
-        if not valid_pairs and rejected_error is not None:
+        if rejected_error is not None and (not valid_pairs or replace_source_file is not None):
             raise rejected_error
+        if replace_source_file is not None:
+            if (
+                not replace_source_file
+                or not valid_pairs
+                or any(chunk.get("source_file") != replace_source_file for chunk, _ in valid_pairs)
+            ):
+                raise ValueError("Replacement requires nonempty chunks from the specified source file")
+
+        def skip_foreign_match(cursor, candidate_id: str, mechanism: str | None = None) -> bool:
+            if not cursor.execute(
+                "SELECT 1 FROM chunks WHERE id = ? AND source_file IS NOT ?", (candidate_id, replace_source_file)
+            ).fetchone():
+                return False
+            if mechanism == "simhash":
+                return True
+            raise ValueError("Replacement conflicts with another source. Check the source ID and duplicate content.")
 
         def invalidate_upsert_caches() -> None:
             from .search_repo import clear_hybrid_search_cache
@@ -2643,7 +2813,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
 
         committed_any = False
         processed_count = 0
-        batch_size = _index_txn_batch_size()
+        skipped_duplicates = 0
+        batch_size = len(valid_pairs) if replace_source_file is not None else _index_txn_batch_size()
 
         def raise_if_deadline_exceeded() -> None:
             if deadline_monotonic is None or time.monotonic() < deadline_monotonic:
@@ -2697,8 +2868,41 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 try:
                     cursor.execute("BEGIN IMMEDIATE")
                     transaction_started = True
+                    if replace_source_file is not None:
+                        skipped_duplicates = 0
+                        old_ids = {
+                            row[0]
+                            for row in cursor.execute(
+                                "SELECT id FROM chunks WHERE source_file = ?", (replace_source_file,)
+                            )
+                        }
+                        if replace_source_file.startswith("youtube:"):
+                            # Positions are reused even when chapters change. Look up this video's
+                            # numeric IDs by primary key range (':' immediately follows '9').
+                            prefix = replace_source_file + ":"
+                            aliases = list(
+                                cursor.execute(
+                                    "SELECT old_chunk_id, canonical_chunk_id FROM chunk_id_alias "
+                                    "WHERE old_chunk_id >= ? AND old_chunk_id < ?",
+                                    (prefix + "0", prefix + ":"),
+                                )
+                            )
+                            incoming = {chunk["id"] for chunk, _ in sub_batch}
+                            for alias, target in aliases:
+                                if not alias[len(prefix) :].isdecimal():
+                                    continue
+                                if target in old_ids:
+                                    cursor.execute("DELETE FROM chunk_id_alias WHERE old_chunk_id = ?", (alias,))
+                                elif alias in incoming:
+                                    # A project change can bypass dedupe. Never shadow a foreign note.
+                                    skip_foreign_match(cursor, target)
+                        for old_id in old_ids:
+                            self._delete_chunk_vector(cursor, old_id)
+                        cursor.execute("DELETE FROM chunks WHERE source_file = ?", (replace_source_file,))
                     for chunk, embedding in sub_batch:
                         chunk_id = chunk["id"]
+                        if replace_source_file is not None:
+                            skip_foreign_match(cursor, chunk_id)
                         created_at = chunk.get("created_at") or datetime.now(timezone.utc).isoformat()
                         chunk = {
                             **chunk,
@@ -2720,11 +2924,17 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                                 content=chunk["content"],
                                 created_at=created_at,
                                 project=chunk.get("project"),
+                                alias_project=chunk.get("alias_project"),
                                 content_type=chunk.get("content_type"),
                                 hidden=is_hidden_source_class(chunk.get("source_class")),
                                 exclude_sources=("t3",),
                             )
                         if duplicate is not None:
+                            if replace_source_file is not None and skip_foreign_match(
+                                cursor, duplicate.canonical_chunk_id, duplicate.mechanism
+                            ):
+                                skipped_duplicates += 1
+                                continue
                             duplicate_row_exists = cursor.execute(
                                 "SELECT 1 FROM chunks WHERE id = ?", (chunk_id,)
                             ).fetchone()
@@ -2909,6 +3119,10 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                             self._delete_chunk_vector(cursor, chunk_id)
                         else:
                             self._upsert_chunk_vector(cursor, chunk_id, embedding)
+                    if skipped_duplicates == len(sub_batch):
+                        rollback_active_transaction()
+                        telemetry_span.finish("rollback")
+                        return 0
                     cursor.execute("COMMIT")
                     transaction_started = False
                     telemetry_span.finish("commit")
@@ -2951,7 +3165,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
 
         invalidate_upsert_caches()
 
-        return len(valid_pairs)
+        return len(valid_pairs) - skipped_duplicates
 
     def update_chunk(
         self,
@@ -3044,34 +3258,58 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         return True
 
     def supersede_chunk(self, old_chunk_id: str, new_chunk_id: str) -> bool:
-        """Mark old chunk as superseded by new chunk. Removes old from vector index."""
-        cursor = self.conn.cursor()
-        old_rows = list(cursor.execute("SELECT id FROM chunks WHERE id = ?", (old_chunk_id,)))
-        if not old_rows:
+        """Retire a note only for a distinct active replacement, preserving any outer transaction."""
+        from .archive_lifecycle import lifecycle_active_sql
+
+        if old_chunk_id == new_chunk_id:
             return False
-        new_rows = list(cursor.execute("SELECT id FROM chunks WHERE id = ?", (new_chunk_id,)))
-        if not new_rows:
-            return False
-        cursor.execute(
-            "UPDATE chunks SET superseded_by = ?, status = 'superseded' WHERE id = ?",
-            (new_chunk_id, old_chunk_id),
-        )
-        self._delete_chunk_vector(cursor, old_chunk_id)
+        current = "AND invalid_at IS NULL" if self._has_invalid_at else ""
+        # A replacement with any outgoing supersession edge is ineligible, including a path back.
+        # APSW nests a savepoint when pending_store already owns the transaction.
+        with self.conn:
+            cursor = self.conn.cursor()
+            replacement = cursor.execute("SELECT content FROM chunks WHERE id = ?", (new_chunk_id,)).fetchone()
+            if not replacement or not (replacement[0] or "").strip():
+                return False
+            changed = list(
+                cursor.execute(
+                    f"""UPDATE chunks SET superseded_by = ?1, status = 'superseded'
+                        WHERE id = ?2 AND {lifecycle_active_sql()}
+                        AND COALESCE(status, 'active') = 'active' {current} AND EXISTS (
+                            SELECT 1 FROM chunks WHERE id = ?1 AND {lifecycle_active_sql()}
+                            AND COALESCE(status, 'active') = 'active' {current}
+                        ) RETURNING id""",
+                    (new_chunk_id, old_chunk_id),
+                )
+            )
+            if not changed:
+                # A retry is a success without another write. Check on this same writer snapshot.
+                replay = cursor.execute(
+                    "SELECT 1 FROM chunks WHERE id = ? AND superseded_by = ?", (old_chunk_id, new_chunk_id)
+                ).fetchone()
+                return replay is not None
+            self._delete_chunk_vector(cursor, old_chunk_id)
         from .search_repo import clear_hybrid_search_cache
 
         clear_hybrid_search_cache(getattr(self, "db_path", None))
         self._invalidate_filtered_count_caches()
         return True
 
-    def get_chunk(self, chunk_id: str, *, include_archived: bool = False) -> Optional[Dict[str, Any]]:
+    def get_chunk(
+        self, chunk_id: str, *, include_archived: bool = False, include_invalid: bool = False
+    ) -> Optional[Dict[str, Any]]:
         """Get a single active chunk by ID.
 
         Soft-deleted chunks are hidden by default: archived, superseded, aggregated,
         or non-active status rows return None unless include_archived=True.
+        Invalidated rows stay hidden unless explicitly requested for a correction diagnostic.
         """
         read_conn = self._get_read_conn()
         cursor = read_conn.cursor()
-        chunk_id = resolve_chunk_id(read_conn, chunk_id)
+        from .pending_store import receipt_target
+
+        target = receipt_target(cursor, chunk_id)
+        chunk_id = target if target != chunk_id else resolve_chunk_id(read_conn, chunk_id)
         cols = {row[1] for row in cursor.execute("PRAGMA table_info(chunks)")}
 
         def col_or_null(name: str, alias: str | None = None) -> str:
@@ -3094,8 +3332,9 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         lifecycle_clauses = []
         if not include_archived:
             lifecycle_clauses.extend(lifecycle_active_clauses_present(cols))
-        if "invalid_at" in cols:
+        if "invalid_at" in cols and not include_invalid:
             lifecycle_clauses.append("invalid_at IS NULL")
+        invalid_column = f", {col_or_null('invalid_at')}" if include_invalid else ""
         lifecycle_filter = "".join(f" AND {clause}" for clause in lifecycle_clauses)
         rows = list(
             cursor.execute(
@@ -3107,7 +3346,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                       {col_or_null("archived_at")}, {archived_expr}, {status_expr},
                       {col_or_null("brick_id")}, {col_or_null("source_uri")},
                       {col_or_null("ingested_at")}, {col_or_null("topic_cluster")},
-                      {chunk_origin_expr}, {col_or_null("content_class")}
+                      {chunk_origin_expr}, {col_or_null("content_class")}, {col_or_null("source_class")}{invalid_column}
                FROM chunks WHERE id = ?
                {lifecycle_filter}
             """,
@@ -3140,6 +3379,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             "topic_cluster": r[19],
             "chunk_origin": r[20],
             "content_class": r[21],
+            "source_class": r[22],
+            **({"invalid_at": r[23]} if include_invalid else {}),
         }
 
     def resolve_chunk_id(self, chunk_id: str) -> str:
@@ -3194,6 +3435,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
     def close(self) -> None:
         """Close database connections."""
         try:
+            if hasattr(self, "_fts_readers"):
+                self._fts_readers.close()
             # Close thread-local read connection if it exists
             if hasattr(self, "_local"):
                 read_conn = getattr(self._local, "read_conn", None)
@@ -3211,3 +3454,28 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()
+
+
+@contextmanager
+def sole_writer_claim(db_path: str | Path):
+    """Hold the store's writer claim for a block that writes without a VectorStore.
+
+    Opens no database. Refused with WriterInUseError while anybody writes, this process
+    included: the block may use sqlite3, which must not meet an open APSW store. A store
+    opened inside the block shares the claim, and closing it leaves the claim in place.
+    """
+    claimant = VectorStore.__new__(VectorStore)
+    claimant._initialize_instance_state(Path(db_path).expanduser(), readonly=False, create_parent=False)
+    claimant._sole_writer = True
+    try:
+        claimant._acquire_writer_pidfile()
+        start_time = claimant._read_writer_pidfile_owner(claimant._writer_pidfile_path())[1]
+        claimant._writer_pidfile_claim.append(start_time)
+        yield
+    finally:
+        try:
+            claimant._release_writer_pidfile()
+        except BaseException:
+            # Ctrl-C during the release: finish it, or a living process keeps the claim.
+            claimant._release_writer_pidfile()
+            raise

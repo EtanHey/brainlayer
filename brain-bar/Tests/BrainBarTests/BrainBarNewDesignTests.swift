@@ -1238,7 +1238,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         XCTAssertNil(calm.status[.read], "the fixture has a poll heartbeat, not a measured successful read")
         XCTAssertEqual(calm.status[.queue]?.text, Say.empty, "R1.12 (F): Save queue says it is empty")
         XCTAssertEqual(calm.status[.mac]?.text, Say.keptNewest(3, NDFormat.ageText(4 * 3600)), "R1.5 change 8: the copies kept")
-        XCTAssertEqual(calm.status[.drive]?.text, Say.lastUpload(NDFormat.ageText(3 * 3600)), "Drive's newest upload of either kind")
+        XCTAssertEqual(calm.status[.drive]?.text, Say.databaseAgo(NDFormat.ageText(3 * 3600)), "the database copy, by name")
         XCTAssertEqual(calm.status[.jobs]?.text, Say.lastRunAgo(NDFormat.ageText(5 * 3600)))
         XCTAssertEqual(calm.status[.search]?.text, "99% searchable", "R1.12 (F): Search says how much is searchable")
         XCTAssertTrue(calm.status.values.allSatisfy { $0.severity == nil })
@@ -1350,7 +1350,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
                 XCTAssertEqual(NDButtonPolicy.filled(action), [.reconnectDrive, .connectDrive].contains(action.kind), name.rawValue)
             }
         }
-        XCTAssertEqual(r1(.twoFaults).items.first?.menuDetail, Say.lastDriveUpload(NDFormat.ageText(27 * 3600)))
+        XCTAssertEqual(r1(.twoFaults).items.first?.menuDetail, Say.lastDatabaseUpload(NDFormat.ageText(27 * 3600)))
         XCTAssertEqual(r1(.twoFaults).items.last?.title, "Nightly check-up failed 3 nights", "R1.12 (§ C): one wording")
     }
 
@@ -1365,7 +1365,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         XCTAssertEqual(count, 9, stripped)
         XCTAssertEqual(r1.menuRows.map(\.value), ["", Say.searchablePercent(99), Say.ago(NDFormat.ageText(4 * 3600)), Say.fine])
         let two = NDR1.make(Fixture.inputs(.twoFaults), NDModel.make(Fixture.inputs(.twoFaults)))
-        XCTAssertEqual(two.menuRows.map(\.value)[2], Say.driveAgo(NDFormat.ageText(27 * 3600)),
+        XCTAssertEqual(two.menuRows.map(\.value)[2], Say.databaseAgo(NDFormat.ageText(27 * 3600)),
                        "D7.3: the stale copy named, one number for one fact (as 'Nothing has uploaded for 27 h')")
         XCTAssertEqual(two.menuRows[2].tone, .fault)
         XCTAssertEqual(two.menuRows[3].value, Say.failed)
@@ -1602,7 +1602,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         let size = NSHostingController(rootView: NDHeadline(store: two, r1: two.r1).frame(width: 852))
             .sizeThatFits(in: CGSize(width: 852, height: 1000))
         XCTAssertEqual(size.height, NDType.headlineLine, accuracy: 1, "L27: one line; R1.12: the 24 pt headline on its 30 pt line")
-        XCTAssertEqual(two.r1.items.map(\.menuDetail), [Say.lastDriveUpload(NDFormat.ageText(27 * 3600)),
+        XCTAssertEqual(two.r1.items.map(\.menuDetail), [Say.lastDatabaseUpload(NDFormat.ageText(27 * 3600)),
                                                         Say.notCheckedSinceShort("Thursday")])
         XCTAssertNotEqual(NDPalette.menu, NDPalette.menuSelected, "a selected row's chart redraws in the selected colours")
         let pinned = BrainBarDesignFixture.makeNow(capturing: true, wall: Date(), pinned: "2026-11-16T02:24:30+02:00")
@@ -1933,7 +1933,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
     }
 
     /// Lead (1.3 brief): inside Kept safe, 16 pt between the two stations' text blocks and 12 pt from any text to the frame,
-    /// at their widest statuses (R1.5: "3 kept, newest 30 h ago" and "last upload 27 h ago", both Semibold).
+    /// at their widest statuses (R1.5: "3 kept, newest 30 h ago" and "sessions unchecked", both Semibold).
     func testKeptSafeTextKeepsItsSpacing() {
         let L = NDPipelineLayout.self
         func block(_ s: NDStation, _ widest: String) -> ClosedRange<CGFloat> {
@@ -1941,7 +1941,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
             return (L.point(s).x - half)...(L.point(s).x + half)
         }
         let mac = block(.mac, Say.keptNewest(3, NDFormat.ageText(30 * 3600)))
-        let drive = block(.drive, Say.lastUpload(NDFormat.ageText(27 * 3600)))
+        let drive = block(.drive, Say.sessionsUnconfirmed)
         XCTAssertGreaterThanOrEqual(drive.lowerBound - mac.upperBound, 16)
         XCTAssertGreaterThanOrEqual(mac.lowerBound - L.keptSafe.minX, 12)
         XCTAssertGreaterThanOrEqual(L.keptSafe.maxX - drive.upperBound, 12)
@@ -2221,7 +2221,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
                   let newest = store.inputs.capture.verdict?.checks.first(where: { $0.name == "backup_offsite" })?.ageS else { continue }
             let measure = NDFormat.ageText(newest)
             if r1.pipeline.treatment(.drive) != .fault {
-                XCTAssertEqual(r1.pipeline.status[.drive]?.text, Say.lastUpload(measure), "\(name.rawValue): the station")
+                XCTAssertEqual(r1.pipeline.status[.drive]?.text, Say.databaseAgo(measure), "\(name.rawValue): the station")
             }
             let lanes = NDBackupsPage(store: store).lanes(store.model)
             let driveLanes = lanes.filter { ["backup_offsite", "transcripts"].contains($0.id) }.map { plain($0.number.text) }
@@ -2231,7 +2231,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
                 let mac = store.inputs.capture.verdict?.checks.first { $0.name == "backup_local" }?.ageS ?? 0
                 XCTAssertEqual(row.value, Say.ago(NDFormat.ageText(max(mac, newest))), "\(name.rawValue): the Mac's or Drive's number")
             } else if r1.pipeline.condition(.drive) != .fine {
-                XCTAssertEqual(row.value, Say.driveAgo(measure), "\(name.rawValue): the dropdown names the same Drive age")
+                XCTAssertEqual(row.value, r1.pipeline.sessionsLine ?? Say.databaseAgo(measure), "\(name.rawValue): the dropdown names the same copy")
             }
             compared += 1
         }
@@ -2316,11 +2316,11 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         XCTAssertEqual(NDReadoutPlacement.origin(column: 300, barTop: 2, flips: false, size: size).y, NDReadoutPlacement.ceiling)
     }
 
-    /// R2A 3: Drive's status names what it measures (an upload); in backup-late the Mac copy's age stays the Mac's.
+    /// R2A 3: Drive's status names what it measures (the database copy in Drive); in backup-late the Mac copy's age stays the Mac's.
     func testR2A3DriveNamesWhatItMeasures() {
         let late = pipeline(.backupLate)
         XCTAssertEqual(late.status[.mac], .init(text: Say.keptNewest(2, NDFormat.ageText(30 * 3600)), severity: .orange))
-        XCTAssertTrue(late.status[.drive]?.text.hasPrefix("last upload ") == true, "Drive does not claim a fresh backup")
+        XCTAssertTrue(late.status[.drive]?.text.hasPrefix("database ") == true, "Drive does not claim a fresh backup")
         XCTAssertFalse(late.status[.drive]?.text.contains("backup") == true)
     }
 
@@ -2364,7 +2364,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         XCTAssertTrue(NDPipelineState.make(older).status[.read]?.text.hasPrefix("last read ") == true, "a read before the check: its time")
         // R1.12 (E2, replaces R1.7 item 5's dash): each station keeps its last-known value, as a clock time.
         XCTAssertTrue(stale.status[.mac]?.text.hasPrefix("3 kept, newest ") == true, stale.status[.mac]?.text ?? "nil")
-        XCTAssertTrue(stale.status[.drive]?.text.hasPrefix("last upload ") == true, stale.status[.drive]?.text ?? "nil")
+        XCTAssertTrue(stale.status[.drive]?.text.hasPrefix("database ") == true, stale.status[.drive]?.text ?? "nil")
         XCTAssertTrue(stale.status[.jobs]?.text.hasPrefix("last run ") == true, stale.status[.jobs]?.text ?? "nil")
     }
 
@@ -2715,13 +2715,13 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
             let p = NDPipelineState.make(i)
             guard p.condition(.drive) == .fine, !p.allUnconfirmed,
                   let db = i.capture.verdict?.checks.first(where: { $0.name == "backup_offsite" })?.ageS else { continue }
-            XCTAssertEqual(p.status[.drive]?.text, Say.lastUpload(NDFormat.ageText(db)), "\(name.rawValue)")
+            XCTAssertEqual(p.status[.drive]?.text, Say.databaseAgo(NDFormat.ageText(db)), "\(name.rawValue)")
         }
         let late = Fixture.inputs(.backupLate)
         let db = try XCTUnwrap(late.capture.verdict?.checks.first { $0.name == "backup_offsite" }?.ageS)
         XCTAssertEqual(db, 30 * 3600, "the fixture's database copy is as old as the late Mac copy")
         let r1 = NDR1.make(late, NDModel.make(late))
-        XCTAssertEqual(r1.pipeline.status[.drive]?.text, Say.lastUpload(NDFormat.ageText(db)))
+        XCTAssertEqual(r1.pipeline.status[.drive]?.text, Say.databaseAgo(NDFormat.ageText(db)))
         let store = NDStore(fixture: late, page: .overview)
         let rows = NDStationPopover.model(.drive, item: nil, late, store.model, r1.pipeline).rows
         XCTAssertEqual(rows.map(\.label), [Say.databaseCopy, Say.conversationsCopy], "the session files' age is a row")

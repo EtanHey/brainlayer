@@ -134,6 +134,26 @@ def test_brain_learn_git_ignores_parent_git_hook_env(tmp_path, monkeypatch):
     assert repos == {repo.name}
 
 
+def test_migration_only_weakens_literal_matches(tmp_path):
+    from brainlayer.git_learning import apply_migration_invalidation
+
+    store = VectorStore(tmp_path / "git.db")
+    cursor = store.conn.cursor()
+    for i, name in enumerate(("OLD_lib%", "oldXlib%", "old_library")):
+        for field in ("content", "commit_message", "tags"):
+            key = f"{i}-{field}"
+            values = {"content": "", "commit_message": "", "tags": "[]", field: name}
+            cursor.execute(
+                """INSERT INTO git_memories(id, commit_hash, repo, author, committed_at, memory_type,
+                   strength, content, commit_message, tags, affected_files)
+                   VALUES (?, ?, 'repo', 'test', 1, 'pattern', 1, ?, ?, ?, '[]')""",
+                (key, key, values["content"], values["commit_message"], values["tags"]),
+            )
+    count = apply_migration_invalidation(store, "repo", "abc", "replace old_lib% with new", 2)
+    assert count == 3
+    assert list(cursor.execute("SELECT strength FROM git_memories ORDER BY id")) == [(0.3,)] * 3 + [(1.0,)] * 6
+
+
 def test_migration_commit_weakens_old_pattern_refs_and_logs_event(tmp_path):
     from brainlayer.git_learning import apply_migration_invalidation
 

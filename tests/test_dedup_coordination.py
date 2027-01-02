@@ -217,17 +217,16 @@ class TestCoordFileIO:
         result = read_coord(session_id)
         assert result is None
 
-    def test_atomic_write(self, session_id):
-        """Verify no .tmp files are left behind."""
+    def test_atomic_write(self, session_id, tmp_path, monkeypatch):
+        """A successful write leaves no temporary files in the private directory."""
+        monkeypatch.setattr(dedup_coordination, "_COORD_DIR", str(tmp_path))
+        assert Path(coord_path(session_id)).parent == tmp_path
         data = {"injected_chunks": [], "injected_ids_set": [], "total_tokens_injected": 0}
-        write_coord(session_id, data)
+        assert write_coord(session_id, data)
+        assert read_coord(session_id) == data
 
-        # Check no .tmp files in the coordination directory matching our pattern
-        coord = coord_path(session_id)
-        dir_name = os.path.dirname(coord)
-        tmp_files = [f for f in os.listdir(dir_name) if f.endswith(".tmp") and "brainlayer" in f]
-        # Should be empty (atomic rename cleans up)
-        assert len(tmp_files) == 0
+        # mkstemp uses its default prefix, independent of the final filename.
+        assert [entry.name for entry in tmp_path.iterdir() if entry.name.endswith(".tmp")] == []
 
 
 # ── Chunk Registration ───────────────────────────────────────────────────────

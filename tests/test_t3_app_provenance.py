@@ -346,15 +346,15 @@ def test_watcher_retries_deferred_t3_codex_without_advancing_across_gap(
     assert watcher.registry.get(str(claude_source))[0] == len(claude_record)
     assert watcher.registry.get(str(codex_source))[0] == 0
     assert watcher._tailers[str(codex_source)].offset == 555
-    assert [entry["_line_end_offset"] for entry in watcher.indexer._buffer] == [555]
+    assert [entry["_line_end_offset"] for entry in watcher.indexer._deferred] == [555]
 
     with codex_source.open("ab") as handle:
         handle.write(later_codex_record)
 
-    assert watcher.poll_once() == 1
+    assert watcher.poll_once() == 0
     assert watcher.registry.get(str(codex_source))[0] == 0
-    assert watcher._tailers[str(codex_source)].offset == 747
-    assert [entry["_line_end_offset"] for entry in watcher.indexer._buffer] == [555, 747]
+    assert watcher._tailers[str(codex_source)].offset == 555
+    assert [entry["_line_end_offset"] for entry in watcher.indexer._deferred] == [555]
 
     with closing(sqlite3.connect(state_db)) as conn:
         conn.execute(
@@ -378,6 +378,8 @@ def test_watcher_retries_deferred_t3_codex_without_advancing_across_gap(
         conn.commit()
 
     assert watcher.poll_once() == 0
+    assert watcher.registry.get(str(codex_source))[0] == 555
+    assert watcher.poll_once() == 1
     codex_events = sorted(
         (event for event in queued_events() if event["source_file"] == str(codex_source)),
         key=lambda event: int(event["source_end_offset"]),

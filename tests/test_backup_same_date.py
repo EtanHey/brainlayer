@@ -5,12 +5,14 @@
 
 import datetime as dt
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from brainlayer import backup_daily as backup
 from brainlayer import health_verdict as hv
+from tests.test_weekly_local_gate import stub_snapshot_space
 from tests.test_weekly_local_gate_r2 import local_clock  # noqa: F401
 
 
@@ -29,6 +31,7 @@ def same_date(tmp_path, monkeypatch, local_clock):
     receipt = dict(
         db=str(db),
         snapshot=str(archive),
+        sentinel_snapshot_chunks=1,
         snapshot_created_at=created.isoformat(),
         attempted_at=created.isoformat(),
         machine_id="test-machine",
@@ -55,6 +58,43 @@ def same_date(tmp_path, monkeypatch, local_clock):
     monkeypatch.setattr(backup, "get_drive_credentials", lambda: probes.append("credentials") or object())
     monkeypatch.setattr(backup, "create_sqlite_backup_artifact", lambda *a, **kw: pytest.fail("new snapshot"))
     return SimpleNamespace(db=db, staging=staging, archive=archive, log=log, receipt=receipt, now=now, probes=probes)
+
+
+@pytest.mark.parametrize("copy", ["missing", "changed", "intact"])
+def test_selected_upload_without_drive_identity(same_date, monkeypatch, copy):
+    lane = same_date
+    backup._append_json_log(lane.log, dict(lane.receipt, drive_file=None))
+    before = lane.log.read_bytes()
+    monkeypatch.setenv("BRAINLAYER_BACKUP_UPLOAD_SNAPSHOT", lane.archive.name)
+    monkeypatch.setenv("BRAINLAYER_BACKUP_UPLOAD_SHA256", lane.receipt["local_artifact"]["sha256"])
+    monkeypatch.setattr(backup, "build_drive_service", lambda: object())
+    monkeypatch.setattr(backup, "ensure_drive_folder_chain", lambda *a: "folder")
+    monkeypatch.setattr(backup, "assert_drive_folder_owned_by_machine", lambda *a, **kw: None)
+    monkeypatch.setattr(backup, "verify_drive_upload", lambda *a, **kw: None)
+    monkeypatch.setattr(backup, "verify_sqlite_backup_artifact", lambda *a, **kw: {"verified": True})
+    uploads = []
+
+    def upload(path, *args, **kwargs):
+        uploads.append(path.read_bytes())
+        return {"id": "new-copy", "name": path.name}
+
+    monkeypatch.setattr(backup, "upload_file_to_drive_raw", upload)
+    args = dict(db_path=lane.db, staging_dir=lane.staging, log_path=lane.log, phase="upload")
+    if copy == "intact":
+        result = backup.run_backup(**args)
+        assert uploads == [b"verified archive"]
+        assert result["verified"] and result["drive_file"]["id"] == "new-copy"
+        assert backup.run_backup(**args)["upload_state"] == "nothing_pending"
+        assert len(uploads) == 1
+    else:
+        if copy == "missing":
+            lane.archive.unlink()
+        else:
+            lane.archive.write_bytes(b"modified archive")
+        with pytest.raises(RuntimeError, match="Selected recovery snapshot is no longer pending or intact"):
+            backup.run_backup(**args)
+        assert uploads == []
+    assert lane.log.read_bytes().startswith(before)
 
 
 @pytest.mark.parametrize("case", ["verified", "no-pin", "missing", "changed", "mismatch", "unverified", "foreign"])
@@ -271,7 +311,7 @@ def test_same_date_verified_archive_reused(tmp_path, monkeypatch, capsys, phase,
     from brainlayer import backup_heavy_gate, job_alerts
 
     monkeypatch.setattr(backup_heavy_gate, "backup_heavy_gate", lambda **kw: nullcontext())
-    monkeypatch.setattr(backup_heavy_gate, "expected_phase_seconds", lambda: 1)
+    monkeypatch.setattr(backup_heavy_gate, "expected_phase_seconds", lambda phase=None: 1)
 
     alerts = []
     monkeypatch.delenv(backup.BACKUP_SUPERVISED_CHILD_ENV, raising=False)
@@ -280,6 +320,12 @@ def test_same_date_verified_archive_reused(tmp_path, monkeypatch, capsys, phase,
     before = log.read_bytes()
     assert backup.main() == 0
     assert alerts == [None]
+    if phase == "snapshot" and proof == "drive":
+        result = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert result["message"] == "already backed up today"
+        assert log.read_bytes() == before
+        assert probes == []
+        return
     if phase == "upload":
         result = json.loads(capsys.readouterr().out.splitlines()[-1])
         assert result["upload_state"] == "nothing_pending"
@@ -316,6 +362,51 @@ def test_unverified_same_date_file_blocks_without_overwrite(tmp_path, monkeypatc
     assert archive.read_bytes() == b"partial"
 
 
+@pytest.mark.parametrize("found_by", ["snapshot", "upload"])
+def test_damaged_same_day_archive_stays_and_blocks_a_second_snapshot(tmp_path, monkeypatch, found_by):
+    import sqlite3
+
+    from tests.test_backup_daily import _create_source_db
+
+    db, staging, log = tmp_path / "source.db", tmp_path / "backups", tmp_path / "receipt.jsonl"
+    stub_snapshot_space(monkeypatch)
+    _create_source_db(db, chunk_count=1)
+    monkeypatch.setenv("BRAINLAYER_MACHINE_ID", "test-machine")
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(tmp_path / "alerts.json"))
+    monkeypatch.setattr(backup, "_brainbar_writer_started_at", lambda *a: 0)
+
+    def vacuum(target, **kwargs):
+        with sqlite3.connect(db) as conn:
+            conn.execute("VACUUM INTO ?", (str(target),))
+
+    monkeypatch.setattr(backup, "request_brainbar_vacuum_into", vacuum)
+    args = dict(db_path=db, staging_dir=staging, log_path=log)
+    archive = Path(backup.run_backup(**args, phase="snapshot")["snapshot"])
+    damaged = bytes(byte ^ 1 for byte in archive.read_bytes())
+    archive.write_bytes(damaged)
+    if found_by == "upload":
+        assert backup.run_backup(**args, phase="upload")["upload_state"] == "nothing_pending"
+    refusal = backup.BackupTargetConflictError if found_by == "upload" else backup.RetainedStalledBackupConflictError
+    with pytest.raises(refusal):
+        backup.run_backup(**args, phase="snapshot")
+    assert archive.read_bytes() == damaged
+    assert [path.name for path in staging.iterdir() if path.name.startswith(archive.name[:10])] == [archive.name]
+
+
+@pytest.mark.parametrize("place", ["drive_folder", "machine_id"])
+def test_snapshot_for_another_place_gets_no_receipt_for_this_one(same_date, place):
+    lane = same_date
+    backup._append_json_log(lane.log, lane.receipt | {place: "earlier", "uploaded": False, "verified": False})
+    before = lane.log.read_bytes()
+    result = backup.run_backup(db_path=lane.db, staging_dir=lane.staging, log_path=lane.log, phase="snapshot")
+    assert result[place] == "earlier" and result["status"] == "reused"
+    assert lane.log.read_bytes() == before
+    assert {row[place] for row in backup._read_backup_receipts(lane.log)} == {"earlier"}
+    context = {key: lane.receipt[key] for key in ("db", "machine_id", "drive_folder", "backup_log_provenance")}
+    assert backup._local_upload_receipt(lane.log, context, lane.staging) is None
+    assert lane.archive.read_bytes() == b"verified archive"
+
+
 @pytest.mark.parametrize("damage", [b"{torn\n", b"\xff\n"])
 def test_weekly_local_gate_rejects_damage_after_valid_receipt(same_date, damage):
     lane = same_date
@@ -324,3 +415,100 @@ def test_weekly_local_gate_rejects_damage_after_valid_receipt(same_date, damage)
     with lane.log.open("ab") as handle:
         handle.write(damage)
     assert backup._recent_local_verified_backup(lane.log, lane.db, now=lane.now, max_age_hours=6) is None
+
+
+def test_early_verified_snapshot_is_done_after_staging_handoff(same_date, monkeypatch):
+    """The other process publishes its proof only after our first flock attempt."""
+    import subprocess
+    import sys
+
+    lane = same_date
+    early = lane.now.replace(hour=1, minute=43).isoformat()
+    proof = dict(lane.receipt, snapshot_created_at=early, attempted_at=early)
+    child = """
+import fcntl, sys
+with open(sys.argv[1], "a+b") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    print("locked", flush=True)
+    proof = input()
+    with open(sys.argv[2], "w") as journal:
+        print(proof, file=journal)
+"""
+    before = lane.archive.stat()
+    lock = lane.staging / ".backup.lock"
+    lock.write_text("previous start")
+    with subprocess.Popen(
+        [sys.executable, "-c", child, str(lane.staging / ".backup.lock"), str(lane.log)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as writer:
+        assert writer.stdout.readline().strip() == "locked"
+
+        def handoff(seconds):
+            writer.communicate(json.dumps(proof) + "\n", timeout=5)
+            assert writer.returncode == 0
+
+        monkeypatch.setattr(backup, "time", SimpleNamespace(monotonic=backup.time.monotonic, sleep=handoff))
+        result = backup.run_backup(db_path=lane.db, staging_dir=lane.staging, log_path=lane.log, phase="snapshot")
+    assert result["verified"] and result["message"] == "already backed up today"
+    assert lane.log.read_text() == json.dumps(proof) + "\n"
+    assert lock.read_text() == "previous start"
+    assert lane.archive.stat() == before
+    assert lane.probes == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"machine_id": "another"},
+        {"drive_folder": "another"},
+        {"db": "another"},
+        {"backup_log_provenance": "fixture"},
+        {"drive_md5_match": False},
+        {"snapshot_created_at": "2026-11-01T23:59:59+00:00"},
+    ],
+)
+def test_snapshot_rejects_unmatched_drive_receipt(same_date, monkeypatch, change):
+    lane = same_date
+    backup._append_json_log(lane.log, lane.receipt)
+    backup._append_json_log(lane.log, lane.receipt | change)
+
+    def conflict(*args, **kwargs):
+        raise backup.BackupTargetConflictError("Retaining existing archive without reuse proof")
+
+    monkeypatch.setattr(backup, "create_sqlite_backup_artifact", conflict)
+    with pytest.raises(backup.BackupTargetConflictError):
+        backup.run_backup(db_path=lane.db, staging_dir=lane.staging, log_path=lane.log, phase="snapshot")
+    assert lane.archive.read_bytes() == b"verified archive"
+
+
+@pytest.mark.parametrize("damage", [b"verified", b"verified archivX"], ids=["cut-short", "same-size"])
+def test_damaged_archive_with_drive_receipt_is_not_a_backup_today(same_date, monkeypatch, damage):
+    lane = same_date
+    early = (lane.now - dt.timedelta(hours=8)).isoformat()
+    backup._append_json_log(lane.log, lane.receipt | dict(snapshot_created_at=early, attempted_at=early))
+    lane.archive.write_bytes(damage)
+
+    def conflict(*args, **kwargs):
+        raise backup.BackupTargetConflictError("Retaining existing archive without reuse proof")
+
+    monkeypatch.setattr(backup, "create_sqlite_backup_artifact", conflict)
+    with pytest.raises(backup.BackupTargetConflictError):
+        backup.run_backup(db_path=lane.db, staging_dir=lane.staging, log_path=lane.log, phase="snapshot")
+    assert lane.archive.read_bytes() == damage
+
+
+def test_new_snapshot_records_its_start(same_date, monkeypatch):
+    lane = same_date
+    lock = lane.staging / ".backup.lock"
+    lock.write_text("previous start")
+
+    def started(*args, **kwargs):
+        assert dt.datetime.fromisoformat(lock.read_text().strip()) == lane.now
+        raise RuntimeError("start seen")
+
+    lane.archive.unlink()
+    monkeypatch.setattr(backup, "create_sqlite_backup_artifact", started)
+    with pytest.raises(RuntimeError, match="start seen"):
+        backup.run_backup(db_path=lane.db, staging_dir=lane.staging, log_path=lane.log, phase="snapshot")

@@ -8,6 +8,8 @@ To make something public, copy from storage into the git repo.
 from pathlib import Path
 from typing import Optional
 
+from .paths import mkdir_runtime_directory
+
 DEFAULT_BASE_DIR = Path.home() / ".local" / "share" / "brainlayer" / "storage"
 
 
@@ -16,7 +18,7 @@ class BrainStorage:
 
     def __init__(self, base_dir: Optional[Path] = None):
         self.base_dir = Path(base_dir) if base_dir else DEFAULT_BASE_DIR
-        self.base_dir.mkdir(parents=True, exist_ok=True)
+        mkdir_runtime_directory(self.base_dir)
 
     def _safe_path(self, *parts: str) -> Path:
         """Resolve a path and verify it stays within base_dir."""

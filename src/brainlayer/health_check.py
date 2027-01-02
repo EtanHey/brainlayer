@@ -10,17 +10,20 @@ import re
 import shlex
 import socket
 import sqlite3
+import stat
 import subprocess
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
-from . import session_coverage
+from . import backup_vacuum, session_coverage
 from .agent_census import ps_process_starts, unindexed_agents
 from .drain_liveness import (
     DEFAULT_DRAIN_LIVENESS_STALE_SECONDS,
@@ -39,16 +42,18 @@ from .launchd_primitive import (
     is_launchd_label_loaded,
     launchd_target,
 )
-from .paths import get_db_path, resolve_t3_health_path
+from .paths import get_db_path, mkdir_runtime_directory, resolve_t3_health_path
 from .pause import (
     DEFAULT_PAUSE_SENTINEL_PATH,
     pause_applies_to_label,
+    pause_lock,
     pause_sentinel_state,
     queue_contains_only_enrichment,
 )
 from .retired_services import LEGACY_ENRICHMENT_HOLD_LABEL, RETIRED_ENRICHMENT_LABELS
 from .search_response import search_result_count
-from .socket_hygiene import refuse_production_brainbar_socket
+from .socket_hygiene import refuse_production_brainbar_socket, require_same_user
+from .sqlite_uri import readonly_uri
 from .watcher import default_watch_roots
 
 DEFAULT_SOCKET_PATH = Path("/tmp/brainbar.sock")
@@ -68,6 +73,8 @@ DEFAULT_HEAL_CIRCUIT_BREAKER_LIMIT = 3
 # macOS memory pressure: 1 normal, 2 warning, 4 critical (the signal the fleet's heavy-job gate reads).
 MEMORY_PRESSURE_SYSCTL = "kern.memorystatus_vm_pressure_level"
 HEAL_BACKOFF_MEMORY_PRESSURE_LEVEL = 2
+# Faults that a missing store causes by itself.
+STORE_DEPENDENT_HEALS = frozenset({"brain_search_canary_failed", "drain_no_progress", "queue_backed_up"})
 DEFAULT_MAX_DURATION_SECONDS = 45.0
 # Kept in sync with MCPRouter.defaultHybridSearchBudget by a cross-language test.
 HYBRID_SEARCH_BUDGET_SECONDS = 6.0
@@ -219,6 +226,8 @@ class HealthCheckConfig:
         )
     )
 
+    private_projects: bool = False
+
     def __post_init__(self) -> None:
         self.t3_health_path = resolve_t3_health_path(self.db_path, self.t3_health_path)
 
@@ -285,12 +294,16 @@ class HealthCheckResult:
     jsonl_backup: JsonlBackupHealth | None = None
     session_coverage: dict[str, Any] | None = None  # the backup job's last measurement; None: none yet
     session_coverage_notes: list[str] = field(default_factory=list)  # shown, but not a fault
+    project_name_note: str | None = None
+    private_project_names: list[str] = field(default_factory=list)
+    fast_search_note: str | None = None  # shown, but not a fault: an issue would hold a tripped heal for months
     unindexed_agents: list[str] | None = None  # found this check; None: the process table was not read
     agent_census_incomplete: list[str] = field(default_factory=list)  # agents not measured this check
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload.pop("canary_latency_seconds")
+        payload.pop("private_project_names")
         return payload
 
 
@@ -339,6 +352,72 @@ def _launchd_label_loaded(label: str, command_runner: CommandRunner) -> bool | N
     if label in RETIRED_ENRICHMENT_LABELS:
         return None
     return is_launchd_label_loaded(label, command_runner=command_runner)
+
+
+@dataclass
+class _HealCommands:
+    """Fence only mutations, including those issued by recovery and the job scan."""
+
+    runner: CommandRunner
+    config: HealthCheckConfig
+    result: HealthCheckResult
+    now_fn: Callable[[], datetime]
+    deferred: set[str] = field(default_factory=set)
+
+    def __call__(self, args: list[str], *, label: str | None = None) -> Any:
+        if args[:2] == ["kill", "-TERM"]:
+            label = self.config.brainbar_daemon_label
+        elif args[0] == "launchctl" and args[1] in {"bootstrap", "kickstart", "enable"}:
+            # Recovery uses <label>.plist. The direct bootstrap supplies its label
+            # explicitly because the CLI accepts arbitrary plist filenames.
+            if label is None:
+                label = Path(args[-1]).name
+                if args[1] == "bootstrap":
+                    label = label.removesuffix(".plist")
+        else:
+            return self.runner(args)
+
+        if label not in self.deferred:
+            path = self.config.pause_sentinel_path.expanduser()
+            with ExitStack() as lock:
+                try:
+                    mkdir_runtime_directory(path.parent)
+                    lock.enter_context(pause_lock(path, blocking=False))
+                    payload, active, _ = pause_sentinel_state(path, self.now_fn(), strict=True)
+                except BlockingIOError:
+                    reason = "pause_lock_busy"
+                except (OSError, ValueError):
+                    reason = "pause_unreadable"
+                else:
+                    if not (active and pause_applies_to_label(payload, label)):
+                        return self._start(label, args)
+                    reason = "paused"
+            self.deferred.add(label)
+            self.result.actions.append(f"heal_backoff:{label}:{reason}")
+        if args[1] in {"enable", "bootstrap"}:
+            # Recovery must keep its journal. A deferred start is not evidence
+            # that the plist was removed, even when it is missing on disk.
+            raise LaunchdVerificationError(
+                "heal deferred until next check", label=label, target=_launchd_target(label), reason="pause_hold"
+            )
+        return SimpleNamespace(returncode=75)  # No child was launched.
+
+    def _start(self, label: str, args: list[str]) -> Any:
+        from .supervisor_adapters import SupervisorCommands
+
+        if args[1] == "bootstrap" and isinstance(self.runner, SupervisorCommands) and label in self.runner.aliases:
+            # An automatic bootstrap must never become a supervisor 'resume'.
+            # Only 'restart' checks for a concurrent pause inside the supervisor.
+            target = _launchd_target(label)
+            outcome = self.runner(["launchctl", "kickstart", "-k", target])
+            if outcome.returncode:
+                # A paused component still prints as loaded. That cannot turn
+                # a refused restart into a successful bootstrap.
+                raise LaunchdVerificationError(
+                    "supervisor restart refused", label=label, target=target, reason="restart_failed"
+                )
+            return outcome
+        return self.runner(args)
 
 
 def _kickstart(label: str, command_runner: CommandRunner) -> str:
@@ -403,7 +482,10 @@ def _bootstrap_if_absent(label: str, plist_path: Path, command_runner: CommandRu
     if loaded is None:
         return f"launchctl-unavailable:{label}"
     try:
-        install_and_verify_launchagent(label, plist_path, command_runner=command_runner)
+        # The job was absent. A bootout here could stop a just-resumed job or
+        # create a supervisor pause that the automatic restart must not undo.
+        start = partial(command_runner, label=label) if isinstance(command_runner, _HealCommands) else command_runner
+        install_and_verify_launchagent(label, plist_path, command_runner=start, bootout_existing=False)
         return f"bootstrap:{label}"
     except LaunchdLabelDisabledError:
         return f"disabled:{label}"
@@ -635,7 +717,7 @@ def _read_only_count(
     deadline_at: float | None = None,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> int:
-    uri = f"file:{db_path.expanduser()}?mode=ro"
+    uri = readonly_uri(db_path.expanduser())
     conn = sqlite3.connect(uri, uri=True, timeout=5)
     try:
         conn.execute("PRAGMA query_only = ON")
@@ -700,7 +782,7 @@ def sample_missing_embeddings(
     complete = False
     if monotonic_fn() >= deadline_at:
         return MissingEmbeddingScan(cursor=cursor, reason="time_limit")
-    conn = sqlite3.connect(f"file:{db_path.expanduser()}?mode=ro", uri=True, timeout=0.05)
+    conn = sqlite3.connect(readonly_uri(db_path.expanduser()), uri=True, timeout=0.05)
     try:
         conn.execute("PRAGMA query_only = ON")
         conn.set_progress_handler(stop, 100)
@@ -738,6 +820,63 @@ def sample_missing_embeddings(
         age_seconds=max(0, monotonic_fn() - started) if measured else None,
         reason=reason,
     )
+
+
+_ODD_PROJECT = re.compile(r"^-?(?:Users|home)-|--worktrees-|^t3-[0-9a-fA-F]{8}(?:-|$)|^\d{4}-\d{2}-\d{2}[-_ ].|/")
+
+
+def project_note(db_path, state, now, *, private=False, deadline, clock=time.monotonic):
+    """Cache only counts across scheduled ticks. A private local request reads names afresh."""
+    day = now.astimezone(UTC).date().isoformat()
+    cached = state.get("project_counts")
+    if not private and isinstance(cached, dict) and cached.get("day") == day:
+        return cached.get("note"), []
+    unavailable = "Unusual projects in 24h: unavailable"
+    if clock() >= deadline:
+        return unavailable, []
+    try:
+        conn = sqlite3.connect(readonly_uri(db_path.expanduser()), uri=True, timeout=0.05)
+        try:
+            conn.set_progress_handler(lambda: int(clock() >= deadline), 1000)
+            start = now.astimezone(UTC) - timedelta(days=1)
+            rows = conn.execute(
+                """SELECT project, count(*) FROM chunks INDEXED BY idx_chunks_created
+                   WHERE created_at >= ? AND julianday(created_at) BETWEEN julianday(?) AND julianday(?)
+                   AND project IS NOT NULL GROUP BY project""",
+                (start.date().isoformat(), start.isoformat(), now.isoformat()),
+            )
+            odd = {name: count for name, count in rows if isinstance(name, str) and _ODD_PROJECT.search(name)}
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return unavailable, []
+    note = f"Unusual projects in 24h: {len(odd)} names, {sum(odd.values())} notes"
+    state["project_counts"] = {"day": day, "note": note}
+    return note, sorted(odd) if private else []
+
+
+def _fast_search_note(
+    db_path: Path, *, deadline_at: float, monotonic_fn: Callable[[], float] = time.monotonic
+) -> str | None:
+    """Advisory: about half a second before the canary's reserve, plus at most one 50 ms lock wait."""
+    from .flat_binary import limit_note
+
+    unknown = "Could not check how full fast search is: "
+    deadline_at = min(deadline_at, monotonic_fn() + 0.5)
+    if monotonic_fn() >= deadline_at:
+        return unknown + "no time left in this check."
+    try:
+        conn = sqlite3.connect(readonly_uri(db_path.expanduser()), uri=True, timeout=0.05)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            conn.set_progress_handler(lambda: int(monotonic_fn() >= deadline_at), 100)
+            return limit_note(conn)
+        finally:
+            conn.close()
+    except Exception as exc:
+        if isinstance(exc, sqlite3.OperationalError) and "interrupted" in str(exc).lower():
+            return unknown + "no time left in this check."
+        return f"{unknown}{exc}"
 
 
 def _hotlane_progress_sample(state: dict[str, Any], count: int | None, now: datetime) -> tuple[bool, bool]:
@@ -784,7 +923,7 @@ def _load_state(path: Path) -> dict[str, Any]:
 
 def _write_state(path: Path, payload: dict[str, Any]) -> None:
     resolved = path.expanduser()
-    resolved.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(resolved.parent)
     tmp = resolved.with_name(f".{resolved.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, resolved)
@@ -798,6 +937,8 @@ def send_brainbar_search_canary(socket_path: Path, query: str, timeout_seconds: 
         "params": {
             "name": "brain_search",
             "arguments": {"query": query, "num_results": 1},
+            # Not an agent's question, also with a --canary-query of its own.
+            "_meta": {"brainlayer/unrecorded": True, "brainlayer/timing": True},
         },
     }
     return _brainbar_request(socket_path, request, timeout_seconds)
@@ -807,8 +948,10 @@ def _brainbar_request(socket_path: Path, request: dict[str, Any], timeout_second
     payload = json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout_seconds)
-        refuse_production_brainbar_socket(socket_path.expanduser())
-        client.connect(str(socket_path.expanduser()))
+        target = str(socket_path.expanduser())
+        refuse_production_brainbar_socket(target)
+        client.connect(target)
+        require_same_user(client, target)
         client.sendall(payload)
         data = b""
         while not data.endswith(b"\n"):
@@ -819,6 +962,25 @@ def _brainbar_request(socket_path: Path, request: dict[str, Any], timeout_second
     if not data:
         raise RuntimeError(f"BrainBar socket closed without response: {socket_path}")
     return json.loads(data.decode("utf-8"))
+
+
+def _backup_in_progress(config: HealthCheckConfig) -> bool:
+    if not backup_vacuum.client_copying(config.backup_staging_dir):
+        return False
+    request = {"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}}
+    try:
+        response = _brainbar_request(config.socket_path, request, config.socket_timeout_seconds)
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if not isinstance(response, dict) or response.get("id") != 3 or "error" in response:
+        return False
+    result = response.get("result")
+    info = result.get("serverInfo") if isinstance(result, dict) else None
+    return (
+        isinstance(info, dict)
+        and info.get("backupSnapshotInProgress") is True
+        and backup_vacuum.client_copying(config.backup_staging_dir)
+    )
 
 
 def _brainbar_answers_ping(socket_path: Path, timeout_seconds: float) -> bool:
@@ -920,6 +1082,21 @@ def _canary_embed_failure(text: str, result: Any = None) -> str | None:
     return match.group(1) if match else None
 
 
+def _canary_helper_streak(state: dict[str, Any], route: Any) -> int:
+    """Return the streak only on an error. Warmup and unknown routes give no evidence."""
+    if not isinstance(route, dict):
+        return 0
+    server, reason = route.get("s"), route.get("why")
+    if server == "h" or (server == "l" and reason in ("empty_results", "helper_no_limits")):
+        state.pop("canary_helper_failures", None)
+    elif server == "l" and reason == "helper_error":
+        previous = state.get("canary_helper_failures")
+        failures = 1 + (max(0, previous) if type(previous) is int else 0)
+        state["canary_helper_failures"] = failures
+        return failures
+    return 0
+
+
 def _canary_count(text: str, result: Any = None) -> int | None:
     # structuredContent or counted ``- ID:`` rows (#1069); the old unanchored ``N of M shown``
     # match missed every compact answer and could read a header quoted inside a preview.
@@ -968,6 +1145,32 @@ def _heal_notification_message(action: str, issue_code: str, details: dict[str, 
     return f"{action} for {issue_code}"
 
 
+@dataclass(frozen=True)
+class _StoreHold:
+    reason: str
+    message: str
+
+
+def _store_hold(path: Path) -> _StoreHold | None:
+    # is_file() can hide permission errors as absence. Keep the error kind without the private path.
+    try:
+        mode = path.expanduser().stat().st_mode
+    except FileNotFoundError:
+        return _StoreHold(
+            "store_missing",
+            "the store file is missing; BrainBar is not restarted, because it would start an empty one.",
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        return _StoreHold(
+            "store_inaccessible",
+            f"BrainBar is not restarted because the store could not be checked ({type(exc).__name__}).",
+        )
+    if stat.S_ISREG(mode):
+        return None
+    kind = "a folder" if stat.S_ISDIR(mode) else "a special file"
+    return _StoreHold("store_not_file", f"BrainBar is not restarted because the store path points to {kind}.")
+
+
 def _apply_heals(
     *,
     result: HealthCheckResult,
@@ -975,6 +1178,7 @@ def _apply_heals(
     issue_details: dict[str, dict[str, Any]] | None = None,
     previous_failures: dict[str, int],
     previous_tripped: set[str],
+    store_hold: _StoreHold | None = None,
     config: HealthCheckConfig,
     command_runner: CommandRunner,
 ) -> tuple[dict[str, int], set[str]]:
@@ -985,23 +1189,17 @@ def _apply_heals(
         if label in brainbar_labels and any(issue.code == code for issue in result.issues)
     }
     with _brainbar_heal_custody(config.heal and bool(held_keys)) as acquired:
-        failures, tripped = _apply_heals_with_custody(
+        return _apply_heals_with_custody(
             result=result,
-            issue_labels={
-                code: value
-                for code, value in issue_labels.items()
-                if acquired or _heal_key(value[0], code) not in held_keys
-            },
+            issue_labels=issue_labels,
+            update_holds=held_keys if not acquired else set(),
             issue_details=issue_details,
             previous_failures=previous_failures,
             previous_tripped=previous_tripped,
+            store_hold=store_hold,
             config=config,
             command_runner=command_runner,
         )
-        if not acquired:
-            # A deliberate update hold is not a failed heal and never consumes the breaker.
-            failures.update({key: previous_failures[key] for key in held_keys if key in previous_failures})
-        return failures, tripped
 
 
 @contextmanager
@@ -1036,9 +1234,11 @@ def _apply_heals_with_custody(
     *,
     result: HealthCheckResult,
     issue_labels: dict[str, tuple[str, Path]],
+    update_holds: set[str] | None = None,
     issue_details: dict[str, dict[str, Any]] | None = None,
     previous_failures: dict[str, int],
     previous_tripped: set[str],
+    store_hold: _StoreHold | None = None,
     config: HealthCheckConfig,
     command_runner: CommandRunner,
 ) -> tuple[dict[str, int], set[str]]:
@@ -1046,16 +1246,6 @@ def _apply_heals_with_custody(
     current_issue_codes = {issue.code for issue in result.issues}
     heal_failures: dict[str, int] = {}
     tripped = set(previous_tripped)
-    for issue_code, (label, _plist_path) in issue_labels.items():
-        if issue_code in current_issue_codes:
-            key = _heal_key(label, issue_code)
-            heal_failures[key] = previous_failures.get(key, 0) + 1
-        else:
-            tripped.discard(_heal_key(label, issue_code))
-    if not config.heal:
-        return heal_failures, tripped
-    threshold = max(1, config.heal_min_consecutive_failures)
-    breaker_limit = max(threshold, config.heal_circuit_breaker_limit)
     bootstrap_issue_codes = {
         "watch_unloaded",
         "drain_unloaded",
@@ -1063,6 +1253,26 @@ def _apply_heals_with_custody(
         "hotlane_unloaded",
         "observability_unloaded",
     }
+    for issue_code, (label, _plist_path) in issue_labels.items():
+        if issue_code in current_issue_codes:
+            key = _heal_key(label, issue_code)
+            heal_failures[key] = previous_failures.get(key, 0) + 1
+            # A missing label can end the count without clearing its trip. A new restart
+            # episode must pass the safety checks again. Custody holds freeze the budget.
+            if (
+                key not in previous_failures
+                and issue_code not in bootstrap_issue_codes
+                and not (update_holds and key in update_holds)
+            ):
+                tripped.discard(key)
+        else:
+            tripped.discard(_heal_key(label, issue_code))
+    if not config.heal:
+        return heal_failures, tripped
+    if not isinstance(command_runner, _HealCommands):
+        command_runner = _HealCommands(command_runner, config, result, lambda: datetime.now(UTC))
+    threshold = max(1, config.heal_min_consecutive_failures)
+    breaker_limit = max(threshold, config.heal_circuit_breaker_limit)
     for issue_code, (label, plist_path) in issue_labels.items():
         if label in RETIRED_ENRICHMENT_LABELS:
             continue
@@ -1071,6 +1281,30 @@ def _apply_heals_with_custody(
         details = issue_details.get(issue_code, {})
         heal_context: dict[str, Any] = {}
         recycle_helper = False
+        needs_store = consecutive_failures and issue_code in STORE_DEPENDENT_HEALS
+        if needs_store and store_hold is None:
+            # The store may have disappeared during the canary. Never release a hold within this check.
+            store_hold = _store_hold(config.db_path)
+        if needs_store and store_hold is not None:
+            # No restart brings the store back, and restarting BrainBar could create an empty one. An earlier
+            # trip or count must not outlive the absence: the first failing round after the return repairs.
+            if consecutive_failures >= threshold:
+                hold = {"label": label, "issue_code": issue_code, "consecutive_failures": consecutive_failures}
+                _record_heal_hold(
+                    result,
+                    f"heal_backoff:{label}:{issue_code}:{store_hold.reason}",
+                    {"_type": "heal_backoff", **hold, **details, "reason": store_hold.reason},
+                )
+            tripped.discard(key)
+            heal_failures[key] = min(consecutive_failures, threshold - 1)
+            continue
+        if (update_holds and key in update_holds) or label in command_runner.deferred:
+            # Both holds preserve the pre-tick budget without undoing a missing-store reset.
+            if key in previous_failures:
+                heal_failures[key] = previous_failures[key]
+            else:
+                heal_failures.pop(key, None)
+            continue
         if consecutive_failures >= threshold and key not in tripped:
             hold = {"label": label, "issue_code": issue_code, "consecutive_failures": consecutive_failures}
             canary_failed = issue_code == "brain_search_canary_failed"
@@ -1094,6 +1328,15 @@ def _apply_heals_with_custody(
                 # ~2.7 GB helper reload, live daemon or not. An unreadable level keeps the restart.
                 level, unreadable = _memory_pressure_level(command_runner)
                 heal_context = {"memory_pressure_level": level, "ping_ok": daemon_answers}
+                if daemon_answers and not recycle_helper and _backup_in_progress(config):
+                    action = f"heal_backoff:{label}:{issue_code}:backup_in_progress"
+                    _record_heal_hold(
+                        result,
+                        action,
+                        {"_type": "heal_backoff", **hold, **heal_context, **details, "reason": "backup_in_progress"},
+                    )
+                    heal_failures[key] = previous_failures.get(key, 0)
+                    continue
                 if level is not None and level >= HEAL_BACKOFF_MEMORY_PRESSURE_LEVEL:
                     action = f"heal_backoff:{label}:{issue_code}:pressure={level}"
                     _record_heal_hold(result, action, {"_type": "heal_backoff", **hold, **heal_context, **details})
@@ -1103,15 +1346,31 @@ def _apply_heals_with_custody(
                     unavailable = f"heal_pressure_unavailable:{label}:{issue_code}:{unreadable}"
                     if unavailable not in result.actions:
                         result.actions.append(unavailable)
-        if consecutive_failures >= breaker_limit:
+        if consecutive_failures >= threshold:
+            action = ""
             if issue_code in bootstrap_issue_codes:
                 action = _bootstrap_if_absent(label, plist_path, command_runner)
-                if action.startswith("bootstrap:"):
-                    tripped.discard(key)
+            elif consecutive_failures < breaker_limit:
+                action = (
+                    _recycle_hybrid_helper(label, command_runner)
+                    if recycle_helper
+                    else _kickstart(label, command_runner)
+                )
+            if label in command_runner.deferred:
+                # A held action is neither an attempt nor a breaker trip.
+                if key in previous_failures:
+                    heal_failures[key] = previous_failures[key]
+                else:
                     heal_failures.pop(key, None)
+                continue
+            if action.startswith("bootstrap:"):
+                tripped.discard(key)
+                heal_failures.pop(key, None)
+                if consecutive_failures >= breaker_limit:
                     if action not in result.actions:
                         result.actions.append(action)
                     continue
+        if consecutive_failures >= breaker_limit:
             if key not in tripped:
                 tripped.add(key)
                 result.actions.append(f"heal_escalation:{label}:{issue_code}")
@@ -1132,15 +1391,6 @@ def _apply_heals_with_custody(
                 _log_health_event(f"heal:{issue_code}", message, timestamp=result.checked_at)
             continue
         if consecutive_failures >= threshold:
-            if issue_code in bootstrap_issue_codes:
-                action = _bootstrap_if_absent(label, plist_path, command_runner)
-            elif recycle_helper:
-                action = _recycle_hybrid_helper(label, command_runner)
-            else:
-                action = _kickstart(label, command_runner)
-            if action.startswith("bootstrap:"):
-                tripped.discard(key)
-                heal_failures.pop(key, None)
             if action not in result.actions:
                 result.actions.append(action)
                 _emit_heal_event(
@@ -1195,7 +1445,7 @@ def _jsonl_backup_attempt_time(payload: dict[str, Any]) -> datetime | None:
     pattern = r"claude-jsonl-(\d{4}-\d{2}-\d{2})\.tar\.gz$"
     if not isinstance(artifact, str):
         artifact = payload.get("snapshot")
-        pattern = r"(?:^|/)(\d{4}-\d{2}-\d{2})\.db\.(?:gz|zst)$"
+        pattern = r"(?:^|/)(\d{4}-\d{2}-\d{2})\.db\.(?:gz|zst(?:\.age)?)$"
     if not isinstance(artifact, str):
         return None
     legacy_date = re.search(pattern, artifact)
@@ -1457,6 +1707,13 @@ def _queue_heal_summary(
         return f"heal=failing action={failed} heal_failures={failure_count} outcome=command failed"
 
     backoff_prefix = f"heal_backoff:{config.drain_label}:queue_backed_up:"
+    for reason, words in (
+        ("store_missing", "store missing"),
+        ("store_inaccessible", "store cannot be read"),
+        ("store_not_file", "store path is not a file"),
+    ):
+        if f"{backoff_prefix}{reason}" in result.actions:
+            return f"heal=skipped heal_failures={failure_count} outcome={words}; no repair until it is back"
     if any(action.startswith(backoff_prefix) for action in result.actions):
         return f"heal=skipped heal_failures={failure_count} outcome=process uninterruptible; backoff active"
 
@@ -1574,7 +1831,7 @@ def run_health_check(
 ) -> HealthCheckResult:
     lock_path = Path(f"{config.state_path.expanduser()}.lock")
     try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        mkdir_runtime_directory(lock_path.parent)
         lock = lock_path.open("a+")
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1619,14 +1876,23 @@ def _run_health_check_locked(
     heal_issue_labels: dict[str, tuple[str, Path]] = {}
     heal_issue_details: dict[str, dict[str, Any]] = {}
 
+    store_hold = _store_hold(config.db_path)
+
     def add_issue(code: str, severity: str, message: str, *, expected_episode: dict[str, Any] | None = None) -> None:
+        event_message = message
+        if code == "brain_search_canary_failed" and store_hold is not None:
+            # Keep the raw canary detail local. It may repeat the path from an OS error.
+            event_message = store_hold.message
+            message = f"{store_hold.message} {message}"
+            result.canary_status = store_hold.reason
+            expected_episode = None
         result.issues.append(HealthIssue(code, severity, message, expected_episode=expected_episode))
         _emit_heal_event(
             {
                 "_type": "health_issue_detected",
                 "issue_code": code,
                 "severity": severity,
-                "message": message[:500],
+                "message": event_message[:500],
             }
         )
 
@@ -1655,14 +1921,16 @@ def _run_health_check_locked(
 
     from .job_alerts import active_alerts
 
+    heals = _HealCommands(command_runner, config, result, now_fn)
     if config.heal:
         from .maintenance import MaintenanceAbort, recover_fleet_watchdog_hold
 
         try:
             recover_fleet_watchdog_hold(
                 path=config.pause_sentinel_path.with_name("fleet-watchdog-hold.json"),
-                command_runner=command_runner,
+                command_runner=heals,
                 alert_path=config.job_alert_path,
+                on_removed=lambda message: add_issue("maintenance_job_removed", "warning", message),
             )
         except Exception as exc:
             config = replace(config, heal=False)  # Monitor without reviving writers during an owned hold.
@@ -1764,14 +2032,12 @@ def _run_health_check_locked(
     )
     if jsonl_backup_issue is not None:
         add_issue(jsonl_backup_issue.code, jsonl_backup_issue.severity, jsonl_backup_issue.message)
-    result.session_coverage = session_coverage.read(config.session_coverage_path)
-    coverage_gaps, result.session_coverage_notes = session_coverage.judge(
-        result.session_coverage, now=now, due=session_coverage.is_due(config.jsonl_backup_log_path)
+    result.session_coverage, due = session_coverage.read_nightly(
+        config.session_coverage_path, config.jsonl_backup_log_path
     )
+    coverage_gaps, result.session_coverage_notes = session_coverage.judge(result.session_coverage, now=now, due=due)
     if coverage_gaps:
         add_issue(session_coverage.GAP_CODE, "critical", "; ".join(coverage_gaps))
-
-    pause_payload, pause_active, pause_stale = _pause_sentinel_state(config, now)
 
     t3_health = _load_json(config.t3_health_path)
     result.t3_health = t3_health or None
@@ -1832,6 +2098,8 @@ def _run_health_check_locked(
     result.previous_missing_vectors = (
         previous_missing if type(previous_missing) is int and previous_missing >= 0 else None
     )
+    # Reserve a canary plus an equally budgeted recovery ping and finalization.
+    read_deadline_at = deadline_at - 2 * config.socket_timeout_seconds - 1
     try:
         prior_scan = state.get("missing_embedding_scan", {})
         cursor = prior_scan.get("cursor") if isinstance(prior_scan, dict) else None
@@ -1843,8 +2111,7 @@ def _run_health_check_locked(
             page_size=config.missing_embedding_page_size,
             max_pages=config.missing_embedding_max_pages,
             instruction_limit=config.missing_embedding_instruction_limit,
-            # Reserve a canary plus an equally budgeted recovery ping and finalization.
-            deadline_at=deadline_at - 2 * config.socket_timeout_seconds - 1,
+            deadline_at=read_deadline_at,
             monotonic_fn=monotonic_fn,
         )
         if result.missing_embedding_scan.completeness == "complete":
@@ -1887,6 +2154,20 @@ def _run_health_check_locked(
             "See Vector backlog for the latest full count.",
         )
 
+    result.fast_search_note = _fast_search_note(
+        config.db_path,
+        deadline_at=read_deadline_at,
+        monotonic_fn=monotonic_fn,
+    )
+
+    result.project_name_note, result.private_project_names = project_note(
+        config.db_path,
+        state,
+        now,
+        private=config.private_projects,
+        deadline=min(read_deadline_at, monotonic_fn() + 0.25),
+        clock=monotonic_fn,
+    )
     hotlane_sample_advanced, hotlane_progressed = _hotlane_progress_sample(state, result.missing_vectors, now)
     if hotlane_progressed:
         for issue_code in ("missing_embeddings_climbing", "missing_embeddings_not_draining"):
@@ -1938,6 +2219,8 @@ def _run_health_check_locked(
         response = socket_request_fn(config.socket_path, config.canary_query, config.socket_timeout_seconds)
         canary_success, text = _canary_text(response)
         embed_failure = _canary_embed_failure(text, response.get("result")) if canary_success else None
+        route = response["result"].get("_meta") if canary_success else None
+        failures = _canary_helper_streak(state, route)
         if embed_failure:
             # The helper answered, but only lexically: its embedding model could not encode.
             # Loud (search check red) but not healed: restarting BrainBar cannot fix a model.
@@ -1957,6 +2240,34 @@ def _run_health_check_locked(
             # This is request liveness, not recall quality: a well-formed empty search
             # proves the request path worked without claiming the corpus should match.
             result.canary_status = "results" if (result.canary_result_count or 0) > 0 else "empty"
+            # A cut with no rows contains only a notice, which the legacy text fallback counts as a hit.
+            if (
+                isinstance(route, dict)
+                and route.get("s") == "l"
+                and route.get("cut") in ("time_limit", "database_error")
+            ):
+                if not search_result_count(text, response["result"]):
+                    result.canary_result_count = 0
+                    result.canary_ok = False
+                    result.canary_status = "retrieval_failed"
+                    add_issue(
+                        "brain_search_canary_failed",
+                        "critical",
+                        "BrainBar stopped searching before returning any rows.",
+                    )
+            if failures:
+                from .health_verdict import Thresholds
+
+                if failures >= Thresholds().canary_red_failures:
+                    if result.canary_ok:
+                        result.canary_status = "helper_failed"
+                    add_issue(
+                        "brain_search_canary_helper_failed",
+                        "critical",
+                        "The search helper keeps failing. BrainBar answered from its own database."
+                        if result.canary_ok
+                        else "The search helper keeps failing.",
+                    )
         else:
             result.canary_ok = False
             result.canary_status = "retrieval_failed"
@@ -1986,6 +2297,9 @@ def _run_health_check_locked(
     if slow_result := deadline_reached("brain_search_canary"):
         return slow_result
 
+    # A pause may have started or expired during the search. This snapshot is
+    # for diagnostics and scheduling only. Each mutation checks again under lock.
+    pause_payload, pause_active, pause_stale = _pause_sentinel_state(config, now_fn())
     if config.heal:
         for label in (
             config.watch_label,
@@ -1994,8 +2308,10 @@ def _run_health_check_locked(
             config.observability_label,
         ):
             if label and not (pause_active and pause_applies_to_label(pause_payload, label)):
-                action = _bootstrap_if_absent(label, _plist_for_label(config, label), command_runner)
-                if action.startswith(("bootstrap:", "bootstrap_failed:", "launchctl-unavailable:", "disabled:")):
+                action = _bootstrap_if_absent(label, _plist_for_label(config, label), heals)
+                if label not in heals.deferred and action.startswith(
+                    ("bootstrap:", "bootstrap_failed:", "launchctl-unavailable:", "disabled:")
+                ):
                     result.actions.append(action)
 
     drain_loaded: bool | None = None
@@ -2028,11 +2344,19 @@ def _run_health_check_locked(
         _log_health_event("pause_expired", "pause.sentinel is stale", timestamp=now.isoformat())
         if config.heal:
             try:
-                config.pause_sentinel_path.expanduser().unlink()
-                result.actions.append("resume:stale-pause-sentinel")
-            except OSError:
+                path = config.pause_sentinel_path.expanduser()
+                with pause_lock(path, blocking=False):
+                    if pause_sentinel_state(path, now_fn(), strict=True)[2]:
+                        path.unlink()
+                        result.actions.append("resume:stale-pause-sentinel")
+            except (OSError, ValueError):
                 result.actions.append("resume_failed:stale-pause-sentinel")
 
+    from .held_queue import held_queue_issue
+
+    if issue := held_queue_issue(config.queue_dir, config.db_path, now):
+        code, message = issue
+        add_issue(code, "critical" if code == "held_queue_overdue" else "warning", message)
     queue_count, queue_bytes, queue_oldest_age = _queue_stats(config.queue_dir, now)
     queue_should_page = queue_count > 0 and (
         queue_count >= config.queue_page_count
@@ -2222,8 +2546,9 @@ def _run_health_check_locked(
         issue_details=heal_issue_details,
         previous_failures=previous_heal_failures,
         previous_tripped=previous_tripped,
+        store_hold=store_hold,
         config=config,
-        command_runner=command_runner,
+        command_runner=heals,
     )
     if not hotlane_sample_advanced:
         # Quick manual runs and failed queries must not erase an in-flight heal episode.
@@ -2245,7 +2570,7 @@ def _run_health_check_locked(
             config.job_opt_path,
             previous_jobs,
             now_epoch=int(now.timestamp()),
-            command_runner=command_runner,
+            command_runner=heals,
             uid=os.getuid(),
             paused_labels=paused_labels,
             heal=config.heal,
@@ -2254,7 +2579,17 @@ def _run_health_check_locked(
             add_issue("job_scan_failed", "critical", job_tick.scan_error)
             if state.get("state_corrupt") and not state.get("_state_corrupt_now"):
                 add_issue("job_state_unknown", "critical", str(state["state_corrupt"]))
-        result.actions.extend(job_tick.actions)
+        for action in job_tick.actions:
+            label = action.removeprefix("kickstart_failed:")
+            if label != action and label in heals.deferred:
+                # The scanner counts every kickstart it requests. Keep the
+                # last committed retry budget when no command was issued.
+                if label in previous_jobs:
+                    job_tick.state[label] = previous_jobs[label]
+                else:
+                    job_tick.state.pop(label, None)
+                continue
+            result.actions.append(action)
         for message in job_tick.escalations:
             add_issue("job_failure", "critical", message)
             label = message.split(":", 1)[0]

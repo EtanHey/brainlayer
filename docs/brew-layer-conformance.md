@@ -27,15 +27,16 @@ BrainLayer is the standard's reference **two-consumer split**:
 
 The store runs in **WAL mode**. The concurrency invariant is preserved as follows:
 
-- **Reads** (`brain_search`, both DB-direct stdio and socket-served): safe under WAL —
-  SQLite WAL permits concurrent readers alongside writers. Agent read connections
-  open read-only.
-- **Writes** (`brain_store`, watcher, enrichment): serialized through the
-  **`com.brainlayer.drain` queue → single applying writer** (`docs/configuration.md`:
-  "Drain queued writes as the single writer"), with `WAL` + `busy_timeout` retry on
-  `SQLITE_BUSY` for any direct writer. The single-writer consistency assumption is
-  thus held by the drain, not by the GUI daemon — so the DB-direct stdio agent MCP
-  is a **reader**, never a competing writer.
+- **Reads** (`brain_search`): served by BrainBar. SQLite WAL permits concurrent readers
+  alongside writers. The stdio bridge never opens the database; it passes each call to BrainBar.
+- **Agent writes** (`brain_store`): BrainBar commits a note directly, or puts it in the queue
+  when it cannot.
+- **Watcher writes**: go through the queue, which the `com.brainlayer.drain` job applies.
+- SQLite lets one writer in at a time. The others wait (`busy_timeout`) and retry on
+  `SQLITE_BUSY`.
+
+So the drain is not the only writer. Before you replace database files, stop every writer:
+BrainBar, the watcher, the drain, the hotlane and the scheduled jobs.
 
 This satisfies §0.1: consumers are documented (socket = app/fleet, stdio = agents),
 and the write-path invariant is stated.
@@ -44,7 +45,7 @@ and the write-path invariant is stated.
 
 | § | Class | Status | Evidence |
 |---|---|---|---|
-| 0 / 0.1 | stdio-preferred / split + write-path invariant documented | ✅ | This doc; BrainBar socket via socat; drain = single writer |
+| 0 / 0.1 | stdio-preferred / split + write-path invariant documented | ✅ | This doc; BrainBar socket via the stdio bridge; BrainBar writes directly or queues, the drain applies the queue |
 | 1 | account-rename self-heal (no interactive sudo) | ⚠️ **partial** | Cask `preflight` self-heals dangling `localaiengine`-tainted Caskroom symlinks (account-agnostic via `start_with?`, user-owned only, no sudo) — **M1-verified**. `brainlayer doctor --read-only` inspects health without the write probe or alarm emission. **Gap:** it has no `--fix`, so the §1 MUST form is still unmet. |
 | 2 | sudo-free cask uninstall / upgrade | ✅ | brainbar installs **user** LaunchAgents (`gui/$uid`), no privileged helper → uninstall needs no sudo; `zap` stanza present; caveats document the two genuine sudo edge-cases (root-owned leftover after rename; clone-upgrade heuristic) |
 | 3 | tap-add + trust documented | ✅ (shared runbook, orc-owned) | M1 install succeeded → tap trusted; brainbar resolves as `etanhey/layers/brainbar` |

@@ -11,8 +11,11 @@ every restart.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
+import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -107,6 +110,53 @@ def test_enqueue_pending_fallbacks_stops_at_the_batch_bound(tmp_path):
     assert summary["remaining"] == 3
 
 
+def test_refused_notes_do_not_use_up_the_batch_bound(tmp_path):
+    from brainlayer.fallback_replay import enqueue_pending_fallbacks
+
+    repo = _repo(tmp_path / "gits", "systems")
+    for name in ("a-refused.md", "b-refused.md"):
+        path = _pending(repo, name)
+        path.write_text(path.read_text().replace(f"body of {name}", "BrainLayer MCP is down"))
+    good = [_pending(repo, name) for name in ("c-good.md", "d-good.md")]
+    queued = []
+
+    def enqueue(**kwargs):
+        queued.append(kwargs["fallback_source_path"])
+        target = tmp_path / f"{len(queued)}.jsonl"
+        target.write_text("{}\n")
+        return target
+
+    for sweep in (1, 2):
+        summary = enqueue_pending_fallbacks(
+            gits_root=tmp_path / "gits", scope_map={}, enqueue_func=enqueue, replayed_by="test", limit=1
+        )
+        assert queued == [str(path) for path in good[:sweep]]
+        assert (summary["attempted"], summary["queued"], len(summary["refused"])) == (1, 1, 2)
+
+
+def test_a_sweep_of_refused_notes_stops_at_its_deadline(tmp_path, monkeypatch):
+    from brainlayer import fallback_replay
+
+    repo = _repo(tmp_path / "gits", "systems")
+    for index in range(6):
+        _pending(repo, f"{index}.md")
+    clock = {"now": 0.0}
+    tried = []
+
+    def refuse(entry, **_kwargs):
+        tried.append(entry.path.name)
+        clock["now"] += 8
+        return fallback_replay.ReplayResult(entry.path, False, None, error="refused", outcome="held")
+
+    monkeypatch.setattr(fallback_replay, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(fallback_replay, "queue_entry", refuse)
+    summary = fallback_replay.enqueue_pending_fallbacks(
+        gits_root=tmp_path / "gits", scope_map={}, enqueue_func=None, replayed_by="test", limit=1
+    )
+    assert tried == ["0.md", "1.md", "2.md"]
+    assert (summary["attempted"], summary["remaining"], len(summary["held"])) == (0, 6, 3)
+
+
 def test_enqueue_pending_fallbacks_rejects_a_nonpositive_bound(tmp_path):
     from brainlayer.fallback_replay import enqueue_pending_fallbacks
 
@@ -150,10 +200,15 @@ def test_enqueue_pending_fallbacks_reports_a_per_file_error_without_abandoning_t
     assert summary["errors"] == 1
 
 
-def test_run_daemon_sweeps_the_fallback_queue_once_before_draining(tmp_path):
+def test_run_daemon_sweeps_once_after_the_first_empty_cycle(tmp_path):
     from brainlayer.drain import run_daemon
 
     calls = []
+    started = threading.Event()
+
+    def sweep():
+        calls.append("fallback-sweep")
+        started.set()
 
     run_daemon(
         interval=0,
@@ -162,10 +217,11 @@ def test_run_daemon_sweeps_the_fallback_queue_once_before_draining(tmp_path):
         drain_once_fn=lambda **_kwargs: calls.append("drain") or 0,
         sleep_fn=lambda _seconds: None,
         max_cycles=3,
-        replay_fallbacks_fn=lambda: calls.append("fallback-sweep"),
+        replay_fallbacks_fn=sweep,
     )
 
-    assert calls[0] == "fallback-sweep"
+    assert started.wait(5)
+    assert calls[0] == "drain"
     assert calls.count("fallback-sweep") == 1
     assert calls.count("drain") == 3
 
@@ -174,8 +230,10 @@ def test_run_daemon_keeps_draining_when_the_fallback_sweep_raises(tmp_path):
     from brainlayer.drain import run_daemon
 
     drained = []
+    attempted = threading.Event()
 
     def boom():
+        attempted.set()
         raise RuntimeError("inventory blew up")
 
     run_daemon(
@@ -188,6 +246,7 @@ def test_run_daemon_keeps_draining_when_the_fallback_sweep_raises(tmp_path):
         replay_fallbacks_fn=boom,
     )
 
+    assert attempted.wait(5)
     assert drained == ["drain", "drain"]
 
 
@@ -414,25 +473,109 @@ def test_max_cycles_zero_is_a_true_no_op(tmp_path):
     assert calls == []
 
 
-def test_the_sweep_still_runs_once_before_the_first_real_cycle(tmp_path):
-    """The bound gates it, but a non-zero run must still sweep first — that is the whole feature."""
-    from brainlayer.drain import run_daemon
+@pytest.fixture
+def startup_queue(tmp_path, monkeypatch):
+    from brainlayer import drain, queue_io
+    from brainlayer.vector_store import VectorStore
 
-    calls = []
+    db = tmp_path / "queue.db"
+    VectorStore(db).close()
+    queue = tmp_path / "queue"
+    monkeypatch.setenv("BRAINLAYER_DB", str(db))
+    monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    monkeypatch.setattr(drain, "DEFAULT_PAUSE_SENTINEL_PATH", tmp_path / "pause")
+    for i in range(3):
+        queue_io.enqueue_store(content=f"waiting note number {i}")
+    return queue
 
-    run_daemon(
-        interval=0,
-        batch_size=10,
-        health_path=tmp_path / "drain-health.json",
-        drain_once_fn=lambda **_kwargs: calls.append("drain") or 0,
-        sleep_fn=lambda _seconds: None,
-        max_cycles=2,
-        replay_fallbacks_fn=lambda: calls.append("fallback-sweep"),
-    )
 
-    assert calls[0] == "fallback-sweep"
-    assert calls.count("fallback-sweep") == 1
-    assert calls.count("drain") == 2
+def test_slow_sweep_starts_after_waiting_notes_and_does_not_block_arrivals(tmp_path, startup_queue):
+    import apsw
+
+    from brainlayer import drain, queue_io
+
+    health = tmp_path / "health.json"
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    before, released = [], []
+
+    def sweep():
+        before.extend(startup_queue.glob("*.jsonl"))
+        queue_io.enqueue_store(content="arrived during sweep")
+        started.set()
+        released.append(release.wait(10))
+        finished.set()
+
+    def tick(_seconds):
+        if json.loads(health.read_text())["drain_cycles"] == 4:
+            assert started.wait(5)
+
+    try:
+        drain.run_daemon(0, 1, max_cycles=5, health_path=health, sleep_fn=tick, replay_fallbacks_fn=sweep)
+        assert started.is_set() and not finished.is_set()
+        assert before == []
+        assert not list(startup_queue.glob("*.jsonl"))
+        with apsw.Connection(str(tmp_path / "queue.db")) as conn:
+            assert conn.execute("SELECT count(*) FROM chunks").fetchone() == (4,)
+        snapshot = json.loads(health.read_text())
+        assert snapshot["fallback_replay"] == "running"
+        assert snapshot["drained_total"] == 4
+    finally:
+        release.set()
+    assert finished.wait(5) and released == [True]
+
+
+def test_busy_marker_does_not_block_drain_and_is_retried_next_sweep(tmp_path, startup_queue):
+    from brainlayer import drain, fallback_replay, queue_io
+
+    root = tmp_path / "gits"
+    repo = _repo(root, "systems")
+    busy = _pending(repo, "a.md")
+    _pending(repo, "b.md")
+    summaries = []
+    finished = threading.Event()
+
+    def sweep():
+        summaries.append(
+            fallback_replay.enqueue_pending_fallbacks(
+                gits_root=root, scope_map={}, enqueue_func=queue_io.enqueue_store, replayed_by="test", limit=1
+            )
+        )
+        finished.set()
+
+    # The child releases on EOF. The timeout also bounds the old blocking implementation.
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import fcntl, select, sys\nf = open(sys.argv[1], 'a')\nfcntl.flock(f, fcntl.LOCK_EX)\n"
+            "print('locked', flush=True)\nselect.select([sys.stdin], [], [], 10)",
+            str(busy.with_name(".a.md.lock")),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as holder:
+        assert holder.stdout.readline().strip() == "locked"
+        drain.run_daemon(
+            0,
+            10,
+            max_cycles=2,
+            health_path=tmp_path / "health.json",
+            sleep_fn=lambda _: None,
+            replay_fallbacks_fn=sweep,
+        )
+        assert finished.wait(5)
+        assert holder.poll() is None
+        assert summaries[0]["remaining"] == summaries[0]["queued"] == 1
+        assert str(busy) in summaries[0]["held"]
+        assert drain.drain_once() == 1
+        assert not list(startup_queue.glob("*.jsonl"))
+    sweep()
+    assert summaries[1]["queued"] == 1
+    assert drain.drain_once() == 1
+    sweep()
+    assert summaries[2]["pending_before"] == 0
 
 
 def test_remaining_does_not_count_a_skipped_batch_entry_as_owed(tmp_path):
@@ -507,8 +650,8 @@ def test_the_inventory_walk_resolves_each_repo_root_once(tmp_path):
         fr.subprocess.check_output = real
 
     assert len(inventory.structured) == 6
-    # One resolution for the single decisions/ directory, not one per file.
-    assert calls["n"] == 1
+    # Two listings of the repo (its notes, and all tracked names), however many notes it holds.
+    assert calls["n"] == 2
 
 
 def test_the_git_root_cache_does_not_leak_between_walks(tmp_path):
@@ -535,3 +678,159 @@ def test_the_suite_cannot_inherit_a_real_fallback_root_from_the_environment():
     for every unmarked test.
     """
     assert "BRAINLAYER_FALLBACK_GITS_ROOT" not in os.environ
+
+
+def test_refused_id_keeps_file_and_next_note_drains_scrubbed(tmp_path, monkeypatch):
+    from brainlayer import drain, fallback_replay, queue_io
+    from brainlayer.vector_store import VectorStore
+
+    root = tmp_path / "gits"
+    repo = _repo(root, "systems")
+    first = _pending(repo, "a.md")
+    second = _pending(repo, "b.md")
+    marker = "ghp_" + "a" * 32
+    second.write_text(second.read_text() + marker)
+    original_id = fallback_replay._fallback_chunk_id
+    monkeypatch.setattr(
+        fallback_replay, "_fallback_chunk_id", lambda entry: marker if entry.path == first else original_id(entry)
+    )
+    queue = tmp_path / "q"
+    monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
+    summary = fallback_replay.enqueue_pending_fallbacks(
+        gits_root=root, scope_map={}, enqueue_func=queue_io.enqueue_store, replayed_by="test", limit=2
+    )
+    assert summary["errors"] == summary["remaining"] == summary["queued"] == 1
+    assert "body of a.md" in first.read_text()
+    assert [
+        entry.path
+        for entry in fallback_replay.inventory_fallbacks(root, scope_map={}).pending
+        if not fallback_replay.is_already_queued(entry)
+    ] == [first]
+    (path,) = queue.glob("*.jsonl")
+    assert marker not in path.read_text()
+    event = json.loads(path.read_text())
+    db = tmp_path / "private.db"
+    VectorStore(db).close()
+    assert drain.drain_once(db_path=db, queue_dir=queue) == 1
+    store = VectorStore(db)
+    try:
+        (row,) = store.conn.execute("SELECT * FROM chunks").fetchall()
+        assert marker not in str(row)
+        chunk_id, metadata = store.conn.execute("SELECT id, metadata FROM chunks").fetchone()
+        assert chunk_id == event["chunk_id"]
+        assert json.loads(metadata)["secret_scrub_redactions"] == ["github"]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("value", ["high", "8/10"])
+def test_legacy_importance_cannot_prevent_sweep(tmp_path, startup_queue, value):
+    from brainlayer import drain, fallback_replay, queue_io
+
+    root = tmp_path / "gits"
+    path = _pending(_repo(root, "systems"), "new.md")
+    path.write_text(path.read_text().replace("importance: 8", f"importance: {value}"))
+    old = next(startup_queue.glob("*.jsonl"))
+    old.write_text(json.dumps({**json.loads(old.read_text()), "importance": value}) + "\n")
+    done = threading.Event()
+
+    def sweep():
+        fallback_replay.enqueue_pending_fallbacks(
+            gits_root=root, scope_map={}, enqueue_func=queue_io.enqueue_store, replayed_by="test", limit=1
+        )
+        done.set()
+
+    drain.run_daemon(
+        0, 10, health_path=tmp_path / "health", max_cycles=2, sleep_fn=lambda _: None, replay_fallbacks_fn=sweep
+    )
+    assert done.wait(2)
+    assert not old.exists()
+    (queued,) = startup_queue.glob("*.jsonl")
+    assert json.loads(queued.read_text()).get("importance") is None
+    assert drain.drain_once() == 1
+    assert not fallback_replay.inventory_fallbacks(root, scope_map={}).pending
+
+
+@pytest.mark.parametrize("arrivals", [False, True])
+def test_stuck_initial_file_cannot_starve_sweep(tmp_path, startup_queue, monkeypatch, arrivals):
+    from brainlayer import drain, queue_io
+
+    stuck = next(startup_queue.glob("*.jsonl"))
+    original = drain._partition_fallbacks
+
+    def partition(path, *args):
+        if path == stuck:
+            raise ValueError("damaged hold")
+        return original(path, *args)
+
+    monkeypatch.setattr(drain, "_partition_fallbacks", partition)
+    started = threading.Event()
+    health = tmp_path / "health"
+
+    def tick(_seconds):
+        if arrivals:
+            queue_io.enqueue_store(content=f"arrival {json.loads(health.read_text())['drain_cycles']}")
+
+    drain.run_daemon(
+        0, 10, health_path=health, max_cycles=32 if arrivals else 2, sleep_fn=tick, replay_fallbacks_fn=started.set
+    )
+    assert stuck.exists()
+    assert json.loads(health.read_text())["drained_total"] == (33 if arrivals else 2)
+    assert started.wait(2)
+
+
+@pytest.mark.parametrize("release_early", [True, False])
+def test_marker_held_at_commit(tmp_path, startup_queue, monkeypatch, release_early):
+    import contextlib
+    import fcntl
+    import time
+
+    import apsw
+
+    from brainlayer import drain, fallback_replay, queue_io
+
+    assert drain.drain_once() == 3
+    root = tmp_path / "gits"
+    path = _pending(_repo(root, "systems"), "held.md")
+
+    def sweep():
+        return fallback_replay.enqueue_pending_fallbacks(
+            gits_root=root, scope_map={}, enqueue_func=queue_io.enqueue_store, replayed_by="test", limit=1
+        )
+
+    assert sweep()["queued"] == 1
+    (queued,) = startup_queue.glob("*.jsonl")
+    chunk = json.loads(queued.read_text())["chunk_id"]
+    original = fcntl.flock
+    contended = threading.Event()
+    with path.with_name(".held.md.lock").open("a") as lock:
+        original(lock, fcntl.LOCK_EX)
+
+        def observe(fd, flags):
+            try:
+                return original(fd, flags)
+            except BlockingIOError:
+                contended.set()
+                if release_early:
+                    original(lock, fcntl.LOCK_UN)
+                raise
+
+        monkeypatch.setattr(fcntl, "flock", observe)
+        start = time.monotonic()
+        assert drain.drain_once() == 1
+        elapsed = time.monotonic() - start
+        assert contended.is_set()
+        assert not queued.exists()
+        if not release_early:
+            assert 0.9 <= elapsed < 5
+    # closing, not the connection itself: that would hold one transaction open and lock the drain out
+    with contextlib.closing(apsw.Connection(str(tmp_path / "queue.db"))) as conn:
+        assert conn.execute("SELECT count(*) FROM chunks WHERE id=?", (chunk,)).fetchone() == (1,)
+        if not release_early:
+            conn.execute("UPDATE chunks SET content='merged later' WHERE id=?", (chunk,))
+            assert sweep()["queued"] == 1
+            assert drain.drain_once() == 1
+            assert conn.execute("SELECT content FROM chunks WHERE id=?", (chunk,)).fetchall() == [("merged later",)]
+        assert conn.execute("SELECT count(*) FROM chunks").fetchone() == (4,)
+    assert fallback_replay.parse_fallback_file(path).frontmatter["chunk_id"] == chunk
+    assert sweep()["pending_before"] == 0

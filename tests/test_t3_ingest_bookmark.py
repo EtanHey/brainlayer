@@ -450,6 +450,127 @@ def test_thread_rename_reloads_messages_with_same_ids(run):
     assert result.chunks_indexed == 0
 
 
+@pytest.mark.parametrize("in_place", [False, True], ids=["atomic", "in-place"])
+def test_legacy_replays_after_destination_replacement(tmp_path, monkeypatch, in_place):
+    from brainlayer.vector_store import VectorStore
+
+    source = _create_t3_fixture(tmp_path / "state.sqlite")
+    destination = tmp_path / "dest.db"
+    replacement = tmp_path / "empty.db"
+    VectorStore(destination).close()
+    VectorStore(replacement).close()
+    bookmark = tmp_path / "bookmark.json"
+
+    def ingest():
+        return t3.ingest_t3(source, db_path=destination, health_path=tmp_path / "health.json", bookmark_path=bookmark)
+
+    def rows():
+        with VectorStore(destination, readonly=True) as store:
+            return dict(store.conn.execute("SELECT id, content FROM chunks"))
+
+    assert ingest().chunks_indexed > 0
+    expected = rows()
+    assert expected["t3:thread-2:message-3:0"] == "a useful unmirrored prompt"
+    with monkeypatch.context() as patch:
+        patch.setattr(t3.T3Reader, "read_threads", lambda *a, **kw: pytest.fail("idle V1 payload read"))
+        assert ingest().messages_seen == 0
+
+    saved = bookmark.read_bytes()
+    inode = destination.stat().st_ino
+    if in_place:
+        destination.write_bytes(replacement.read_bytes())
+    else:
+        replacement.replace(destination)
+    assert (destination.stat().st_ino == inode) == in_place
+    assert rows() == {}
+    assert bookmark.read_bytes() == saved
+    result = ingest()
+    assert rows() == expected, (result.messages_seen, result.chunks_indexed)
+
+
+def test_legacy_older_destination_and_old_bookmark(tmp_path):
+    from brainlayer.vector_store import VectorStore
+
+    source = _create_t3_fixture(tmp_path / "state.sqlite")
+    destination = tmp_path / "dest.db"
+    older = tmp_path / "older.db"
+    bookmark = tmp_path / "bookmark.json"
+    VectorStore(destination).close()
+    VectorStore(older).close()
+
+    def ingest():
+        return t3.ingest_t3(source, db_path=destination, health_path=None, bookmark_path=bookmark)
+
+    with sqlite3.connect(source) as conn:
+        conn.execute("UPDATE projection_thread_messages SET text='' WHERE message_id='message-3'")
+    assert t3.ingest_t3(source, db_path=older, health_path=None).chunks_indexed == 2
+    with sqlite3.connect(source) as conn:
+        conn.execute("UPDATE projection_thread_messages SET text='newest prompt' WHERE message_id='message-3'")
+    assert ingest().chunks_indexed == 3
+    older.replace(destination)
+    assert ingest().chunks_indexed == 1
+    with VectorStore(destination, readonly=True) as store:
+        rows = dict(store.conn.execute("SELECT id, content FROM chunks"))
+        assert len(rows) == 3
+        assert rows["t3:thread-2:message-3:0"] == "newest prompt"
+    state = json.loads(bookmark.read_text())
+    assert state["sources"][str(source.resolve())].pop("last_stored_id") == "t3:thread-2:message-3:0"
+    bookmark.write_text(json.dumps(state))
+    assert ingest().messages_seen == 3
+    assert ingest().messages_seen == 0
+
+
+def test_legacy_preview_leaves_explicit_bookmark_and_destination_alone(tmp_path):
+    source = _create_t3_fixture(tmp_path / "state.sqlite")
+    destination = tmp_path / "dest.db"
+    bookmark = tmp_path / "bookmark.json"
+    health = tmp_path / "health.json"
+    bookmark.write_text("{}")
+    result = t3.ingest_t3(source, db_path=destination, health_path=health, bookmark_path=bookmark, dry_run=True)
+    assert result.messages_seen == 3
+    assert health.is_file()
+    assert not destination.exists()
+    assert bookmark.read_text() == "{}"
+
+
+@pytest.mark.parametrize("refuse_all", [False, True])
+def test_legacy_bookmark_tracks_only_stored_chunks(tmp_path, monkeypatch, refuse_all):
+    from brainlayer.vector_store import VectorStore
+
+    source = _create_t3_fixture(tmp_path / "state.sqlite")
+    destination = tmp_path / "dest.db"
+    bookmark = tmp_path / "bookmark.json"
+    VectorStore(destination).close()
+    with sqlite3.connect(source) as conn:
+        conn.execute(
+            "UPDATE projection_thread_messages SET text=? WHERE message_id='message-3' OR ?",
+            ('synthetic "jsonrpc": "2.0"', refuse_all),
+        )
+
+    def ingest():
+        return t3.ingest_t3(source, db_path=destination, health_path=None, bookmark_path=bookmark)
+
+    assert ingest().chunks_refused == (3 if refuse_all else 1)
+    expected = None if refuse_all else "t3:thread-1:message-2:0"
+    assert json.loads(bookmark.read_text())["sources"][str(source.resolve())]["last_stored_id"] == expected
+    if expected:
+        with VectorStore(destination) as store:
+            assert store.archive_chunk(expected)
+    assert ingest().messages_seen == 0
+
+    def unreadable(*args):
+        raise OSError("synthetic lookup failure")
+
+    before = bookmark.read_bytes()
+    monkeypatch.setattr(t3, "_first_stored_id", unreadable)
+    if refuse_all:
+        assert ingest().messages_seen == 0
+    else:
+        with pytest.raises(OSError, match="synthetic lookup failure"):
+            ingest()
+    assert bookmark.read_bytes() == before
+
+
 def test_unchanged_legacy_source_is_skipped(run, tmp_path, monkeypatch):
     legacy = _create_t3_fixture(tmp_path / "state.sqlite")
     _select_sources(run, legacy, monkeypatch)
@@ -642,3 +763,97 @@ def test_pending_ids_are_discarded_when_source_is_restored_or_replaced(run, monk
     assert run().chunks_deferred == 1
     assert run().chunks_indexed == 1
     assert len(run.indexed) == 3
+
+
+@pytest.fixture
+def real_run(run, tmp_path, monkeypatch):
+    from brainlayer.vector_store import VectorStore
+
+    VectorStore(tmp_path / "dest.db").close()
+    monkeypatch.setattr(t3, "_index_chunks", run.real_index)
+    return run
+
+
+def test_refused_message_does_not_block_either_thread(real_run, tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(t3, "DEFAULT_T3_MAX_CHANGED_CHUNKS", 3)
+    with sqlite3.connect(real_run.source) as conn:
+        conn.execute(
+            "UPDATE orchestration_v2_projection_messages SET created_at='2026-10-09T01:02:00Z' "
+            "WHERE message_id='v2-streaming'"
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?,?,?,?)",
+            (
+                "middle",
+                "v2-a",
+                "user",
+                "2026-10-09T01:01:00Z",
+                json.dumps({"text": 'private-example "jsonrpc": "2.0"'}),
+                0,
+                "2026-10-09T01:01:00Z",
+            ),
+        )
+    event(real_run, text="ordinary follow-up")
+    with caplog.at_level("INFO", logger=t3.__name__):
+        result = real_run()
+    with sqlite3.connect(tmp_path / "dest.db") as conn:
+        assert set(conn.execute("SELECT id FROM chunks")) == {
+            ("t3:v2-a:v2-user:0",),
+            ("t3:v2-a:v2-streaming:0",),
+            ("t3:v2-b:v2-assistant:0",),
+        }
+    assert result.chunks_indexed == 3 and result.chunks_refused == 1
+    assert result.bookmark_to == 2 and result.bookmark_held is None
+    health = json.loads((tmp_path / "health.json").read_text())
+    assert health["chunks_refused"] == 1 and not health["alerting"]
+    assert caplog.text.count("jsonrpc_message") == 1 and "private-example" not in caplog.text
+    assert real_run().messages_seen == 0
+
+
+def test_refused_pending_chunk_clears_on_replay(real_run, monkeypatch):
+    monkeypatch.setattr(t3, "DEFAULT_T3_MAX_CHANGED_CHUNKS", 1)
+    event(real_run, text="initially eligible")
+    assert real_run().chunks_deferred == 2
+    assert "t3:v2-a:v2-streaming:0" in json.loads(real_run.bookmark.read_text())["pending_chunks"]
+    event(real_run, text='now refused "jsonrpc": "2.0"')
+    result = real_run()
+    assert result.chunks_refused == 1 and result.chunks_indexed == 1
+    assert result.bookmark_held is None
+    state = json.loads(real_run.bookmark.read_text())
+    assert not state.get("pending_chunks")
+    assert not state["sources"][str(real_run.source.resolve())]["held_threads"]
+
+
+def test_short_write_holds_then_refused_message_replays(real_run, monkeypatch):
+    from brainlayer import index_new
+
+    real_run()
+    before = real_run.bookmark.read_bytes()
+    event(real_run, text='sample "jsonrpc": "2.0"')
+    event(real_run, message="v2-user", text="edited regular message")
+    with monkeypatch.context() as patch:
+        patch.setattr(index_new, "index_chunks_to_sqlite", lambda chunks, **kwargs: len(chunks) - 1)
+        with pytest.raises(RuntimeError, match="indexed 0 of 1 eligible"):
+            real_run()
+    assert real_run.bookmark.read_bytes() == before
+    recovered = real_run()
+    assert recovered.chunks_indexed == 1 and recovered.chunks_refused == 1
+    assert recovered.bookmark_to == 3 and recovered.bookmark_held is None
+    assert real_run().messages_seen == 0
+
+
+def test_text_that_scrubbing_turns_into_a_prompt_does_not_block_the_reader(real_run):
+    from brainlayer.pipeline.secret_scrub import scrub_secrets
+    from brainlayer.system_prompt_guard import looks_like_system_prompt
+
+    # The shortest token this pattern takes is shorter than its placeholder.
+    text = "# base context\n" + "1//" + "a1B2c3D4e5" * 2 + "\n"
+    text += "x " * ((2000 - len(text)) // 2 - 1) + "y"
+    assert not looks_like_system_prompt(text)
+    assert looks_like_system_prompt(scrub_secrets(text).text)
+    real_run()
+    event(real_run, text=text)
+    event(real_run, message="v2-user", text="edited regular message")
+    result = real_run()
+    assert result.chunks_indexed == 1
+    assert result.bookmark_to == 3 and result.bookmark_held is None

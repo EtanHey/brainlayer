@@ -84,11 +84,10 @@ final class BrainBarOperationReceiptTests: XCTestCase {
     func testDefaultRouterIsMemoryOnlyAndLeavesNoSidecar() throws {
         let directory = brainBarTestTemporaryDirectory().appendingPathComponent("brainbar-no-receipt-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let dbPath = directory.appendingPathComponent("brainlayer.db").path
         let db = BrainDatabase(path: dbPath)
-        defer { db.close() }
         let router = MCPRouter(profile: "full", dbPath: dbPath)
+        defer { XCTAssertEqual(finishRoutedStoreFixture(router, database: db, directory: directory), .finished) }
         router.setDatabase(db)
         _ = router.handle([
             "jsonrpc": "2.0", "id": 5, "method": "tools/call",

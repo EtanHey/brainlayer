@@ -277,6 +277,37 @@ def test_audit_accepts_stored_coverage_across_chunking_or_t3_revision(lane, monk
     assert result["uncovered"] == 0
 
 
+def test_audit_skips_split_scan_only_for_nonempty_exact_matches(lane, monkeypatch):
+    import sqlite3
+
+    from brainlayer.ingest import t3_audit
+
+    _, watcher, db, source, bookmark = lane
+    watcher()
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(bookmark.parent / "alerts.json"))
+    stamp = "2026-11-20T12:00:00Z"
+    with sqlite3.connect(source) as conn:
+        conn.execute("UPDATE orchestration_v2_projection_messages SET created_at=?", (stamp,))
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('blank', 'th-claude', 'user', ?, ?, 0, ?)",
+            (stamp, json.dumps({"text": "!!!"}), stamp),
+        )
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE chunks SET content='!!!' WHERE id='s-claude-1'")
+
+    scanned = []
+    match = t3_audit._text_covered
+
+    def count_scan(needle, values):
+        scanned.append(needle)
+        return match(needle, values)
+
+    monkeypatch.setattr(t3_audit, "_text_covered", count_scan)
+    result = t3_audit.audit_t3(source, db_path=db, health_path=bookmark.parent / "health.json", projection_version=2)
+    assert (result["checked"], result["uncovered"]) == (2, 1)
+    assert scanned == [""]
+
+
 def test_audit_partial_session_text_still_alarms(lane, monkeypatch):
     import sqlite3
 
@@ -363,3 +394,141 @@ def test_audit_counts_stored_then_lifecycle_managed_text(lane, monkeypatch, laye
         )
     result = audit_t3(source, db_path=db, health_path=bookmark.parent / "health.json", projection_version=2)
     assert result["uncovered"] == 0
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("שלום עולם", "שלום עולם"),
+        ("\u200fשל\u200fום deploy עכשיו", "שלום deploy עכשיו"),
+        ("שָׁלוֹם", "שָׁלוֹם"),
+        ("مرحبا بالعالم ١٢", "مرحبا بالعالم ١٢"),
+        ("Привет, мир!", "привет мир"),
+        ("The Cafe\u0301", "café"),
+        ("!!! 🧑‍💻 ❤️ 1️⃣ ℹ️", ""),
+    ],
+)
+def test_coverage_words(text, expected):
+    from brainlayer.ingest.t3_ownership import coverage_text
+
+    assert coverage_text(text) == expected
+
+
+def test_ascii_coverage_is_unchanged():
+    import random
+
+    from brainlayer.dedupe import _legacy_text
+    from brainlayer.ingest.t3_ownership import coverage_text
+
+    rng = random.Random(42)
+    for _ in range(2000):
+        text = "The and An " + "".join(chr(rng.randrange(128)) for _ in range(rng.randrange(120)))
+        assert coverage_text(text) == _legacy_text(text)
+
+
+def test_unicode_coverage_replay(lane, monkeypatch):
+    import sqlite3
+
+    from brainlayer.ingest.t3_audit import audit_t3
+    from brainlayer.pipeline.secret_scrub import scrub_for_storage
+
+    run, _, db, source, bookmark = lane
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(bookmark.parent / "alerts.json"))
+    stamp = "2026-11-19T00:00:00Z"
+    pieces = ["בבקשה לשמור", "את כל המילים", "של ההודעה הזאת"]
+    raw = "נא לשמור את ההודעה אחרי הסינון sk-" + "Ab12" * 12
+    scrubbed = scrub_for_storage(raw)[0]
+    assert scrubbed != raw
+    whole = [f"בבקשה לבצע deploy רק אחרי הבדיקה מספר {i}" for i in range(1000)]
+    missing = [f"בבקשה לעצור deploy עד לסיום התיקון מספר {i}" for i in range(20)]
+    messages = [*whole, *missing, " ".join(pieces), raw]
+    with sqlite3.connect(source) as conn:
+        conn.execute("DELETE FROM orchestration_v2_projection_messages")
+        conn.executemany(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?, 'th-claude', 'user', ?, ?, 0, ?)",
+            ((f"m{i}", stamp, json.dumps({"text": text}), stamp) for i, text in enumerate(messages)),
+        )
+    with sqlite3.connect(db) as conn:
+        for i, text in enumerate([*whole, *pieces, scrubbed]):
+            _session_chunk(conn, f"row{i}", "sess-claude", stamp)
+            conn.execute("UPDATE chunks SET content=? WHERE id=?", (text, f"row{i}"))
+
+    def audit():
+        return audit_t3(source, db_path=db, health_path=bookmark.parent / "audit.json", projection_version=2)
+
+    before = audit()
+    first = run()
+    assert (before["checked"], before["uncovered"], first.chunks_indexed) == (1022, 20, 20)
+    assert first.ownership["covered"] == 1002
+    assert run().chunks_indexed == 0
+    assert audit()["uncovered"] == 0
+    with sqlite3.connect(db) as conn:
+        assert sorted(row[0] for row in conn.execute("SELECT content FROM chunks WHERE source='t3'")) == sorted(missing)
+
+
+def test_coverage_distinguishes_spelling_from_display():
+    from brainlayer.ingest.t3_ownership import coverage_text
+
+    assert coverage_text("שָׁלוֹם\u200f") != coverage_text("שלום")
+    assert coverage_text("שָׁלוֹם\u200f") == coverage_text("שָׁלוֹם")
+    assert coverage_text("café") == coverage_text("cafe\u0301")
+
+
+def _check_session_rows(lane, monkeypatch, role, text, rows, missing):
+    import sqlite3
+
+    from brainlayer.ingest.t3_audit import audit_t3
+
+    run, _, db, source, bookmark = lane
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(bookmark.parent / "alerts.json"))
+    stamp = "2026-11-19T00:00:00Z"
+    with sqlite3.connect(source) as conn:
+        conn.execute(
+            "UPDATE orchestration_v2_projection_messages SET role=?, created_at=?, payload_json=?",
+            (role, stamp, json.dumps({"text": text})),
+        )
+    with sqlite3.connect(db) as conn:
+        for i, row in enumerate(rows):
+            _session_chunk(conn, f"piece{i}", "sess-claude", stamp)
+            conn.execute("UPDATE chunks SET content=? WHERE id=?", (row, f"piece{i}"))
+
+    def audit():
+        return audit_t3(source, db_path=db, health_path=bookmark.parent / "audit.json", projection_version=2)
+
+    before = audit()
+    first = run()
+    assert (before["checked"], before["uncovered"], first.chunks_indexed > 0) == (1, int(missing), missing)
+    bookmark.unlink()  # Force a full reread, even with no new events.
+    assert run().chunks_indexed == 0
+    assert audit()["uncovered"] == 0
+
+
+@pytest.mark.parametrize("lost", [None, 0, 1])
+@pytest.mark.parametrize("shape", ["closing", "code", "bash"])
+def test_session_pieces(lane, monkeypatch, shape, lost):
+    from brainlayer.pipeline.chunk import chunk_content
+    from brainlayer.pipeline.classify import classify_content
+    from brainlayer.watcher_bridge import should_skip_chunk_content
+
+    if shape == "closing":
+        role = "user"
+        text = " ".join(f"בדיקה {i} deploy." for i in range(160)) + "\n\nתודה רבה!"
+    else:
+        role = "assistant"
+        label = "bash" if shape == "bash" else ""
+        text = (
+            f"Please run the following commands before deployment.\n\n```{label}\n"
+            "npm run build\nnpm test -- --run all\n```\n\nבדקו שהמערכת עובדת אחרי העדכון."
+        )
+    entry = {"type": role, "message": {"role": role, "content": [{"type": "text", "text": text}]}}
+    rows = [p.content for p in chunk_content(classify_content(entry)) if not should_skip_chunk_content(p.content)]
+    assert len(rows) == 2
+    if lost is not None:
+        rows.pop(lost)
+    _check_session_rows(lane, monkeypatch, role, text, rows, lost is not None)
+
+
+@pytest.mark.parametrize("choice,other", [("12", "13"), ("א", "ב")])
+def test_missing_choice(lane, monkeypatch, choice, other):
+    template = "בבקשה לבחור באפשרות {} לפני ההמשך"
+    _check_session_rows(lane, monkeypatch, "user", template.format(choice), [template.format(other)], True)

@@ -37,6 +37,7 @@ import re
 import sqlite3
 import sys
 from collections import Counter, defaultdict
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -46,7 +47,7 @@ sys.path.insert(0, str(ROOT_DIR / "src"))
 sys.path.insert(0, str(SCRIPT_DIR))
 
 from brainlayer.paths import get_db_path
-from brainlayer.pipeline.entity_resolution import merge_entities_preserving_links
+from brainlayer.pipeline.entity_resolution import EntityFactCollision, merge_entities_preserving_links
 from brainlayer.vector_store import VectorStore
 
 try:
@@ -524,11 +525,30 @@ def _placeholders(values: list[str]) -> str:
     return ", ".join("?" for _ in values)
 
 
-def purge_entities(conn: Any, rows_or_ids: list[dict[str, Any]] | list[str]) -> Counter[str]:
+def purge_entities(
+    conn: Any, rows_or_ids: list[dict[str, Any]] | list[str], *, kept_fact_owners: set[str] | None = None
+) -> Counter[str]:
     ids = _entity_ids(rows_or_ids)
     stats: Counter[str] = Counter()
     if not ids:
         return stats
+
+    # Check inside the write batch, after merges have transferred their facts.
+    # Even superseded facts need their owner and its graph links.
+    if table_exists(conn, "entity_facts"):
+        owners = {
+            row[0]
+            for row in execute(
+                conn, f"SELECT DISTINCT entity_id FROM entity_facts WHERE entity_id IN ({_placeholders(ids)})", ids
+            )
+        }
+        if owners:
+            stats["kept_fact_owners"] = len(owners)
+            if kept_fact_owners is not None:
+                kept_fact_owners.update(owners)
+            ids = [entity_id for entity_id in ids if entity_id not in owners]
+            if not ids:
+                return stats
 
     placeholders = _placeholders(ids)
     relation_params = [*ids, *ids]
@@ -699,7 +719,10 @@ def _create_clone_schema(conn: sqlite3.Connection) -> None:
 def clone_kg_subset(conn: Any) -> sqlite3.Connection:
     clone = sqlite3.connect(":memory:")
     _create_clone_schema(clone)
-    for table in KG_TABLES:
+    # Only the judgment keys are needed to reproduce collision checks.
+    if table_exists(conn, "entity_facts"):
+        clone.execute("CREATE TABLE entity_facts(entity_id TEXT, fact_text TEXT, PRIMARY KEY(entity_id, fact_text))")
+    for table in (*KG_TABLES, "entity_facts"):
         if not table_exists(conn, table):
             continue
         source_columns = table_columns(conn, table)
@@ -766,13 +789,16 @@ def build_dry_run_diff(
     before = table_counts(conn)
     purge_candidates = [] if skip_path_purge else find_path_pseudo_entities(conn)
     command_reclassifications = find_slash_command_entities(conn) if reclassify_commands else []
-    clone = clone_kg_subset(conn)
-    merge_stats = apply_approved_mapping(clone, mapping)
-    name_merge_stats = apply_reviewed_name_mapping(clone, name_mapping)
-    command_stats = reclassify_slash_commands(clone) if reclassify_commands else Counter()
-    purge_stats = Counter() if skip_path_purge else purge_entities(clone, find_path_pseudo_entities(clone))
-    after = table_counts(clone)
-    clone.close()
+    with closing(clone_kg_subset(conn)) as clone:
+        merge_stats = apply_approved_mapping(clone, mapping)
+        name_merge_stats = apply_reviewed_name_mapping(clone, name_mapping)
+        command_stats = reclassify_slash_commands(clone) if reclassify_commands else Counter()
+        purge_stats = Counter()
+        if not skip_path_purge:
+            kept: set[str] = set()
+            purge_stats = purge_entities(clone, find_path_pseudo_entities(clone), kept_fact_owners=kept)
+            purge_candidates = [row for row in purge_candidates if row["id"] not in kept]
+        after = table_counts(clone)
     return {
         "before": before,
         "after": after,
@@ -1002,6 +1028,9 @@ def main() -> int:
         for key, value in sorted(stats.items()):
             print(f"  {key}: {value}")
         return 0
+    except EntityFactCollision as exc:
+        print(exc, file=sys.stderr)
+        return 1
     finally:
         store.close()
 

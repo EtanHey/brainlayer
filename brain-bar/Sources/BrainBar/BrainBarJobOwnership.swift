@@ -112,7 +112,7 @@ enum BrainBarJobOwnership: Equatable, Sendable {
     }
 }
 
-struct BrainBarSupervisorRuntime: Decodable, Sendable {
+struct BrainBarSupervisorRuntime: Codable, Sendable {
     let configured: Bool
     let paused: Bool
     let pid: Int32?
@@ -123,6 +123,7 @@ struct BrainBarSupervisorRuntime: Decodable, Sendable {
     let next_run_at: Double?
     let error: String?
     let interval: Double?
+    let exit_timeout: Double?
 
     static let cli = "/opt/homebrew/opt/brainlayer/bin/brainlayer"
 
@@ -130,12 +131,13 @@ struct BrainBarSupervisorRuntime: Decodable, Sendable {
         struct Response: Decodable { let source: String; let runtime: BrainBarSupervisorRuntime }
         let response = try JSONDecoder().decode(Response.self, from: Data(output.utf8))
         let value = response.runtime
-        guard response.source == "supervisor", value.starts >= 0, value.failures >= 0,
-              value.pid == nil || value.pid! > 1,
-              [value.last_run_at, value.next_run_at].compactMap({ $0 }).allSatisfy({ $0.isFinite && $0 >= 0 }),
-              value.interval.map({ $0.isFinite && $0 >= 0 }) ?? true
-        else { throw CocoaError(.fileReadCorruptFile) }
+        guard response.source == "supervisor", value.isValid else { throw CocoaError(.fileReadCorruptFile) }
         return value
+    }
+
+    var isValid: Bool {
+        starts >= 0 && failures >= 0 && (pid == nil || pid! > 1)
+            && [last_run_at, next_run_at, interval].compactMap { $0 }.allSatisfy { $0.isFinite && $0 >= 0 }
     }
 }
 

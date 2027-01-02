@@ -19,6 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import backup_priority as priority
+from .backup_budget import expected_phase_seconds, setting  # noqa: F401  # The backup reads both from here.
 
 
 class BackupGateDeferred(RuntimeError):
@@ -43,8 +44,6 @@ def _escalation(action: str, *args, module=None, **kwargs):
 
 
 def _number(name: str, default: float, *, zero_ok: bool = False) -> float:
-    from .backup_overdue import setting
-
     return setting(f"BRAINLAYER_BACKUP_HEAVY_{name}", default, zero_ok=zero_ok)
 
 
@@ -113,7 +112,48 @@ def _uses_reclaimable_capacity() -> bool:
     return sys.platform == "darwin"
 
 
-def _disk_reason(host: str, failed_proofs: set[tuple] | None = None, *, deadline: float | None = None) -> str | None:
+def _snapshot_peaks(db: Path, staging: Path, *, full: bool, strict_probe: bool = False) -> tuple[int, int, int]:
+    """Return admission peak, possible hole-punch peak and the store size used for both.
+
+    Only current, same-volume clone support selects the clone budget. A receipt
+    from a previous run cannot waive admission for the uncompressed copy.
+    """
+    from . import backup_daily as backup
+
+    db_size = backup._database_logical_size_bytes(db)
+    compressed = backup._estimated_gzip_bytes(staging, db_size) if staging.exists() else db_size
+    if backup.backup_clone.supported(db, staging, strict_probe):
+        peak = backup._peak_backup_required_bytes(
+            db_size, compressed, full=full, clone_mode=True, **backup.backup_clone.budget(db)
+        )
+        return peak, peak, db_size
+    peak = backup._peak_backup_required_bytes(db_size, compressed, full=full)
+    reclaim = backup._peak_backup_required_bytes(db_size, compressed, full=full, reclaim_raw=True)
+    return peak, max(peak, reclaim), db_size
+
+
+def _measure_disk(
+    staging: Path, peak: int, floor_gib: float, db_size: int = 0
+) -> tuple[list[tuple[Path, int]], int, int, int, int]:
+    """Read local capacity and reserves, without taking custody or attempting cleanup."""
+    from . import backup_daily as backup
+
+    volume_path = staging
+    while not volume_path.exists():
+        volume_path = volume_path.parent
+    use_reclaimable = _uses_reclaimable_capacity()
+    # Upload needs only existing clone reservations, with no new snapshot attempts.
+    reserves, _, growth = backup._snapshot_growth(staging, db_size, None if db_size else [])
+    required, allocation = backup._backup_space_requirements(peak, growth, math.ceil(floor_gib * 1024**3))
+    space = backup.disk_space.measure_disk_space(volume_path, include_available=use_reclaimable)
+    free = space.free_now_bytes
+    available = space.available_bytes if use_reclaimable else free
+    return reserves, required, allocation if use_reclaimable else 0, free, available
+
+
+def _disk_reason(
+    host: str, failed_proofs: set[tuple] | None = None, *, deadline: float | None = None, first_probe: bool = True
+) -> str | None:
     """Measure first; prove and reclaim dated raws only when that could admit, then measure again.
 
     `failed_proofs` is the gate's per-process memo of raw/archive identities whose proof failed,
@@ -124,49 +164,34 @@ def _disk_reason(host: str, failed_proofs: set[tuple] | None = None, *, deadline
     floor_gib = host_free_gib(host)
     try:
         staging = Path(os.environ.get("BRAINLAYER_BACKUP_STAGING_DIR", str(backup.DEFAULT_STAGING_DIR))).expanduser()
-        backup._sweep_clones_before_admission(staging)
+        backup._sweep_clones_before_admission(staging, first_probe=first_probe, deadline=deadline)
         phase = os.environ.get("BRAINLAYER_BACKUP_PHASE", "all")
         full = backup._should_run_full_verify(None)
+        db_size = 0
         if phase == "upload":
             peak = _upload_peak_bytes(staging, full=full)
         else:
-            db_size = backup._database_logical_size_bytes(backup.get_db_path())
-            compressed = backup._estimated_gzip_bytes(staging, db_size) if staging.exists() else db_size
-            clone_mode = backup.backup_clone.supported(backup.get_db_path(), staging)
             # Snapshot-only has no Drive download/restore phase.
-            peak = backup._peak_backup_required_bytes(
-                db_size,
-                compressed,
-                full=full and phase != "snapshot",
-                clone_mode=clone_mode,
-                **(backup.backup_clone.budget(backup.get_db_path()) if clone_mode else {}),
-            )
-        volume_path = staging
-        while not volume_path.exists():
-            volume_path = volume_path.parent
-        use_reclaimable = _uses_reclaimable_capacity()
+            peak, _, db_size = _snapshot_peaks(backup.get_db_path(), staging, full=full and phase != "snapshot")
 
-        def measure() -> tuple[list[tuple[Path, int]], int, int, int, int]:
-            reserves = backup._clone_growth_reserves(staging, 0)
-            allocation = peak + sum(size for _, size in reserves)
-            required = allocation + math.ceil(floor_gib * 1024**3)
-            space = backup.disk_space.measure_disk_space(volume_path, include_available=use_reclaimable)
-            free = space.free_now_bytes
-            available = space.available_bytes if use_reclaimable else free
-            raw_required = allocation if use_reclaimable else 0
-            return reserves, required, raw_required, free, available
-
-        reserves, required, raw_required, free, available = measure()
+        reserves, required, raw_required, free, available = _measure_disk(staging, peak, floor_gib, db_size)
         if available < required or free < raw_required:
             # Upper bound of what reclaiming the dated raws can return: each raw's COW reserve plus
             # its allocated blocks (a byte copy frees them; a clone shares them and frees less).
-            reclaimable = sum(size + path.lstat().st_blocks * 512 for path, size in reserves if path.parent == staging)
+            reclaimable = 0
+            for path, size in reserves:
+                if path.parent != staging:
+                    continue
+                info = path.lstat()
+                # Even a name outside this inventory prevents freeing the inode.
+                if info.st_nlink == 1 and stat.S_ISREG(info.st_mode):
+                    reclaimable += size + info.st_blocks * 512
             if (
                 available + reclaimable >= required
                 and free + reclaimable >= raw_required
                 and backup._reclaim_verified_raws_before_admission(staging, failed_proofs)
             ):
-                reserves, required, raw_required, free, available = measure()
+                reserves, required, raw_required, free, available = _measure_disk(staging, peak, floor_gib, db_size)
         if phase == "upload" and (available < required or free < raw_required):
             reclaimable = backup._archive_rotation_reclaimable(staging)
             if (
@@ -179,17 +204,20 @@ def _disk_reason(host: str, failed_proofs: set[tuple] | None = None, *, deadline
                     failed_proofs=failed_proofs,
                 )
             ):
-                reserves, required, raw_required, free, available = measure()
+                reserves, required, raw_required, free, available = _measure_disk(staging, peak, floor_gib)
     except (BackupGateDeferred, backup.BackupTimeoutError):
         raise
     except (OSError, RuntimeError, ValueError) as exc:
         return f"disk space measurement unavailable: {type(exc).__name__}"
     if available < required or free < raw_required:
+        private = backup.backup_vacuum.inventory(staging)
         reserved = ", ".join(f"{path.relative_to(staging)}={size / 1024**3:.3f} GiB" for path, size in reserves)
         return (
             f"disk space needs {required / 1024**3:.3f} GiB, has {available / 1024**3:.3f} GiB available; "
             f"free-now {free / 1024**3:.3f} GiB (raw needs {raw_required / 1024**3:.3f} GiB); "
-            f"peak plus {floor_gib:g} GiB host floor" + (f"; retained COW reserves: {reserved}" if reserved else "")
+            f"peak plus {floor_gib:g} GiB host floor"
+            + (f"; retained COW reserves: {reserved}" if reserved else "")
+            + (f"; private copies: {private}" if private else "")
         )
     return None
 
@@ -249,97 +277,9 @@ def _upload_staging_reason() -> str | None:
     return None
 
 
-def expected_phase_seconds() -> float:
-    phase = os.environ.get("BRAINLAYER_BACKUP_PHASE", "all")
-    defaults = {"snapshot": 2400, "upload": 1800, "all": 4200}
-    if phase not in defaults:
-        raise ValueError("backup phase must be all, snapshot, or upload")
-    return _number(f"EXPECTED_{phase.upper()}_SECONDS", defaults[phase])
-
-
 def _log(path: Path, action: str) -> None:
     with path.open("a", encoding="utf-8") as stream:
         stream.write(f"brainlayer backup_daily {action} {datetime.now():%H:%M}\n")
-
-
-class _M1Reservation:
-    """Cooperate with the fleet's binding .next slot; never reclaim a lock."""
-
-    def __init__(self, lock: Path, job_key: str):
-        self.lock = lock
-        self.path = Path.home() / ".m1-heavy.next"
-        self.content = f"brainlayer-backup {job_key} {os.getpid()} {datetime.now().astimezone().isoformat()}\n".encode()
-        self.free_since: float | None = None
-        self.observed: tuple[bytes, tuple[int, int, int]] | None = None
-
-    def _read(self) -> tuple[bytes, tuple[int, int, int]] | None:
-        try:
-            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            return None
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise OSError("reservation is not a regular file")
-            content = stream.read(4097)
-            if len(content) > 4096:
-                raise OSError("reservation is oversized")
-            return content, (info.st_dev, info.st_ino, info.st_mtime_ns)
-
-    def _remove(self, observed: tuple[bytes, tuple[int, int, int]]) -> None:
-        if self._read() == observed:
-            try:
-                info = self.path.lstat()
-            except FileNotFoundError:
-                return
-            if (info.st_dev, info.st_ino, info.st_mtime_ns) == observed[1]:
-                self.path.unlink(missing_ok=True)
-
-    def check(self, *, publish: bool = False) -> str | None:
-        now = time.monotonic()
-        try:
-            observed = self._read()
-            held = self.lock.exists()
-            if held or observed != self.observed:
-                self.free_since = None
-            self.observed = observed
-            if not held and self.free_since is None:
-                self.free_since = now
-            if observed is not None and observed[0].strip() and observed[0] != self.content:
-                if self.free_since is None or now - self.free_since <= 600:
-                    return "M1 next slot reserved by another lane"
-                self._remove(observed)
-                observed = self._read()
-            if observed is None or not observed[0].strip():
-                if observed is not None:
-                    self._remove(observed)
-                if not publish or not held:
-                    return None
-                # Link a complete file exclusively: a competing publisher always wins.
-                with tempfile.NamedTemporaryFile(
-                    dir=self.path.parent, prefix=".m1-heavy.next-", delete=False
-                ) as stream:
-                    temporary = Path(stream.name)
-                    try:
-                        stream.write(self.content)
-                        stream.flush()
-                        os.link(temporary, self.path, follow_symlinks=False)
-                    finally:
-                        temporary.unlink(missing_ok=True)
-            elif observed[0] != self.content:
-                return "M1 next slot changed while reserving"
-        except OSError as exc:
-            return f"M1 next slot unavailable: {type(exc).__name__}"
-        return None
-
-    def release(self) -> None:
-        try:
-            observed = self._read()
-            if observed is not None and observed[0] == self.content:
-                self._remove(observed)
-        except OSError:
-            # An unsafe/replaced path belongs to somebody else; never follow it.
-            pass
 
 
 def _holder_status(lock: Path) -> str:
@@ -437,9 +377,21 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
     waited = False
     previous = {}
     failed_proofs: set[tuple] = set()  # Raw/archive identities whose reclaim proof failed this gate run.
-    reservation = _M1Reservation(lock, job_key) if host == "m1" and not upload else None
-    due = os.environ.get(priority.OCCURRENCE_ENV) if job_key == "backup-snapshot" and host == "m4" else None
+    due = os.environ.get(priority.OCCURRENCE_ENV) if job_key == "backup-snapshot" else None
     lane_busy = f"{'upload' if upload else 'heavy'} lock held by another lane (never cleared by backup)"
+
+    first_probe = True
+
+    def disk_reason() -> str | None:
+        nonlocal first_probe
+        initial, first_probe = first_probe, False
+        from .backup_vacuum import cleanup_log
+
+        token = cleanup_log.set(log)
+        try:
+            return _disk_reason(host, failed_proofs, deadline=deadline, first_probe=initial)
+        finally:
+            cleanup_log.reset(token)
 
     def busy_reason() -> str:
         if len(slots) == 1:
@@ -487,17 +439,13 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
             if due and all(os.path.lexists(slot) for slot in slots):
                 reason = busy_reason()  # Avoid disk reclaim while all slots are held.
             else:
-                reason = reservation.check() if reservation is not None else None
+                reason = None
             reason = (
                 reason
                 or (None if upload or past_window or overdue else _pressure_reason(memory_limit, load_limit))
-                or _disk_reason(host, failed_proofs, deadline=deadline)
+                or disk_reason()
                 or (_upload_staging_reason() if upload else None)
             )
-            if reason is not None and reservation is not None:
-                reservation.release()
-            if reason is None and reservation is not None:
-                reason = reservation.check()  # A foreign slot may have appeared during a probe.
             if reason is None:
                 mask = signal.pthread_sigmask(signal.SIG_BLOCK, previous)
                 try:
@@ -511,15 +459,9 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                     signal.pthread_sigmask(signal.SIG_SETMASK, mask)
                 if owned_fd is None:
                     reason = busy_reason()
-                if reason is not None and reservation is not None:
-                    reason = reservation.check(publish=True) or reason
                 if owned_fd is not None:
                     # The disk check can take minutes, so the clocks are read after it.
-                    reason = (
-                        (reservation.check() if reservation is not None else None)
-                        or _disk_reason(host, failed_proofs, deadline=deadline)
-                        or (_upload_staging_reason() if upload else None)
-                    )
+                    reason = disk_reason() or (_upload_staging_reason() if upload else None)
                     if reason is None and not upload:
                         # One reading both raises the alarm and waives pressure, so neither comes alone.
                         age = _escalation("raise_alarm", job_key, module=backup_overdue) or backup_overdue.read_age()
@@ -531,8 +473,6 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                         _check_scheduled_due_or_clear(due, job_key)
                     # Every probe above, the log read included, can outlast the hard deadline.
                     if reason is None and not late():
-                        if reservation is not None:
-                            reservation.release()
                         admitted = True
                         _log(log, "took")
                         if past_window:
@@ -561,8 +501,6 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                         _release_backup_lock(lock, owned_fd, owner)
                     finally:
                         owned_fd, owner = None, None
-                        if reservation is not None:
-                            reservation.release()
             report(
                 job_key,
                 f"backup waiting behind the heavy-work gate since {since}: {reason}",
@@ -588,12 +526,8 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                 finally:
                     _release_backup_lock(lock, owned_fd, owner)
         finally:
-            try:
-                if reservation is not None:
-                    reservation.release()
-            finally:
-                for signum, handler in previous.items():
-                    signal.signal(signum, handler)
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
 
 
 def _check_scheduled_due(due: str) -> datetime:

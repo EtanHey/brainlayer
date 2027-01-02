@@ -4,6 +4,7 @@ import datetime as dt
 import json
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,12 +13,18 @@ from brainlayer import disk_space, maintenance, maintenance_calendar
 from tests.test_maintenance_routine import _config
 
 
+def stub_snapshot_space(monkeypatch):
+    # Even a tiny test DB can hit the APFS clone and VACUUM fallback host reserve.
+    monkeypatch.setattr(disk_space.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**12))
+    monkeypatch.setattr(disk_space, "_important_usage_capacity_bytes", lambda _: None)
+
+
 @pytest.fixture
 def local_lane(tmp_path, monkeypatch):
+    stub_snapshot_space(monkeypatch)
     monkeypatch.setenv("BRAINLAYER_BACKUP_LOG_PROVENANCE", "real")
     monkeypatch.setenv("BRAINLAYER_MACHINE_ID", "test-machine")
     monkeypatch.setattr(backup, "_should_run_full_verify", lambda _: False)
-    monkeypatch.setattr(disk_space, "_important_usage_capacity_bytes", lambda _: None)
     monkeypatch.setattr(backup, "_brainbar_writer_started_at", lambda _: 0)
     db = tmp_path / "source.db"
     with sqlite3.connect(db) as conn:

@@ -332,6 +332,8 @@ def test_production_inserts_go_through_chunk_write():
     allowed = {
         REPO_ROOT / "src/brainlayer/chunk_write.py",
         REPO_ROOT / "src/brainlayer/vector_store.py",
+        # Fills a throwaway store with 200,000 invented rows in one statement; never opens a real one.
+        REPO_ROOT / "scripts/benchmark_search_statistics.py",
     }
     offenders = []
     scan_roots = (
@@ -419,22 +421,20 @@ def test_only_one_content_hash_implementation_exists():
     assert offenders == [], f"content_hash must be defined once, in chunk_write: {offenders}"
 
 
-def test_update_paths_write_the_canonical_hash():
+def test_update_paths_write_the_canonical_hash(store):
     """The contract must cover UPDATE, not only INSERT."""
-    import sqlite3
-
-    from brainlayer.chunk_write import canonical_content_hash
-    from brainlayer.enrichment_replay import _content_hash
+    from brainlayer.enrichment_replay import _apply_enrichment
 
     content = "  enrichment rewrote this row\n\n"
-    conn = sqlite3.connect(":memory:")
-    conn.execute("CREATE TABLE chunks (id TEXT PRIMARY KEY, content TEXT, content_hash TEXT)")
-    conn.execute("INSERT INTO chunks VALUES ('u1', ?, 'stale-16char0000')", (content,))
-    # the exact statement shape used at enrichment_replay UPDATE sites
-    conn.execute("UPDATE chunks SET content_hash = ? WHERE id = ?", (_content_hash(content), "u1"))
-    stored = conn.execute("SELECT content_hash FROM chunks WHERE id = 'u1'").fetchone()[0]
-    conn.close()
-    assert stored == canonical_content_hash(content)
+    store.conn.execute(
+        "INSERT INTO chunks (id, content, metadata, source_file, content_hash) "
+        "VALUES ('u1', ?, '{}', 'fixture.jsonl', 'stale-16char0000')",
+        (content,),
+    )
+    _apply_enrichment(store, {"id": "u1", "content": content}, {"summary": "Updated summary"})
+
+    stored = _row(store, "u1")["content_hash"]
+    assert stored == hashlib.sha256(content.strip().encode("utf-8")).hexdigest()
     assert len(stored) == 64
 
 

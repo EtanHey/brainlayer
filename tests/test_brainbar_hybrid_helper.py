@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import threading
@@ -9,6 +10,11 @@ import pytest
 from mcp.types import CallToolResult, TextContent
 
 from brainlayer.brainbar_hybrid_helper import HybridSearchHelper, TieredEmbedder
+
+
+@pytest.fixture(autouse=True)
+def _clear_rerank_switch(monkeypatch):
+    monkeypatch.delenv("BRAINLAYER_RERANK", raising=False)
 
 
 def test_warm_preloads_embedding_without_running_hybrid_search(monkeypatch, tmp_path):
@@ -41,11 +47,11 @@ def test_warm_preloads_embedding_without_running_hybrid_search(monkeypatch, tmp_
 def test_status_reports_helper_readiness(tmp_path):
     helper = HybridSearchHelper(socket_path=tmp_path / "helper.sock", db_path=tmp_path / "brain.db")
 
-    assert helper._handle_request({"method": "status"}) == {"ok": True, "ready": False}
+    assert helper._handle_request({"method": "status"}) == {"ok": True, "ready": False, "rerank": {"state": "absent"}}
 
     helper._ready = True
 
-    assert helper._handle_request({"method": "status"}) == {"ok": True, "ready": True}
+    assert helper._handle_request({"method": "status"}) == {"ok": True, "ready": True, "rerank": {"state": "absent"}}
 
 
 def test_helper_does_not_bind_socket_until_warm_finishes(tmp_path):
@@ -143,7 +149,8 @@ def test_helper_routes_brain_search_to_python_mcp_with_source_all_default(monkey
             "structuredContent": {
                 "query": "techgym speakers workshop",
                 "results": [{"chunk_id": "manual-a0b8a"}],
-            }
+            },
+            "limits": ["speakers-workshop", None, None, None, 8],
         },
     }
     assert calls == [
@@ -207,6 +214,59 @@ def test_helper_preserves_brain_search_mcp_error(monkeypatch, tmp_path):
         "metadata": {},
         "isError": True,
     }
+
+
+@pytest.mark.parametrize("via_helper", [True, False])
+@pytest.mark.parametrize("failing", ["first", "second", "both", "neither"])
+@pytest.mark.parametrize(
+    "query, first, second",
+    [
+        ("harbour.py", "_file_timeline", "_recall"),
+        ("broke harbour.py", "_regression", "_recall"),
+        ("what am I working on", "_current_context", "_think"),
+    ],
+)
+def test_one_failed_lookup_leaves_the_other_ones_answer(
+    query, first, second, failing, via_helper, monkeypatch, tmp_path
+):
+    from brainlayer.mcp import _shared, search_handler
+
+    asked = []
+
+    def lookup(name, position):
+        async def answer(**_):
+            asked.append(name)
+            if failing in (position, "both"):
+                return _shared._error_result(f"{name} error: disk is full")
+            content = [_shared._text_content(f"{position} answer")]
+            return content if name in ("_file_timeline", "_regression") else (content, {"results": []})
+
+        return answer
+
+    monkeypatch.setattr(search_handler, first, lookup(first, "first"))
+    monkeypatch.setattr(search_handler, second, lookup(second, "second"))
+    if via_helper:
+        helper = HybridSearchHelper(socket_path=tmp_path / "helper.sock", db_path=tmp_path / "test.db")
+        response = helper._handle_request({"method": "brain_search", "arguments": {"query": query}})
+        assert response["ok"] is True
+        error = response.get("isError", False)
+        text = response["text"]
+    else:
+        result = asyncio.run(search_handler._brain_search(query=query, allow_helper_route=False))
+        error = isinstance(result, CallToolResult) and result.is_error
+        text = "\n".join(block.text for block in (result.content if error else result))
+
+    assert asked == [first, second]
+    assert error == (failing == "both")
+    if failing == "both":
+        assert text == f"{first} error: disk is full"
+    elif failing == "neither":
+        assert text == "first answer\nsecond answer"
+    else:
+        answer, notice = text.split("\n")
+        assert answer == ("second answer" if failing == "first" else "first answer")
+        assert "try again" in notice.lower()
+        assert "disk" not in notice and "_" not in notice and "harbour" not in notice
 
 
 def test_content_text_extracts_single_dict_text():

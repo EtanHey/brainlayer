@@ -8,6 +8,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from .._helpers import escape_like
 from ..vector_store import VectorStore
 
 CORRECTION_TAGS = ("correction", "user-correction", "clarification")
@@ -291,10 +292,10 @@ def _resolve_person_name(store: VectorStore, name: str) -> tuple[str, dict[str, 
                    canonical_name, description, confidence, importance,
                    valid_from, valid_until, group_id
             FROM kg_entities
-            WHERE entity_type = 'person' AND lower(name) LIKE lower(?)
+            WHERE entity_type = 'person' AND lower(name) LIKE lower(?) ESCAPE '\\'
             ORDER BY length(name) ASC
             """,
-            (f"{name} %",),
+            (f"{escape_like(name)} %",),
         )
     )
     if len(rows) != 1:

@@ -10,6 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from itertools import chain, repeat
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -347,7 +348,7 @@ def test_health_check_carries_owned_canary_episode_to_badge(tmp_path: Path) -> N
     }
     badge_path = tmp_path / "badge-state.json"
     response = {"error": {"code": -32000, "message": "snapshot refusal", "data": {"expected_episode": episode}}}
-    clock = iter((now, now + timedelta(seconds=60)))
+    clock = chain((now,), repeat(now + timedelta(seconds=60)))
     result = _run_minimal_health_check(tmp_path, badge_path, canary_response=response, now_fn=lambda: next(clock))
     suppressed = json.loads(badge_path.read_text())["alerts"]["suppressed"]
     assert [issue["code"] for issue in suppressed] == ["brain_search_canary_failed"]

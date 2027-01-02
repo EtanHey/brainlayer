@@ -78,6 +78,7 @@ async def smoke_context(name: str, *, cwd: Path, timeout: float, live_store: boo
                     search = await session.call_tool(
                         "brain_search",
                         {"query": "phase 1 transport smoke", "project": name, "num_results": 1},
+                        meta={"brainlayer/unrecorded": True},  # Not an agent's question.
                     )
                     _raise_if_tool_error(search, "brain_search")
                     store = await session.call_tool(

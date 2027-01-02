@@ -140,7 +140,8 @@ final class T3AgentSourceTests: XCTestCase {
         let server = StubServer(rejectOriginal: true)
         let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
         let source = server.source(issuanceNow: { clock.withLock { $0 } }, issueCredential: {
-            try await credential.issue(executable: issuer.path, timeout: 0.5)
+            // A busy Mac can take over half a second to start a new script, and the count needs its first line.
+            try await credential.issue(executable: issuer.path, timeout: 2)
         })
 
         for window in 1...2 {
@@ -170,7 +171,7 @@ final class T3AgentSourceTests: XCTestCase {
     }
 
     private func waitForRetryDelay(_ source: LiveT3AgentSource) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
         repeat {
             let snapshot = await source.snapshot()
             if snapshot.source == .processesOnly(reason: "T3 authorization unavailable; retry delayed") { return }

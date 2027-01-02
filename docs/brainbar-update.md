@@ -90,6 +90,27 @@ failure rolls back. When the old app carried the user's approval flag (0x40) and
 signing identity is unchanged, the flag is written onto the new quarantine value;
 quarantine provenance is kept, never stripped. Otherwise the first launch asks.
 
+**A copy outside the LaunchAgent.** `brew upgrade --cask` opens an app again
+through LaunchServices, but only an app whose cask says it quits, as BrainBar's
+does (25 Dec 2026, on the M1, from `brainlayer-update-brainbar.sh`).
+`brew reinstall --cask`, which this helper runs, does not reopen it. BrainBar
+exits when another copy runs, so activation used to fail with "running
+executables do not match" and unload the daemon as well.
+`brainlayer brainbar activate`, run by hand, by the release script or by this
+helper, now looks for such a copy before it changes any job. The supervisor's
+automatic activation (`--automatic`) does not: a person may have opened that app,
+so it is never asked to quit. The look reads the process table through libproc and
+picks only this user's processes whose executable path is the installed
+`Contents/MacOS/BrainBar` and whose PID is not the job's. It checks the process,
+its path and the installed file again, sends SIGTERM, and waits. Everything
+together takes at most 10 seconds. It never sends SIGKILL. The receipt lists the
+PIDs whose exit is confirmed in `stray_copies_ended`. If a process or launchd's
+answer cannot be read, or the installed file changes during the look, nothing is
+stopped, the receipt says why in `stray_copies_unknown`, and activation goes on as
+before. If the exit is not confirmed in time, activation fails at stage
+`stray_copy` and leaves both jobs as they are. A copy that did not quit is named
+by its PID: quit it, then activate again.
+
 **Rollback** stops the replacement, stages it, and moves the saved bundle back
 into place. The helper re-registers the restored app with LaunchServices,
 restores any missing plists, and verifies activation before archiving the failed

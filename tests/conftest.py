@@ -17,6 +17,7 @@ import hashlib
 import importlib
 import io
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -25,6 +26,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 _PROTECTED_TEST_HOME = Path.home().resolve()
 # Read before any fixture swaps HOME: resolving `node` needs the operator's own runtime store.
@@ -241,6 +243,13 @@ def pytest_configure(config):
         config.option.basetemp = str(base)
     temp_root.mkdir(parents=True, exist_ok=True)
     os.environ["PYTEST_DEBUG_TEMPROOT"] = str(temp_root)
+    # CI logs are public. Fixture repositories that copy only this conftest have no such file;
+    # test_the_whole_suite_uses_the_plugin fails if the real suite ever runs without it.
+    if Path(__file__).with_name("hidden_environment.py").is_file():
+        from tests import hidden_environment
+
+        if not config.pluginmanager.is_registered(hidden_environment):
+            config.pluginmanager.register(hidden_environment, "hidden-environment")
     _install_db_open_guards()
     _install_runtime_write_guards()
     _install_sqlite_lock_guard()
@@ -270,7 +279,12 @@ def pytest_sessionfinish(session, exitstatus):
     """Inspect the final artifacts after test/fixture teardown, including failed runs."""
     # Nested sessions can import this plugin from another checkout. Ownership follows rootdir,
     # and a main-checkout run must leave sibling worktrees to their own sessions or a CLI sweep.
-    strays = find_stray_apps(session.config.rootpath, include_worktrees=False)
+    # Local parts share one checkout. The supervisor scans it after every part
+    # has stopped. Standalone, nested and hosted CI sessions still own their scan.
+    local_part = session.config.pluginmanager.hasplugin("scripts.ci.local_collection") and session.config.getoption(
+        "--suite-part", default=None
+    )
+    strays = [] if local_part else find_stray_apps(session.config.rootpath, include_worktrees=False)
     if strays:
         reporter = session.config.pluginmanager.getplugin("terminalreporter")
         if reporter:
@@ -362,6 +376,44 @@ def reset_loaded_embedding_model_names():
     _clear()
     yield
     _clear()
+
+
+@pytest.fixture(autouse=True)
+def restore_signal_handlers():
+    """Give every test the signal handlers it had before the previous one.
+
+    ``hotlane.main()`` installs its own SIGINT and SIGTERM handlers and runs in-process in a test. Left
+    behind, a later test's own Ctrl-C was swallowed (test_failed_store_open, push of 1.6.39).
+    """
+    before = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+    yield
+    for number, handler in before.items():
+        if handler is not None and signal.getsignal(number) != handler:
+            signal.signal(number, handler)
+
+
+@pytest.fixture(autouse=True)
+def forget_the_embedding_daemons_position():
+    """Start every test with an embedding daemon that remembers nothing.
+
+    ``scripts.hotlane_brainbar_daemon`` keeps its scan position, carried vectors, failure counts and stop
+    flag in the module. A daemon stopped half way through its scan left a position behind, and the next
+    test's older notes were never looked at (test_calendar_index_embeddings, push of 1.6.39). Reached only
+    when a test already imported the module, so this fixture never imports it.
+    """
+
+    def _forget() -> None:
+        daemon = sys.modules.get("scripts.hotlane_brainbar_daemon")
+        if not hasattr(daemon, "PENDING_CANDIDATE_SCAN_STATE"):
+            return
+        daemon.PENDING_CANDIDATE_SCAN_STATE.reset()
+        daemon.VECTOR_CARRYOVER = daemon.VectorCarryover()
+        daemon.CHUNK_FAILURE_ATTEMPTS = daemon.ChunkFailureAttempts()
+        daemon.STOP = False
+
+    _forget()
+    yield
+    _forget()
 
 
 @pytest.fixture(autouse=True)
@@ -949,6 +1001,11 @@ def _arm_embedding_model_refusal(monkeypatch) -> None:
     # `pipeline/style_embed.py` imports it under a try/except, neither of which loads a model.
     monkeypatch.setenv(FORBID_MODEL_LOAD_ENV, "1")
 
+    # The isolated HOME hides the real model folder from tests that lift the line above to load a
+    # fake. An exported cache folder would walk past it, as an absolute override does for paths.
+    for name in ("SENTENCE_TRANSFORMERS_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
+        monkeypatch.delenv(name, raising=False)
+
     # Second net, for a model class reached without going through a brainlayer load site. Patched
     # only where the package is ALREADY imported (tests/test_semantic_style.py imports it at
     # collection time and then mocks the model) -- importing it here to patch it would be the very
@@ -973,6 +1030,36 @@ def isolate_writer_telemetry(monkeypatch, tmp_path):
 def isolate_t3_runtime_state(monkeypatch, tmp_path):
     """Prevent unit provenance tests from reading the developer's live T3 app DB."""
     monkeypatch.setenv("BRAINLAYER_T3_STATE_DB", str(tmp_path / "missing-t3-state.sqlite"))
+
+
+@pytest.fixture
+def brainbar_copy(tmp_path):
+    """Start a harmless compiled program as `BrainBar.app/Contents/MacOS/BrainBar` in the scratch folder."""
+    executable = tmp_path / "BrainBar.app/Contents/MacOS/BrainBar"
+    children, built = [], set()
+
+    def start(*, path=executable, argv=None, stubborn=False):
+        if path not in built:  # A second run uses the same file, as two copies of one app do.
+            built.add(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            source = tmp_path / f"copy-{len(children)}.c"
+            ignore = "signal(SIGTERM, SIG_IGN);" if stubborn else ""
+            source.write_text(
+                "#include <signal.h>\n#include <unistd.h>\n"
+                f'int main(void) {{ {ignore} write(1, "r", 1); for (;;) pause(); }}\n'
+            )
+            path.unlink(missing_ok=True)  # Replacing a signed binary in place makes macOS kill it.
+            subprocess.check_call(["cc", "-o", str(path), str(source)], timeout=60)
+        child = subprocess.Popen(argv or [str(path)], executable=str(path), stdout=subprocess.PIPE)
+        children.append(child)
+        assert child.stdout.read(1) == b"r"
+        return child
+
+    yield SimpleNamespace(executable=executable, start=start)
+    for child in children:
+        child.kill()
+        child.wait()
+        child.stdout.close()
 
 
 @pytest.fixture

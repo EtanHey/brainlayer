@@ -58,7 +58,10 @@ class Platform:
     def __init__(self, monkeypatch, birth):
         self.birth, self.shift = birth, 0
         real_stat = os.stat
+        real_fstat = os.fstat
         monkeypatch.setattr(os, "stat", lambda *a, **kw: _PlatformStat(real_stat(*a, **kw), self.shift, self.birth))
+        # An open file reports the same device as its path, so the claim of the writer still matches.
+        monkeypatch.setattr(os, "fstat", lambda fd: _PlatformStat(real_fstat(fd), self.shift, self.birth))
 
     @property
     def has_birth_time(self):
@@ -140,7 +143,9 @@ def test_reboot_resumes_where_birth_time_exists_and_replays_cleanly_where_not(ca
         assert "backlog_before_chunks=66" in result.output.replace("\n", ""), result.output
     else:
         assert "different database identity; replay required" in result.output, result.output
-        assert len(embedded) == 130
+        # Replay still processes every position, but the durable prefix already has vectors.
+        assert "INDEX_VECTORS checked=130 current=64" in result.output
+        assert embedded == chunks[64:]
     assert next(iter(checkpoint(db).values()))["done"] is True
     readback(db, chunks)
 

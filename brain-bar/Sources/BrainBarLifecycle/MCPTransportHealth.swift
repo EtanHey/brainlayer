@@ -14,11 +14,18 @@ public final class MCPTransportHealth {
         let dbPath: String, generatedAt: Date, producerStartedAt: Date
         let windowSeconds: Int, observedSeconds: Int
         let counts: [String: Int]
+        // Decode optional diagnostics separately so bad detail cannot invalidate a saved alarm.
+        enum CodingKeys: String, CodingKey {
+            case dbPath, generatedAt, producerStartedAt, windowSeconds, observedSeconds, counts
+        }
+        var detail: [String: Int]? = nil
         var wire: [String: Any] {
-            ["state": "measured", "reason": "", "db_path": dbPath,
+            var result: [String: Any] = ["state": "measured", "reason": "", "db_path": dbPath,
              "generated_at": ISO8601DateFormatter().string(from: generatedAt),
              "producer_started_at": ISO8601DateFormatter().string(from: producerStartedAt),
              "window_seconds": windowSeconds, "observed_seconds": observedSeconds, "counts": counts]
+            result["drop_detail"] = detail
+            return result
         }
         static func parse(_ value: Any, db: String, now: Date) throws -> Episode {
             guard let raw = value as? [String: Any], raw["state"] as? String == "measured", raw["reason"] as? String == "" else {
@@ -27,12 +34,19 @@ public final class MCPTransportHealth {
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase
             decoder.dateDecodingStrategy = .iso8601
-            let frame = try decoder.decode(Episode.self, from: JSONSerialization.data(withJSONObject: raw))
+            var frame = try decoder.decode(Episode.self, from: JSONSerialization.data(withJSONObject: raw))
             guard frame.dbPath == db, frame.generatedAt <= now, frame.producerStartedAt <= frame.generatedAt,
                   frame.windowSeconds == Int(MCPTransportHealth.windowSeconds), (0...Int(MCPTransportHealth.windowSeconds)).contains(frame.observedSeconds),
                   Double(frame.observedSeconds) <= frame.generatedAt.timeIntervalSince(frame.producerStartedAt) + 1,
                   Set(frame.counts.keys) == Set(Event.allCases.map(\.rawValue)), frame.counts.values.allSatisfy({ $0 >= 0 }) else {
                 throw CocoaError(.fileReadCorruptFile)
+            }
+            if let detail = raw["drop_detail"] as? [String: NSNumber],
+               detail.count == 3, detail.values.allSatisfy({
+                   ["i", "q"].contains(String(cString: $0.objCType)) && $0.intValue >= 0
+               }), let peer = detail["peer"]?.intValue, let server = detail["server"]?.intValue,
+               detail["longest_ms"] != nil, peer == frame.counts["requests_dropped"]! - server {
+                frame.detail = detail.mapValues { $0.intValue }
             }
             return frame
         }
@@ -42,7 +56,7 @@ public final class MCPTransportHealth {
     private let uptime: () -> TimeInterval
     private let started: Date
     private let startedUptime: TimeInterval
-    private var events: [(Double, Event, Int)] = []
+    private var events: [(Double, Event, Int, Bool?, Int)] = []
     private var overflowAt: Double?
     private var restored = false
     private var incident: Episode?
@@ -57,11 +71,11 @@ public final class MCPTransportHealth {
         started = now(); startedUptime = uptime()
     }
 
-    public func record(_ event: Event, count: Int = 1) {
+    public func record(_ event: Event, count: Int = 1, peerClosed: Bool? = nil, longestMS: Int = 0) {
         let instant = uptime()
         events.removeAll { $0.0 <= instant - Self.windowSeconds }
         if events.count >= 10_000 { events.removeFirst(); overflowAt = instant }
-        events.append((instant, event, count))
+        events.append((instant, event, count, peerClosed, longestMS))
     }
 
     private static func failing(_ counts: [String: Int]) -> Bool {
@@ -104,10 +118,18 @@ public final class MCPTransportHealth {
         let observed = min(Int(instant - startedUptime), Int(Self.windowSeconds))
         let overflow = overflowAt.map { instant - $0 < Self.windowSeconds } ?? false
         var counts = Dictionary(uniqueKeysWithValues: Event.allCases.map { ($0.rawValue, 0) })
-        for (_, event, count) in events { counts[event.rawValue, default: 0] += count }
+        var peer = 0, server = 0, longest = 0
+        for (_, event, count, peerClosed, wait) in events {
+            counts[event.rawValue, default: 0] += count
+            guard event == .requestsDropped, let peerClosed else { continue }
+            if peerClosed { peer += count } else { server += count }
+            longest = max(longest, wait)
+        }
+        let detail = peer + server > 0 && peer + server == counts["requests_dropped"]
+            ? ["peer": peer, "server": server, "longest_ms": longest] : nil
         if !overflow, Self.failing(counts) {
             incident = Episode(dbPath: db, generatedAt: wall, producerStartedAt: started,
-                windowSeconds: Int(Self.windowSeconds), observedSeconds: observed, counts: counts)
+                windowSeconds: Int(Self.windowSeconds), observedSeconds: observed, counts: counts, detail: detail)
             incidentUnknown = false
         } else if !overflow, observed == Int(Self.windowSeconds), counts["requests_dropped"] == 0,
                   ["accept_errors", "read_errors", "write_errors"].allSatisfy({ counts[$0] == 0 }), !Self.failing(counts) {
@@ -123,6 +145,7 @@ public final class MCPTransportHealth {
             ["state": "unmeasurable", "reason": "previous transport incident unreadable"] : NSNull())
         value["reconnect"] = recovery
         if reason.isEmpty {
+            value["drop_detail"] = detail
             value["counts"] = counts; value["observed_seconds"] = observed; value["in_flight_requests"] = inFlight
         }
         do {

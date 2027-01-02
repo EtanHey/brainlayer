@@ -350,10 +350,16 @@ def write(writer, store, tmp_path, monkeypatch, text=BODY):
         monkeypatch.delenv("BRAINLAYER_HOOKS_DISABLED", raising=False)
         monkeypatch.delenv("CLAUDE_NON_INTERACTIVE", raising=False)
         monkeypatch.setattr(hook, "PENDING_DIR", tmp_path / "pending")
-        monkeypatch.setattr(hook, "QUEUE_DIR", tmp_path / "hook-queue")
+        queue = tmp_path / "hook-queue"
+        monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
         payload = json.dumps({"session_id": "synthetic", "last_assistant_message": text})
         monkeypatch.setattr(hook.sys, "stdin", io.StringIO(payload))
-        hook.main()
+        if result := hook.main():
+            return result
+        (note,) = queue.glob("*.jsonl")
+        event = json.loads(note.read_text())
+        assert event["content"] == "Assistant: " + (MASKED if number_mask.enabled() else BODY)
+        _apply_hook(store.conn, event)
     elif writer == "prompt":
         store.conn.execute("CREATE TABLE IF NOT EXISTS injection_events(session_id, query, chunk_ids, token_count)")
         load_hook("brainlayer-prompt-search").record_injection_event(str(store.db_path), "synthetic", text, [], 0)
@@ -613,12 +619,12 @@ def test_a_chapter_the_mask_failed_on_is_kept_without_its_text(writer, broken, s
     assert not queue_events(tmp_path / "queue")
 
 
-def test_a_turn_the_mask_failed_on_waits_for_the_drain(broken, store, tmp_path, monkeypatch, caplog):
+def test_a_turn_the_mask_failed_on_leaves_only_a_refusal(broken, store, tmp_path, monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
-        write("stop", store, tmp_path, monkeypatch)
+        assert write("stop", store, tmp_path, monkeypatch) == 1
     assert "RuntimeError" in caplog.text and ID not in caplog.text and ACCOUNT not in caplog.text
-    (event,) = queue_events(tmp_path / "hook-queue")
-    assert BODY in event["content"]
+    assert "refused turn" in caplog.text
+    assert not list((tmp_path / "hook-queue").glob("*"))
     assert not list(store.conn.execute("SELECT 1 FROM chunks"))
 
 
@@ -861,9 +867,10 @@ def test_a_credential_in_a_queued_tag_is_still_counted(route, on, store, tmp_pat
     token = "ghp_" + "0" * 36
     event = queued(route, ["passport", ID, token], tmp_path / "queue", monkeypatch)
     assert token not in json.dumps(event)
-    assert event["metadata"]["secret_scrub_redactions"] == ["github"]
     if route == "fallback":
+        assert event["secret_scrub_redactions"] == ["github"]
         return
+    assert event["metadata"]["secret_scrub_redactions"] == ["github"]
     _apply_event(store.conn, event)
     ((metadata,),) = store.conn.execute("SELECT metadata FROM chunks").fetchall()
     assert json.loads(metadata)["secret_scrub_redactions"]

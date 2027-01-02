@@ -8,6 +8,7 @@
 
 import BrainBarLifecycle
 import Foundation
+import SQLite3
 
 #if DEBUG
 enum FixtureShutdownResult: Equatable, Sendable {
@@ -115,6 +116,16 @@ final class BrainBarServer: @unchecked Sendable {
     private let instanceLockPath: String
     private static let queueKey = DispatchSpecificKey<UUID>()
     private let queue = DispatchQueue(label: BrainBarServer.requestQueueLabel, qos: .userInitiated)
+    private let appendQueue = DispatchQueue(label: "com.brainlayer.brainbar.append", qos: .userInitiated)
+    // Only the request queue counts submissions and takes completions. The file
+    // writer can publish a result even while stop() occupies the request queue.
+    private var pendingAppends = 0
+    private let appendReady = NSCondition()
+    private var completedAppends: [(Bool) -> Void] = [] // protected by appendReady
+    private let pushDeliveryQueue = DispatchQueue(label: "com.brainlayer.brainbar.push-delivery", qos: .utility)
+    // Pending marks belong to one server run, even when tests reuse the same database object.
+    private final class DeliveryLifetime: Sendable {}
+    private var deliveryLifetime: DeliveryLifetime?
     private let backupToolQueue = DispatchQueue(
         label: "com.brainlayer.brainbar.backup-tool",
         qos: .utility
@@ -133,8 +144,6 @@ final class BrainBarServer: @unchecked Sendable {
     private var router: MCPRouter!
     private var database: BrainDatabase!
     private var readDatabase: BrainDatabase?
-    /// Queued items the running `brain_store` replayed, still to be pushed. Used on `queue` only.
-    private var replayedByCurrentStore: [BrainDatabase.FlushedPendingStore] = []
     private var searchDatabase: BrainDatabase?
     private var hybridSearchHelperClient: HybridSearchHelperClient?
     private let providedHybridSearchClient: HybridSearchClientProtocol?
@@ -144,6 +153,7 @@ final class BrainBarServer: @unchecked Sendable {
     private var databaseRetryWorkItem: DispatchWorkItem?
     private var lastDatabaseRetryDelayMillis: UInt64?
     private var databaseOpenInProgress = false
+    private var waitingForStore = false
     private var instanceLock: BrainBarInstanceLock?
     private var daemonHeartbeatTimer: DispatchSourceTimer?
     private var transportHealth: MCPTransportHealth?
@@ -161,8 +171,11 @@ final class BrainBarServer: @unchecked Sendable {
 #if DEBUG
     private let fixtureWork = DispatchGroup()
     private var fixtureStopping = false
+    var beforeBackgroundPushForTesting: (@Sendable () -> Void)?
+    var onPushBusyForTesting: (@Sendable () -> Void)?
     var beforeDatabaseOpenForTesting: (@Sendable () -> Void)?
     var onFixtureDrainStartedForTesting: (@Sendable () -> Void)?
+    var onDisconnectedStoreLogForTesting: (@Sendable (String) -> Void)?
     /// The connection that answers brain_search, before any search can use it.
     var onSearchDatabaseOpenedForTesting: (@Sendable (BrainDatabase) -> Void)?
 
@@ -174,11 +187,13 @@ final class BrainBarServer: @unchecked Sendable {
     func stopAndDrainForTesting(deadline: DispatchTime = .now() + 5) -> FixtureShutdownResult {
         guard drainFixtureQueueForTesting(queue, deadline: deadline, work: {
             self.fixtureStopping = true
-            self.stopSources()
             self.onFixtureDrainStartedForTesting?()
+            self.finishAppendsAndStopSources()
         }) == .finished else { return .timedOut }
-        guard drainFixtureQueueForTesting(backupToolQueue, deadline: deadline) == .finished,
+        guard drainFixtureQueueForTesting(appendQueue, deadline: deadline) == .finished,
+              drainFixtureQueueForTesting(backupToolQueue, deadline: deadline) == .finished,
               drainFixtureQueueForTesting(searchQueue, deadline: deadline) == .finished,
+              drainFixtureQueueForTesting(pushDeliveryQueue, deadline: deadline) == .finished,
               (router?.finishOwnedWorkForTesting(deadline: deadline) ?? .finished) == .finished,
               fixtureWork.wait(timeout: deadline) == .success else { return .timedOut }
         // Only drained owners can reach handle closure. A timed-out caller still
@@ -263,10 +278,44 @@ final class BrainBarServer: @unchecked Sendable {
         return loggableMethods.contains(method) ? method : "<other>"
     }
 
+    // Queue-confined. A ping can finish ahead of an earlier search. Keep IDs only until
+    // delivery, and withhold timing if duplicate or invalid IDs make matching ambiguous.
+    final class PendingAnswers {
+        private var arrivals: [AnyHashable: TimeInterval] = [:]
+        private var ambiguous = false
+        private(set) var count = 0
+
+        func receive(_ id: Any, at time: TimeInterval) {
+            count += 1
+            guard id is String || id is NSNumber, let key = id as? AnyHashable,
+                  arrivals.updateValue(time, forKey: key) == nil else {
+                ambiguous = true
+                return
+            }
+        }
+
+        func answered(_ id: Any) {
+            count -= 1
+            if let key = id as? AnyHashable, arrivals.removeValue(forKey: key) == nil { ambiguous = true }
+            if count == 0 {
+                arrivals.removeAll()
+                ambiguous = false
+            }
+        }
+
+        func longestMS(at time: TimeInterval) -> Int? {
+            guard !ambiguous, arrivals.count == count, let first = arrivals.values.min() else { return nil }
+            return Int(max(0, time - first) * 1000)
+        }
+    }
+
     struct ClientState {
         let connectedAt: TimeInterval
-        var pendingRequests = 0
+        let pending = PendingAnswers()
+        var pendingRequests: Int { pending.count }
+        var streamPeerClosed = false
         var searchesInFlight = 0
+        var appending = false
         /// The client closed its sending side but still waits for search answers. `source` is
         /// suspended then, because end-of-file would fire it without pause.
         var finishedSending = false
@@ -277,6 +326,7 @@ final class BrainBarServer: @unchecked Sendable {
         /// false = newline-delimited JSON-RPC (Claude Code v2.1+).
         var usesContentLengthFraming: Bool = true
         var agentID: String?
+        var subscriptionGeneration: Int?
         var subscribedTags: Set<String> = []
         var brainBusSubscriptionID: BrainBusEventHub.SubscriptionID?
     }
@@ -321,9 +371,11 @@ final class BrainBarServer: @unchecked Sendable {
     }
 
     static func defaultDBPath() -> String {
-        if let override = ProcessInfo.processInfo.environment["BRAINBAR_DB_PATH"],
-           !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return override
+        for key in ["BRAINBAR_DB_PATH", "BRAINLAYER_DB"] {
+            if let override = ProcessInfo.processInfo.environment[key],
+               !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return (override as NSString).expandingTildeInPath
+            }
         }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         return "\(home)/.local/share/brainlayer/brainlayer.db"
@@ -343,6 +395,14 @@ final class BrainBarServer: @unchecked Sendable {
         queue.sync {
             self.cleanup()
         }
+    }
+
+    /// Without a socket no agent can reach the server, so the daemon must not stay up.
+    /// `error` is the errno the caller read before any cleanup could change it.
+    private func rejectStart(step: String, error: Int32) {
+        let reason = "\(step) failed with errno \(error) (\(String(cString: strerror(error)))): \(socketPath)"
+        NSLog("[BrainBar] Refusing to start: %@", reason)
+        onStartRejected?(reason)
     }
 
     private func startOnQueue() {
@@ -387,12 +447,11 @@ final class BrainBarServer: @unchecked Sendable {
             dbPath: dbPath,
             onPendingStoresFlushed: { [weak self] flushedStores in
                 guard let self else { return }
-                if DispatchQueue.getSpecific(key: Self.queueKey) == self.queueID {
-                    // A store on this queue ran the replay. `handleMessage` sends these pushes as soon
-                    // as the router returns, before a later request can change who is subscribed.
-                    self.replayedByCurrentStore += flushedStores
-                } else {
-                    self.queue.async { [weak self] in self?.publishReplayedStores(flushedStores) }
+                self.queue.async { [weak self] in
+#if DEBUG
+                    self?.beforeBackgroundPushForTesting?()
+#endif
+                    self?.publishReplayedStores(flushedStores)
                 }
             },
             receiptStore: BrainBarOperationReceipts(url: BrainBarOperationReceipts.fileURL(dbPath: dbPath))
@@ -406,7 +465,7 @@ final class BrainBarServer: @unchecked Sendable {
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            NSLog("[BrainBar] Failed to create socket: errno %d", errno)
+            rejectStart(step: "socket()", error: errno)
             return
         }
 
@@ -414,9 +473,12 @@ final class BrainBarServer: @unchecked Sendable {
         addr.sun_family = sa_family_t(AF_UNIX)
         let pathBytes = socketPath.utf8CString
         guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
-            NSLog("[BrainBar] Socket path too long (%d > %d): %@",
-                  pathBytes.count, MemoryLayout.size(ofValue: addr.sun_path), socketPath)
+            // Both numbers without the terminating NUL.
+            let reason = "socket path is \(pathBytes.count - 1) bytes long, "
+                + "the limit is \(MemoryLayout.size(ofValue: addr.sun_path) - 1): \(socketPath)"
+            NSLog("[BrainBar] Refusing to start: %@", reason)
             close(fd)
+            onStartRejected?(reason)
             return
         }
         withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
@@ -433,17 +495,19 @@ final class BrainBarServer: @unchecked Sendable {
             }
         }
         guard bindResult == 0 else {
-            NSLog("[BrainBar] Failed to bind: errno %d", errno)
+            let error = errno
             close(fd)
+            rejectStart(step: "bind()", error: error)
             return
         }
 
         chmod(socketPath, 0o600)
 
         guard listen(fd, 16) == 0 else {
-            NSLog("[BrainBar] Failed to listen: errno %d", errno)
+            let error = errno
             close(fd)
             unlink(socketPath)
+            rejectStart(step: "listen()", error: error)
             return
         }
 
@@ -572,7 +636,9 @@ final class BrainBarServer: @unchecked Sendable {
             databaseRetryWorkItem?.cancel()
             databaseRetryWorkItem = nil
             lastDatabaseRetryDelayMillis = nil
+            waitingForStore = false
             database = db
+            deliveryLifetime = DeliveryLifetime()
             readDatabase = readDB
             searchDatabase = searchDB
             router.setDatabases(write: db, read: readDB, search: searchDB)
@@ -586,6 +652,7 @@ final class BrainBarServer: @unchecked Sendable {
         }
 
         let lastOpenError = db.lastOpenError ?? readDB?.lastOpenError ?? searchDB?.lastOpenError
+        waitingForStore = lastOpenError is BrainDatabase.MissingStore
         closeOwned()
         NSLog("[BrainBar] ⚠️ DATABASE FAILED TO OPEN — tools/call will return errors (%@)", dbPath)
         brainBus.publish(.dbBusy(true))
@@ -666,6 +733,7 @@ final class BrainBarServer: @unchecked Sendable {
 #if DEBUG
         guard !fixtureStopping else { return }
 #endif
+        guard clients[fd]?.appending == false else { return }
         var buf = [UInt8](repeating: 0, count: 65536)
         let n = read(fd, &buf, buf.count)
 
@@ -673,27 +741,31 @@ final class BrainBarServer: @unchecked Sendable {
             if n == -1, errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
                 return
             }
+            let peerClosed = n == 0 ? !Self.peerIsStillOpen(fd) : errno == ECONNRESET
             if n < 0 { transportHealth?.record(.readErrors) }
-            if n == 0, let state = clients[fd], state.searchesInFlight > 0, Self.peerIsStillOpen(fd) {
+            if n == 0, let state = clients[fd], state.searchesInFlight > 0, !peerClosed {
                 clients[fd]?.finishedSending = true
                 state.source.suspend()
                 return
             }
-            disconnectClient(fd: fd)
+            disconnectClient(fd: fd, peerClosed: peerClosed)
             return
         }
 
         guard var state = clients[fd] else { return }
+        let arrival = transportClock.uptime()
         let incoming = Data(buf[0..<n])
         trace("RECV fd=\(fd) (\(incoming.count) bytes)")
         state.framing.append(incoming)
 
         let messages = state.framing.extractMessages()
         // BrainBus opens a notification stream; it has no JSON-RPC answer lifecycle.
-        let requests = messages.filter {
-            $0["id"] != nil && !($0["id"] is NSNull) && $0["method"] as? String != "watch-brain-bus"
-        }.count
-        state.pendingRequests += requests
+        let before = state.pendingRequests
+        for message in messages {
+            guard let id = message["id"], !(id is NSNull), message["method"] as? String != "watch-brain-bus" else { continue }
+            state.pending.receive(id, at: arrival)
+        }
+        let requests = state.pendingRequests - before
         if requests > 0 { transportHealth?.record(.requestsReceived, count: requests) }
         // Detect framing mode from first message extraction
         if !messages.isEmpty {
@@ -701,9 +773,35 @@ final class BrainBarServer: @unchecked Sendable {
         }
         clients[fd] = state
         trace("EXTRACTED \(messages.count) messages from fd=\(fd) (framing=\(state.usesContentLengthFraming ? "content-length" : "newline-json"), buffer remaining: \(state.framing.bufferCount) bytes)")
-        for msg in messages {
+        processMessages(messages[...], fd: fd)
+    }
+
+    private func processMessages(_ messages: ArraySlice<[String: Any]>, fd: Int32) {
+        guard let state = clients[fd] else { return }
+        for index in messages.indices {
+            let msg = messages[index]
             let method = Self.loggableMethod(msg)
             trace("  MSG fd=\(fd): method=\(method)")
+            // Include calls racing the first open, before the separate search,
+            // backup and subscription routes. Keep initialize and tools/list live.
+            if let call = parseToolCall(msg), call.name != "expand_palette" {
+                let missing = database == nil && (waitingForStore ||
+                    BrainDatabase.hasStoreMarker(dbPath) && BrainDatabase.storeFileMissing(dbPath))
+                if call.name == "brain_store" {
+                    let tail = messages[(index + 1)...]
+                    handleStore(msg, arguments: call.arguments, fd: fd, missing: missing, tail: tail)
+                    guard clients[fd]?.appending == false else { return }
+                    continue
+                }
+                if missing {
+                    guard let id = msg["id"], !(id is NSNull) else { continue }
+                    let message = BrainDatabase.MissingStore(path: dbPath).localizedDescription
+                    sendResponse(fd: fd, response: toolErrorResponse(id: id, message: message),
+                                 useContentLength: state.usesContentLengthFraming)
+                    if clients[fd] == nil { return }
+                    continue
+                }
+            }
             if parseToolCall(msg)?.name == "brain_backup_vacuum_into" {
                 handleBackupToolCallAsync(
                     fd: fd,
@@ -747,24 +845,79 @@ final class BrainBarServer: @unchecked Sendable {
                 if clients[fd] == nil { return }
             }
         }
+    }
 
-        if var latest = clients[fd] {
-            latest.framing = state.framing
-            latest.usesContentLengthFraming = state.usesContentLengthFraming
-            clients[fd] = latest
+    private func handleStore(
+        _ request: [String: Any], arguments: [String: Any], fd: Int32, missing: Bool,
+        tail: ArraySlice<[String: Any]>
+    ) {
+        guard let state = clients[fd] else { return }
+        let session = state.paletteSession
+        let notification = request["id"] == nil || request["id"] is NSNull
+        guard !notification || missing else { return }
+        var save = request
+        if notification { save["id"] = 0 } // Save missing-store notifications without a wire reply.
+        func deliver(_ receipt: [String: Any]) {
+            if !self.isToolError(receipt) {
+                self.publishStoredChunk(from: receipt, arguments: arguments)
+            }
+            if notification {
+                if self.isToolError(receipt) { NSLog("[BrainBar] Could not queue store notification") }
+                return
+            }
+            var response = receipt
+            if missing, var result = response["result"] as? [String: Any], result["status"] as? String == "DEFERRED",
+               var content = result["content"] as? [[String: String]], let text = content.first?["text"] {
+                content[0]["text"] = text + " " + BrainDatabase.MissingStore(path: self.dbPath).localizedDescription
+                result["content"] = content
+                response["result"] = result
+            }
+            self.sendResponse(fd: fd, response: response, useContentLength: state.usesContentLengthFraming)
         }
+
+        let submit: MCPRouter.SubmitAppend = { [self] write, finish in
+            // Stop just this reader. Keep the already decoded tail ahead of any
+            // later bytes, including EOF from a client that half-closed.
+            clients[fd]?.appending = true
+            state.source.suspend()
+            pendingAppends += 1
+            let completion = SendableBox { [self] (result: Result<BrainDatabase.QueueReceipt, Error>, stopping: Bool) in
+                // The router records the outcome and schedules replay independently
+                // of the socket. Only the original session can receive the reply.
+                let receipt = finish(result)
+                guard clients[fd]?.paletteSession === session else {
+                    if case .failure = result {
+                        let message = "brain_store append failed after client disconnected"
+                        Self.logger.error("\(message, privacy: .public)")
+#if DEBUG
+                        onDisconnectedStoreLogForTesting?(message)
+#endif
+                    }
+                    return
+                }
+                clients[fd]?.appending = false
+                state.source.resume()
+                deliver(receipt)
+                if !stopping, clients[fd]?.paletteSession === session { processMessages(tail, fd: fd) }
+            }
+            appendQueue.async { [self] in
+                let result = Result { try write() }
+                appendReady.lock()
+                completedAppends.append { stopping in completion.value(result, stopping) }
+                appendReady.signal()
+                appendReady.unlock()
+                queue.async { [self] in finishAppend(stopping: false) }
+            }
+        }
+        let response = router.handle(
+            save, session: session, deferStoreForBackup: backupToolCallInProgress && !missing, submitAppend: submit
+        )
+        if !response.isEmpty { deliver(response) }
     }
 
     private func handleMessage(fd: Int32, request: [String: Any]) -> [String: Any] {
         let paletteSession = clients[fd]?.paletteSession
         if let toolCall = parseToolCall(request) {
-            if backupToolCallInProgress, toolCall.name == "brain_store" {
-                return router.handle(
-                    request,
-                    session: paletteSession,
-                    deferStoreForBackup: true
-                )
-            }
             if backupToolCallInProgress, !canHandleDuringBackup(toolCall.name) {
                 return [
                     "jsonrpc": "2.0",
@@ -775,36 +928,26 @@ final class BrainBarServer: @unchecked Sendable {
                     ] as [String: Any],
                 ]
             }
+            guard ["brain_subscribe", "brain_unsubscribe", "brain_ack"].contains(toolCall.name),
+                  let paletteSession, router.isToolExposed(toolCall.name, session: paletteSession) else {
+                return router.handle(request, session: paletteSession)
+            }
+            var arguments = toolCall.arguments
+            if arguments["agent_id"] == nil { arguments["agent_id"] = arguments["subscriber_id"] }
+            do {
+                try MCPRouter.validate(arguments: arguments, for: toolCall.name)
+            } catch {
+                return toolErrorResponse(id: request["id"], message: error.localizedDescription)
+            }
             switch toolCall.name {
             case "brain_subscribe":
-                guard let paletteSession,
-                      router.isToolExposed(toolCall.name, session: paletteSession) else {
-                    return router.handle(request, session: paletteSession)
-                }
                 return handleSubscribeTool(fd: fd, id: request["id"], arguments: toolCall.arguments)
             case "brain_unsubscribe":
-                guard let paletteSession,
-                      router.isToolExposed(toolCall.name, session: paletteSession) else {
-                    return router.handle(request, session: paletteSession)
-                }
                 return handleUnsubscribeTool(id: request["id"], arguments: toolCall.arguments)
             case "brain_ack":
-                guard let paletteSession,
-                      router.isToolExposed(toolCall.name, session: paletteSession) else {
-                    return router.handle(request, session: paletteSession)
-                }
                 return handleAckTool(id: request["id"], arguments: toolCall.arguments)
             default:
-                let response = router.handle(request, session: paletteSession)
-                if toolCall.name == "brain_store" {
-                    if !isToolError(response) {
-                        publishStoredChunk(from: response, arguments: toolCall.arguments)
-                    }
-                    let replayed = replayedByCurrentStore
-                    replayedByCurrentStore = []
-                    publishReplayedStores(replayed)
-                }
-                return response
+                return router.handle(request, session: paletteSession)
             }
         }
         if let method = request["method"] as? String {
@@ -865,7 +1008,7 @@ final class BrainBarServer: @unchecked Sendable {
     private func dropSearch(of session: MCPRouter.PaletteSession, on fd: Int32) {
         guard clients[fd]?.paletteSession === session else { return }
         clients[fd]?.searchesInFlight -= 1
-        if clients[fd]?.finishedSending == true { disconnectClient(fd: fd) }
+        if clients[fd]?.finishedSending == true { disconnectClient(fd: fd, peerClosed: true) }
     }
 
     /// Records what an unread search delivered, if the subscriber still belongs to this connection.
@@ -897,7 +1040,7 @@ final class BrainBarServer: @unchecked Sendable {
     private static func cancelSource(of state: ClientState) {
         state.source.cancel()
         // A suspended source never runs its cancel handler, which closes the descriptor.
-        if state.finishedSending { state.source.resume() }
+        if state.finishedSending || state.appending { state.source.resume() }
     }
 
     /// VACUUM INTO can run for minutes on the production database. It must not
@@ -982,9 +1125,10 @@ final class BrainBarServer: @unchecked Sendable {
                         usleep(1000) // 1 ms
                         continue
                     }
-                    NSLog("[BrainBar] Write error on fd %d: errno %d", fd, errno)
+                    let error = errno
+                    NSLog("[BrainBar] Write error on fd %d: errno %d", fd, error)
                     transportHealth?.record(.writeErrors)
-                    disconnectClient(fd: fd)
+                    disconnectClient(fd: fd, peerClosed: error == EPIPE || error == ECONNRESET)
                     return false
                 }
                 if n == 0 {
@@ -998,10 +1142,9 @@ final class BrainBarServer: @unchecked Sendable {
             }
             return true
         }
-        if delivered, response["id"] != nil, !(response["id"] is NSNull),
-           var state = clients[fd], state.pendingRequests > 0 {
-            state.pendingRequests -= 1
-            clients[fd] = state
+        if delivered, let id = response["id"], !(id is NSNull),
+           let state = clients[fd], state.pendingRequests > 0 {
+            state.pending.answered(id)
             transportHealth?.record(.requestsAnswered)
         }
         return delivered
@@ -1023,6 +1166,7 @@ final class BrainBarServer: @unchecked Sendable {
                         usleep(1000)
                         continue
                     }
+                    clients[fd]?.streamPeerClosed = errno == EPIPE || errno == ECONNRESET
                     transportHealth?.record(.writeErrors)
                     return false
                 }
@@ -1271,13 +1415,18 @@ final class BrainBarServer: @unchecked Sendable {
         return stripped
     }
 
-    private func disconnectClient(fd: Int32) {
-        guard let state = clients[fd] else { return }
+    private func recordClose(_ state: ClientState, peerClosed: Bool) {
         transportHealth?.record(.connectionsClosed)
-        if state.pendingRequests > 0 {
-            transportHealth?.record(.disconnectsWithInFlight)
-            transportHealth?.record(.requestsDropped, count: state.pendingRequests)
-        }
+        guard state.pendingRequests > 0 else { return }
+        transportHealth?.record(.disconnectsWithInFlight)
+        let wait = state.pending.longestMS(at: transportClock.uptime())
+        transportHealth?.record(.requestsDropped, count: state.pendingRequests,
+                                peerClosed: wait == nil ? nil : peerClosed, longestMS: wait ?? 0)
+    }
+
+    private func disconnectClient(fd: Int32, peerClosed: Bool = false) {
+        guard let state = clients[fd] else { return }
+        recordClose(state, peerClosed: peerClosed || state.streamPeerClosed)
         if let subscriptionID = clients[fd]?.brainBusSubscriptionID {
             brainBus.unsubscribeSynchronously(subscriptionID)
         }
@@ -1307,15 +1456,35 @@ final class BrainBarServer: @unchecked Sendable {
         return clients.values.filter { now - $0.connectedAt >= MCPTransportHealth.minimumConnectionAgeSeconds }.count
     }
 
-    private func cleanup() {
+    private func finishAppend(stopping: Bool) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        appendReady.lock()
+        while stopping && completedAppends.isEmpty { appendReady.wait() }
+        // A queued callback can run after shutdown already delivered its result.
+        let completion = completedAppends.isEmpty ? nil : completedAppends.removeFirst()
+        appendReady.unlock()
+        guard let completion else { return }
+        pendingAppends -= 1
+        completion(stopping)
+    }
+
+    private func finishAppendsAndStopSources() {
+        router?.stopSchedulingPendingStores()
+        // Send each receipt as soon as its own write finishes. A later blocked
+        // append must not cost it the daemon's 1.5 s SIGTERM/SIGINT grace period.
+        // No new requests can enter here, and completions skip their buffered tail.
+        while pendingAppends > 0 { finishAppend(stopping: true) }
         stopSources()
-        // The backup runs off the request queue so protocol traffic stays live.
-        // Drain it before closing the shared SQLite connection during shutdown.
+    }
+
+    private func cleanup() {
+        finishAppendsAndStopSources()
         backupToolQueue.sync {}
         finishCleanup()
     }
 
     private func stopSources() {
+        deliveryLifetime = nil
         let persistent = persistentConnectionCount
         transportHealthTimer?.cancel()
         transportHealthTimer = nil
@@ -1326,11 +1495,7 @@ final class BrainBarServer: @unchecked Sendable {
         listenSource?.cancel()
         listenSource = nil
         for (_, state) in clients {
-            transportHealth?.record(.connectionsClosed)
-            if state.pendingRequests > 0 {
-                transportHealth?.record(.disconnectsWithInFlight)
-                transportHealth?.record(.requestsDropped, count: state.pendingRequests)
-            }
+            recordClose(state, peerClosed: false)
             if let subscriptionID = state.brainBusSubscriptionID {
                 brainBus.unsubscribeSynchronously(subscriptionID)
             }
@@ -1402,6 +1567,9 @@ final class BrainBarServer: @unchecked Sendable {
               let database else {
             return toolErrorResponse(id: id, message: "Database not available")
         }
+        guard database.currentFileIdentity != nil else {
+            return toolErrorResponse(id: id, message: BrainDatabase.storeChangedMessage)
+        }
 
         do {
             let existing = try database.subscription(agentID: agentID)
@@ -1409,6 +1577,7 @@ final class BrainBarServer: @unchecked Sendable {
             let record = try database.upsertSubscription(agentID: agentID, tags: tags, incrementGeneration: incrementGeneration)
             if var client = clients[fd] {
                 client.agentID = agentID
+                client.subscriptionGeneration = record.generation
                 client.subscribedTags = Set(record.tags)
                 clients[fd] = client
             }
@@ -1432,6 +1601,9 @@ final class BrainBarServer: @unchecked Sendable {
         guard let agentID = (arguments["agent_id"] as? String) ?? (arguments["subscriber_id"] as? String),
               let database else {
             return toolErrorResponse(id: id, message: "Database not available")
+        }
+        guard database.currentFileIdentity != nil else {
+            return toolErrorResponse(id: id, message: BrainDatabase.storeChangedMessage)
         }
 
         do {
@@ -1461,6 +1633,9 @@ final class BrainBarServer: @unchecked Sendable {
         guard let agentID = (arguments["agent_id"] as? String) ?? (arguments["subscriber_id"] as? String),
               let database else {
             return toolErrorResponse(id: id, message: "Database not available")
+        }
+        guard database.currentFileIdentity != nil else {
+            return toolErrorResponse(id: id, message: BrainDatabase.storeChangedMessage)
         }
 
         let seq: Int64
@@ -1598,8 +1773,7 @@ final class BrainBarServer: @unchecked Sendable {
         guard !tags.isEmpty else { return }
         let row: BrainDatabase.StoredChunkDetails
         do {
-            // The read connection, so this read does not wait for a backup. `markDelivered` below
-            // still takes the write one.
+            // The independent reader stays available while the writer copies a backup.
             guard let found = try (readDatabase ?? database)?.storedChunkDetails(
                 chunkID: stored.chunkID, rowID: stored.rowID
             ) else {
@@ -1637,8 +1811,36 @@ final class BrainBarServer: @unchecked Sendable {
                     response: notificationObject,
                     useContentLength: client.usesContentLengthFraming
                 )
-                if delivered {
-                    try? database?.markDelivered(agentID: agentID, seq: stored.rowID)
+                if delivered, let generation = client.subscriptionGeneration {
+                    recordPushDelivery(agentID: agentID, generation: generation, seq: stored.rowID)
+                }
+            }
+        }
+    }
+
+    /// Sends stay on the request queue. Retry marks in send order off that queue, using the
+    /// generation at send time. Only an explicit ack advances the unread floor across restarts.
+    private func recordPushDelivery(agentID: String, generation: Int, seq: Int64) {
+        guard let database, let deliveryLifetime else { return }
+#if DEBUG
+        let onBusy = onPushBusyForTesting
+#endif
+        pushDeliveryQueue.async { [weak deliveryLifetime] in
+            while deliveryLifetime != nil {
+                do {
+                    try database.recordDelivery(agentID: agentID, generation: generation, seq: seq)
+                    return
+                } catch {
+                    guard let code = (error as? BrainDatabase.DBError)?.sqliteCode,
+                          (code & 0xFF) == SQLITE_BUSY || (code & 0xFF) == SQLITE_LOCKED else {
+                        NSLog("[BrainBar] Push delivery mark not recorded: %@", error.localizedDescription)
+                        return
+                    }
+#if DEBUG
+                    onBusy?()
+#endif
+                    // SQLITE_LOCKED can return immediately without running SQLite's busy handler.
+                    Thread.sleep(forTimeInterval: 0.1)
                 }
             }
         }

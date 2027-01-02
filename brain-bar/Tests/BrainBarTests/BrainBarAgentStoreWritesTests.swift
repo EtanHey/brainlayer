@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import BrainBar
 
@@ -23,7 +24,7 @@ final class BrainBarAgentStoreWritesTests: XCTestCase {
     override func tearDown() {
         db.close()
         restoreWatcherHealthEnvironment?()
-        for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: tempDBPath + suffix) }
+        removeBrainBarTestDatabase(tempDBPath)
         try? FileManager.default.removeItem(at: root)
         super.tearDown()
     }
@@ -95,6 +96,40 @@ final class BrainBarAgentStoreWritesTests: XCTestCase {
         try insert("just-after", source: "mcp", createdAt: "2026-09-30T12:00:00.700Z")
 
         XCTAssertEqual(db.brainStoreWriteCount(now: now), .measured(3))
+    }
+
+    func testSQLCountMatchesOriginalEpochFilter() throws {
+        let now = Date(timeIntervalSince1970: 1_790_769_600.5)
+        let dates = [
+            "2026-09-29T12:00:00.499Z", "2026-09-29 12:00:00.500",
+            "2026-09-29T02:00:00.500000-10:00", "2026-09-30T08:00:00",
+            "2026-09-30T12:00:00.500Z", "2026-09-30T12:00:00.501Z",
+            "2026-09-30T12:00:00.123456+00:00", "malformed",
+            // Inside the window, but its text sorts before the window's own start.
+            "2026-09-28T23:00:00-14:00",
+        ]
+        for (i, date) in dates.enumerated() {
+            try insert("epoch-\(i)", source: "mcp", createdAt: date)
+        }
+        let sql = """
+            SELECT CASE
+                WHEN created_at IS NULL OR TRIM(created_at) = '' THEN NULL
+                WHEN substr(created_at, -1) = 'Z' THEN unixepoch(created_at, 'subsec')
+                WHEN substr(created_at, -6, 1) IN ('+', '-') THEN unixepoch(created_at, 'subsec')
+                WHEN instr(created_at, 'T') > 0 THEN unixepoch(created_at, 'utc', 'subsec')
+                ELSE unixepoch(created_at, 'subsec')
+            END AS event_epoch FROM chunks
+            WHERE created_at IS NOT NULL AND created_at >= '2026-09-28 12:00:00'
+              AND \(BrainDatabase.brainStoreWriteWhereClause)
+            ORDER BY created_at ASC
+            """
+        var epochs = [Double]()
+        try db.forEachRow(sql) { stmt in
+            if sqlite3_column_type(stmt, 0) != SQLITE_NULL { epochs.append(sqlite3_column_double(stmt, 0)) }
+        }
+        XCTAssertEqual(epochs.count, dates.count - 1)
+        let window = now.addingTimeInterval(-86400).timeIntervalSince1970...now.timeIntervalSince1970
+        XCTAssertEqual(db.brainStoreWriteCount(now: now), .measured(epochs.filter { window.contains($0) }.count))
     }
 
     func test_dashboard_stats_carry_the_measured_count() throws {

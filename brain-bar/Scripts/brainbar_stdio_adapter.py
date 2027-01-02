@@ -6,6 +6,7 @@ import selectors
 import signal
 import socket
 import sys
+from pathlib import Path
 
 
 def write_all(fd: int, data: bytes) -> None:
@@ -19,13 +20,11 @@ def write_all(fd: int, data: bytes) -> None:
 
 
 def main() -> int:
-    try:
-        from brainlayer.parent_death import install_parent_death_watcher
-    except ModuleNotFoundError:
-        install_parent_death_watcher = None
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+    from brainlayer.parent_death import install_parent_death_watcher
+    from brainlayer.socket_hygiene import refuse_production_brainbar_socket, require_same_user
 
-    if install_parent_death_watcher is not None:
-        install_parent_death_watcher()
+    install_parent_death_watcher()
 
     parser = argparse.ArgumentParser(description="Bridge stdio to BrainBar's Unix socket.")
     parser.add_argument(
@@ -33,8 +32,10 @@ def main() -> int:
         default=os.environ.get("BRAINBAR_SOCKET_PATH", "/tmp/brainbar.sock"),
         help="Unix socket path for the running BrainBar daemon",
     )
+    parser.add_argument("--check-only", action="store_true", help="Verify the socket owner and close without sending.")
     args = parser.parse_args()
 
+    refuse_production_brainbar_socket(args.socket)
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         sock.connect(args.socket)
@@ -42,6 +43,16 @@ def main() -> int:
         sock.close()
         sys.stderr.write(f"brainbar-stdio-adapter: failed to connect to {args.socket}: {exc}\n")
         return 1
+
+    try:
+        require_same_user(sock, args.socket)
+    except PermissionError:
+        sock.close()
+        return 1
+
+    if args.check_only:
+        sock.close()
+        return 0
 
     stdin_fd = sys.stdin.fileno()
     stdout_fd = sys.stdout.fileno()

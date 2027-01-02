@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import fcntl
 import json
 import os
 import plistlib
 import stat
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
 DEFAULT_MAX_BYTES = 8 * 1024 * 1024
 DEFAULT_KEEP_BYTES = 2 * 1024 * 1024
+SAVE_BEFORE_CUT_BYTES = 50 * 1024 * 1024
 
 
 def _job_log_paths(agents_dir: Path) -> tuple[set[Path], list[str]]:
@@ -40,13 +43,70 @@ def _job_log_paths(agents_dir: Path) -> tuple[set[Path], list[str]]:
     return paths, errors
 
 
+def _clone(fd: int, destination: Path) -> None:
+    """Darwin's clone-only operation never falls back to copying file contents."""
+    library = ctypes.CDLL(None, use_errno=True)
+    clone = getattr(library, "fclonefileat", None)
+    if clone is None:
+        raise OSError("APFS fclonefileat unavailable")
+    clone.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    clone.restype = ctypes.c_int
+    directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if clone(fd, directory, os.fsencode(destination.name), 0) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), destination)
+    finally:
+        os.close(directory)
+
+
+def _save_first_large_log(fd: int, path: Path, info: os.stat_result, keep_bytes: int) -> int:
+    # A replacement at the same path needs its own snapshot. Do not mistake a
+    # similarly named pre-existing file for a successful clone of this inode.
+    birth = getattr(info, "st_birthtime_ns", None)
+    if birth is None:
+        birth = int(getattr(info, "st_birthtime", 0) * 1e9)
+    identity = f"{info.st_ino}-{birth}"
+    prefix = f"{path.name}.before-limit-"
+    for candidate in path.parent.iterdir():
+        if candidate.name.startswith(prefix) and candidate.name.endswith(f"-{identity}"):
+            saved = candidate.lstat()
+            if (
+                stat.S_ISREG(saved.st_mode)
+                and saved.st_uid == os.getuid()
+                and saved.st_size > SAVE_BEFORE_CUT_BYTES
+                # A refused cut leaves a clone behind. Save again once the log holds lines that are
+                # neither in that clone nor in the tail we keep.
+                and info.st_size <= saved.st_size + keep_bytes
+            ):
+                return saved.st_size
+    date = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    destination = path.with_name(f"{prefix}{date}-{identity}")
+    try:
+        _clone(fd, destination)
+    except OSError as exc:
+        raise OSError(f"cannot clone {path}, leaving it intact: {exc}") from exc
+    saved = destination.lstat()
+    if not stat.S_ISREG(saved.st_mode) or saved.st_size < info.st_size or os.path.samestat(saved, info):
+        raise OSError(f"clone verification failed for {destination}, leaving {path} intact")
+    print(f"Saved whole log at {destination}", file=sys.stderr, flush=True)
+    return saved.st_size
+
+
 def _cap_file(path: Path, *, max_bytes: int, keep_bytes: int, line_safe: bool = False) -> bool:
+    if ".before-limit-" in path.name:
+        return False
     try:
         file_stat = path.lstat()
     except FileNotFoundError:
         return False
     if stat.S_ISLNK(file_stat.st_mode):
         raise ValueError(f"refusing symlink log path: {path}")
+    # Frozen logs stay as they are; a backup receipt named by the caller lives in the same folder.
+    if not line_safe and path.resolve().is_relative_to(Path.home().resolve() / ".local/share/brainlayer/logs"):
+        return False
+    if path.name == "backup-daily.log" and not line_safe:
+        return False
     if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_uid != os.getuid() or file_stat.st_nlink != 1:
         raise ValueError(f"refusing non-regular, non-owned, or linked log: {path}")
     if file_stat.st_size <= max_bytes:
@@ -64,6 +124,11 @@ def _cap_file(path: Path, *, max_bytes: int, keep_bytes: int, line_safe: bool = 
             raise ValueError(f"log changed while opening: {path}")
         if opened_stat.st_size <= max_bytes:
             return False
+        saved_end = None
+        if not line_safe and opened_stat.st_size > SAVE_BEFORE_CUT_BYTES:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            saved_end = _save_first_large_log(fd, path, opened_stat, keep_bytes)
+            opened_stat = os.fstat(fd)
         if line_safe and os.pread(fd, 1, opened_stat.st_size - 1) != b"\n":
             raise ValueError(f"incomplete backup record; refusing log cap: {path}")
         tail = os.pread(fd, keep_bytes, opened_stat.st_size - keep_bytes)
@@ -109,6 +174,31 @@ def _cap_file(path: Path, *, max_bytes: int, keep_bytes: int, line_safe: bool = 
                 if opened_stat.st_size - latest_real > max_bytes:
                     raise ValueError(f"cap would erase last real-provenance receipt: {path}")
                 tail = os.pread(fd, opened_stat.st_size - latest_real, latest_real)
+        if not line_safe:
+            refreshed = False
+            for _ in range(5):
+                current = os.fstat(fd)
+                if len(tail) != keep_bytes:
+                    raise OSError(f"short log tail read, leaving log intact: {path}")
+                if saved_end is None and current.st_size > SAVE_BEFORE_CUT_BYTES:
+                    raise OSError(
+                        f"log grew past the size that is saved first, leaving it intact until next pass: {path}"
+                    )
+                if current.st_size == opened_stat.st_size and (
+                    saved_end is None or opened_stat.st_size - len(tail) <= saved_end
+                ):
+                    break
+                # Growth can move the next tail past a previously sufficient clone.
+                if saved_end is not None and current.st_size - keep_bytes > saved_end:
+                    if refreshed:
+                        raise OSError(f"log grew beyond the fresh copy, leaving it intact until next pass: {path}")
+                    saved_end = _save_first_large_log(fd, path, current, keep_bytes)
+                    refreshed = True
+                    current = os.fstat(fd)
+                opened_stat = current
+                tail = os.pread(fd, keep_bytes, opened_stat.st_size - keep_bytes)
+            else:
+                raise OSError(f"log grew while reading the tail, retry on next pass: {path}")
         os.ftruncate(fd, 0)  # Keep the inode held by launchd's O_APPEND descriptors.
         while tail:
             written = os.write(fd, tail)  # Append so a concurrent writer is never overwritten.
@@ -136,12 +226,24 @@ def cap_job_logs(
     if not agents_dir.is_dir():
         raise FileNotFoundError(f"LaunchAgents directory missing: {agents_dir}")
     paths, errors = _job_log_paths(agents_dir)
+    if manifest_path is None:
+        from .supervisor_adapters import supervisor_owns_jobs
+
+        try:
+            if supervisor_owns_jobs():
+                manifest_path = Path.home() / ".local/share/brainlayer/supervisor/jobs.json"
+        except (OSError, ValueError) as exc:
+            errors.append(f"cannot tell who runs the jobs: {exc}")
     if manifest_path is not None:
         from .paths import supervisor_socket_path
         from .supervisor_jobs import load_components
 
-        for child in load_components(manifest_path, supervisor_socket_path()).values():
-            paths.update(p for p in (child.stdout, child.stderr) if p is not None)
+        try:
+            for child in load_components(manifest_path, supervisor_socket_path()).values():
+                paths.update(p for p in (child.stdout, child.stderr) if p is not None)
+        except (OSError, ValueError, TypeError) as exc:
+            # Say so, and still cap every log that is known.
+            errors.append(f"cannot read supervised jobs from {manifest_path}: {exc}")
     if calendar_logs is not None:
         from .maintenance_calendar import NAMES
 
@@ -151,8 +253,11 @@ def cap_job_logs(
         errors.insert(0, f"no BrainLayer job log paths found in {agents_dir}")
     trimmed: list[Path] = []
     for path in sorted(paths):
-        if _cap_file(path, max_bytes=max_bytes, keep_bytes=keep_bytes, line_safe=path in backup_logs):
-            trimmed.append(path)
+        try:
+            if _cap_file(path, max_bytes=max_bytes, keep_bytes=keep_bytes, line_safe=path in backup_logs):
+                trimmed.append(path)
+        except (OSError, ValueError) as exc:  # One bad log must not keep the others growing.
+            errors.append(f"{path}: {exc}")
     if errors:
         raise RuntimeError("\n".join(errors))
     return trimmed

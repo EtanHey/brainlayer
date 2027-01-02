@@ -33,7 +33,7 @@
 # Both checks fail CLOSED: an unreadable `print-disabled`, or a sentinel that exists but does
 # not parse, means nothing is revived this tick. With no readable stop-signal an operator or
 # maintenance pause is indistinguishable from a crash, and reviving a deliberately stopped
-# service is the worse error. The sentinel is parsed with plutil, not a regex.
+# service is the worse error. System Ruby parses the JSON and checks each job's deadline.
 # BrainBar's two labels additionally share update-custody.lock with the in-app updater;
 # exclusive update custody defers their revival until the next watchdog pass.
 
@@ -57,25 +57,90 @@ log() {
     printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG"
 }
 
-# macOS ships Ruby but no flock CLI. Keep a SHARED flock alive across BOTH launchctl
-# children, matching brainbar_auto_activation.py:_tick. Never unlink the custody file.
-# The updater owns it exclusively from before stop until its own final activation.
-revive_brainbar() {
-    /usr/bin/ruby - "$UID_" "$label" "$plist" <<'RUBY'
-require "fileutils"
-root = ENV["BRAINBAR_UPDATE_ROOT"]
-root = File.join(Dir.home, "Library/Application Support/BrainBar") if root.nil? || root.empty?
-begin
-  FileUtils.mkdir_p(root, mode: 0700)
-  File.open(File.join(root, "update-custody.lock"), "a") do |custody|
-    exit 75 unless custody.flock(File::LOCK_SH | File::LOCK_NB)
-    uid, label, plist = ARGV
-    system("launchctl", "enable", "gui/#{uid}/#{label}", err: File::NULL)
-    exit(system("launchctl", "bootstrap", "gui/#{uid}", plist, err: File::NULL) ? 0 : 1)
+# Use the same parser for the initial skip list and the locked activation check.
+pause_guard() {
+    /usr/bin/ruby -rjson -rdate -rfileutils - "$PAUSE_SENTINEL" "$PAUSE_LABEL_LIMIT" "$@" <<'RUBY'
+def deadline(value)
+  return nil if value.nil?
+  # As in pause.py, a missing zone means UTC. Reject partial timestamps.
+  raise ArgumentError unless value.is_a?(String) &&
+                             value.match?(/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?\z/)
+  DateTime.iso8601(value)
+end
+
+def held_labels(path, limit)
+  begin
+    info = File.lstat(path)
+  rescue Errno::ENOENT
+    return []
   end
-rescue SystemCallError => error
-  warn "BrainBar revival custody unavailable: #{error.class}"
-  exit 1
+  raise ArgumentError unless info.file?
+  pause = JSON.parse(File.read(path))
+  raise ArgumentError unless pause.is_a?(Hash)
+  labels = pause.key?("labels") ? pause["labels"] : []
+  raise ArgumentError unless labels.is_a?(Array) && labels.size <= limit.to_i &&
+                labels.all? { |s| s.is_a?(String) && !s.strip.empty? && !s.match?(/[\r\n\0]/) }
+
+  if pause.key?("label_expires_at")
+    # Match pause.py:_ends. An indefinite hold has no overall deadline.
+    raw = pause["label_expires_at"]
+    raise ArgumentError unless raw.is_a?(Hash) && !labels.empty? && raw.keys.sort == labels.uniq.sort
+    ends = raw.transform_values { |stamp| deadline(stamp) }
+    latest = ends.values.include?(nil) ? nil : ends.values.max
+    raise ArgumentError unless latest == deadline(pause["expires_at"])
+  else
+    # Legacy files use one clock. A missing or unreadable end keeps holding.
+    begin
+      overall = deadline(pause["expires_at"])
+    rescue ArgumentError
+      overall = nil
+    end
+    ends = Hash.new(overall)
+  end
+  now = DateTime.now
+  labels.select { |label| ends[label].nil? || now <= ends[label] }
+end
+
+def activate(uid, label, plist)
+  system("launchctl", "enable", "gui/#{uid}/#{label}", err: File::NULL)
+  exit(system("launchctl", "bootstrap", "gui/#{uid}", plist, err: File::NULL) ? 0 : 1)
+end
+
+def revive_brainbar(uid, label, plist)
+  root = ENV["BRAINBAR_UPDATE_ROOT"]
+  root = File.join(Dir.home, "Library/Application Support/BrainBar") if root.nil? || root.empty?
+  begin
+    FileUtils.mkdir_p(root, mode: 0700)
+    File.open(File.join(root, "update-custody.lock"), "a") do |custody|
+      exit 75 unless custody.flock(File::LOCK_SH | File::LOCK_NB)
+      activate(uid, label, plist)
+    end
+  rescue SystemCallError => error
+    warn "BrainBar revival custody unavailable: #{error.class}"
+    exit 1
+  end
+end
+
+path, limit, uid, label, plist = ARGV
+unless label
+  puts held_labels(path, limit)
+  exit 0
+end
+
+# pause.py replaces the sentinel, so lock its stable sibling through both children.
+begin
+  FileUtils.mkdir_p(File.dirname(path), mode: 0700)
+  File.open(path + ".lock", "a") do |lock|
+    exit 76 unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+    exit 77 if held_labels(path, limit).include?(label)
+    if %w[com.brainlayer.brainbar com.brainlayer.brainbar-daemon].include?(label)
+      revive_brainbar(uid, label, plist)
+    else
+      activate(uid, label, plist)
+    end
+  end
+rescue SystemCallError, ArgumentError, JSON::ParserError
+  exit 76
 end
 RUBY
 }
@@ -87,61 +152,16 @@ if ! disabled_listing="$(launchctl print-disabled "gui/$UID_" 2>/dev/null)"; the
     exit 1
 fi
 
-# Epoch seconds for an ISO-8601 stamp, empty when it cannot be read. Mirrors
-# pause.py:_parse_iso_datetime: a naive stamp is UTC.
-pause_epoch() {
-    stamp="$(printf '%s' "$1" | sed -e 's/\.[0-9][0-9]*//')"
-    stamp="$(printf '%s' "$stamp" | sed -e 's/Z$/+0000/' -e 's/\([+-][0-9][0-9]\):\([0-9][0-9]\)$/\1\2/')"
-    case "$stamp" in
-        *[+-][0-9][0-9][0-9][0-9])
-            date -j -f '%Y-%m-%dT%H:%M:%S%z' "$stamp" +%s 2>/dev/null
-            ;;
-        *)
-            TZ=UTC date -j -f '%Y-%m-%dT%H:%M:%S' "$stamp" +%s 2>/dev/null
-            ;;
-    esac
-}
-
-# Labels held down by an active pause sentinel, one per line.
+# Read one generation of the sentinel. A concurrent CLI edit replaces the file,
+# and a second open could pair one pause's labels with another pause's deadlines.
 paused_labels=""
-if [ -e "$PAUSE_SENTINEL" ]; then
-    # `plutil -lint` cannot read JSON (it lints plists), so the parse gate is a conversion
-    # to stdout: rc 0 and a leading "{" means a real JSON object. The input file is never
-    # rewritten. A sentinel that exists but is truncated, corrupt or not an object gets no
-    # benefit of the doubt.
-    if ! sentinel_json="$(plutil -convert json -o - -- "$PAUSE_SENTINEL" 2>/dev/null)"; then
-        log "ERROR pause sentinel $PAUSE_SENTINEL does not parse; refusing to revive anything"
+if [ -e "$PAUSE_SENTINEL" ] || [ -L "$PAUSE_SENTINEL" ]; then
+    if ! paused_labels="$(pause_guard 2>/dev/null)"; then
+        log "ERROR pause sentinel $PAUSE_SENTINEL is unreadable or inconsistent; refusing to revive anything"
         exit 1
     fi
-    case "$sentinel_json" in
-        "{"*) ;;
-        *)
-            log "ERROR pause sentinel $PAUSE_SENTINEL is not a JSON object; refusing to revive anything"
-            exit 1
-            ;;
-    esac
-    pause_active=1
-    if expires_at="$(plutil -extract expires_at raw -o - -- "$PAUSE_SENTINEL" 2>/dev/null)"; then
-        expires_epoch="$(pause_epoch "$expires_at")"
-        # An unreadable expires_at is never stale (pause.py returns stale=False), so the
-        # pause keeps holding -- the safe direction.
-        if [ -n "$expires_epoch" ] && [ "$(date -u +%s)" -gt "$expires_epoch" ]; then
-            pause_active=0
-        fi
-    fi
-    if [ "$pause_active" -eq 1 ]; then
-        pause_index=0
-        # Leading and trailing newline so a single "$NL<label>$NL" pattern matches any entry
-        # and cannot match a prefix of a longer label.
-        while [ "$pause_index" -lt "$PAUSE_LABEL_LIMIT" ]; do
-            paused_label="$(plutil -extract "labels.$pause_index" raw -o - -- "$PAUSE_SENTINEL" 2>/dev/null)" || break
-            paused_labels="$paused_labels$NL$paused_label"
-            pause_index=$((pause_index + 1))
-        done
-        if [ -n "$paused_labels" ]; then
-            paused_labels="$paused_labels$NL"
-        fi
-    fi
+    # Exact label matches only, including labels containing dots.
+    paused_labels="$NL$paused_labels$NL"
 fi
 
 prev_skipped=""
@@ -179,29 +199,25 @@ for plist in "$HOME"/Library/LaunchAgents/com.brainlayer.*.plist; do
         continue
     fi
 
-    case "$label" in
-        com.brainlayer.brainbar|com.brainlayer.brainbar-daemon)
-            revive_brainbar
-            status=$?
-            case "$status" in
-                0) log "re-bootstrapped $label" ;;
-                75)
-                    if [ "$custody_deferred" -eq 0 ]; then
-                        log "skipped BrainBar jobs (update custody held)"
-                        custody_deferred=1
-                    fi
-                    ;;
-                *) log "FAILED to re-bootstrap $label (custody or activation failed)" ;;
+    pause_guard "$UID_" "$label" "$plist"
+    case "$?" in
+        0) log "re-bootstrapped $label" ;;
+        75)
+            if [ "$custody_deferred" -eq 0 ]; then
+                log "skipped BrainBar jobs (update custody held)"
+                custody_deferred=1
+            fi
+            ;;
+        76) log "skipped $label (pause lock busy or sentinel unreadable)" ;;
+        77) log "skipped $label (pause sentinel is active)" ;;
+        *)
+            case "$label" in
+                com.brainlayer.brainbar|com.brainlayer.brainbar-daemon)
+                    log "FAILED to re-bootstrap $label (custody or activation failed)" ;;
+                *) log "FAILED to re-bootstrap $label" ;;
             esac
-            continue
             ;;
     esac
-    launchctl enable "gui/$UID_/$label" 2>/dev/null
-    if launchctl bootstrap "gui/$UID_" "$plist" 2>/dev/null; then
-        log "re-bootstrapped $label"
-    else
-        log "FAILED to re-bootstrap $label"
-    fi
 done
 
 printf '%s' "$new_skipped" > "$SKIP_STATE" 2>/dev/null || true

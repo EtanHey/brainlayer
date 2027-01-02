@@ -19,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from brainlayer.kg_cleanup import classify_junk, select_prune  # noqa: E402
+from brainlayer.sqlite_uri import readonly_uri  # noqa: E402
 
 DB = Path.home() / ".local/share/brainlayer/brainlayer.db"
 
@@ -93,7 +94,7 @@ def normalize_stem(name: str) -> str:
 
 
 def main() -> None:
-    con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+    con = sqlite3.connect(readonly_uri(DB), uri=True)
     con.row_factory = sqlite3.Row
 
     rows = con.execute(

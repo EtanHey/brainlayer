@@ -41,13 +41,11 @@ from .health_check import (
     DEFAULT_DRAIN_LABEL,
     DEFAULT_HOTLANE_LABEL,
     DEFAULT_WATCH_LABEL,
-    MISSING_EMBEDDINGS_SQL,
     CommandRunner,
     _default_command_runner,
     _default_ps_output,
     _load_json,
     _queue_stats,
-    count_missing_embeddings,
     parse_hotlane_processes,
 )
 from .launchd_primitive import (
@@ -72,7 +70,9 @@ from .mcp_socket_config import (
 from .paths import SPOTLIGHT_EXCLUSION_MARKER, get_db_path, is_spotlight_excluded
 from .pause import pause_applies_to_label, pause_sentinel_state, queue_contains_only_enrichment
 from .retired_services import LEGACY_ENRICHMENT_HOLD_LABEL
+from .runtime_store import RepairableSchemaMismatch, open_writer_store
 from .search_repo import clear_hybrid_search_cache
+from .sqlite_uri import readonly_uri
 from .vector_store import VectorStore
 
 # Pipes rebuild plan (2026-11-02), S1a health_verdict embedding_red_s = 6 * HOURS (PR #1583).
@@ -483,7 +483,7 @@ def _probe_cli_path_shadow(result: DoctorResult) -> None:
 
 
 def _ro_conn(db_path: Path) -> sqlite3.Connection:
-    uri = f"file:{db_path.expanduser()}?mode=ro"
+    uri = readonly_uri(db_path.expanduser())
     conn = sqlite3.connect(uri, uri=True, timeout=5)
     conn.execute("PRAGMA query_only = ON")
     return conn
@@ -547,43 +547,31 @@ class _DoctorSnapshotStore(VectorStore):
         return self.conn
 
 
-def _recent_unvectored_chunks(
-    db_path: Path, now: datetime, window_hours: int, *, snapshot: apsw.Connection | None = None
-) -> int:
-    cutoff = (now - timedelta(hours=window_hours)).isoformat()
-    with nullcontext(snapshot) if snapshot is not None else closing(_ro_conn(db_path)) as conn:
-        row = conn.execute(
-            """
-            SELECT COUNT(*)
-            FROM chunks c
-            LEFT JOIN chunk_vectors_rowids r ON r.id = c.id
-            WHERE r.id IS NULL
-              AND c.created_at >= ?
-              AND c.content IS NOT NULL
-              AND c.content != ''
-              AND c.archived_at IS NULL
-              AND c.superseded_by IS NULL
-              AND c.aggregated_into IS NULL
-            """,
-            (cutoff,),
-        ).fetchone()
-    return int(row[0] if row else 0)
+@dataclass
+class _UnvectoredStats:
+    count: int = 0
+    oldest_age: float = 0.0
+    unknown_age_count: int = 0
+    age_error: str | None = None
 
 
-def _unvectored_age_stats(
+def _unvectored_stats(
     db_path: Path,
     now: datetime,
     window_hours: int | None = None,
     *,
     snapshot: apsw.Connection | None = None,
-) -> tuple[float, int]:
-    """Return oldest known age and the count with unknown creation age."""
+    ingested_through: datetime | None = None,
+) -> _UnvectoredStats:
+    """Count and age the same missing rows without retaining their timestamps."""
     # EXCEPT bounds all-time content reads to missing IDs; a LEFT JOIN scans all content.
     # The recent path can instead use the created_at index.
     with nullcontext(snapshot) if snapshot is not None else closing(_ro_conn(db_path)) as conn:
+        has_ingested = any(row[1] == "ingested_at" for row in conn.execute("PRAGMA table_info(chunks)"))
+        ingestion = "c.ingested_at" if has_ingested else "NULL"
         rows = conn.execute(
-            """
-            SELECT c.created_at FROM chunks c
+            f"""
+            SELECT c.created_at, {ingestion} FROM chunks c
             """
             + (
                 "LEFT JOIN chunk_vectors_rowids r ON r.id = c.id WHERE r.id IS NULL AND "
@@ -597,18 +585,33 @@ def _unvectored_age_stats(
             + (" AND c.created_at >= ?" if window_hours is not None else ""),
             ((now - timedelta(hours=window_hours)).isoformat(),) if window_hours is not None else (),
         )
-        ages = []
-        unknown_age_count = 0
-        for (created_at,) in rows:
-            if created_at is None:
-                unknown_age_count += 1
+        stats = _UnvectoredStats()
+        # Keep ages and the recent window relative to checked_at, even for a long startup.
+        now_seconds = (ingested_through or now).timestamp()
+        for created_at, ingested_at in rows:
+            stats.count += 1
+            if stats.age_error is not None:
                 continue
-            created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-            if created.tzinfo is None:
-                created = created.replace(tzinfo=UTC)
-            ages.append((now - created).total_seconds() / 3600)
-    # The hotlane may finish the backlog between count and age reads.
-    return max(0.0, max(ages, default=0.0)), unknown_age_count
+            try:
+                waiting_since = None
+                if created_at is not None:
+                    waiting_since = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+                    if waiting_since.tzinfo is None:
+                        waiting_since = waiting_since.replace(tzinfo=UTC)
+                # Late imports and watcher merges can need a new vector long after creation.
+                if isinstance(ingested_at, int) and 0 <= ingested_at <= now_seconds:
+                    ingested = datetime.fromtimestamp(ingested_at, UTC)
+                    if waiting_since is None or ingested > waiting_since:
+                        waiting_since = ingested
+                if waiting_since is None:
+                    stats.unknown_age_count += 1
+                    continue
+                stats.oldest_age = max(stats.oldest_age, (now - waiting_since).total_seconds() / 3600)
+            except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+                # The former count query succeeded even when the age check failed.
+                # Finish counting and report the first malformed timestamp as before.
+                stats.age_error = str(exc)
+    return stats
 
 
 def _index_completeness(
@@ -634,7 +637,7 @@ def _index_completeness(
     # Not `_ro_conn`: the census stages its working set in TEMP tables, and
     # `PRAGMA query_only` refuses writes to the temp database too. `mode=ro` is
     # the guarantee that matters -- the main DB stays physically read-only.
-    conn = sqlite3.connect(f"file:{db_path.expanduser()}?mode=ro", uri=True, timeout=30)
+    conn = sqlite3.connect(readonly_uri(db_path.expanduser()), uri=True, timeout=30)
     conn.isolation_level = None
     try:
         return index_census(conn, verify_vector_payload=verify_payload, collect_ids=False).summary()
@@ -679,10 +682,23 @@ def _roundtrip_probe(db_path: Path, timeout_seconds: float) -> tuple[bool, float
     content = f"doctor vector roundtrip probe {chunk_id}"
     setup_deadline = started + timeout_seconds
     last_retryable_reason = ""
+    repair = ""
     while True:
         store: VectorStore | None = None
+        inserted = False
         try:
-            store = VectorStore(db_path)
+            try:
+                store = open_writer_store(db_path)
+            except RepairableSchemaMismatch:
+                if repair:
+                    raise
+                # The rejected writer has released its connection and pidfile.
+                # Close the full writer before retrying the same runtime probe.
+                repair = "schema repair failed: "
+                with VectorStore(db_path):
+                    pass
+                repair = "after schema repair: "
+                continue
             cursor = store.conn.cursor()
             insert_canonical_chunk(
                 cursor,
@@ -706,6 +722,7 @@ def _roundtrip_probe(db_path: Path, timeout_seconds: float) -> tuple[bool, float
                 },
                 on_conflict="abort",
             )
+            inserted = True
             store._upsert_chunk_vector(cursor, chunk_id, _probe_embedding(content))
             clear_hybrid_search_cache(getattr(store, "db_path", None))
 
@@ -722,22 +739,23 @@ def _roundtrip_probe(db_path: Path, timeout_seconds: float) -> tuple[bool, float
                 )
                 ids = results.get("ids") or [[]]
                 if ids and ids[0] and ids[0][0] == chunk_id:
-                    return True, time.monotonic() - started, "vector_retrieved"
+                    return True, time.monotonic() - started, repair + "vector_retrieved"
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.05)
-            return False, time.monotonic() - started, "probe_not_vector_retrievable"
+            return False, time.monotonic() - started, repair + "probe_not_vector_retrievable"
         except Exception as exc:
             reason = str(exc)
-            if _is_retryable_probe_writer_conflict(reason) and time.monotonic() < setup_deadline:
+            if not repair and _is_retryable_probe_writer_conflict(reason) and time.monotonic() < setup_deadline:
                 last_retryable_reason = reason
                 time.sleep(0.05)
                 continue
-            return False, time.monotonic() - started, reason or last_retryable_reason
+            return False, time.monotonic() - started, repair + (reason or last_retryable_reason)
         finally:
             if store is not None:
                 try:
-                    _cleanup_probe(store, chunk_id)
+                    if inserted:
+                        _cleanup_probe(store, chunk_id)
                 finally:
                     store.close()
 
@@ -913,17 +931,23 @@ def _check_brainbar_version_consistency(
 
 
 def _check_vector_coverage(
-    config: DoctorConfig, result: DoctorResult, now: datetime, snapshot: apsw.Connection | None
+    config: DoctorConfig,
+    result: DoctorResult,
+    now: datetime,
+    snapshot: apsw.Connection | None,
+    now_fn: Callable[[], datetime] | None = None,
 ) -> None:
+    # The snapshot is pinned by now. Without one, each read can see newer imports.
+    cutoff = now_fn() if now_fn else now
     try:
-        result.recent_unvectored_chunks = _recent_unvectored_chunks(
-            config.db_path,
-            now,
-            config.recent_window_hours,
-            snapshot=snapshot,
+        recent = _unvectored_stats(
+            config.db_path, now, config.recent_window_hours, snapshot=snapshot, ingested_through=cutoff
         )
-        if result.recent_unvectored_chunks > 0:
-            oldest_age, _ = _unvectored_age_stats(config.db_path, now, config.recent_window_hours, snapshot=snapshot)
+        result.recent_unvectored_chunks = recent.count
+        if recent.age_error is not None:
+            result.fatal("recent_vector_coverage_failed", f"could not check recent vector coverage: {recent.age_error}")
+        elif recent.count:
+            oldest_age = recent.oldest_age
             report = result.fatal if oldest_age > config.embedding_grace_hours else result.warning
             report(
                 "recent_unvectored_chunks",
@@ -937,19 +961,20 @@ def _check_vector_coverage(
         result.fatal("recent_vector_coverage_failed", f"could not check recent vector coverage: {exc}")
 
     try:
-        result.missing_vectors = (
-            int(snapshot.execute(MISSING_EMBEDDINGS_SQL).fetchone()[0])
-            if snapshot is not None
-            else count_missing_embeddings(config.db_path)
-        )
-        if result.missing_vectors and result.missing_vectors > 0:
-            oldest_age, unknown_age_count = _unvectored_age_stats(config.db_path, now, snapshot=snapshot)
-            if unknown_age_count:
+        if snapshot is None and now_fn:
+            cutoff = now_fn()
+        overall = _unvectored_stats(config.db_path, now, snapshot=snapshot, ingested_through=cutoff)
+        result.missing_vectors = overall.count
+        if overall.age_error is not None:
+            result.fatal("vector_parity_failed", f"could not check vector parity: {overall.age_error}")
+        elif overall.count:
+            if overall.unknown_age_count:
                 result.warning(
                     "unvectored_age_unknown",
                     "active unvectored chunks have unknown creation age",
-                    count=unknown_age_count,
+                    count=overall.unknown_age_count,
                 )
+            oldest_age = overall.oldest_age
             report = result.fatal if oldest_age > config.embedding_grace_hours else result.warning
             report(
                 "vector_parity_gap",
@@ -984,6 +1009,18 @@ def _check_vector_model(config: DoctorConfig, result: DoctorResult, snapshot: ap
             )
     except Exception as exc:
         result.warning("vector_model_check_failed", f"could not check stored vectors: {exc}")
+
+
+def _check_fast_search_limit(config: DoctorConfig, result: DoctorResult, snapshot: apsw.Connection | None) -> None:
+    from .flat_binary import limit_note
+
+    try:
+        with nullcontext(snapshot) if snapshot is not None else closing(_ro_conn(config.db_path)) as conn:
+            note = limit_note(conn)
+        if note:
+            result.warning("fast_search_limit", note)
+    except Exception as exc:
+        result.warning("fast_search_limit_check_failed", f"could not check how full fast search is: {exc}")
 
 
 def _check_index_coverage(config: DoctorConfig, result: DoctorResult, snapshot: apsw.Connection | None) -> None:
@@ -1047,6 +1084,7 @@ def _check_database(
     config: DoctorConfig,
     result: DoctorResult,
     now: datetime,
+    now_fn: Callable[[], datetime],
     *,
     snapshot: apsw.Connection | None = None,
 ) -> None:
@@ -1066,9 +1104,14 @@ def _check_database(
         if not bool(fts_health.get("synced")):
             result.fatal(
                 "fts5_desync",
-                "FTS5 index is out of sync; doctor will not rebuild it",
+                f"FTS5 index is out of sync ({fts_health.get('desync_pct')}% drift, indexed/expected: "
+                f"knowledge {fts_health.get('fts_count')}/{fts_health.get('chunk_count')}, "
+                f"operational {fts_health.get('operational_fts_count')}/{fts_health.get('operational_chunk_count')}). "
+                "Doctor will not rebuild it.",
                 chunk_count=fts_health.get("chunk_count"),
                 fts_count=fts_health.get("fts_count"),
+                operational_chunk_count=fts_health.get("operational_chunk_count"),
+                operational_fts_count=fts_health.get("operational_fts_count"),
                 desync_pct=fts_health.get("desync_pct"),
             )
     except Exception as exc:
@@ -1078,8 +1121,9 @@ def _check_database(
             store.close()
 
     if result.chunk_count and result.chunk_count > 0:
-        _check_vector_coverage(config, result, now, snapshot)
+        _check_vector_coverage(config, result, now, snapshot, now_fn)
         _check_vector_model(config, result, snapshot)
+        _check_fast_search_limit(config, result, snapshot)
         if config.index_completeness_enabled:
             _check_index_coverage(config, result, snapshot)
 
@@ -1179,6 +1223,14 @@ def _check_queue_drain(
     now: datetime,
     now_fn: Callable[[], datetime],
 ) -> None:
+    from .held_queue import held_queue_issue
+
+    # Strict mode must also forbid SQLite creating missing WAL sidecars.
+    options = {"snapshot": _doctor_db_snapshot} if config.read_only else {}
+    if issue := held_queue_issue(config.queue_dir, config.db_path, now, **options):
+        code, message = issue
+        report = result.fatal if code == "held_queue_overdue" else result.warning
+        report(code, message)
     queue_count, queue_bytes, _queue_oldest_age = _queue_stats(config.queue_dir, now)
     result.queue_count = queue_count
     result.queue_bytes = queue_bytes
@@ -1204,6 +1256,24 @@ def _check_queue_drain(
         )
         drain_health = next_drain_health
         sample_now = now_fn()
+
+    replay = drain_health.get("fallback_replay")
+    if replay == "failed":
+        result.issues.append(DoctorIssue("fallback_replay_failed", "info", "The drain failed to check fallback notes."))
+    elif replay == "pending":
+        try:
+            age = sample_now - datetime.fromisoformat(drain_health.get("drain_started_at", ""))
+        except (TypeError, ValueError, OverflowError):
+            pass
+        else:
+            if age >= timedelta(hours=1):
+                result.issues.append(
+                    DoctorIssue(
+                        "fallback_replay_pending",
+                        "info",
+                        "The drain has waited at least an hour to check fallback notes.",
+                    )
+                )
 
     # The drain heartbeat and the drain's own progress verdict govern fatal
     # severity. The short sample can see a drain cycle without a finished batch.
@@ -1256,6 +1326,31 @@ def _check_queue_drain(
         )
 
 
+def _check_reranker(result: DoctorResult) -> None:
+    from . import rerank
+
+    state = rerank.availability()["state"]
+    if state == "off":
+        result.issues.append(DoctorIssue("rerank_off", "info", "Local reranking is disabled"))
+    elif state == "absent":
+        result.issues.append(
+            DoctorIssue(
+                "rerank_absent", "info", "Optional local reranker absent. Install with brainlayer rerank-model --fetch"
+            )
+        )
+    else:
+        try:
+            rerank.Resident().score("cpu", "orchard", ["an apple tree"])
+        except Exception as exc:
+            result.warning(
+                "rerank_failed",
+                "Local reranker failed its CPU check. Run brainlayer rerank-model --check",
+                cause=type(exc).__name__,
+            )
+        else:
+            result.issues.append(DoctorIssue("rerank_ready", "info", "Local reranker passed its CPU check"))
+
+
 def run_doctor(
     config: DoctorConfig,
     *,
@@ -1266,6 +1361,7 @@ def run_doctor(
     now = now_fn()
     result = DoctorResult(checked_at=now.isoformat(), ok=True, exit_code=0)
 
+    _check_reranker(result)
     _check_cli_path_shadow(result)
     _check_personal_number_mask(result, command_runner)
 
@@ -1308,7 +1404,7 @@ def run_doctor(
     if config.read_only:
         try:
             with _doctor_db_snapshot(config.db_path) as snapshot:
-                _check_database(config, result, now, snapshot=snapshot)
+                _check_database(config, result, now, now_fn, snapshot=snapshot)
         except (apsw.Error, OSError, RuntimeError) as exc:
             if result.chunk_count is None:
                 result.fatal(
@@ -1321,7 +1417,7 @@ def run_doctor(
                     "read_only_db_snapshot_failed", f"Read-only SQLite snapshot failed: {exc}", reason=str(exc)
                 )
     else:
-        _check_database(config, result, now)
+        _check_database(config, result, now, now_fn)
 
     drain_loaded = _check_services(config, result, command_runner, ps_output_fn)
     _check_queue_drain(config, result, drain_loaded, now, now_fn)

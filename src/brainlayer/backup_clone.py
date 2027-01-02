@@ -31,8 +31,8 @@ class CloneIntegrityError(CloneUnavailable):
 
 
 def divergence_allowance_bytes() -> int:
+    from .backup_budget import setting
     from .backup_heavy_gate import _number
-    from .backup_overdue import setting
 
     rate = setting("BRAINLAYER_BACKUP_CLONE_WRITE_BYTES_PER_SECOND", DEFAULT_WRITE_BYTES_PER_SECOND, zero_ok=True)
     return math.ceil(rate * _number("EXPECTED_SNAPSHOT_SECONDS", 2400))
@@ -78,7 +78,8 @@ class SpaceGuard:
             raise CloneUnavailable(f"clone host free-space reserve breached: has {free}, needs {self.minimum_free}")
 
 
-def supported(source: Path, directory: Path) -> bool:
+def supported(source: Path, directory: Path, strict_probe: bool = False) -> bool:
+    """Health can distinguish a failed probe from a known non-APFS volume."""
     method = os.environ.get("BRAINLAYER_BACKUP_SNAPSHOT_METHOD", "auto")
     if method not in {"auto", "vacuum"}:
         raise ValueError("BRAINLAYER_BACKUP_SNAPSHOT_METHOD must be auto or vacuum")
@@ -111,6 +112,8 @@ def supported(source: Path, directory: Path) -> bool:
     except TimeoutError:
         raise
     except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException):
+        if strict_probe:
+            raise
         return False
 
 

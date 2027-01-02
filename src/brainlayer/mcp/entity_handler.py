@@ -44,8 +44,9 @@ async def _brain_entity(
 
     entity_id = result["id"]
     entity_record = await loop.run_in_executor(None, lambda: store.get_entity(entity_id))
-    facts = await loop.run_in_executor(None, lambda: store.get_entity_facts(entity_id))
-    result["facts"] = facts
+    # A projection can include several siblings. Only a stub needs a single-ID read.
+    if "facts" not in result:
+        result["facts"] = await loop.run_in_executor(None, lambda: store.get_entity_facts(entity_id))
     try:
         from ..provenance_integration import get_entity_provenance_annotations
 

@@ -155,6 +155,71 @@ def _scalar(conn, sql, params=()):
     return conn.execute(sql, params).fetchone()[0]
 
 
+@pytest.mark.parametrize("connect", [_connect_fixture, _connect_apsw_fixture])
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_adapter_savepoint(tmp_path, connect, late, nested):
+    dedup = _load_script()
+    conn = connect(tmp_path)
+    conn.execute("CREATE TABLE entity_facts(entity_id TEXT, fact_text TEXT, PRIMARY KEY(entity_id, fact_text))")
+    _entity(conn, "k", "topic", "Stone")
+    _entity(conn, "m", "topic", "stone")
+    conn.execute("INSERT INTO entity_facts VALUES ('m','claim')")
+    conn.execute("INSERT INTO kg_entity_chunks(entity_id, chunk_id) VALUES ('m','c')")
+    if late:
+        conn.execute("CREATE TRIGGER fail BEFORE DELETE ON kg_entities BEGIN SELECT RAISE(ABORT,'late'); END")
+    if conn.in_transaction:
+        conn.execute("COMMIT")
+
+    def snapshot():
+        return [
+            list(conn.execute(f"SELECT * FROM {table} ORDER BY 1"))
+            for table in ("kg_entities", "kg_entity_chunks", "kg_entity_aliases", "entity_facts")
+        ]
+
+    original = snapshot()
+    if nested:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("SAVEPOINT caller")
+    adapter = dedup.MergeStoreAdapter(conn)
+    if late:
+        with pytest.raises((sqlite3.IntegrityError, apsw.ConstraintError), match="late"):
+            dedup.merge_entities_preserving_links(adapter, "k", "m")
+        assert snapshot() == original
+    else:
+        dedup.merge_entities_preserving_links(adapter, "k", "m")
+        assert _scalar(conn, "SELECT entity_id FROM entity_facts") == "k"
+    assert conn.in_transaction == nested
+    if nested:
+        conn.execute("ROLLBACK TO caller")
+        conn.execute("RELEASE caller")
+        assert snapshot() == original
+        conn.execute("ROLLBACK")
+    conn.close()
+
+
+def test_collision_rolls_back_only_current_group(tmp_path):
+    dedup = _load_script()
+    conn = _connect_fixture(tmp_path)
+    conn.execute("CREATE TABLE entity_facts(entity_id TEXT, fact_text TEXT, PRIMARY KEY(entity_id, fact_text))")
+    for key in ("a", "b", "k", "m", "n"):
+        _entity(conn, key, "topic", key)
+    conn.execute("INSERT INTO entity_facts VALUES ('b','prior'), ('m','private'), ('n','private')")
+    conn.commit()
+    groups = [{"canonical": {"id": "a"}, "sources": ["b"]}, {"canonical": {"id": "k"}, "sources": ["m", "n"]}]
+    with pytest.raises(dedup.EntityFactCollision):
+        dedup.apply_with_safety(conn, groups, batch_size=10, checkpoint_every=0, skip_path_purge=True)
+    assert not conn.in_transaction
+    assert list(conn.execute("SELECT id FROM kg_entities ORDER BY id")) == [("a",), ("k",), ("m",), ("n",)]
+    assert list(conn.execute("SELECT * FROM entity_facts ORDER BY 1")) == [
+        ("a", "prior"),
+        ("m", "private"),
+        ("n", "private"),
+    ]
+    assert not list(conn.execute("SELECT 1 FROM kg_entity_aliases WHERE entity_id='k'"))
+    conn.close()
+
+
 def test_approved_merge_repoints_relations_and_chunks(tmp_path):
     dedup = _load_script()
     conn = _connect_fixture(tmp_path)
@@ -655,6 +720,37 @@ def test_apply_with_safety_skip_path_purge_keeps_paths_but_applies_merges(tmp_pa
     assert stats["purged_entities"] == 0
     assert conn.execute("SELECT id FROM kg_entities WHERE id = 'person-fragment'").fetchone() is None
     assert conn.execute("SELECT id FROM kg_entities WHERE id = 'path-absolute'").fetchone()[0] == "path-absolute"
+
+
+def test_path_purge_keeps_existing_and_transferred_fact_owners(tmp_path, capsys):
+    dedup = _load_script()
+    conn = _connect_fixture(tmp_path)
+    conn.executescript("""
+        CREATE TABLE entity_facts(entity_id TEXT, fact_text TEXT, status TEXT, PRIMARY KEY(entity_id, fact_text));
+        INSERT INTO kg_entities(id,entity_type,name) VALUES
+            ('old','tool','Driver'), ('target','tool','scripts/driver.py'),
+            ('existing','tool','scripts/existing.py'), ('empty','tool','scripts/empty.py');
+        INSERT INTO entity_facts VALUES
+            ('old','recent','active'), ('existing','first','superseded'), ('existing','second','superseded');
+        INSERT INTO kg_entity_chunks(entity_id,chunk_id) VALUES ('old','chunk'), ('existing','prior');
+    """)
+    mapping = [{"canonical": {"id": "target"}, "sources": ["old"]}]
+    preview = dedup.build_dry_run_diff(conn, mapping, [])
+    dedup.print_diff(preview)
+    output = capsys.readouterr().out
+    stats = dedup.apply_with_safety(conn, mapping, batch_size=1, checkpoint_every=0)
+    assert set(conn.execute("SELECT id FROM kg_entities")) == {("target",), ("existing",)}
+    assert set(conn.execute("SELECT entity_id, chunk_id FROM kg_entity_chunks")) == {
+        ("target", "chunk"),
+        ("existing", "prior"),
+    }
+    assert sorted(conn.execute("SELECT entity_id FROM entity_facts")) == [("existing",), ("existing",), ("target",)]
+    assert stats["purged_entities"] == preview["purge_stats"]["purged_entities"] == 1
+    assert stats["kept_fact_owners"] == preview["purge_stats"]["kept_fact_owners"] == 2
+    assert preview["after"]["kg_entities"] == 2
+    assert "purge empty " in output and "purge existing " not in output and "purge target " not in output
+    assert "kept_fact_owners: 2" in output
+    conn.close()
 
 
 def test_path_purge_deletes_only_path_shaped_entities(tmp_path):

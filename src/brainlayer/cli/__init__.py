@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,8 +34,9 @@ from rich.table import Table
 
 from .. import __version__
 from ..config import DEFAULT_REALTIME_ENRICH_SINCE_HOURS
-from ..paths import get_db_path
+from ..paths import get_db_path, mkdir_runtime_directory
 from ..retired_services import RETIRED_ENRICHMENT_LABELS
+from ..sqlite_uri import readonly_uri
 
 app = typer.Typer(
     name="brainlayer",
@@ -66,8 +68,10 @@ register_jobs_commands(app, jobs_app)
 register_schedule(schedule_app)
 
 from ..cli_drive_archive import register as register_drive_archive_commands
+from ..cli_question_record import register as register_question_record_commands
 
 register_drive_archive_commands(app)
+register_question_record_commands(app)
 
 
 @app.command("disk")
@@ -86,7 +90,9 @@ def disk_command(
 
 @backup_app.command("auth")
 def backup_auth_command(
-    status: bool = typer.Option(False, "--status", help="Check authorization without changing the token."),
+    status: bool = typer.Option(
+        False, "--status", help="Ask Google whether the sign-in works; saves only a new or corrected deadline."
+    ),
     json_output: bool = typer.Option(False, "--json", help="Print one JSON result for BrainBar."),
 ) -> None:
     """Authorize the BrainLayer-owned Google Drive token in the system browser."""
@@ -169,6 +175,26 @@ def jobs_restart_command(
         report = {"ok": False, "errors": {"restart": str(exc)}}
     typer.echo(json.dumps(report, sort_keys=True))
     if not report["ok"]:
+        raise typer.Exit(1)
+
+
+@jobs_app.command("recover")
+def jobs_recover_command() -> None:
+    """Try now to bring back the BrainBar jobs that an ended maintenance run left down; emit a JSON receipt."""
+    from ..maintenance_control import JobsStillDown, control_client, recover_hold
+
+    reason, waiting = "", None
+    try:
+        waiting = recover_hold(control_client().path)
+    except JobsStillDown as exc:
+        waiting = exc.waiting
+    except BlockingIOError:
+        reason = "a maintenance run is still active"
+    except Exception as exc:
+        reason = f"the try failed ({type(exc).__name__}); BRAINLAYER_SUPERVISOR_SOCKET must name the running supervisor"
+    ok = not waiting and not reason
+    typer.echo(json.dumps({"ok": ok, "reason": reason, "jobs_waiting": waiting}, sort_keys=True))
+    if not ok:
         raise typer.Exit(1)
 
 
@@ -769,7 +795,9 @@ def _bootstrap_label(label: str, plist_path: Path) -> None:
     install_and_verify_launchagent(label, plist_path, command_runner=_run_launchctl)
 
 
-def _bootstrap_labels_or_exit(label_plist_pairs: list[tuple[str, Path]], *, action: str) -> None:
+def _bootstrap_labels_or_exit(
+    label_plist_pairs: list[tuple[str, Path]], *, action: str, on_verified: Callable[[str], None] | None = None
+) -> None:
     from ..launchd_primitive import LaunchdVerificationError
 
     _reject_retired_labels([label for label, _path in label_plist_pairs])
@@ -781,16 +809,15 @@ def _bootstrap_labels_or_exit(label_plist_pairs: list[tuple[str, Path]], *, acti
             _bootstrap_label(label, plist_path)
         except LaunchdVerificationError as exc:
             failures.append(exc)
+        else:
+            if on_verified is not None:
+                on_verified(label)
     if not failures:
         return
 
     for failure in failures:
         typer.echo(f"failed to {action} launchd label {failure.label}: {failure}", err=True)
     raise typer.Exit(1)
-
-
-def _bootout_label(label: str) -> None:
-    _run_launchctl(["launchctl", "bootout", _launchd_target(label)])
 
 
 def _launchctl_returncode(result) -> int:
@@ -824,8 +851,34 @@ def sandbox_stop_command(
     typer.echo(f"stopped sandbox token={token}")
 
 
-def _default_pause_labels() -> list[str]:
-    return []
+@contextmanager
+def _edit_pause(path: Path):
+    from ..pause import pause_lock, read_holds
+
+    try:
+        mkdir_runtime_directory(path.parent)
+        with pause_lock(path):
+            yield read_holds(path)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Cannot safely update pause sentinel {path}: {exc}. Check the file before retrying.", err=True)
+        raise typer.Exit(1) from exc
+
+
+def _require_launchd(labels: list[str], action: str) -> None:
+    from ..paths import supervisor_socket_path
+    from ..supervisor_adapters import ALIASES, supervisor_owns_jobs
+
+    _reject_retired_labels(labels)
+    owned = [label for label in labels if label in ALIASES]
+    if owned and (os.environ.get("BRAINLAYER_SUPERVISOR_SOCKET") or supervisor_owns_jobs()):
+        requests = " and ".join(json.dumps({"action": action, "component": ALIASES[label]}) for label in owned)
+        no_end = " A pause sent this way has no end: it lasts until a resume." if action == "pause" else ""
+        typer.echo(
+            f"The supervisor runs {', '.join(owned)}. NOT {action}d: {', '.join(labels)}. "
+            f"Send {requests} to {supervisor_socket_path()}.{no_end}",
+            err=True,
+        )
+        raise typer.Exit(1)
 
 
 @app.command("pause")
@@ -839,29 +892,42 @@ def pause_command(
     ttl_seconds: int = typer.Option(3600, "--ttl-seconds", min=1, help="Pause expiry in seconds."),
 ) -> None:
     """Record an intentional pause and bootout BrainLayer launchd labels."""
-    selected_labels = labels or _default_pause_labels()
-    if not selected_labels:
+    from ..launchd_primitive import is_launchd_label_loaded
+    from ..pause import write_holds
+
+    selected_labels = list(dict.fromkeys(labels or []))
+    if not selected_labels or any(not label.strip() for label in selected_labels):
         typer.echo("pause requires an explicit active service --label", err=True)
         raise typer.Exit(1)
-    _reject_retired_labels(selected_labels)
-    now = datetime.now(UTC)
     resolved = pause_sentinel_path.expanduser()
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    resolved.write_text(
-        json.dumps(
-            {
-                "labels": selected_labels,
-                "created_at": now.isoformat(),
-                "expires_at": (now + timedelta(seconds=ttl_seconds)).isoformat(),
-            },
-            sort_keys=True,
-        )
-        + "\n",
-        encoding="utf-8",
+    with _edit_pause(resolved) as (payload, ends):
+        _require_launchd(selected_labels, "pause")
+        now = datetime.now(UTC)
+        ends = {label: end for label, end in ends.items() if end is None or now <= end}
+        if not ends:
+            payload = {"created_at": now.isoformat()}
+        held = set(ends)
+        requested = now + timedelta(seconds=ttl_seconds)
+        for label in selected_labels:
+            if label not in ends or (ends[label] is not None and ends[label] < requested):
+                ends[label] = requested
+        write_holds(resolved, payload, ends)
+        failed = []
+        for label in selected_labels:
+            if label in held and is_launchd_label_loaded(label, command_runner=_run_launchctl) is False:
+                continue
+            if _launchctl_returncode(_run_launchctl(["launchctl", "bootout", _launchd_target(label)])):
+                # A job that is already down cannot be booted out; it is paused all the same.
+                if is_launchd_label_loaded(label, command_runner=_run_launchctl) is not False:
+                    failed.append(label)
+        if failed:
+            typer.echo(f"Could not confirm bootout of {','.join(failed)}. Pause holds remain recorded.", err=True)
+            raise typer.Exit(1)
+    # An earlier, longer hold wins over a shorter request, so print the end that applies.
+    until = ",".join(
+        ends[label].isoformat(timespec="seconds") if ends[label] else "resume" for label in selected_labels
     )
-    for label in selected_labels:
-        _bootout_label(label)
-    typer.echo(f"paused labels={','.join(selected_labels)} sentinel={resolved}")
+    typer.echo(f"paused labels={','.join(selected_labels)} until={until} sentinel={resolved}")
 
 
 @app.command("resume")
@@ -887,35 +953,42 @@ def resume_command(
         Path("~/Library/LaunchAgents/com.brainlayer.hotlane-brainbar.plist"),
         "--hotlane-plist-path",
     ),
+    labels: list[str] | None = typer.Option(None, "--label", help="Resume only this recorded label. Repeatable."),
 ) -> None:
-    """Remove an intentional pause and bootstrap recorded launchd labels."""
+    """Resume recorded launchd labels, all by default."""
+    from ..pause import write_holds
+
     resolved = pause_sentinel_path.expanduser()
-    try:
-        payload = json.loads(resolved.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
-        payload = {}
-    labels = payload.get("labels") if isinstance(payload, dict) else None
-    selected_labels = [str(label) for label in labels] if isinstance(labels, list) else _default_pause_labels()
-    _bootstrap_labels_or_exit(
-        [
-            (
-                label,
-                _plist_for_launchd_label(
+    with _edit_pause(resolved) as (payload, ends):
+        selected_labels = list(dict.fromkeys(labels or ends))
+        if not selected_labels or not set(selected_labels) <= ends.keys():
+            typer.echo("No matching pause for every requested label. Check the pause sentinel.", err=True)
+            raise typer.Exit(1)
+        _require_launchd(selected_labels, "resume")
+
+        def release(label: str) -> None:
+            # Still under _edit_pause's lock. A later failure must not keep
+            # this verified job in the next resume's list.
+            del ends[label]
+            write_holds(resolved, payload, ends)
+
+        _bootstrap_labels_or_exit(
+            [
+                (
                     label,
-                    watch=watch_plist_path,
-                    drain=drain_plist_path,
-                    health_check=health_check_plist_path,
-                    hotlane=hotlane_plist_path,
-                ),
-            )
-            for label in selected_labels
-        ],
-        action="resume",
-    )
-    try:
-        resolved.unlink()
-    except FileNotFoundError:
-        pass
+                    _plist_for_launchd_label(
+                        label,
+                        watch=watch_plist_path,
+                        drain=drain_plist_path,
+                        health_check=health_check_plist_path,
+                        hotlane=hotlane_plist_path,
+                    ),
+                )
+                for label in selected_labels
+            ],
+            action="resume",
+            on_verified=release,
+        )
     typer.echo(f"resumed labels={','.join(selected_labels)}")
 
 
@@ -1405,7 +1478,7 @@ def provenance_confirm(claim_id: str = typer.Argument(..., help="Pending chunk_i
         close = getattr(store, "close", None)
         if callable(close):
             close()
-    if not result.entity and result.notes:
+    if not result.entity_ids:
         for note in result.notes:
             typer.echo(note, err=True)
         raise typer.Exit(1)
@@ -1608,6 +1681,7 @@ def health_check_command(
         envvar="BRAINLAYER_BADGE_STATE_PATH",
         help="BrainBar badge state path; defaults beside the resolved database.",
     ),
+    private_projects: bool = typer.Option(False, "--private", help="Show unusual project names locally (text only)."),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
 ) -> None:
     """Run the lightweight BrainLayer stability health-check."""
@@ -1627,6 +1701,7 @@ def health_check_command(
             HealthCheckConfig(
                 db_path=resolved_db_path,
                 state_path=state_path.expanduser(),
+                private_projects=private_projects and not json_output,
                 badge_state_path=(
                     badge_state_path.expanduser()
                     if badge_state_path is not None
@@ -1666,8 +1741,11 @@ def health_check_command(
             rprint(f"[red]{issue.severity}[/] {issue.code}: {issue.message}")
         for action in result.actions:
             rprint(f"[yellow]action[/] {action}")
-        for note in result.session_coverage_notes:
+        for note in [*result.session_coverage_notes, *filter(None, [result.fast_search_note])]:
             rprint(f"[yellow]note[/] {note}")
+        if result.project_name_note:
+            names = json.dumps(result.private_project_names) if result.private_project_names else ""
+            typer.echo(f"{result.project_name_note} {names}".rstrip())
         for line in coverage_lines(result.session_coverage):
             typer.echo(line)
     raise typer.Exit(0 if result.ok else 1)
@@ -1832,6 +1910,29 @@ def _run_status_doctor_cli(config, *, timeout_seconds: float | None = None):
     return _status_doctor_result_from_payload(payload)
 
 
+@app.command("rerank-model")
+def rerank_model_command(
+    check: bool = typer.Option(False, "--check", help="Verify the cached files offline."),
+    fetch: bool = typer.Option(False, "--fetch", help="Download and verify the pinned public model."),
+) -> None:
+    """Check or fetch the optional local search reranker."""
+    from .. import rerank
+
+    if check == fetch:
+        raise typer.BadParameter("Choose either --check or --fetch")
+    try:
+        path = rerank.check(fetch=fetch)
+    except rerank.WrongHash as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    except Exception as exc:
+        typer.echo(
+            f"Reranker unavailable ({type(exc).__name__}). Run brainlayer rerank-model --fetch to install.", err=True
+        )
+        raise typer.Exit(1) from None
+    typer.echo(f"Verified {rerank.MODEL} at {path}")
+
+
 @app.command("doctor")
 def doctor_command(
     db: Optional[Path] = typer.Option(None, "--db", help="Path to brainlayer.db"),
@@ -1939,7 +2040,7 @@ def p0_counter_command() -> None:
 def _status_count_unembedded(db_path: Path) -> int | None:
     if not db_path.exists():
         return None
-    uri = f"file:{db_path}?mode=ro"
+    uri = readonly_uri(db_path)
     with sqlite3.connect(uri, uri=True, timeout=1.0) as conn:
         conn.execute("PRAGMA query_only = ON")
         conn.execute("PRAGMA busy_timeout = 1000")
@@ -2007,7 +2108,9 @@ def _status_count_pending_store_lines(db_path: Path) -> int | None:
     try:
         if not pending_path.exists():
             return 0
-        return len([line for line in pending_path.read_text(encoding="utf-8").splitlines() if line.strip()])
+        # Replay retains damaged records. Count them without decoding or rewriting them.
+        with pending_path.open("rb") as handle:
+            return sum(1 for line in handle if line.strip())
     except OSError:
         return None
 
@@ -2255,6 +2358,10 @@ def status_command(
         queue_depth = len(list(queue_path.glob("*.jsonl"))) if queue_path.exists() else 0
     except OSError:
         queue_depth = None
+    try:
+        held_queue_files = sum(1 for path in queue_path.glob("*.jsonl.held") if path.is_file())
+    except OSError:
+        held_queue_files = None
     queue_depth_by_source = _status_queue_depth_by_source(queue_path)
     queue_oldest_age_seconds = _status_queue_oldest_age_seconds(queue_path)
     pending_store_lines = _status_count_pending_store_lines(db_path)
@@ -2342,6 +2449,7 @@ def status_command(
         "db": str(db_path),
         "db_exists": db_path.exists(),
         "queue_depth": queue_depth,
+        "held_queue_files": held_queue_files,
         "queue_depth_by_source": queue_depth_by_source,
         "queue_oldest_age_seconds": queue_oldest_age_seconds,
         "queue_health": queue_health,
@@ -2363,6 +2471,7 @@ def status_command(
         return
 
     rprint(f"[bold]DB:[/] {payload['db']} ({'present' if payload['db_exists'] else 'missing'})")
+    rprint(f"[bold]Held queue files:[/] {held_queue_files if held_queue_files is not None else 'unknown'}")
     rprint(f"[bold]Queue depth:[/] {queue_depth if queue_depth is not None else 'unknown'}")
     rprint(f"[bold]Pending store lines:[/] {pending_store_lines if pending_store_lines is not None else 'unknown'}")
     rprint(
@@ -2370,6 +2479,11 @@ def status_command(
         f"{fallback_replay.get('pending_count', 'unknown')} pending structured, "
         f"{fallback_replay.get('legacy_count', 'unknown')} legacy"
     )
+    if fallback_replay.get("held_count"):
+        typer.echo(f"{fallback_replay['held_count']} held fallback paths")
+        for path, reason in fallback_replay["held"].items():
+            typer.echo(f"HELD {path!r} ({reason})")
+        typer.echo(fallback_replay["held_action"])
     rprint(f"[bold]Unembedded chunks:[/] {unembedded if unembedded is not None else 'unknown'}")
     if watcher_missing_providers:
         rprint(f"[bold]Watcher missing providers:[/] {', '.join(watcher_missing_providers)}")
@@ -2438,8 +2552,13 @@ def reembed_backfill_command(
     rprint(f"After unvectored {scope}: {result.after_count}")
     rprint(f"Processed: {result.processed}")
     rprint(f"Failed: {result.failed}")
+    if result.skipped:
+        rprint(f"Skipped (changed during the run, run again): {result.skipped}")
     rprint(f"Throughput: {result.chunks_per_second:.1f} chunks/sec")
     rprint(f"Wall-clock: {result.elapsed_seconds:.1f}s")
+    if result.failed:
+        rprint("Check the write warnings, fix the cause, then rerun reembed-backfill.")
+        raise typer.Exit(1)
 
 
 repair_vectors_app = typer.Typer(
@@ -2529,7 +2648,13 @@ def repair_vectors_undo(
     """Put the old vectors back where the repair's are still in place, untouched. Dry run by default."""
     from ..vector_repair import undo
 
-    _repair_vectors(undo, db or get_db_path(), repair_file, apply=apply)
+    _repair_vectors(
+        undo,
+        db or get_db_path(),
+        repair_file,
+        apply=apply,
+        on_integrity_check=lambda: typer.echo("Checking repair file integrity before undo.", err=True),
+    )
 
 
 # Known project renames/aliases - map old names to canonical names
@@ -3246,7 +3371,7 @@ def analyze_evolution(
 
 @app.command("migrate")
 def migrate(
-    db_path: Path = typer.Argument(..., help="Explicit offline database copy to receive ChromaDB data."),
+    db_path: Path = typer.Argument(..., help="Unused offline database path for ChromaDB data."),
 ) -> None:
     """Migrate ChromaDB into an explicit offline sqlite-vec copy."""
     from ..cli_new import migrate_command
@@ -3488,6 +3613,17 @@ def _mask_progress(line: str) -> None:
     typer.echo(line, err=True)
 
 
+def _mask_warnings(result: dict):
+    """What apply saw but does not change, by count only."""
+    if new := sum(result["new_rows_with_a_value"].values()):
+        yield f"At least {new} rows arrived after prepare and hold a key: they stay readable."
+    if result["store_rebuilt_since_prepare"]:
+        yield "The store was rebuilt or its tables changed since prepare, so the count of new rows is not reliable."
+    yield result["new_rows_note"]
+    if waiting := result.get("queue_files_waiting"):
+        yield f"{waiting} files wait in the store queue. Apply refuses until they are stored."
+
+
 @mask_app.command("prepare")
 def mask_prepare(
     db_path: Path = _MASK_DB,
@@ -3497,7 +3633,7 @@ def mask_prepare(
     ),
     kind: str = typer.Option("credentials", "--kind", help="What to mask: credentials."),
 ) -> None:
-    """Read-only: choose labelled values and list every place they stand."""
+    """Read-only: choose keys, tokens and passwords, number them, and list every place they stand."""
     from ..mask_at_rest import prepare
 
     try:
@@ -3518,6 +3654,9 @@ def mask_apply(
     drop_vectors: bool = typer.Option(
         False, "--drop-vectors", help="Delete the vectors of changed chunks instead of computing new ones."
     ),
+    leave_out: list[int] = typer.Option(
+        [], "--leave-out", help="Number of a value in the plan that stays readable. Repeat it for more."
+    ),
 ) -> None:
     """Mask the planned rows in one transaction and write the undo file."""
     from ..mask_at_rest import UNDO_WARNING, apply_plan
@@ -3531,6 +3670,7 @@ def mask_apply(
             expect_rows=expect_rows,
             live_approval=live_approval,
             drop_vectors=drop_vectors,
+            leave_out=tuple(leave_out),
         )
     except Exception as exc:
         if getattr(exc, "outcome", {}).get("undo_file_written"):
@@ -3538,6 +3678,8 @@ def mask_apply(
         _refuse_at_rest(exc, "masking")
     if not result["dry_run"]:
         typer.echo(f"{UNDO_WARNING} {result['undo_file']}", err=True)
+    for line in _mask_warnings(result):
+        typer.echo(line, err=True)
     typer.echo(json.dumps(result, sort_keys=True))
 
 
@@ -3569,6 +3711,26 @@ def mask_undo(
     except Exception as exc:
         _refuse_at_rest(exc, "masking")
     typer.echo(json.dumps(result, sort_keys=True))
+
+
+@mask_app.command("forget-undo")
+def mask_forget_undo(
+    undo_path: Path = _MASK_UNDO,
+    apply: bool = typer.Option(False, "--apply", help="Remove. Without it the command only says what would go."),
+    owner_approval: str | None = typer.Option(
+        None, "--owner-approval", help="Who said the undo is no longer needed, when and where. Refused without it."
+    ),
+) -> None:
+    """Remove the undo file, which holds the old values, its key and the plan beside it. No undo or verify after it."""
+    from ..mask_at_rest import forget_undo
+
+    try:
+        result = forget_undo(undo_path, apply=apply, owner_approval=owner_approval)
+    except Exception as exc:
+        _refuse_at_rest(exc, "masking")
+    typer.echo(json.dumps(result, sort_keys=True))
+    if result.get("changed"):
+        raise typer.Exit(1)
 
 
 @mask_app.command("verify")
@@ -3675,10 +3837,16 @@ def git_overlay(
             force=force,
             max_sessions=max_sessions,
         )
+        unfinished = result.get("sessions_unfinished", 0)
+        label = "[yellow]Incomplete[/]" if unfinished else "[green]Done![/]"
         console.print(
-            f"[green]Done![/] Sessions: {result['sessions_processed']}, "
-            f"File interactions: {result['file_interactions_added']}"
+            f"{label} Sessions: {result['sessions_processed']}, File interactions: {result['file_interactions_added']}"
         )
+        if unfinished:
+            console.print(f"Unfinished sessions: {unfinished}. Rerun with --force to retry.")
+            raise typer.Exit(1)
+    except typer.Exit:
+        raise
     except Exception as e:
         rprint(f"[bold red]Error:[/] {e}")
         raise typer.Exit(1)
@@ -3933,6 +4101,7 @@ def plan_linking(
     repo_root: str = typer.Option(None, "--repo", help="Repo root path (auto-detected)"),
 ) -> None:
     """Link sessions to active plans (Phase 8c)."""
+    from .._helpers import escape_like
     from ..vector_store import VectorStore
 
     db_path = get_db_path()
@@ -3946,8 +4115,8 @@ def plan_linking(
                 cursor = store.conn.cursor()
                 rows = list(
                     cursor.execute(
-                        "SELECT session_id FROM session_context WHERE session_id LIKE ?",
-                        (f"{session_query}%",),
+                        "SELECT session_id FROM session_context WHERE session_id LIKE ? ESCAPE '\\'",
+                        (f"{escape_like(session_query)}%",),
                     )
                 )
                 if len(rows) == 1:
@@ -4058,13 +4227,16 @@ def export_obsidian(
             project=project,
             force=force,
         )
+        status = "[red]Incomplete[/]" if result.get("failed") else "[green]Done![/]"
         console.print(
-            f"[green]Done![/]"
-            f" Sessions: {result['sessions']},"
+            f"{status} Sessions: {result['sessions']},"
             f" Files: {result['files']},"
             f" Plans: {result['plans']},"
             f" Dashboards: {result['dashboards']}"
         )
+        console.print(f"Repaired: {result.get('repaired', 0)}, Failed: {result.get('failed', 0)}")
+        for identifier in result.get("failed_ids", []):
+            console.print(f"Could not write {identifier}")
         vault = vault_path or str(Path.home() / ".brainlayer-brain" / "BrainLayer")
         console.print(f"[dim]Vault: {vault}[/]")
     except Exception as e:
@@ -4072,6 +4244,8 @@ def export_obsidian(
         raise typer.Exit(1)
     finally:
         store.close()
+    if result.get("failed"):
+        raise typer.Exit(1)
 
 
 class _RewindArchiveBatcher:
@@ -4482,6 +4656,7 @@ def index_fast(
     """Index using new fast sqlite-vec backend."""
     watchdog = None
     checkpoint = None
+    calendar_embeddings = None
     skipped_empty_chunks = 0
     rejected_chunks = 0
     pass_deferred = False
@@ -4551,10 +4726,12 @@ def index_fast(
 
         import apsw
 
+        from ..hotlane_budget import index_max_load
         from ..index_admission import AdmissionBackoff, IndexAdmissionExhausted
         from ..index_budget import CALENDAR_INDEX_UNWIND_S, calendar_index_work_budget_s
-        from ..index_new import index_chunks_to_sqlite
+        from ..index_new import CalendarEmbeddings, IndexLoadDeferred, index_chunks_to_sqlite
         from ..index_watchdog import IndexWatchdog
+        from ..note_project import encoded_project, repository_project, session_folder
         from ..pipeline.chunk import chunk_content
         from ..pipeline.classify import classify_content
         from ..pipeline.extract import parse_jsonl
@@ -4643,6 +4820,7 @@ def index_fast(
 
             if calendar:
                 jsonl_files.sort()
+                calendar_embeddings = CalendarEmbeddings(get_db_path(), index_max_load())
                 checkpoint = _CalendarIndexCheckpoint(get_db_path(), source, project, force)
                 checkpoint.begin(jsonl_files, watchdog.raise_if_expired)
                 # Inventory counts, never embeddings, within the same watchdog budget.
@@ -4724,7 +4902,8 @@ def index_fast(
             )
             task = progress.add_task("Processing files...", total=len(jsonl_files))
 
-            for i, jsonl_file in enumerate(jsonl_files):
+            work = calendar_embeddings.files(jsonl_files, deadline_monotonic) if calendar else enumerate(jsonl_files)
+            for i, jsonl_file in work:
                 current_file = jsonl_file
                 watchdog.set_phase(f"parse:{jsonl_file.name}")
                 watchdog.raise_if_expired()
@@ -4748,18 +4927,26 @@ def index_fast(
                         # interrupt publication of an already proven complete input batch.
                         checkpoint.fingerprint(jsonl_file, signature[1])
                     raw_proj = jsonl_file.parent.name if jsonl_file.parent != source else None
-                    proj_name = _normalize_project_name(raw_proj) if raw_proj else None
+                    folder = jsonl_file.relative_to(source).parts[0] if raw_proj else None
+                    old_project = _normalize_project_name(raw_proj) if raw_proj else None
+                    proj_name = None
 
                     # Parse, classify, and chunk each entry
                     all_chunks = []
                     for entry in parse_jsonl(jsonl_file):
                         watchdog.raise_if_expired()
+                        if folder and proj_name is None:
+                            if start := session_folder(folder, entry.get("cwd")):
+                                proj_name = repository_project(start) or old_project
                         classified = classify_content(entry)
                         if classified is not None:  # Skip noise entries
                             chunks = chunk_content(classified)
                             all_chunks.extend(chunks)
 
                     if all_chunks:
+                        if folder and proj_name is None:
+                            proj_name = encoded_project(folder) or old_project
+
                         # Index with progress callback
                         def progress_callback(embedded_count, total_embed):
                             pass  # Could update sub-progress here
@@ -4784,10 +4971,12 @@ def index_fast(
                                         batch,
                                         source_file=str(jsonl_file),
                                         project=proj_name,
+                                        alias_project=old_project if old_project != proj_name else None,
                                         on_progress=progress_callback,
                                         deadline_monotonic=deadline_monotonic,
                                         store=runtime_store,
                                         start_position=start,
+                                        calendar_embeddings=calendar_embeddings,
                                         on_skipped_empty=note_skipped_empty,
                                         on_rejected=note_rejected,
                                         on_busy=admission.wait if admission is not None else None,
@@ -4826,6 +5015,7 @@ def index_fast(
                                 all_chunks,
                                 source_file=str(jsonl_file),
                                 project=proj_name,
+                                alias_project=old_project if old_project != proj_name else None,
                                 on_progress=progress_callback,
                                 deadline_monotonic=deadline_monotonic,
                                 store=runtime_store,
@@ -4839,6 +5029,9 @@ def index_fast(
                     files_completed = i + 1
                     watchdog.note_progress()
                     watchdog.raise_if_expired()
+                except IndexLoadDeferred:
+                    calendar_embeddings.pending.append((i, jsonl_file))
+                    continue
                 except (ValueError, RuntimeError, OSError, MemoryError) as exc:
                     if (
                         not checkpoint
@@ -4887,6 +5080,11 @@ def index_fast(
     except typer.Exit:
         raise
     except Exception as e:
+        if calendar and isinstance(e, IndexLoadDeferred):
+            pass_deferred = not (total_chunks or checkpoint.pass_consumed)
+            label = "INDEX_DEFERRED" if pass_deferred else "INDEX_CHECKPOINTED"
+            rprint(f"{label} embedding reason={e} committed_chunks={total_chunks} {checkpoint.delta_summary()}")
+            raise typer.Exit(75 if pass_deferred else 0) from e
         if calendar and isinstance(e, IndexAdmissionExhausted):
             # rc75 means exactly this: the budget ran out without a writer-idle window.
             pass_deferred = True
@@ -4949,6 +5147,11 @@ def index_fast(
         raise typer.Exit(1)
     finally:
         try:
+            if calendar_embeddings is not None:
+                rprint(
+                    f"INDEX_VECTORS checked={calendar_embeddings.checked} current={calendar_embeddings.current} "
+                    f"watcher_current={calendar_embeddings.watcher}"
+                )
             rprint(f"Index admission: skipped_empty_chunks={skipped_empty_chunks} rejected_chunks={rejected_chunks}")
             finalize_checkpoint()
         finally:
@@ -5128,6 +5331,7 @@ def ingest_codex(
                 console=console,
             ) as progress:
                 task = progress.add_task("Scanning sessions...", total=None)
+                failed_files = []
                 files, chunks = ingest_codex_dir(
                     sessions_dir=sessions_root,
                     db_path=db_path,
@@ -5135,10 +5339,19 @@ def ingest_codex(
                     since_days=since_days,
                     dry_run=dry_run,
                     verbose=verbose,
+                    failed_files=failed_files,
                 )
-                progress.update(task, description=f"Done — {files} files, {chunks:,} chunks")
+                status = "Incomplete" if failed_files else "Done"
+                progress.update(task, description=f"{status} — {files} files, {chunks:,} chunks")
             tag = " [dim](dry run)[/]" if dry_run else ""
+            if failed_files:
+                rprint(
+                    f"[bold red]Incomplete[/] — {files} files processed, {len(failed_files)} failed, {chunks:,} chunks{tag}"
+                )
+                raise typer.Exit(1)
             rprint(f"[bold green]✓[/] Processed [bold]{files}[/] session files, [bold]{chunks:,}[/] chunks{tag}")
+    except typer.Exit:
+        raise
     except FileNotFoundError as e:
         rprint(f"[bold red]Error:[/] {e}")
         raise typer.Exit(1)
@@ -5330,12 +5543,38 @@ def hooks(
         raise typer.Exit(1)
 
     target = hooks_dir / "post-commit"
-    if target.exists() or target.is_symlink():
-        rprint(f"[yellow]Existing post-commit hook found at {target}[/]")
-        rprint("[yellow]Backing up to post-commit.bak[/]")
-        target.rename(hooks_dir / "post-commit.bak")
+    if target.is_symlink() and target.exists() and target.resolve() == hook_source.resolve():
+        if not os.access(hook_source, os.X_OK):
+            hook_source.chmod(0o755)  # Git skips a hook without the execute bit.
+        rprint("[green]BrainLayer post-commit hook already installed.[/]")
+        return
 
-    target.symlink_to(hook_source.resolve())
+    backed_up = False
+    if target.exists() or target.is_symlink():
+        backup = hooks_dir / "post-commit.bak"
+        try:
+            # Reserve the backup without replacing even a dangling symlink.
+            os.link(target, backup, follow_symlinks=False)
+        except FileExistsError:
+            found = f"a link to {target.readlink()}" if target.is_symlink() else "a hook of its own"
+            rprint("[red]Both post-commit and post-commit.bak exist. Nothing was changed.[/]")
+            rprint(f"post-commit is {found}. post-commit.bak is most likely the hook an earlier install saved.")
+            rprint("Keep the one you wrote: move post-commit.bak to another name, then install again.")
+            raise typer.Exit(1) from None
+        except OSError as exc:
+            rprint(f"[red]Could not back up post-commit. Original hook left in place: {exc.strerror}[/]")
+            raise typer.Exit(1) from exc
+        target.unlink()
+        backed_up = True
+        rprint("[yellow]Backed up existing hook to post-commit.bak[/]")
+
+    try:
+        target.symlink_to(hook_source.resolve())
+    except OSError as exc:
+        rprint(f"[red]Could not install the post-commit hook: {exc.strerror}[/]")
+        if backed_up:
+            rprint("Your hook is saved as post-commit.bak. Rename it to post-commit to use it again.")
+        raise typer.Exit(1) from exc
     hook_source.chmod(0o755)
     rprint(f"[green]Installed post-commit hook: {target} → {hook_source.resolve()}[/]")
 
@@ -5346,95 +5585,84 @@ def flush(
         bool,
         typer.Option(
             "--pending-only",
-            help="Migrate legacy pending-stores.jsonl entries to the unified queue without draining the queue.",
+            help="Move independent waiting notes to the unified queue without draining it.",
         ),
     ] = False,
 ) -> None:
     """Flush pending store queues and the unified arbitration queue."""
+    from contextlib import ExitStack
+
+    import apsw
+
     from ..drain import drain_once
-    from ..mcp.store_handler import _atomic_rewrite_pending_store, _pending_store_file_lock
+    from ..mcp.store_handler import _consume_pending_stores, _pending_store_fields, _replay_pending_item
     from ..paths import get_db_path
+    from ..pending_store import delivered, matches_reservation
     from ..queue_io import enqueue_store, get_queue_dir
+    from ..runtime_store import open_writer_store
 
     db_path = get_db_path()
     queue_path = db_path.parent / "pending-stores.jsonl"
-    migrated = 0
-    skipped = 0
     try:
-        with _pending_store_file_lock(queue_path):
-            if queue_path.exists():
-                lines = queue_path.read_text().strip().splitlines()
-                remaining = []
-                for line in lines:
-                    if not line.strip():
-                        continue
-                    try:
-                        item = json.loads(line)
-                    except json.JSONDecodeError:
-                        skipped += 1
-                        remaining.append(line)
-                        continue
-                    content = item.get("content")
-                    if not content:
-                        skipped += 1
-                        remaining.append(line)
-                        continue
-                    stable_payload = {
-                        "content": content,
-                        "memory_type": item.get("memory_type", "note"),
-                        "project": item.get("project"),
-                        "tags": item.get("tags"),
-                        "importance": item.get("importance"),
-                    }
-                    chunk_id = (
-                        item.get("chunk_id")
-                        or "pending-"
-                        + hashlib.sha256(
-                            json.dumps(stable_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-                        ).hexdigest()[:16]
-                    )
-                    enqueue_store(
-                        content=content,
-                        memory_type=item.get("memory_type", "note"),
-                        project=item.get("project"),
-                        tags=item.get("tags"),
-                        importance=item.get("importance"),
-                        created_at=item.get("created_at") or item.get("queued_at"),
-                        source="pending",
-                        confidence_score=item.get("confidence_score"),
-                        outcome=item.get("outcome"),
-                        reversibility=item.get("reversibility"),
-                        files_changed=item.get("files_changed"),
-                        entity_id=item.get("entity_id"),
-                        status=item.get("status"),
-                        severity=item.get("severity"),
-                        file_path=item.get("file_path"),
-                        function_name=item.get("function_name"),
-                        line_number=item.get("line_number"),
-                        supersedes=item.get("supersedes"),
-                        chunk_id=chunk_id,
-                    )
-                    migrated += 1
-                if remaining:
-                    _atomic_rewrite_pending_store(queue_path, remaining)
-                else:
-                    queue_path.unlink(missing_ok=True)
+        with ExitStack() as stack:
+            reader = writer = None
+
+            def consume(item, key):
+                nonlocal reader, writer
+                if not pending_only:
+                    # A replacement can refer to an earlier reservation in this very file.
+                    if writer is None:
+                        writer = open_writer_store(db_path)
+                        stack.callback(writer.close)
+                    return _replay_pending_item(writer, None, item, key)
+                if db_path.exists():
+                    if reader is None:
+                        reader = apsw.Connection(str(db_path), flags=apsw.SQLITE_OPEN_READONLY)
+                        stack.callback(reader.close)
+                    if kept := delivered(reader.cursor(), key):
+                        return matches_reservation(reader.cursor(), key, item.get("chunk_id"), kept)
+                if not item["content"] or (not item.get("conversation_id") and not item.get("chunk_id")):
+                    return False
+                metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+                enqueue_store(
+                    **_pending_store_fields(item, key),
+                    source_file=item.get("source_file") or metadata.get("source_file"),
+                    source="pending",
+                    brainbar_queue_id=key,
+                )
+                return True
+
+            failures: list[Exception] = []
+            processed, skipped, held = _consume_pending_stores(
+                queue_path, consume, failures=failures, pending_only=pending_only
+            )
 
         drained = 0
+        if pending_only and skipped:
+            rprint(
+                "Run [bold]brainlayer flush[/] without --pending-only to keep related notes in order and old copies separate."
+            )
         if not pending_only:
             queue_dir = get_queue_dir()
+
+            def count_holds(count):
+                nonlocal held
+                held += count
+
             while True:
-                count = drain_once(db_path=db_path, queue_dir=queue_dir)
+                count = drain_once(db_path=db_path, queue_dir=queue_dir, hold_reporter=count_holds)
                 if count == 0:
                     break
                 drained += count
+        if failures:
+            raise RuntimeError(f"{len(failures)} pending store(s) retained. First failure: {failures[0]}")
     except Exception as exc:
         rprint(f"[bold red]Error flushing queues:[/] {exc}")
         raise typer.Exit(1)
 
     rprint(
-        f"[green]Migrated {migrated} pending store(s); drained {drained} unified queue item(s); "
-        f"skipped {skipped} malformed item(s).[/]"
+        f"[green]Processed {processed} pending store(s); drained {drained} unified queue item(s); "
+        f"held {held} item(s), skipped {skipped} retained item(s).[/]"
     )
 
 

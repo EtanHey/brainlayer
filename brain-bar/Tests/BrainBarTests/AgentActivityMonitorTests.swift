@@ -2,6 +2,47 @@ import XCTest
 @testable import BrainBar
 
 final class AgentActivityMonitorTests: XCTestCase {
+    func testAgentLookupOrderMatchesOriginalFieldSearch() {
+        let names = ["claude", "codex", "gemini", "cursor", "agy"]
+        var lines = [String]()
+        for i in 0..<2500 {
+            let name = names[i % names.count]
+            let fields: String
+            switch (i / names.count) % 10 {
+            case 0: fields = "node /bin/\(name) --resume"
+            case 1: fields = "\(name.uppercased()) worker"
+            case 2: fields = "node /שלום/🚀/\(name.uppercased())"
+            case 3: fields = "worker /tmp/é/工具"
+            case 4: fields = "prefix\(name)suffix worker"
+            case 5: fields = "node \(name)\u{301}"
+            case 6: fields = String(repeating: "x", count: 14) + "\(name.prefix(2)) \(name.dropFirst(2))"
+            default: fields = "sh /usr/bin/task-\(i)"
+            }
+            lines.append("\(1000 + i) 1 \(fields)")
+        }
+        // The 750 ordinary shell rows and 250 split names need no command parsing.
+        XCTAssertEqual(lines.filter { !AgentActivityMonitor.mayMentionAgent($0[...]) }.count, 1000)
+        let expected = lines.compactMap { line -> Int32? in
+            guard let (pid, parent, fields) = AgentActivityMonitor.processFields(line[...]) else { return nil }
+            let row = AgentActivityMonitor.parseRow(pid: pid, parentPID: parent, fields: fields)
+            return names.contains { row.command.contains($0) || row.executable.contains($0) } ? pid : nil
+        }
+        var visited = [Int32]()
+        _ = AgentActivityMonitor.parse(lines.joined(separator: "\n"), executablePath: { pid in
+            visited.append(pid)
+            return nil
+        })
+        XCTAssertEqual(visited, expected)
+        XCTAssertTrue(visited.contains(1005)) // CLAUDE
+        XCTAssertFalse(visited.contains(1030)) // cl | aude
+    }
+
+    func testSkippedShellStillLinksNestedAgents() {
+        let activity = AgentActivityMonitor.parse("100 1 claude claude\n101 100 sh sh\n102 101 codex codex")
+        XCTAssertEqual(activity.count(for: .claude), 1)
+        XCTAssertEqual(activity.count(for: .codex), 0)
+    }
+
     func testFailedProcessSnapshotIsUnmeasuredInsteadOfQuiet() {
         let activity = AgentActivityMonitor(snapshotProvider: { nil }, executablePathResolver: { _ in nil }).sample()
 

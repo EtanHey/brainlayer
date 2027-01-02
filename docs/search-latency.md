@@ -94,7 +94,7 @@ including the first call and local confirmations of helper misses.
 
 | Value | Evidence |
 | --- | --- |
-| `load` | The helper built the matrix from a pinned SQLite view and used it. |
+| `load` | The helper built the matrix from a pinned SQLite view, or refreshed the changed rows, and used it. |
 | `reuse` | The helper verified an existing matrix and used it again. |
 | `fallback` | At least one pass fell back to native sqlite-vec MATCH. The reason stays in the helper log. |
 | `unknown` | No valid observation arrived. This includes a failed request without a reply. |
@@ -120,16 +120,17 @@ which scan served those requests.
 The fast helper mirrors the default sqlite-vec 0.1.6 or 0.1.9 binary layout
 in one process-wide matrix. Each active row needs 128 vector bytes and an
 8-byte rowid. At 2 million rows that is about 259 MiB. The limits are
-2,621,440 active rows (340 MiB) and 5,242,880 physical slots, including
-holes. These figures cover the matrix only. The distance array and its
-partition copy each need up to 5 MiB. XOR uses blocks of 16,384 rows
+7,340,032 active rows (952 MiB) and 14,680,064 physical slots, including
+holes. These figures cover the matrix only, not the model or the rest of
+the helper. The distance array and its partition copy each need up to
+14 MiB. XOR uses blocks of 16,384 rows
 (2 MiB each), with additional block-sized arithmetic temporaries on NumPy
 1.x. Cutoff ties are read in blocks and at most 4,096 winners reach SQL.
 
 The helper pins a read view through candidate selection, metadata lookup
 and any retry. It checks file identity and compares each SQLite data version
-on the connection that issued it. A detected commit, even to unrelated
-data, or an unavailable previous reader requires a full reload. The old
+on the connection that issued it. A version change triggers an incremental refresh.
+A new file identity or thread, a lost reader, a schema change, unreliable row IDs, insufficient space or more than 65,536 deleted rows still in place require a full reload. The old
 matrix is released before rebuilding. The vector timer includes that work,
 SQL and the second scan on a retry. A busy scan slot, an unsupported layout,
 an exceeded limit or an unsafe current view uses native MATCH. The helper
@@ -271,6 +272,7 @@ A local fallback that did not finish adds `"cut":"time_limit"` or `"cut":"databa
 and its text says the list is incomplete or that nothing was found yet. It stops at about 8 s.
 SQLite checks the time between small steps, so a step that takes long can run over; a search
 that ends late this way is reported as cut too.
+A search that asks for timings is left out of the record of agents' questions.
 The flag is outside tool arguments. Servers ignoring it yield `stages: unavailable`.
 
 The existing s and why fields retain their meanings. Times are milliseconds
@@ -280,16 +282,28 @@ MCP serialization). Omitted stages were unavailable or skipped.
 | Key | Work |
 | --- | --- |
 | w | Helper admission, transport and waiting outside measured helper work. Includes all waiting if no helper timing returned. |
+| s | Finding the project from the working folder, which starts git. Only for a caller without a project whose role needs one |
+| q | Exact id lookup and adding known names for the question's words |
 | e | Embedding wait, including timeout |
 | k | Binary KNN or direct float vector search |
 | v | Float rerank after binary KNN |
 | f | FTS merge |
-| r | Fusion and ranking through MMR and result assembly |
+| r | Fusion and ranking through MMR |
+| x | Local reranking of up to 30 notes (20 for questions under five words), including first load and failed attempts |
+| n | Reading the summaries of the found notes' sessions |
 | h | Other helper work, including cache lookup, retries and event loop teardown |
 | g | Entity detection, SQL facts and local KG section |
 | p | Helper and router formatting |
 | l | Local database search on fallback |
 | u | Unattributed router time |
+
+Stage `v` reads the exact vector of each candidate. sqlite-vec reaches one by walking about
+470 pages. In its idle moments the search helper notes the page numbers of every block
+(`vector_pages.py`, about 9 MB of memory, kept until the helper ends), and then reads two
+pages. It also lists the pages in the write-ahead log. That list grows with the log (about
+62 MiB for a million pages) and starts again when the log does. After a start `v` is
+therefore slow until the helper has had some idle minutes, and it stays slow for a vector
+whose page is still in the write-ahead log.
 
 With timing enabled, five optional fields sit beside `ms` in `result._meta`.
 They never contribute to duration sums.
@@ -319,12 +333,9 @@ add up the words, so a note with two of them counts twice.
 
 | Query | Order of work |
 |---|---|
-| Index of up to 20,000 notes, or a reader that cannot report its transaction state | One statement |
-| Rarest words match up to 20,000 notes together, and so does the whole query | One statement |
-| Same rarest words, whole query up to 80,000 | The rarest words' notes (at least the rarest word, more words up to a quarter of the total), then one statement |
-| Same rarest words, whole query above 80,000 | All of the rarest words' notes, then only what could still change the list, or one statement |
-| No word under 20,000, whole query up to 500,000 | One statement |
-| No word under 20,000, whole query above 500,000 | The rarest word's notes if it matches up to 80,000, otherwise the newest 20,000 matches; then as above |
+| Reader cannot report transaction state | One statement |
+| Any index size, for a plain OR query | First rank the rarest words that fit together in 20,000 matches, skipping words present in at least half the notes. Then finish counting. Up to 80,000 matches, rank the whole query if needed. Above that, try to settle the list in parts before ranking all words. |
+| No scoring word fits the first part and scoring words total over 500,000 matches | Before ranking in parts, rank matches shared by the rarest word and any other scoring word if there are at least two and the rarest has at most 180,000 matches. Otherwise start with the newest 20,000 matches. |
 
 A query that cannot be split by word (all words required, a phrase, an expanded
 query) counts as one word.

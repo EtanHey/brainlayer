@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from . import backup_daily
+from .paths import mkdir_runtime_directory
 
 GIB = 1024**3
 PACK_FREE_MARGIN_BYTES = 25 * GIB
@@ -160,7 +161,7 @@ def _ensure_dir_durable(directory: Path) -> None:
     while not os.path.lexists(current) and current != current.parent:
         missing.append(current)
         current = current.parent
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    mkdir_runtime_directory(directory, mode=0o700)
     for created in reversed(missing):  # top-down: each new entry is durable before the one below it
         _fsync_dir(created.parent)
 

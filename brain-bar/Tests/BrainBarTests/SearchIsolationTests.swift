@@ -140,7 +140,7 @@ private final class OtherWriter {
 }
 
 /// The statements SQLite starts on one connection.
-private final class StatementLog: @unchecked Sendable {
+final class StatementLog: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: [String] = []
     var statements: [String] { lock.withLock { stored } }
@@ -510,6 +510,115 @@ final class SearchIsolationTests: XCTestCase {
         }
     }
 
+    func testDeliveryCommitsAndRestoresConnectionSettings() throws {
+        let database = BrainDatabase(path: path)
+        defer { database.close() }
+        let reader = try database.upsertSubscription(agentID: "reader", tags: ["test"])
+        let timeout = try database.pragma("busy_timeout")
+        try database.recordDelivery(agentID: "reader", generation: reader.generation, seq: 1)
+        XCTAssertEqual(try database.subscriber(agentID: "reader")?.lastDeliveredSeq, 1)
+        XCTAssertEqual(try database.pragma("busy_timeout"), timeout)
+        XCTAssertEqual(try database.withSQLiteHandleForTesting { sqlite3_get_autocommit($0) }, 1)
+    }
+
+    func testDeliveryRefusesStoreReplacedWhileWaitingForWriter() throws {
+        try checkDeliveryDuringSwap(delay: 0)
+    }
+
+    func testDeliveryRefusesStoreReplacedWhileWriterPausesAfterSwap() throws {
+        try checkDeliveryDuringSwap(delay: 0.05)
+    }
+
+    private func checkDeliveryDuringSwap(delay: TimeInterval) throws {
+        let moved = path + ".old", prepared = path + ".new"
+        defer {
+            removeBrainBarTestDatabase(moved)
+            removeBrainBarTestDatabase(prepared)
+        }
+        let database = BrainDatabase(path: path)
+        defer { database.close() }
+        let reader = try database.upsertSubscription(agentID: "reader", tags: ["test"])
+        let timeout = try database.pragma("busy_timeout")
+        let replacement = BrainDatabase(path: prepared)
+        _ = try replacement.upsertSubscription(agentID: "reader", tags: ["test"])
+        replacement.close()
+
+        // Install after delivery sets its timeout (which replaces any earlier busy handler).
+        // SQLite calls us synchronously on actual lock contention, before retrying the write.
+        final class Swap {
+            let path: String
+            let writer: OtherWriter
+            var attempted = false
+            let delay: TimeInterval
+            init(_ path: String, delay: TimeInterval) {
+                self.delay = delay
+                self.path = path
+                writer = OtherWriter(path: path)
+            }
+            func run() -> Int32 {
+                guard !attempted else { return 0 }
+                attempted = true
+                defer { writer.release() }
+                do {
+                    for suffix in ["", "-wal", "-shm"] {
+                        try FileManager.default.moveItem(atPath: path + suffix, toPath: path + ".old" + suffix)
+                    }
+                    try FileManager.default.moveItem(atPath: path + ".new", toPath: path)
+                    if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                    return 1
+                } catch {
+                    XCTFail("Store swap failed: \(error)")
+                    return 0
+                }
+            }
+        }
+        let swap = Swap(path, delay: delay)
+        let context = Unmanaged.passUnretained(swap).toOpaque()
+        try database.withSQLiteHandleForTesting { handle in
+            let rc = sqlite3_trace_v2(handle, UInt32(SQLITE_TRACE_STMT), { _, context, statement, _ in
+                guard let statement, let sql = sqlite3_sql(OpaquePointer(statement)) else { return 0 }
+                let text = String(cString: sql)
+                if text == "BEGIN IMMEDIATE" || text.hasPrefix("UPDATE brainbar_agents") {
+                    sqlite3_busy_handler(sqlite3_db_handle(OpaquePointer(statement)), { pointer, _ in
+                        guard let pointer else { return 0 }
+                        return Unmanaged<Swap>.fromOpaque(pointer).takeUnretainedValue().run()
+                    }, context)
+                }
+                return 0
+            }, context)
+            XCTAssertEqual(rc, SQLITE_OK)
+            defer { sqlite3_trace_v2(handle, 0, nil, nil) }
+            XCTAssertThrowsError(try database.recordDelivery(agentID: "reader", generation: reader.generation, seq: 1)) {
+                print("Delivery swap delay=\(delay) extended=\(sqlite3_extended_errcode(handle))")
+                guard case BrainDatabase.DBError.storeChanged = $0 else { return XCTFail("Unexpected error: \($0)") }
+            }
+            XCTAssertTrue(swap.attempted)
+            XCTAssertEqual(sqlite3_get_autocommit(handle), 1)
+        }
+        // Apple's SQLite can refuse every statement on a handle whose file was moved, this one too.
+        do {
+            let restored = try database.pragma("busy_timeout")
+            XCTAssertEqual(restored, timeout)
+        } catch {
+            guard case BrainDatabase.DBError.storeChanged = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+        // The old handle can reject every read after a rename. A separate process sees
+        // each file with its own WAL and has no cached state for the old pathname.
+        // Not -readonly: the replacement was closed cleanly, and a WAL store without its -shm only opens for writing.
+        for file in [moved, path] {
+            let process = Process(), output = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+            process.arguments = ["-init", "/dev/null", file,
+                                 "SELECT last_delivered_seq FROM brainbar_agents WHERE agent_id='reader'"]
+            process.standardOutput = output
+            try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+            XCTAssertEqual(String(decoding: data, as: UTF8.self), "0\n", file)
+        }
+    }
+
     func testDeliveredMarkIsSkippedWhenAWriterIsInTheWay() throws {
         for sameProcess in [true, false] {
             let latch = StatementLatch(), gate = BackupGate()
@@ -799,23 +908,31 @@ final class SearchIsolationTests: XCTestCase {
         XCTAssertFalse(cut.text.contains("belongs_to"), cut.text)
     }
 
-    func testStepThatEndsLateIsReportedAsCut() throws {
+    func testASearchThatEndsLateButInFullIsNotReportedAsCut() throws {
         let db = BrainDatabase(path: path)
         defer { db.close() }
         let router = MCPRouter(profile: "full", localSearchTimeLimit: 0.05)
         router.setDatabases(write: db, read: db)
+        // The time runs out after a statement that reads notes has ended, so nothing was interrupted.
         let rc = try db.withSQLiteHandleForTesting { (handle: OpaquePointer) -> Int32 in
-            sqlite3_create_function_v2(handle, "stall", 1, SQLITE_UTF8, nil, { call, _, values in
-                usleep(80_000)
-                sqlite3_result_value(call, values?[0])
-            }, nil, nil, nil)
+            sqlite3_trace_v2(handle, UInt32(SQLITE_TRACE_PROFILE), { _, _, statement, _ in
+                if let text = sqlite3_sql(OpaquePointer(statement)), String(cString: text).contains("c.rowid, c.id") {
+                    usleep(80_000)
+                }
+                return 0
+            }, nil)
         }
         XCTAssertEqual(rc, SQLITE_OK)
-        // An exact id is one short statement: SQLite never asks about the time after the stall.
-        db.exec("CREATE TEMP VIEW chunks AS SELECT rowid AS rowid, stall(content) AS content, * FROM main.chunks")
-        let late = try search(router, ["query": "needle-1"])
-        XCTAssertTrue(late.text.contains("quokka needle fixture"), late.text)
-        XCTAssertEqual((late.result["_meta"] as? [String: Any])?["cut"] as? String, "time_limit", late.text)
+        defer { try? StatementLog.remove(from: db) }
+        for limit in [[:], ["date_from": "2000-01-01"]] {
+            let late = try search(router, limit.merging(["query": "needle-1"]) { $1 })
+            XCTAssertTrue(late.text.contains("quokka needle fixture"), late.text)
+            XCTAssertNil((late.result["_meta"] as? [String: Any])?["cut"], late.text)
+            XCTAssertFalse(late.text.contains("stopped at its"), late.text)
+            // A search by word is still to look at parts of words when its time is up.
+            let cut = try search(router, limit)
+            XCTAssertEqual((cut.result["_meta"] as? [String: Any])?["cut"] as? String, "time_limit", cut.text)
+        }
     }
 
     // MARK: - Database errors

@@ -2,7 +2,8 @@
 
 Install the release containing migration, revert and wiring before activation.
 Run installed `brainlayer/launchd/install.sh consolidate` for BrainLayer Daemon and Maintenance. Signatures, Spotlight layout, interpreter, rendered plists and helper syntax are checked first.
-Same-keg replay leaves writers running; a changed keg restarts the supervisor. Differing shared helpers require explicit operator reconciliation.
+Same-keg replay with unchanged helpers leaves writers running. A changed keg or a helper upgrade
+restarts the supervisor. Consolidation replaces recognized release copies and refuses local edits.
 On macOS, a first consolidation takes each component's resource policy from this release's templates, not from
 the plists it replaces. A `Nice`, `LowPriorityIO`, `ProcessType` or `SoftResourceLimits` that an operator edited
 by hand is replaced too. A disabled job stays disabled, and a revert still restores those plists byte for byte. A changed keg also reconciles existing components' `Nice`, `LowPriorityIO`, `ProcessType` and
@@ -20,6 +21,16 @@ can contain resource settings that the non-Darwin supervisor child cannot apply.
 Use `install.sh consolidation-rollback` to restore journaled legacy definitions, markers and runtime states; the journal remains. Interrupts print recovery guidance and return nonzero.
 Legacy targets (`all`, individual jobs, `load`, `unload`, `remove`, watchdog commands) refuse supervisor-owned or unknown phases and share installer/migration custody. They reopen after `reverted` or `rolled_back`.
 Activation requires review, merged prerequisites and real serving/sleep-wake proof on both Macs. Scratch tests do not establish installed or native acceptance.
+
+## Returning to an older release after a helper change
+
+An older installer may refuse newer helper bytes. While the current release is still installed
+and maintenance is idle, run its `brainlayer/launchd/install.sh consolidation-rollback` first.
+This restores the journaled legacy jobs and helper copies. Stop if rollback fails. Save any
+local edits and follow the reported recovery instructions before retrying. Once rollback succeeds,
+install the older release, run its `install.sh consolidate` and verify the supervisor as below.
+If a failed upgrade already reported a successful automatic fallback, the previous keg's
+helper copies were restored with it. Verify that keg and supervisor before proceeding.
 
 ## Upgrade order on consolidated Macs
 

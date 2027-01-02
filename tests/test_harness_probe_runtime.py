@@ -304,3 +304,13 @@ def test_descendant_bridge_on_foreign_unix_socket_is_not_brainbar(monkeypatch):
 
     monkeypatch.setattr(module, "run", run)
     assert module.observe(100) == []
+
+
+def test_the_probes_own_searches_stay_out_of_the_question_record(monkeypatch):
+    module, sent = load(monkeypatch), []
+    bridge = object.__new__(module.Bridge)
+    bridge.rpc = lambda method, params: sent.append((method, params)) or {"content": []}
+    bridge.search("hp-nonce", tagged=True)
+    bridge.search("hi-nonce")
+    assert [method for method, _ in sent] == ["tools/call"] * 2
+    assert [params["_meta"] for _, params in sent] == [{"brainlayer/unrecorded": True}] * 2

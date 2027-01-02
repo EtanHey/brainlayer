@@ -93,17 +93,17 @@ def test_crash_partial_is_reported_and_preserved_without_coverage_proof(tmp_path
 
 def test_cleanup_removes_only_old_owned_temp_files_when_lock_is_free(tmp_path, capsys):
     import os
-    import time
 
     from brainlayer import jsonl_backup
 
+    now = jsonl_backup.time.time()
     old = tmp_path / ".claude-jsonl-2026-09-14.tar.gz.sxftirr4.tmp"
     fresh = tmp_path / ".claude-jsonl-2026-09-30.tar.gz.fresh.tmp"
     other = tmp_path / "unrelated.tmp"
     for path in (old, fresh, other):
         path.write_bytes(b"fixture")
-        os.utime(path, (time.time(), time.time()))
-    os.utime(old, (time.time() - 9 * 86400, time.time() - 9 * 86400))
+        os.utime(path, (now, now))
+    os.utime(old, (now - 9 * 86400,) * 2)
     jsonl_backup._cleanup_stale_staging_temps(tmp_path, older_than_days=7)
     assert not old.exists()
     assert fresh.exists() and other.exists()
@@ -113,13 +113,13 @@ def test_cleanup_removes_only_old_owned_temp_files_when_lock_is_free(tmp_path, c
 def test_cleanup_preserves_old_temp_when_backup_lock_is_held(tmp_path):
     import fcntl
     import os
-    import time
 
     from brainlayer import jsonl_backup
 
+    now = jsonl_backup.time.time()
     old = tmp_path / ".claude-jsonl-2026-09-14.tar.gz.sxftirr4.tmp"
     old.write_bytes(b"fixture")
-    os.utime(old, (time.time() - 9 * 86400, time.time() - 9 * 86400))
+    os.utime(old, (now - 9 * 86400,) * 2)
     with (tmp_path / ".jsonl-backup.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         jsonl_backup._cleanup_stale_staging_temps(tmp_path, older_than_days=7)
@@ -1051,9 +1051,10 @@ def test_run_jsonl_backup_uploads_incremental_bundle_verifies_and_enqueues_summa
             "md5Checksum": _md5(file_path),
         }
 
-    def fake_prune(service, *, folder_parts, retention_policy):  # noqa: ARG001
+    def fake_prune(service, *, folder_parts, retention_policy, before_trash):  # noqa: ARG001
+        before_trash({"old-id"})
         pruned.append(retention_policy.keep_latest)
-        return ["claude-jsonl-2026-05-01.tar.gz"]
+        return [("old-id", "claude-jsonl-2026-05-01.tar.gz")]
 
     monkeypatch.setattr(jsonl_backup.backup_daily, "upload_file_to_drive_raw", fake_upload)
     monkeypatch.setattr(jsonl_backup, "_prune_drive_backups_to_trash", fake_prune)
@@ -1071,6 +1072,7 @@ def test_run_jsonl_backup_uploads_incremental_bundle_verifies_and_enqueues_summa
 
     assert uploads == [tmp_path / "staging" / "claude-jsonl-2026-06-05.tar.gz"]
     assert pruned == [30]
+    assert result["retention_deleted"] == ["claude-jsonl-2026-05-01.tar.gz"]
     assert result["status"] == "uploaded"
     assert result["uploaded"] is True
     assert result["verified"] is True
@@ -1096,7 +1098,9 @@ def test_run_jsonl_backup_uploads_incremental_bundle_verifies_and_enqueues_summa
         "left_out",
         "left_out_by_folder",
         "left_out_by_name",
+        "links_and_databases",
         "links_outside_home",
+        "stores_dated_ahead",
         "local_archive_removed",
         "local_retention_deleted",
         "local_retention_reconciled",
@@ -3029,7 +3033,8 @@ def test_jsonl_forever_upload_uses_separate_folder_and_rolling_prune_only(tmp_pa
             "md5Checksum": _md5(file_path),
         }
 
-    def fake_prune(service, *, folder_parts, retention_policy):  # noqa: ARG001
+    def fake_prune(service, *, folder_parts, retention_policy, before_trash):  # noqa: ARG001
+        before_trash(set())
         pruned_folder_parts.append(list(folder_parts))
         return []
 
@@ -3197,7 +3202,8 @@ def test_jsonl_backup_persists_daily_state_when_forever_upload_fails(tmp_path, m
             "md5Checksum": _md5(path),
         }
 
-    def fake_prune(service, *, folder_parts, retention_policy):  # noqa: ARG001
+    def fake_prune(service, *, folder_parts, retention_policy, before_trash):  # noqa: ARG001
+        before_trash(set())
         pruned_folder_parts.append(list(folder_parts))
         return []
 
@@ -3733,7 +3739,8 @@ def test_recorded_digest_describes_the_bundled_bytes_not_a_later_read(tmp_path, 
     digest against the live file, calls it covered, and the archived version is the one
     nobody can recover.
     """
-    from brainlayer import jsonl_backup
+    from brainlayer import jsonl_backup, session_coverage
+    from brainlayer.backup_sources import BackupSourceRoot
 
     now = time.time()
     source_root = tmp_path / "sessions"
@@ -3769,6 +3776,8 @@ def test_recorded_digest_describes_the_bundled_bytes_not_a_later_read(tmp_path, 
     assert recorded == hashlib.sha256(b'{"v":"aaa"}\n').hexdigest(), (
         "digest must be of the bytes placed in the archive, not of a later re-read"
     )
+    report = session_coverage.measure(state, home=tmp_path, roots=[BackupSourceRoot(source_root, tool="test")])
+    assert report["tools"]["test"] == {"on_disk": 1, "in_backup": 0}
 
     second = jsonl_backup.run_backup(date_stamp="2026-06-06", **kwargs)
     assert second["already_covered_files"] == 0, "the unarchived rewrite must not read as covered"

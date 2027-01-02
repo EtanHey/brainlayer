@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from functools import cache
 
-from abydos.phonetic import BeiderMorse
-
-_BM = BeiderMorse(name_mode="gen", match_mode="approx")
 _HEBREW_RE = re.compile(r"[\u0590-\u05FF]{2,}")
 _HEBREW_CHAR_MAP = {
     "א": "a",
@@ -63,11 +61,19 @@ def _normalize_text(name: str) -> str:
     return "".join(_HEBREW_CHAR_MAP.get(char, char) for char in normalized)
 
 
+@cache
+def _beider_morse():
+    """The encoder, built on first use: importing abydos takes about 30 ms."""
+    from abydos.phonetic import BeiderMorse
+
+    return BeiderMorse(name_mode="gen", match_mode="approx")
+
+
 def phonetic_key(name: str) -> str:
     """Generate a normalized BMPM phonetic key for a name."""
     if not name or not name.strip():
         return ""
-    encoded = _BM.encode(_normalize_text(name))
+    encoded = _beider_morse().encode(_normalize_text(name))
     if not encoded:
         return ""
     if isinstance(encoded, (list, tuple, set)):

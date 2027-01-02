@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from brainlayer._helpers import _escape_fts5_query
+from brainlayer._helpers import _escape_fts5_query, escape_like
 from brainlayer.paths import get_db_path
 
 FRUSTRATION_PATTERNS = [
@@ -163,8 +163,8 @@ def find_matching_chunks(
             if chunk_ids:
                 return chunk_ids[:limit]
 
-    like_clauses = " OR ".join("LOWER(content) LIKE ?" for _ in terms)
-    params: list[Any] = [f"%{term}%" for term in terms]
+    like_clauses = " OR ".join("LOWER(content) LIKE ? ESCAPE '\\'" for _ in terms)
+    params: list[Any] = [f"%{escape_like(term)}%" for term in terms]
     rows = conn.execute(
         f"""
         SELECT id, content

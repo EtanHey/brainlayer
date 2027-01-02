@@ -1,6 +1,8 @@
 """Opening-word recall on the helper and in-process interactive search paths."""
 
+import shutil
 from contextlib import nullcontext
+from functools import cache
 from types import SimpleNamespace
 
 import apsw
@@ -42,15 +44,41 @@ def _fts_ids(store, match):
     return [row[0] for row in store.conn.execute(sql, (match,))]
 
 
-@pytest.mark.parametrize("query", ["red", "red blue", "red blue green"])
-@pytest.mark.parametrize("shared", [False, True])
-@pytest.mark.parametrize("fast", [True, False])
-def test_short_opening_beyond_candidate_limit(store, query, shared, fast):
-    target = store_memory(store, None, "red blue green" + " background" * 300, "note")["id"]
-    for i in range(55):
-        prefix = "red blue green" if shared else ("preface red blue green" if i % 2 else "green blue red")
-        store_memory(store, None, f"{prefix} row{i} lot{i} plot{i} marker{i}", "note")
+@pytest.fixture(scope="module", params=[False, True])
+def opening_seed(tmp_path_factory, request):
+    return tmp_path_factory.mktemp("seed") / "opening.db", request.param
 
+
+@cache
+def _seed(path, shared):
+    store = VectorStore(path)
+    try:
+        target = store_memory(store, None, "red blue green" + " background" * 300, "note")["id"]
+        for i in range(55):
+            prefix = "red blue green" if shared else ("preface red blue green" if i % 2 else "green blue red")
+            store_memory(store, None, f"{prefix} row{i} lot{i} plot{i} marker{i}", "note")
+    finally:
+        store.close()
+    assert not path.with_suffix(".db-wal").exists()
+    return target
+
+
+@pytest.fixture
+def crowded_store(tmp_path, opening_seed):
+    path, shared = opening_seed
+    # Write the seed under the same per-test isolation as a normal store.
+    target = _seed(path, shared)
+    db = VectorStore(shutil.copyfile(path, tmp_path / "opening.db"))
+    try:
+        yield db, target, shared
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("query", ["red", "red blue", "red blue green"])
+@pytest.mark.parametrize("fast", [True, False])
+def test_short_opening_beyond_candidate_limit(crowded_store, query, fast):
+    store, target, shared = crowded_store
     match = _escape_fts5_query(query)
     primary = _fts_ids(store, match)
     assert len(primary) == 56 and primary[55] == target
@@ -220,6 +248,105 @@ def test_opening_filters_type_before_selecting_one_shared_prefix(store):
     assert _ranked(store, source_filter="manual", content_type_filter="note") == [target]
 
 
+@pytest.fixture
+def crowded_types(store):
+    for i in range(55):
+        store_memory(store, None, f"preface quartz row{i} lot{i} plot{i} marker{i}", "idea", tags=["field"])
+    target = store_memory(store, None, "context " * 100 + "quartz closing", "note", tags=["field"])["id"]
+    primary = _fts_ids(store, '"quartz"')
+    assert len(primary) == 56 and primary[-1] == target
+    assert not _fts_ids(store, 'content : ^"quartz"')
+    return primary
+
+
+def test_typed_lexical_plan_starts_with_text_index(store, crowded_types, monkeypatch):
+    target = crowded_types[-1]
+    store.conn.execute("INSERT INTO kg_entity_chunks(entity_id, chunk_id) VALUES ('mineral', ?)", (target,))
+    store.conn.execute("ANALYZE idx_chunks_content_type")
+    assert store.conn.execute("SELECT stat FROM sqlite_stat1 WHERE idx='idx_chunks_content_type'").fetchone()
+    plans = {}
+    reader = store._get_read_conn()
+
+    def record_plan(_cursor, sql, bindings):
+        if "ORDER BY f.rank" in sql:
+            table = sql.split("FROM ")[1].split()[0]
+            plans[table] = [row[3] for row in reader.execute("EXPLAIN QUERY PLAN " + sql, bindings)]
+        return True
+
+    def traced_cursor():
+        cursor = reader.cursor()
+        cursor.setexectrace(record_plan)
+        return cursor
+
+    monkeypatch.setattr(store, "_read_cursor", traced_cursor)
+    for entity in (None, "mineral"):
+        plans.clear()
+        result = store.hybrid_search(
+            None, "quartz", n_results=1, content_type_filter="note", entity_id=entity, include_operational=True
+        )
+        assert result["ids"][0] == [target]
+        assert set(plans) == {"chunks_fts", "chunks_fts_trigram", "chunks_fts_operational"}
+        for table, plan in plans.items():
+            assert plan[0].startswith("SCAN f VIRTUAL TABLE"), (table, plan)
+
+
+@pytest.mark.asyncio
+async def test_typed_interior_dispatch_before_candidate_limit(store, crowded_types, monkeypatch):
+    hybrid = store.hybrid_search
+    read_cursor = store._read_cursor
+    calls, limits = [], []
+
+    def record_query(_cursor, sql, bindings):
+        if "WHERE chunks_fts MATCH" in sql and "ORDER BY f.rank" in sql:
+            limits.append(bindings[-1])
+        return True
+
+    def traced_cursor():
+        cursor = read_cursor()
+        cursor.setexectrace(record_query)
+        return cursor
+
+    def record_search(**kwargs):
+        calls.append((kwargs["n_results"], kwargs["brainbar_helper_fast_profile"], kwargs["warm_rrf"]))
+        assert kwargs["query_embedding"] is None
+        return hybrid(**kwargs)
+
+    monkeypatch.setattr(store, "_read_cursor", traced_cursor)
+    monkeypatch.setattr(store, "hybrid_search", record_search)
+    monkeypatch.setattr("brainlayer.scoping.resolve_project_scope", lambda: None)
+    monkeypatch.setattr(search_handler, "_get_vector_store", lambda: store)
+    monkeypatch.setattr(search_handler, "_EMBED_IN_FLIGHT", SimpleNamespace(acquire=lambda blocking: False))
+
+    async def ids(kind):
+        limits.clear()
+        _, result = await search_handler._brain_search(
+            query="quartz", consumer="orchestrator", num_results=1, content_type=kind, allow_helper_route=False
+        )
+        assert result["search_mode"] == "fts_fallback"
+        assert calls.pop() == (1, False, True)
+        assert limits[0] == 50
+        return [row["chunk_id"] for row in result["results"]]
+
+    assert await ids(None) == crowded_types[:1]
+    assert await ids("decision") == []
+    assert await ids("note") == crowded_types[-1:]
+
+
+@pytest.mark.parametrize("tag", [None, "field"])
+def test_typed_interior_fast_search(store, crowded_types, tag):
+    assert _ranked(store, "quartz", content_type_filter="note", tag_filter=tag) == crowded_types[-1:]
+
+
+def test_typed_interior_interrupted_search_can_retry(store, crowded_types, monkeypatch):
+    with monkeypatch.context() as patch, search_profile.collect() as stages:
+        patch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", 0)
+        assert _ranked(store, "quartz feldspar mica granite", content_type_filter="note") == []
+    assert stages["ftsInterrupted"] == 1
+    with search_profile.collect() as retry:
+        assert _ranked(store, "quartz feldspar mica granite", content_type_filter="note") == crowded_types[-1:]
+    assert "c" not in retry
+
+
 def _trace_fts(
     store, monkeypatch, *, primary_seconds=None, query_times=(), interrupt_or=False, opening_error=None, can_bound=True
 ):
@@ -327,8 +454,11 @@ def test_no_opening_lookup_when_primary_fits(store, monkeypatch, count, fast):
     target = _crowded_opening(store, count - 1)
     original = _ranked(store, fast=fast, fts_query_override=_escape_fts5_query(OPENING))
     assert len(original) == count and original[-1] == target
-    trace = _trace_fts(store, monkeypatch)
+    trace = _trace_fts(store, monkeypatch, primary_seconds=0.600)
     assert _ranked(store, fast=fast) == original
+    with search_profile.collect() as retry:
+        assert _ranked(store, fast=fast) == original
+    assert retry["c"] == 1  # No eligible opening was skipped, even at the helper deadline.
     assert trace.calls == [("primary", 50)]
 
 
@@ -382,6 +512,10 @@ def test_exhausted_primary_budget_skips_opening_without_losing_hits(store, monke
         assert _ranked(store) == original
     assert trace.calls == [("primary", 50)]
     assert "ftsInterrupted" not in stages
+    with search_profile.collect() as retry:
+        assert _ranked(store) == [target, *original[:9]]
+    assert "c" not in retry and "ftsInterrupted" not in retry
+    assert trace.calls == [("primary", 50), ("primary", 50), ("primary", 1)]
 
 
 def test_interrupted_primary_has_no_automatic_recovery_but_all_words_match(store, monkeypatch):
@@ -397,6 +531,16 @@ def test_interrupted_primary_has_no_automatic_recovery_but_all_words_match(store
     assert trace.calls == [("primary", 50), ("primary", 50)]
 
 
+def test_uncrowded_typed_search_keeps_bm25_order(store):
+    target = _crowded_opening(store, 8)
+    partial = store_memory(store, None, "compass willow granite silver meadow harbor", "note")["id"]
+    assert _ranked(store, content_type_filter="note", fts_query_override=_escape_fts5_query(OPENING)) == [
+        partial,
+        target,
+    ]
+    assert _ranked(store, content_type_filter="note") == [partial, target]
+
+
 def test_operational_hits_follow_opening_with_independent_deadline(store, monkeypatch):
     target = _crowded_opening(store, 11)
     partial = store_memory(store, None, "compass willow granite silver meadow harbor", "note")["id"]
@@ -408,13 +552,136 @@ def test_operational_hits_follow_opening_with_independent_deadline(store, monkey
     assert _ranked(store, content_type_filter="note") == [target, partial]
     trace = _trace_fts(store, monkeypatch, primary_seconds=0.040)
     assert _ranked(store, content_type_filter="note", include_operational=True) == [target, partial, operational]
-    assert trace.calls == [("primary", 50), ("primary", 1), ("operational", 50)]
+    assert trace.calls == [("primary", 50), ("primary", 10), ("primary", 1), ("operational", 50)]
     # Operational gets its own 50 ms starting at 40 ms.
     trace.now = 0.089
-    assert [check() for check in trace.checks] == [0, 0, 0]
+    assert [check() for check in trace.checks] == [0, 0, 0, 0]
     trace.now = 0.091
-    assert [check() for check in trace.checks] == [0, 0, 1]
+    assert [check() for check in trace.checks] == [0, 0, 0, 1]
     trace.now = 0.599
-    assert [check() for check in trace.checks] == [0, 0, 1]
+    assert [check() for check in trace.checks] == [0, 0, 0, 1]
     trace.now = 0.600
-    assert [check() for check in trace.checks] == [1, 1, 1]
+    assert [check() for check in trace.checks] == [1, 1, 1, 1]
+
+
+@pytest.fixture
+def helper_search(store, monkeypatch, tmp_path):
+    """Send brain_search to the helper with the model deferred and a real WAL reader."""
+    from brainlayer.brainbar_hybrid_helper import HybridSearchHelper
+
+    def deferred(_query):
+        raise RuntimeError("deferred")
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setattr("brainlayer.scoping.resolve_project_scope", lambda: None)
+    monkeypatch.setattr(search_handler, "_get_vector_store", lambda: store)
+    monkeypatch.setattr(search_handler, "_get_embedding_model", lambda: SimpleNamespace(embed_query=deferred))
+    helper = HybridSearchHelper(tmp_path / "helper.sock", store.db_path)
+    insert = """
+        INSERT INTO chunks(id, content, metadata, source_file, content_type, source)
+        VALUES (?, ?, '{}', 'manual', 'note', 'manual')
+    """
+    with store.conn:
+        store.conn.executemany(insert, [(f"old{i}", f"preface red blue green marker{i}") for i in range(55)])
+
+    def search():
+        args = {"query": "red blue green", "num_results": 10, "consumer": "orchestrator"}
+        response = helper._handle_request({"method": "brain_search", "arguments": args})
+        metadata = response["metadata"]
+        result = metadata["structuredContent"]
+        assert result["search_mode"] == "fts_fallback"
+        return [hit["chunk_id"] for hit in result["results"]], metadata["ms"]
+
+    def add_opening():
+        store.conn.execute(insert, ("new", "red blue green" + " background" * 300))
+
+    return search, add_opening
+
+
+def test_helper_retries_opening_skipped_at_primary_deadline(store, helper_search, monkeypatch):
+    search, add_opening = helper_search
+    add_opening()
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(search_repo, "time", SimpleNamespace(monotonic=lambda: clock.now, time=search_repo.time.time))
+
+    def last_primary_read(_cursor, sql, _bindings):
+        if "CROSS JOIN chunks_fts f" in sql:
+            clock.now = 0.600
+        return True
+
+    store._get_read_conn().setexectrace(last_primary_read)
+    first, stages = search()
+    assert clock.now == 0.600 and "ftsInterrupted" not in stages
+    assert first == [f"old{i}" for i in range(10)]
+    retry, stages = search()
+    assert retry == ["new", *first[:9]]
+    assert "c" not in stages
+    assert search()[1]["c"] == 1
+
+
+def test_helper_opening_cannot_mix_two_commits(store, helper_search):
+    search, add_opening = helper_search
+    reader = store._get_read_conn()
+    committed = False
+
+    def replace_notes(_cursor, sql, _bindings):
+        nonlocal committed
+        if not committed and "CROSS JOIN chunks_fts f" in sql:
+            with store.conn:
+                store.conn.execute("UPDATE chunks SET archived_at = '2026-01-01'")
+                add_opening()
+            committed = True
+        return True
+
+    reader.setexectrace(replace_notes)
+    during, _ = search()
+    assert committed and not reader.in_transaction
+    assert during == [f"old{i}" for i in range(10)]
+    assert search()[0] == ["new"]
+    assert store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()[0][0] == 0
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("caller_owns", [False, True])
+def test_warm_opening_shares_the_single_statement_primary_snapshot(
+    store, helper_search, monkeypatch, wrapped, caller_owns
+):
+    monkeypatch.setattr(search_repo, "_WARM_OPENING_FTS_BUDGET_MS", 5000.0)
+    _, add_opening = helper_search
+    reader = store._get_read_conn()
+    if wrapped:
+        _trace_fts(store, monkeypatch)  # Exposes a progress handler but no getautocommit.
+    if caller_owns:
+        reader.execute("BEGIN")
+    inserted = False
+
+    def insert_while_reading(_cursor, row):
+        nonlocal inserted
+        if not inserted and row[0] == "old0":
+            add_opening()
+            inserted = True
+        return row
+
+    reader.setrowtrace(insert_while_reading)
+    ids = _ranked(store, "red blue green", fast=False)
+    assert inserted and ids == [f"old{i}" for i in range(10)]
+    assert reader.in_transaction is caller_owns
+    if caller_owns:
+        reader.execute("ROLLBACK")
+    assert _ranked(store, "red blue green", fast=False)[0] == "new"
+
+
+def test_failed_begin_releases_snapshot(store, monkeypatch):
+    reader = store._get_read_conn()
+    cursor = reader.cursor()
+
+    def execute(sql, *args, **kwargs):
+        result = cursor.execute(sql, *args, **kwargs)
+        if sql == "BEGIN":
+            raise RuntimeError("interrupted after BEGIN")
+        return result
+
+    monkeypatch.setattr(store, "_read_cursor", lambda: SimpleNamespace(execute=execute, get_connection=lambda: reader))
+    with pytest.raises(RuntimeError, match="interrupted after BEGIN"):
+        _ranked(store, fast=False)
+    assert not reader.in_transaction

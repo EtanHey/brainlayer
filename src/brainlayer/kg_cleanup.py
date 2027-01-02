@@ -104,7 +104,7 @@ def apply_prune(
 ) -> int:
     """Archive junk rows. Aborts (no writes) if count deviates >1% from
     the approved ``expected`` count."""
-    if expected and abs(len(rows) - expected) / expected > 0.01:
+    if abs(len(rows) - expected) * 100 > expected:
         raise DeviationError(f"prune selection {len(rows)} deviates >1% from approved {expected}")
     ts = _now()
     for i in range(0, len(rows), batch_size):
@@ -132,23 +132,49 @@ def apply_prune(
     return len(rows)
 
 
+def _require_active(con: sqlite3.Connection, canon: str) -> None:
+    if not con.execute("SELECT 1 FROM kg_entities WHERE id=? AND status='active'", (canon,)).fetchone():
+        raise DeviationError(f"merge canonical {canon} is missing or inactive")
+
+
+def validate_merge_targets(con: sqlite3.Connection, clusters: list[dict], prune: list[dict]) -> None:
+    """Reject stale targets and conflicts before committing a prune batch or cluster."""
+    archived = {row["id"] for row in prune}
+    for cluster in clusters:
+        if not cluster["members"]:
+            continue
+        canon = cluster["canonical"]["id"]
+        archived.update(member["id"] for member in cluster["members"])
+        if canon in archived:
+            raise DeviationError(f"merge canonical {canon} would be archived before use")
+        _require_active(con, canon)
+
+
+def _insert_link(con: sqlite3.Connection, entity_id: str, link: dict) -> sqlite3.Cursor:
+    # Only fixed schema names enter SQL. Older logs omit fields that should take their defaults.
+    metadata = ("relevance", "context", "mention_type", "relation_tier", "weight")
+    columns = ["entity_id", "chunk_id", *(name for name in metadata if name in link)]
+    placeholders = ", ".join("?" for _ in columns)
+    return con.execute(
+        f"INSERT OR IGNORE INTO kg_entity_chunks ({', '.join(columns)}) VALUES ({placeholders})",
+        (entity_id, *(link[name] for name in columns[1:])),
+    )
+
+
 def apply_merges(con: sqlite3.Connection, clusters: list[dict], run_id: str) -> dict:
     """Merge each cluster into its canonical. Losers archived w/ parent_id,
     names aliased, chunk links + relations re-pointed (originals logged)."""
     ts = _now()
+    validate_merge_targets(con, clusters, [])
     merged_away = 0
     for cluster in clusters:
         canon = cluster["canonical"]["id"]
+        if cluster["members"]:
+            _require_active(con, canon)
         for member in cluster["members"]:
             mid = member["id"]
             prior = con.execute("SELECT status, parent_id FROM kg_entities WHERE id=?", (mid,)).fetchone()
-            chunk_ids = [
-                r["chunk_id"]
-                for r in con.execute(
-                    "SELECT chunk_id FROM kg_entity_chunks WHERE entity_id=?",
-                    (mid,),
-                )
-            ]
+            links = [dict(r) for r in con.execute("SELECT * FROM kg_entity_chunks WHERE entity_id=?", (mid,))]
             rel_rows = con.execute(
                 "SELECT id, source_id, target_id FROM kg_relations WHERE source_id=? OR target_id=?",
                 (mid, mid),
@@ -169,11 +195,9 @@ def apply_merges(con: sqlite3.Connection, clusters: list[dict], run_id: str) -> 
             # Track which links we CREATED so rollback never deletes a
             # link the canonical owned before the merge.
             created_links = []
-            for chunk_id in chunk_ids:
-                cur = con.execute(
-                    "INSERT OR IGNORE INTO kg_entity_chunks (entity_id, chunk_id) VALUES (?,?)",
-                    (canon, chunk_id),
-                )
+            for link in links:
+                chunk_id = link["chunk_id"]
+                cur = _insert_link(con, canon, link)
                 if cur.rowcount == 1:
                     created_links.append(chunk_id)
                 con.execute(
@@ -212,7 +236,8 @@ def apply_merges(con: sqlite3.Connection, clusters: list[dict], run_id: str) -> 
                             "prior_status": prior["status"],
                             "prior_parent_id": prior["parent_id"],
                             "alias": member["name"],
-                            "chunk_ids": chunk_ids,
+                            "chunk_ids": [link["chunk_id"] for link in links],
+                            "links": links,
                             "created_links": created_links,
                             "relations": moved_rels,
                         }
@@ -296,11 +321,12 @@ def rollback(con: sqlite3.Connection, run_id: str) -> dict:
                 (payload["alias"], canon),
             )
             created = set(payload.get("created_links", payload["chunk_ids"]))
-            for chunk_id in payload["chunk_ids"]:
-                con.execute(
-                    "INSERT OR IGNORE INTO kg_entity_chunks (entity_id, chunk_id) VALUES (?,?)",
-                    (mid, chunk_id),
-                )
+            links = payload.get("links")
+            if links is None:
+                links = [{"chunk_id": cid} for cid in payload["chunk_ids"]]
+            for link in links:
+                chunk_id = link["chunk_id"]
+                _insert_link(con, mid, link)
                 if chunk_id in created:
                     con.execute(
                         "DELETE FROM kg_entity_chunks WHERE entity_id=? AND chunk_id=?",

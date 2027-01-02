@@ -1,8 +1,12 @@
-"""Fast embeddings using sentence-transformers with bge-large-en-v1.5."""
+"""Fast embeddings with bge-large-en-v1.5.
+
+The model runs on torch alone (``bge_direct``) when the folder on this disk is exactly the one that
+module knows, and through sentence-transformers otherwise. The vectors are the same bytes.
+"""
 
 # `from __future__ import annotations` keeps every annotation in this module a
 # lazy string, so a SentenceTransformer type hint never forces the (~3.7s) torch
-# import at module-load time. torch + sentence_transformers are imported lazily
+# import at module-load time. torch and the model code are imported lazily
 # inside _load_model() — this keeps `import brainlayer.embeddings` cheap, which
 # is what lets the MCP server answer its initialize/tools/list handshake fast
 # instead of stalling on the startup critical path (fix/mcp-lazy-connect).
@@ -13,13 +17,16 @@ import logging
 import os
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, List, Optional
+from typing import TYPE_CHECKING, Callable, Iterator, List, Optional
 
 from .pipeline.chunk import Chunk
 
 if TYPE_CHECKING:  # for type-checkers only; never imported at runtime module-load
     from sentence_transformers import SentenceTransformer
+
+    from .bge_direct import DirectBGE
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +76,22 @@ def _mps_memory_cap_bytes() -> int | None:
     return int(value * 1024**3)
 
 
+def _configure_mps_allocator(torch_module) -> None:
+    # Large weights would otherwise share 1 GiB heaps with substantial unused space.
+    key = "mps_large_alloc_threshold_mb"
+    config = os.environ.get("PYTORCH_ALLOC_CONF", "").strip().rstrip(",")
+    if any(item.partition(":")[0].strip() == key for item in config.split(",")):
+        return
+    # The setter replaces the entire configuration. Keep other keys and leave child processes alone.
+    settings = f"{config}," if config else ""
+    try:
+        torch_module._C._accelerator_setAllocatorSettings(f"{settings}{key}:10")
+    except Exception as exc:
+        logger.warning("Could not set %s (%s); continuing with the existing allocator", key, type(exc).__name__)
+
+
 def apply_mps_memory_cap(torch_module=None) -> float | None:
-    """Set the per-process MPS ceiling once, before the first MPS allocation.
+    """Configure the MPS allocator and optional ceiling once, before the first MPS allocation.
 
     Returns the fraction applied, or None when no cap applies (cap disabled, or the torch build
     lacks the API). Only the first call in a process acts.
@@ -80,12 +101,13 @@ def apply_mps_memory_cap(torch_module=None) -> float | None:
         if _mps_cap_applied:
             return None
         _mps_cap_applied = True
+        if torch_module is None:
+            import torch as torch_module
+        _configure_mps_allocator(torch_module)
         cap = _mps_memory_cap_bytes()
         if cap is None:
             logger.info("MPS memory cap disabled (%s)", MPS_MEMORY_CAP_ENV)
             return None
-        if torch_module is None:
-            import torch as torch_module
         mps = getattr(torch_module, "mps", None)
         recommended = getattr(mps, "recommended_max_memory", None)
         set_fraction = getattr(mps, "set_per_process_memory_fraction", None)
@@ -124,6 +146,56 @@ def _empty_mps_cache() -> None:
         torch.mps.empty_cache()
     except Exception as exc:  # cache hygiene never fails an encode
         logger.debug("torch.mps.empty_cache failed: %s", type(exc).__name__)
+
+
+def _encoder_layers(model) -> list:
+    try:
+        return list(model[0].auto_model.encoder.layer)
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return []
+
+
+@contextmanager
+def _pause_between_layers(model, device: str | None, between_steps: Callable[[], None] | None) -> Iterator[None]:
+    """Call ``between_steps`` before each transformer layer of the encodes inside this block.
+
+    The batch itself is never cut. Its padding stays what it was, so its vectors stay byte-identical.
+    Smaller batches do not keep them: on the CPU, 8 to 14 of 16 notes of mixed length matched when
+    16 were cut to 8, 4, 2 or 1; on MPS, 9 of 16 matched when cut to single notes (M4, 25 Dec 2026).
+
+    MPS runs layers after the Python call returns, so each pause first waits for the queued ones;
+    otherwise the whole batch would already be on the GPU ahead of whoever is let in.
+    ``between_steps`` may encode on the same model: its own layers do not pause again.
+    An exception it raises abandons the batch.
+    """
+    if between_steps is None:
+        yield
+        return
+    layers = _encoder_layers(model)
+    if not layers:
+        logger.warning("Embedding model has no recognizable layers; a batch cannot pause for a waiting search")
+    paused = False
+
+    def pause(_module, _args) -> None:
+        nonlocal paused
+        if paused:
+            return
+        paused = True
+        try:
+            if device == "mps":
+                import torch
+
+                torch.mps.synchronize()
+            between_steps()
+        finally:
+            paused = False
+
+    hooks = [layer.register_forward_pre_hook(pause) for layer in layers]
+    try:
+        yield
+    finally:
+        for hook in hooks:
+            hook.remove()
 
 
 def embedding_input(content: str) -> str:
@@ -181,8 +253,34 @@ def _construct_sentence_transformer(factory, model_name: str, device: str):
         ) from None
 
 
+def _load_direct(model_name: str, device: str) -> DirectBGE | None:
+    """The model without sentence_transformers, whose import alone takes 2 to 3 s; None for the way back.
+
+    It reads the local folder only, so it serves a first load and a reload alike. Whatever goes wrong
+    here costs time and never the model: the caller loads it through sentence_transformers.
+    """
+    try:
+        from . import bge_folder
+
+        known = bge_folder.KNOWN
+        try:
+            folder = bge_folder.checked_folder(model_name, known)
+        except bge_folder.NotThisModel as exc:
+            reason = str(exc)
+        else:
+            from .bge_direct import DirectBGE
+
+            model = DirectBGE(folder, device, known)
+            _loaded_model_names.add(model_name)
+            return model
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+    logger.warning("Loading %s through sentence_transformers, which takes longer: %s", model_name, reason)
+    return None
+
+
 class EmbeddingModel:
-    """Sentence-transformers embedding model."""
+    """The embedding model of one process and device, loaded on first use."""
 
     # Class default so instances built without __init__ (test doubles) still read it.
     _resolved_device: str | None = None
@@ -190,7 +288,7 @@ class EmbeddingModel:
     def __init__(self, model_name: str = DEFAULT_MODEL, *, device: str | None = None):
         self.model_name = model_name
         self.device = device
-        self._model: Optional[SentenceTransformer] = None
+        self._model: DirectBGE | SentenceTransformer | None = None
         self._resolved_device: str | None = None
 
     @property
@@ -213,23 +311,26 @@ class EmbeddingModel:
         logger.info("Released embedding model weights: %s device=%s", self.model_name, device)
         return True
 
-    def _load_model(self) -> SentenceTransformer:
+    def _load_model(self) -> DirectBGE | SentenceTransformer:
         """Load model on first use.
 
-        torch + sentence_transformers are imported here (not at module scope) so
+        torch and the model code are imported here (not at module scope) so
         that merely importing this module — e.g. during MCP server startup
         validation — never pays the ~3.7s torch import cost.
         """
         if self._model is None:
             guard_embedding_model_load(self.model_name)
 
-            from sentence_transformers import SentenceTransformer
-
             device = self.device or default_device()
             if device == "mps":
                 apply_mps_memory_cap()
             logger.info("Loading embedding model: %s device=%s", self.model_name, device)
-            self._model = _construct_sentence_transformer(SentenceTransformer, self.model_name, device)
+            model = _load_direct(self.model_name, device)
+            if model is None:
+                from sentence_transformers import SentenceTransformer
+
+                model = _construct_sentence_transformer(SentenceTransformer, self.model_name, device)
+            self._model = model
             self._resolved_device = device
         return self._model
 
@@ -238,8 +339,11 @@ class EmbeddingModel:
         """The device the resident weights live on (None until loaded once)."""
         return self._resolved_device
 
-    def _encode_passages(self, model: SentenceTransformer, texts: List[str], batch_size: int):
+    def _encode_passages(self, model: DirectBGE | SentenceTransformer, texts: List[str], batch_size: int):
         """encode() for passage batches: MPS cache returned after; a batch over the cap is split."""
+        from .bge_folder import refuse_damaged_weights
+
+        refuse_damaged_weights(self.model_name)
         try:
             return model.encode(texts, batch_size=batch_size, convert_to_numpy=True, show_progress_bar=False)
         except RuntimeError as exc:
@@ -335,14 +439,20 @@ class EmbeddingModel:
         except Exception as e:
             raise RuntimeError(f"Failed to embed query: {e}") from e
 
-    def embed_texts(self, texts: List[str], batch_size: int = 64) -> List[List[float]]:
-        """Generate passage embeddings for stored chunk content in batches."""
+    def embed_texts(
+        self, texts: List[str], batch_size: int = 64, *, between_steps: Callable[[], None] | None = None
+    ) -> List[List[float]]:
+        """Generate passage embeddings for stored chunk content in batches.
+
+        ``between_steps`` is called between the model's layers (``_pause_between_layers``).
+        """
         if not texts:
             return []
 
         model = self._load_model()
         try:
-            embeddings = self._encode_passages(model, [embedding_input(text) for text in texts], batch_size)
+            with _pause_between_layers(model, self._resolved_device, between_steps):
+                embeddings = self._encode_passages(model, [embedding_input(text) for text in texts], batch_size)
             return [embedding.tolist() for embedding in embeddings]
         except Exception as e:
             raise RuntimeError(f"Failed to embed text batch: {e}") from e

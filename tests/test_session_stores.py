@@ -199,7 +199,7 @@ def test_one_bad_file_or_store_in_any_row_never_costs_another_tool_its_night(
     elif fault == "damaged":
         bad.write_bytes(b"SQLite format 3\0" + b"junk" * 500)
     elif fault == "changing":
-        monkeypatch.setattr(session_stores, "_copy_once", lambda *args: False)
+        monkeypatch.setattr(session_stores, "_copy_once", lambda *args, **kwargs: False)
         monkeypatch.setattr(session_stores, "_WAITS", (0, 0))
     elif fault == "no room":
         monkeypatch.setattr(session_stores, "FREE_FLOOR_BYTES", 2**62)
@@ -474,7 +474,7 @@ def test_a_second_run_on_one_date_keeps_the_archive_drive_never_confirmed(home, 
     job.fail_on = None
     assert jsonl_backup.main() == 0
 
-    assert set(job.stored().values()) == {content, second.read_bytes()}
+    assert {data for path in job.kept.values() for data in archived(path).values()} == {content, second.read_bytes()}
     assert len(job.names) == 2, "both archives are on Drive"
 
 
@@ -533,16 +533,193 @@ def test_the_time_limit_ends_the_run_wherever_it_falls(home, job, monkeypatch, p
     assert jsonl_backup.main() == 124
 
 
-def test_a_copy_left_by_a_killed_run_is_removed_after_a_day(tmp_path):
-    for age, name in ((2 * DAY, ".store-old"), (HOUR, ".store-new")):
+def test_cleanup_keeps_and_names_unmarked_folders(home, job, capsys):
+    files = [
+        put(job.staging, ".store-manual/only-archive.tar.gz"),
+        put(job.staging, ".coverage-manual/only-note"),
+        put(job.staging, ".store-old/raw.db"),
+    ]
+    for path in files:
+        os.utime(path.parent, (time.time() - 2 * DAY,) * 2)
+
+    assert jsonl_backup.main() == 0
+    assert all(path.is_file() for path in files)
+    errors = capsys.readouterr().err
+    assert all(path.parent.name in errors for path in files)
+
+
+def test_only_owned_copy_folders_are_removed_even_when_fresh(tmp_path, capsys):
+    import fcntl
+
+    for age, name in ((2 * DAY, ".store-old"), (HOUR, ".store-abc123_x"), (2 * DAY, ".store-1234abcd")):
         folder = tmp_path / name
         folder.mkdir()
         (folder / "raw.db").write_bytes(b"copy")
         os.utime(folder, (time.time() - age,) * 2)
+    (tmp_path / ".store-1234abcd" / "other").touch()
+    chat = tmp_path / ".store-chat-abc123_x"
+    chat.mkdir()
+    (chat / session_stores._OWNER).write_bytes(session_stores._owner(chat, chat.lstat()))
+    (chat / "raw.db").write_bytes(b"private")
+    (tmp_path / ".store-symlink0").symlink_to(tmp_path / ".store-old", target_is_directory=True)
+    nested = tmp_path / "other" / ".store-1234abcd"
+    nested.mkdir(parents=True)
+    with (tmp_path / ".jsonl-backup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        jsonl_backup._cleanup_stale_staging_temps(tmp_path)
+        assert (chat / "raw.db").exists()
 
     jsonl_backup._cleanup_stale_staging_temps(tmp_path)
 
-    assert [path.name for path in tmp_path.glob(".store-*")] == [".store-new"]
+    assert not chat.exists()
+    assert (tmp_path / ".store-abc123_x" / "raw.db").exists()
+    assert nested.exists() and (tmp_path / ".store-symlink0").is_symlink()
+    assert (tmp_path / ".store-old" / "raw.db").exists()
+    assert (tmp_path / ".store-1234abcd" / "other").exists()
+    warnings = capsys.readouterr().err
+    assert all(name in warnings for name in (".store-old", ".store-symlink0", ".store-1234abcd"))
+
+
+def test_other_owner_and_linked_files_are_left_and_named(tmp_path, monkeypatch, capsys):
+    other = tmp_path / ".store-abcdefgh"
+    linked = tmp_path / ".store-01234567"
+    other.mkdir()
+    linked.mkdir()
+    (other / "raw.db").write_bytes(b"keep")
+    (linked / "raw.db").symlink_to(other / "raw.db")
+    (other / session_stores._OWNER).write_bytes(session_stores._owner(other, other.lstat()))
+    for path in (other, linked):
+        os.utime(path, (time.time() - 2 * DAY,) * 2)
+    original, inode = os.fstat, other.stat().st_ino
+
+    def foreign(fd):
+        info = original(fd)
+        return os.stat_result((*info[:4], info.st_uid + 1, *info[5:])) if info.st_ino == inode else info
+
+    monkeypatch.setattr(os, "fstat", foreign)
+    jsonl_backup._cleanup_stale_staging_temps(tmp_path)
+    assert (linked / "raw.db").is_symlink() and (other / "raw.db").read_bytes() == b"keep"
+    errors = capsys.readouterr().err
+    assert f"{other.name} (foreign owner)" in errors and linked.name in errors
+
+
+@pytest.mark.parametrize("marker", [None, b"", b".store-chat-1234", b"another folder"])
+def test_an_empty_folder_of_a_killed_run_does_not_stop_the_stores(home, job, marker):
+    """Killed between making the folder and its marker, or between removing them. Other content stays."""
+    folder = job.staging / ".store-chat-1234abcd"
+    folder.mkdir(parents=True)
+    if marker is not None:
+        (folder / session_stores._OWNER).write_bytes(marker)
+    put(home, ".grok/sessions/s.sqlite")
+    assert jsonl_backup.main() == 0
+    assert folder.exists() is (marker == b"another folder")
+    assert bool(job.nightly_rows()[-1].get("left_out")) is (marker == b"another folder")
+
+
+def test_an_owned_copy_that_cannot_be_removed_stops_stores_but_not_plain_files(home, job, monkeypatch, capsys):
+    folder = job.staging / ".store-chat-1234abcd"
+    folder.mkdir(parents=True)
+    (folder / session_stores._OWNER).write_bytes(session_stores._owner(folder, folder.lstat()))
+    (folder / "raw.db").write_bytes(b"invented-token-leftover")
+    put(home, ".grok/sessions/s.sqlite")
+    put(home, ".grok/sessions/a.jsonl")
+    original = os.unlink
+
+    def refuse(path, *args, **kwargs):
+        if Path(path).name == "raw.db":
+            raise PermissionError("invented refusal")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", refuse)
+    monkeypatch.setattr(session_stores, "clean_copy", lambda *a, **k: pytest.fail("started a new store"))
+    assert jsonl_backup.main() == 0
+    assert list(job.stored().values()) == [b".grok/sessions/a.jsonl"]
+    assert "leftover" in str(job.nightly_rows()[-1]["left_out"])
+    assert ".store-chat-1234abcd" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("prefix", "database"), [(".store-", "clean.db"), (".coverage-", "store.db")])
+def test_only_old_intact_copy_folders_are_removed(home, job, monkeypatch, capsys, prefix, database):
+    job.staging.mkdir()
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(session_stores, "remove_copy", lambda path: None)
+        folders = {}
+        for case in ("old", "recent", "note", "link", "wrong marker", "nested"):
+            with session_stores._copy_folder(job.staging, prefix) as folder:
+                folders[case] = folder
+                (folder / database).write_bytes(b"private copy")
+    (folders["note"] / "note").write_bytes(b"keep")
+    (folders["link"] / f"{database}-wal").symlink_to(folders["note"] / "note")
+    (folders["nested"] / f"{database}-shm").mkdir()
+    marker = session_stores._OWNER
+    (folders["wrong marker"] / marker).write_bytes((folders["old"] / marker).read_bytes())
+    for case, folder in folders.items():
+        if case != "recent":
+            os.utime(folder, (time.time() - 2 * DAY,) * 2)
+
+    assert jsonl_backup.main() == 0
+    assert not folders.pop("old").exists()
+    errors = capsys.readouterr().err
+    for folder in folders.values():
+        assert (folder / database).read_bytes() == b"private copy"
+        assert folder.name in errors
+    assert (folders["note"] / "note").read_bytes() == b"keep"
+
+
+def test_same_name_receipt_does_not_hide_a_failed_replacement(home, job, monkeypatch):
+    put(home, ".grok/sessions/a.jsonl")
+    assert jsonl_backup.main() == 0
+    original = job.names[0]
+    second = put(home, ".grok/sessions/b.jsonl", b"last copy")
+    job.fail_on = original
+    assert jsonl_backup.main() == 1
+    second.unlink()
+    assert job.coverage()["backlog"]["archives_not_sent"] == 1
+
+    next_night(monkeypatch, "2031-01-01")
+    job.fail_on = None
+    assert jsonl_backup.main() == 0
+    assert job.names == [original, original]
+    assert list(archived(job.kept[original]).values()) == [b"last copy"]
+    assert job.coverage()["backlog"]["archives_not_sent"] == 0
+
+
+def test_a_retry_cannot_roll_back_a_newer_copy_with_the_same_mtime(home, job, monkeypatch):
+    path = put(home, ".grok/sessions/s.jsonl", b"old")
+    job.fail_on = "claude"
+    assert jsonl_backup.main() == 1
+    before = path.stat()
+    path.write_bytes(b"new")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    job.fail_on = None
+    next_night(monkeypatch)
+    assert jsonl_backup.main() == 0
+    assert len(job.names) == 2
+    assert job.recorded()[str(path)] == f"claude-jsonl-{NIGHT_TWO}.tar.gz"
+
+
+def test_a_local_only_archive_is_not_sent_on_an_empty_night(home, job, monkeypatch):
+    path = put(home, ".grok/sessions/s.jsonl")
+    result = jsonl_backup.run_backup(staging_dir=job.staging, state_path=job.state, log_path=job.log, upload=False)
+    path.unlink()
+    next_night(monkeypatch)
+    assert jsonl_backup.main() == 0
+    assert job.names == []
+    assert Path(result["archive"]).is_file()
+    assert job.coverage()["backlog"]["archives_not_sent"] == 0
+
+
+def test_a_local_only_run_cannot_overwrite_a_pending_night(home, job):
+    first = put(home, ".grok/sessions/a.jsonl")
+    job.fail_on = "claude"
+    assert jsonl_backup.main() == 1
+    [pending] = job.archives()
+    packed = pending.read_bytes()
+    first.unlink()
+    put(home, ".grok/sessions/b.jsonl")
+    with pytest.raises(FileExistsError, match="pending"):
+        jsonl_backup.run_backup(staging_dir=job.staging, state_path=job.state, log_path=job.log, upload=False)
+    assert pending.read_bytes() == packed
 
 
 def test_a_copy_of_an_empty_or_unusual_store_keeps_what_it_has(tmp_path):
@@ -592,3 +769,48 @@ def test_an_emptied_drive_folder_counts_on_the_same_night_even_if_nothing_can_be
 
     assert jsonl_backup.main() == 1
     assert job.coverage()["tools"]["claude"] == {"on_disk": 1, "in_backup": 0}
+
+
+def test_resuming_an_older_archive_preserves_tonights_damage_reason(home, job, monkeypatch):
+    path = put(home, ".grok/sessions/s.sqlite")
+    job.fail_on = "claude"
+    assert jsonl_backup.main() == 1
+    path.write_bytes(b"SQLite format 3\0" + b"junk" * 500)
+    next_night(monkeypatch)
+    job.fail_on = None
+    assert jsonl_backup.main() == 0
+    assert job.backlog_rows()[-1]["resumed"] is True
+    assert job.coverage()["unchecked"] == {"grok": 1}
+
+
+def test_orphan_marker_cannot_claim_a_new_archive_for_the_same_date(home, job, monkeypatch):
+    next_night(monkeypatch)
+    job.staging.mkdir()
+    archive = job.staging / f"claude-jsonl-{NIGHT_TWO}.tar.gz"
+    orphan = jsonl_backup._pending_marker(archive, "a" * 64)
+    orphan.touch()
+    unrelated = jsonl_backup._pending_marker(archive, "b" * 64)
+    unrelated.write_bytes(b"keep")
+    put(home, ".grok/sessions/a.jsonl")
+    assert jsonl_backup.main() == 0
+    assert not orphan.exists()
+    assert unrelated.read_bytes() == b"keep"
+    assert archive.is_file() and job.names == [archive.name]
+    assert job.coverage()["backlog"]["archives_not_sent"] == 0
+
+
+def test_quiet_night_clears_only_the_orphan_marker_beside_a_proven_archive(home, job, monkeypatch):
+    put(home, ".grok/sessions/a.jsonl")
+    assert jsonl_backup.main() == 0
+    archive = job.staging / job.names[0]
+    current = jsonl_backup._pending_marker(archive, jsonl_backup._sha256_file(archive))
+    current.touch()
+    orphan = jsonl_backup._pending_marker(archive, "a" * 64)
+    orphan.touch()
+
+    next_night(monkeypatch)
+    assert jsonl_backup.main() == 0
+    assert not orphan.exists()
+    assert current.exists()
+    assert job.names == [archive.name]
+    assert job.coverage()["backlog"]["archives_not_sent"] == 0

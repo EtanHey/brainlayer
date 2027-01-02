@@ -486,11 +486,11 @@ class _Store:
         )
         return {chunk_id: fingerprint for chunk_id, *fingerprint in rows}
 
-    def has_marks(self, repair_id: bytes) -> bool:
+    def marked_ids(self, repair_id: bytes) -> set[str]:
         if not _has_table(self.conn, "vector_repair_marks"):
-            return False
-        found = self.conn.execute("SELECT 1 FROM vector_repair_marks WHERE repair_id = ? LIMIT 1", (repair_id,))
-        return found.fetchone() is not None
+            return set()
+        rows = self.conn.execute("SELECT chunk_id FROM vector_repair_marks WHERE repair_id = ?", (repair_id,))
+        return {chunk_id for (chunk_id,) in rows}
 
     def unmark(self, chunk_ids: Iterable[str]) -> None:
         """Forget these markers. The last one takes the table with it, in the same transaction."""
@@ -588,8 +588,9 @@ def _open_repair_file(path: Path, store: _Store) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     try:
         _refuse_unusable_file(conn, store)
-        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA synchronous=EXTRA")
         conn.execute("PRAGMA fullfsync=1")  # on a Mac, only this makes the drive write its own cache out
+        conn.execute("PRAGMA busy_timeout=60000")  # a dry undo reads the whole file in one snapshot
     except BaseException:
         conn.close()
         raise
@@ -619,8 +620,8 @@ def _sha(data: bytes | str | None) -> bytes | None:
     return hashlib.sha256(data.encode("utf-8", "surrogatepass") if isinstance(data, str) else data).digest()
 
 
-def _pair_sha(now: Stored) -> bytes:
-    return hashlib.sha256(b"|".join(_sha(part) or b"none" for part in now.pair)).digest()
+def _pair_sha(pair: tuple[bytes | None, bytes | None]) -> bytes:
+    return hashlib.sha256(b"|".join(_sha(part) or b"none" for part in pair)).digest()
 
 
 def _fingerprint(now: Stored) -> list[Any]:
@@ -634,15 +635,41 @@ class _Saved(NamedTuple):
     content_sha: bytes
 
 
+def _valid_pair(chunk_id: str, vector: bytes | None, bits: bytes | None, expected: bytes) -> bool:
+    return (
+        isinstance(chunk_id, str)
+        and bool(chunk_id)
+        and all(part is None or isinstance(part, bytes) for part in (vector, bits))
+        and _pair_sha((vector, bits)) == expected
+    )
+
+
+def _refuse_damage(count: int) -> None:
+    if count:
+        noun = "pair" if count == 1 else "pairs"
+        raise VectorRepairError(f"{count} damaged vector {noun} in the repair file. Use an intact repair file")
+
+
 def _saved_pages(book: sqlite3.Connection, size: int) -> Iterator[list[_Saved]]:
-    last = ""
+    # Read ids and vectors from the same table row, never from the chunk_id index.
+    last = -(1 << 63)
     while rows := book.execute(
-        "SELECT u.chunk_id, u.old_float, u.old_bits, l.content_sha FROM undo u JOIN listed l USING (chunk_id) "
-        "WHERE u.chunk_id > ? ORDER BY u.chunk_id LIMIT ?",
+        "SELECT u.rowid, u.chunk_id, u.old_float, u.old_bits, l.content_sha, l.pair_sha "
+        "FROM undo u NOT INDEXED LEFT JOIN listed l USING (chunk_id) "
+        "WHERE u.rowid >= ? ORDER BY u.rowid LIMIT ?",
         (last, size),
     ).fetchall():
-        last = rows[-1][0]
-        yield [_Saved(chunk_id, (old_float, old_bits), sha) for chunk_id, old_float, old_bits, sha in rows]
+        page = []
+        damaged = 0
+        for _, chunk_id, vector, bits, sha, expected in rows:
+            if not _valid_pair(chunk_id, vector, bits, expected):
+                damaged += 1
+            page.append(_Saved(chunk_id, (vector, bits), sha))
+        _refuse_damage(damaged)
+        yield page
+        last = rows[-1][0] + 1
+        if last > (1 << 63) - 1:
+            return
 
 
 # ── One run or undo ─────────────────────────────────────────────────
@@ -652,7 +679,13 @@ class _Session:
     def __init__(self, store: _Store, book: sqlite3.Connection, book_path: Path) -> None:
         self.store, self.book, self.book_path = store, book, book_path
         meta = _meta(book)
-        self.repair_id, self.active = bytes.fromhex(meta["repair_id"]), int(meta["active"])
+        try:
+            self.repair_id = bytes.fromhex(meta["repair_id"])
+            self.active = int(meta["active"])
+            if len(self.repair_id) != 16 or len(meta["repair_id"]) != 32 or self.active < 0:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise VectorRepairError("damaged repair file metadata. Use an intact repair file") from None
         self.held: list[float] = []
 
     @contextmanager
@@ -738,7 +771,9 @@ def census(db_path: str | Path, repair_file: str | Path) -> dict[str, int]:
         kinds: Counter = Counter()
         with closing(_create_repair_file(out_path, store)) as out, out:
             for chunk_id, text, now, kind in notes:
-                out.execute("INSERT INTO listed VALUES (?, ?, ?, ?)", (chunk_id, _sha(text), _pair_sha(now), len(text)))
+                out.execute(
+                    "INSERT INTO listed VALUES (?, ?, ?, ?)", (chunk_id, _sha(text), _pair_sha(now.pair), len(text))
+                )
                 kinds[kind] += 1
             out.execute("UPDATE meta SET value = '1' WHERE key = 'complete'")
             active = int(_meta(out)["active"])
@@ -778,12 +813,10 @@ class _Ready(NamedTuple):
     bits: bytes | None
 
 
-def _plan(store: _Store, page: Sequence[tuple[str, bytes, bytes]], room: int | None, counts: Counter) -> list[_Planned]:
+def _plan(store: _Store, page: Sequence[tuple[str, bytes, bytes]], counts: Counter) -> list[_Planned]:
     """The notes of this page that are still what the census saw."""
     todo: list[_Planned] = []
     for chunk_id, content_sha, pair_sha in page:
-        if room is not None and len(todo) >= room:
-            break
         exists, text, now = store.look(chunk_id)
         if exists and text is None:
             counts["inactive"] += 1
@@ -791,7 +824,7 @@ def _plan(store: _Store, page: Sequence[tuple[str, bytes, bytes]], room: int | N
             counts["gone"] += 1
         elif damage(now, store.has_binary) is None:
             counts["already_good"] += 1
-        elif _sha(text) != content_sha or _pair_sha(now) != pair_sha:
+        elif _sha(text) != content_sha or _pair_sha(now.pair) != pair_sha:
             counts["changed"] += 1
         else:
             todo.append(_Planned(chunk_id, text, now))
@@ -914,6 +947,16 @@ def repair(
     counts: Counter = Counter(repaired=0, already_good=0, changed=0, inactive=0, gone=0, rejected=0)
     with _session(db_path, repair_file, apply=apply) as session:
         store = session.store
+        if apply:
+            missing = store.marked_ids(session.repair_id)
+            if missing:
+                known = session.book.execute("SELECT u.chunk_id FROM undo u NOT INDEXED JOIN listed l USING (chunk_id)")
+                missing.difference_update(chunk_id for (chunk_id,) in known)
+                if missing:
+                    raise VectorRepairError(
+                        "the repair file is missing marked notes. "
+                        "Use the newest copy, or make a new census to repair the rest"
+                    )
         # Similar lengths together: a batch costs as much as its longest text.
         listed = session.book.execute(
             "SELECT chunk_id, content_sha, pair_sha FROM listed ORDER BY chars, chunk_id"
@@ -923,17 +966,29 @@ def repair(
                 _refuse_mass_change(len(listed), session.active)
             counts.update(chunk_vectors_rows=0, chunk_vectors_binary_rows=0, bad_before=store.count_bad()["bad"])
         encode = _Encoder(embed, store.has_binary)
-        for start in range(0, len(listed), encode_batch):
-            room = len(listed) if limit is None else limit - planned
-            if not room:
+        if encode_batch <= 0:
+            raise ValueError("encode_batch must be positive")
+        start = 0
+        while start < len(listed):
+            remaining = len(listed) - start
+            if limit is not None:
+                remaining = min(remaining, limit - (counts["repaired"] if apply else planned))
+            if remaining <= 0:
                 break
-            todo = _plan(store, listed[start : start + encode_batch], room, counts)
+            # Advance only over the rows examined. A rejected or changed note leaves room for another.
+            page = listed[start : start + min(encode_batch, remaining)]
+            start += len(page)
+            todo = _plan(store, page, counts)
             planned += len(todo)
             if not todo or not apply:
                 continue
-            session.refuse_full_disk(min(len(listed) - start, room))
-            for part in _pages(encode(todo, counts), write_batch):
+            session.refuse_full_disk(remaining)
+            ready = encode(todo, counts)
+            left = len(ready) + len(listed) - start
+            for part in _pages(ready, write_batch):
+                session.refuse_full_disk(left if limit is None else min(left, limit - counts["repaired"]))
                 counts.update(_publish(session, part, pause))
+                left -= len(part)
             if on_progress:
                 on_progress(counts["repaired"], len(listed))
         if apply:
@@ -946,6 +1001,26 @@ def repair(
 # ── Undo ────────────────────────────────────────────────────────────
 
 
+def _verify_undo(session: _Session) -> bool:
+    """Check even the last pair before the first write in the caller's snapshot."""
+    missing = session.store.marked_ids(session.repair_id)
+    marked = bool(missing)
+    rows = session.book.execute(
+        "SELECT u.chunk_id, u.old_float, u.old_bits, l.pair_sha "
+        "FROM undo u NOT INDEXED LEFT JOIN listed l USING (chunk_id)"
+    )
+    damaged = 0
+    for chunk_id, vector, bits, expected in rows:
+        if not _valid_pair(chunk_id, vector, bits, expected):
+            damaged += 1
+        # A crash can leave saved pairs with no corresponding store marker.
+        missing.discard(chunk_id)
+    _refuse_damage(damaged)
+    if missing:
+        raise VectorRepairError("the repair file is missing marked notes. Use the complete repair file")
+    return marked
+
+
 def _undo_verdict(row: _Saved, note: Note, marker: list[Any] | None) -> str:
     """'restored' only if this file's marker is there and the note is still as that write left it."""
     if not note.exists:
@@ -954,8 +1029,8 @@ def _undo_verdict(row: _Saved, note: Note, marker: list[Any] | None) -> str:
         return "already_restored"
     if marker is None:
         return "not_ours"
-    if marker == _fingerprint(note.now) and _sha(note.text) == row.content_sha:
-        return "restored"
+    if note.text is not None and marker == _fingerprint(note.now):
+        return "restored" if _sha(note.text) == row.content_sha else "text_mismatch"
     return "changed"
 
 
@@ -967,19 +1042,28 @@ def undo(
     apply: bool = False,
     write_batch: int = 16,
     pause: float = 0.05,
+    on_integrity_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Put back, byte for byte, the vectors that runs with this repair file replaced.
 
     Only where the store has this file's marker, and the text, both vectors and their rows are still
     what that write left. The saved vectors stay in the repair file, so an interrupted undo is simply
-    run again. Every visited note loses its marker: one that changed since can never be undone.
+    run again. Keep a marker if only the text hash differs, since the file itself may be damaged.
     """
     started = time.monotonic()
     counts: Counter = Counter(restored=0, already_restored=0, changed=0, not_ours=0, gone=0)
     with _session(db_path, repair_file, apply=apply) as session:
         store = session.store
+        session.book.execute("BEGIN")
+        if apply:
+            if on_integrity_check:
+                on_integrity_check()
+            if session.book.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                raise VectorRepairError("repair file integrity check failed. Use an intact repair file")
+        marked = _verify_undo(session)
+        if not apply:
+            session.book.rollback()
         saved = left = session.book.execute("SELECT COUNT(*) FROM undo").fetchone()[0]
-        marked = store.has_marks(session.repair_id)
 
         def restore(rows: list[_Saved]) -> Counter:
             done: Counter = Counter()
@@ -987,6 +1071,11 @@ def undo(
             for row in rows:
                 note = store.look(row.chunk_id)
                 verdict = _undo_verdict(row, note, markers.get(row.chunk_id))
+                if verdict == "text_mismatch":
+                    markers.pop(row.chunk_id)
+                    done["changed"] += 1
+                    done["markers_kept"] += 1
+                    continue
                 done[verdict] += 1
                 if apply and verdict == "restored":
                     done.update(store.replace_pair(row.chunk_id, note, *row.old))
@@ -1012,4 +1101,7 @@ def undo(
             counts["bad_after"] = store.count_bad()["bad"]
         else:
             counts["would_restore"] = counts.pop("restored")
-    return {"saved": saved, **session.summary(counts, started)}
+    summary = session.summary(counts, started)
+    if counts["markers_kept"]:
+        summary["retry"] = "An intact repair file can still undo these notes if their text is unchanged."
+    return {"saved": saved, **summary}

@@ -5,12 +5,14 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable
 
-from mcp.types import CallToolResult
-
+from .date_range import resolve as resolve_dates
 from .scoping import ConsumerScope
 from .tag_normalization import valid_taxonomy_tags
+
+if TYPE_CHECKING:
+    from mcp.types import CallToolResult
 
 _MAX_SCOPES = 4
 _CANDIDATES_PER_SCOPE = 10
@@ -33,6 +35,13 @@ def _matching_tag(query: str, known_tags: Iterable[str]) -> str | None:
     return min(matches, key=lambda item: (-item[0], item[1]))[1] if matches else None
 
 
+def _start_key(value: str) -> tuple[str, str]:
+    instant, _ = resolve_dates(value, None)
+    assert instant is not None
+    # Drop the final Z so a fraction sorts after its whole second. Keep the old spelling on ties.
+    return instant[:-1], value
+
+
 def plan_fan_out_scopes(
     *,
     query: str,
@@ -48,7 +57,9 @@ def plan_fan_out_scopes(
     scopes = [FanOutScope("raw", {"project": None})]
     if project:
         scopes.append(FanOutScope("project", {"project": project}))
-    scopes.append(FanOutScope("recent", {"project": project, "date_from": max(date_from or "", recent_from)}))
+    if date_from:
+        recent_from = max(date_from, recent_from, key=_start_key)
+    scopes.append(FanOutScope("recent", {"project": project, "date_from": recent_from}))
     if tag is None and (matched_tag := _matching_tag(query, known_tags or valid_taxonomy_tags())):
         scopes.append(FanOutScope(f"tag:{matched_tag}", {"project": project, "tag": matched_tag}))
     return scopes[:_MAX_SCOPES]
@@ -94,6 +105,7 @@ async def run_fan_out(
     candidate_count = 0
     first_seen = 0
     degraded_scopes: list[dict[str, str]] = []
+    all_weak = True
 
     for scope in scopes:
         search_kwargs = {
@@ -108,7 +120,7 @@ async def run_fan_out(
                 search_kwargs["consumer_scope"], scope.overrides["project"]
             )
         response = await search(**search_kwargs)
-        if isinstance(response, CallToolResult):
+        if hasattr(response, "content"):  # an error: CallToolResult, or the helper's PlainResult
             degraded_scopes.append({"scope": scope.name, "reason": _error_text(response)})
             continue
         _content, structured = response
@@ -117,6 +129,8 @@ async def run_fan_out(
             degraded_scopes.append({"scope": scope.name, "reason": reason or "degraded search"})
 
         candidates = list(structured.get("results") or [])[:_CANDIDATES_PER_SCOPE]
+        if structured.get("_primary_incomplete") or (candidates and not structured.get("weak_match")):
+            all_weak = False
         if scope.name == "recent":
             candidates.sort(key=lambda item: str(item.get("date") or item.get("created_at") or ""), reverse=True)
         scope_chunk_ids: set[str] = set()
@@ -157,6 +171,7 @@ async def run_fan_out(
         "total": len(results),
         "results": results,
         "fan_out": True,
+        **({"weak_match": True} if results and all_weak and not degraded_scopes else {}),
         "fan_out_scopes": [scope.name for scope in scopes],
         "fan_out_manifest": [{"scope": scope.name, **scope.overrides} for scope in scopes],
         "candidate_count": candidate_count,

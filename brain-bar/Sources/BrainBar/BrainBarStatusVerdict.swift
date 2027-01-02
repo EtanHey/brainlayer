@@ -1,3 +1,4 @@
+import BrainBarLifecycle
 import Foundation
 
 /// The shared status verdict as the surfaces compiled into both BrainBar targets see it (S5).
@@ -100,7 +101,7 @@ struct BrainBarHealthVerdict: Codable, Equatable, Sendable {
         var ageS: Double? = nil
         var thresholdS: Double? = nil
         var since: String? = nil
-        let note: String
+        var note: String
         // Seam PR-1 typed fields: optional, so a 1.5.98 file without them still decodes.
         var unknownTicks: Int? = nil
         var blind: Bool? = nil
@@ -112,9 +113,18 @@ struct BrainBarHealthVerdict: Codable, Equatable, Sendable {
         var pausedByMaintenance: Bool? = nil
         var pauseEndsAt: String? = nil
         var fails: Int? = nil
-        /// queue, round_trip, both, blind or none. A String so a future value cannot break the decode.
+        /// queue, round_trip, both, blind or none; on a backup check, no_copy: no verified copy is on record. A String so a future value cannot break the decode.
         var cause: String? = nil
         var blindCodes: [String]? = nil
+        /// `transcripts` only, while conversation files are in no backup (or that could not be checked).
+        var gap: Gap? = nil
+        /// `late`: the copy itself is past its limit too. No count and no tool: the check could not look everywhere.
+        struct Gap: Codable, Equatable, Sendable {
+            let late: Bool
+            var files: Int? = nil
+            var tools: [String] = []
+            enum CodingKeys: String, CodingKey { case late, files, tools }
+        }
         var text: String { "\(Self.labels[name] ?? name): \(note.isEmpty ? state.rawValue : note)" }
         static let labels = [
             "backup_local": "Database snapshot (verified)", "backup_offsite": "Offsite (Drive) database backup",
@@ -123,7 +133,7 @@ struct BrainBarHealthVerdict: Codable, Equatable, Sendable {
             "search": "Memory search", "disk": "Disk space for backups", "monitor": "Health monitor",
         ]
     }
-    struct Note: Codable, Equatable, Sendable { let code, message: String }
+    struct Note: Codable, Equatable, Sendable { let code: String; var message: String }
     let dot: State
     let checks: [Check]
     let notes: [Note]
@@ -171,7 +181,7 @@ struct BrainBarUIStatusReceipt: Codable, Equatable, Sendable {
             .appendingPathComponent("brainbar-ui-status.json")
     }
 
-    func write(to url: URL) throws {
+    func write(to url: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser) throws {
         let iso = ISO8601DateFormatter()
         let document: [String: Any] = [
             "rendered_at": iso.string(from: renderedAt), "dot": dot.rawValue, "source": source,
@@ -180,7 +190,7 @@ struct BrainBarUIStatusReceipt: Codable, Equatable, Sendable {
             "items": items.map { ["text": $0.text, "kind": $0.kind.rawValue] },
             "attention_count": items.filter { $0.kind == .attention }.count,
         ]
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try BrainBarPrivateFolders.createDirectory(at: url.deletingLastPathComponent(), home: home)
         try JSONSerialization.data(withJSONObject: document, options: [.sortedKeys]).write(to: url, options: .atomic)
     }
 }
@@ -222,4 +232,91 @@ struct BrainBarWakeCatchUp {
     mutating func woke(uptime: Double, grace: Double = 180) { deadline = uptime + grace }
     mutating func finished() { deadline = nil }
     func isPending(uptime: Double) -> Bool { deadline.map { uptime < $0 } ?? false }
+}
+
+extension BrainBarHealthVerdict.Check.Gap {
+    /// Never throws: these are words about one check, and damage in them must not cost the verdict they arrive in. A key that
+    /// is missing, a number that is no count of files or a tool that is no text leaves this one detail unconfirmed. A name
+    /// that is not a public product's never gets past here.
+    init(from decoder: Decoder) {
+        let values = try? decoder.container(keyedBy: CodingKeys.self)
+        late = (try? values?.decode(Bool.self, forKey: .late)) ?? false
+        guard let values, values.contains(.files), let named = try? values.decode([String].self, forKey: .tools) else { return }
+        if (try? values.decodeNil(forKey: .files)) != true {
+            guard let count = try? values.decode(Int.self, forKey: .files), Self.counts.contains(count) else { return }
+            files = count
+        }
+        tools = named.map(BrainBarPublicCoverage.tool)
+    }
+    static let counts = 1...10_000_000
+}
+
+/// The one gate for what the session check may say outside this Mac's own checks. The check names tools by the folders it
+/// found, and a folder can be named after a person. BrainLayer cleans its words (public_coverage.py); a file written by an
+/// older one, or a damaged one, is cleaned here.
+enum BrainBarPublicCoverage {
+    static let anotherTool = "another tool"
+    /// The only names a sentence about missing files can say, the same list as public_coverage.py's `PUBLIC_TOOLS`.
+    static let publicTools = ["Antigravity", "Claude", "Codex", "Cursor", "Gemini", "Grok", "Kiro", "OpenCode", "T3 Code", "Zed"]
+    static func tool(_ name: String) -> String { publicTools.contains(name) ? name : anotherTool }
+
+    /// Alerts and notes whose text comes from the session check. `gap`: the `transcripts` check of the same file has one.
+    static func message(_ text: String, code: String, gap: Bool) -> String {
+        switch code {
+        case "outcome_transcripts": words(text, listed: gap)
+        case "session_coverage_gap": words(text, listed: false)  // BrainLayer's own text here is one fixed sentence.
+        case "session_coverage": words(text, listed: true)
+        default: text
+        }
+    }
+
+    /// The text up to the first part that is not proven, and nothing after it. A folder's name can hold any separator, so a
+    /// list is kept only as a whole: public names and counts, exactly as public_coverage.py writes them. From the first list
+    /// on, every other part has to be one of the fixed sentences. `listed` is false for a file from a BrainLayer that wrote
+    /// folder names: none of its lists is kept.
+    static func words(_ text: String, listed: Bool) -> String {
+        var kept: [String] = [], afterList = false
+        for part in text.components(separatedBy: "; ") {
+            let isList = part.range(of: lists, options: .regularExpression) != nil
+            afterList = afterList || isList
+            guard !afterList || part.range(of: isList ? provenList : nameless, options: .regularExpression) != nil,
+                  listed || !isList else { break }
+            kept.append(part)
+        }
+        return kept.isEmpty ? unconfirmed : kept.joined(separator: "; ")
+    }
+    /// What public_coverage.py's reader gets when no count is proven.
+    static let unconfirmed = "it could not be confirmed that every session is backed up"
+
+    /// What session_coverage.py writes before a list of tools: with a count for each, or the names alone.
+    private static let counted = "not in the backup|could not be checked|in no archive for three nights"
+        + "|new and in no backup, red tomorrow if it stays"
+        + "|files the next nights still have to look into|databases in a format of their own, not looked into"
+        + "|links out of the home folder, not followed|left out tonight, (cannot be read|damaged, or not a database"
+        + "|kept changing while it was copied|no free disk space for a copy|too large to look into|its logins could not be removed"
+        + "|for another reason)"
+    private static let named = "finished sessions in no archive|not searched to the end for three nights|could not be searched to the end"
+    private static let tables = "emptied as login tables, though the name says chats"
+    private static let lists = "\\A(Transcript backup: )?(\(counted)|\(named)|\(tables)|left out tonight, .*):"
+    private static let provenList: String = {
+        let name = "(" + (publicTools + [anotherTool]).joined(separator: "|") + ")", count = name + " [0-9]{1,8}"
+        return "\\A(Transcript backup: )?((\(counted)): \(count)(, \(count))*|(\(named)): \(name)(, \(name))*|\(tables): \(name) chat tables)\\z"
+    }()
+    private static let nameless = "\\A(session coverage was last measured [0-9]+ hours ago|Drive could not be listed, so no file counts as backed up"
+        + "|counted by the Drive listing of [0-9-]{10}, the last one that worked|[0-9]+ older files wait for their first archive"
+        + "|finished archives not sent yet: [0-9]+|archives set aside because they failed their own check: [0-9]+)\\z"
+}
+
+extension BrainBarHealthVerdict {
+    /// Whether BrainLayer wrote the reason beside the `transcripts` check. Every version that cleans its names does.
+    var hasGap: Bool { checks.contains { $0.name == "transcripts" && $0.gap != nil } }
+    /// The verdict as it may be shown and copied: the session check's text without a private word.
+    var withPublicCoverage: Self {
+        let hasGap = self.hasGap
+        return .init(dot: dot, checks: checks.map { check in
+            var check = check
+            if check.name == "transcripts" { check.note = BrainBarPublicCoverage.words(check.note, listed: check.gap != nil) }
+            return check
+        }, notes: notes.map { .init(code: $0.code, message: BrainBarPublicCoverage.message($0.message, code: $0.code, gap: hasGap)) }, evaluatedAt: evaluatedAt)
+    }
 }

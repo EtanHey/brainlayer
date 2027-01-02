@@ -23,7 +23,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from brainlayer.paths import DEFAULT_DB_PATH
-from brainlayer.pipeline.entity_resolution import merge_entities
+from brainlayer.pipeline.entity_resolution import EntityFactCollision, merge_entities
+from brainlayer.preview import preview_errors
 from brainlayer.vector_store import VectorStore
 
 
@@ -105,7 +106,7 @@ def run_dedup(db_path: Path, dry_run: bool = False) -> dict:
     print(f"Database: {db_path}")
     print(f"Mode: {'DRY RUN' if dry_run else 'LIVE'}\n")
 
-    store = VectorStore(db_path)
+    store = VectorStore(db_path, readonly=dry_run)
     before = get_stats(store)
     print(f"Before: {json.dumps(before, indent=2)}")
 
@@ -164,10 +165,18 @@ def run_dedup(db_path: Path, dry_run: bool = False) -> dict:
 
     # Execute merges inside the VectorStore's existing connection (auto-commit)
     print("\nMerging...")
+    completed = []
+    refusal = None
     for merge in merges:
         print(f"  Merging {merge['orphan_id']} -> {merge['survivor_id']}...")
-        merge_entities(store, keep_id=merge["survivor_id"], merge_id=merge["orphan_id"])
-    print("Done.")
+        try:
+            merge_entities(store, keep_id=merge["survivor_id"], merge_id=merge["orphan_id"])
+        except EntityFactCollision as exc:
+            refusal = str(exc)
+            break
+        completed.append(merge)
+    if not refusal:
+        print("Done.")
 
     after = get_stats(store)
     print(f"\nAfter: {json.dumps(after, indent=2)}")
@@ -182,7 +191,8 @@ def run_dedup(db_path: Path, dry_run: bool = False) -> dict:
         "after": after,
         "duplicates_found": len(duplicates),
         "entities_removed": entities_removed,
-        "merges": merges,
+        "merges": completed,
+        **({"refusal": refusal} if refusal else {}),
     }
 
 
@@ -210,12 +220,16 @@ def main():
                 shutil.copy2(wal, Path(str(backup_path) + suffix))
         print("Backup complete.\n")
 
-    report = run_dedup(db_path, dry_run=args.dry_run)
+    with preview_errors(db_path, args.dry_run):
+        report = run_dedup(db_path, dry_run=args.dry_run)
 
     # Write report to stdout as JSON for scripting
     print(f"\n{'=' * 60}")
     print("REPORT:")
     print(json.dumps(report, indent=2))
+    if "refusal" in report:
+        print(report["refusal"], file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

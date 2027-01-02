@@ -262,9 +262,21 @@ def test_rotation_retry_reuses_hash_until_file_identity_changes(capacity, monkey
     save_rotation_rows(root, rows)
     old, new = (Path(row["snapshot"]) for row in rows)
     space.free = space.available = (42 * GIB - old.stat().st_blocks * 512) / GIB
+    listing = backup._list_drive_backup_files
     monkeypatch.setattr(backup, "_list_drive_backup_files", lambda *a: [])
     hashing = Mock(wraps=backup._upload_identity)
     monkeypatch.setattr(backup, "_upload_identity", hashing)
+    assert gate._disk_reason("m4") is not None
+    assert not hashing.called  # Nothing can be deleted, so the kept archive is not read.
+    monkeypatch.setattr(backup, "_list_drive_backup_files", listing)
+    unlink = Path.unlink
+
+    def refuse_old(path, *args, **kwargs):
+        if path == old:
+            raise PermissionError("invented: old archive is busy")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", refuse_old)
     for _ in range(3):
         assert gate._disk_reason("m4") is not None
     assert sum(call.args[0] == new for call in hashing.call_args_list) == 1

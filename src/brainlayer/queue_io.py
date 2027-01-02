@@ -20,7 +20,7 @@ from typing import Any
 
 
 class PublishedQueueSyncError(OSError):
-    """An intent is visible, but its directory barrier did not confirm durability."""
+    """An intent may be visible, but a file or directory sync did not confirm durability."""
 
     def __init__(self, published_path: Path, error: Exception, identity: tuple[int, int] | None = None):
         self.published_path = published_path
@@ -55,6 +55,24 @@ def get_queue_dir(*, override: str | None = None) -> Path:
 RECENT_WRITE_GRACE_SECONDS = 180.0
 
 
+class QueueUnreadable(RuntimeError):
+    """Queue activity cannot be ruled out. Only the error kind belongs in receipts."""
+
+    def __init__(self, error: OSError):
+        super().__init__(f"queue-unreadable:{type(error).__name__}")
+
+
+def maintenance_queue_files(queue_dir: Path) -> list[Path]:
+    """Unlike Path.glob, surface scan failures so maintenance cannot mistake them for idle."""
+    try:
+        with os.scandir(queue_dir) as entries:
+            return [queue_dir / entry.name for entry in entries if entry.name.endswith(".jsonl")]
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise QueueUnreadable(exc) from None
+
+
 def recent_queue_writes(
     files: Iterable[Path], now_ts: float, grace_seconds: float = RECENT_WRITE_GRACE_SECONDS
 ) -> Iterator[Path]:
@@ -64,6 +82,8 @@ def recent_queue_writes(
             modified = path.stat().st_mtime
         except FileNotFoundError:
             continue
+        except OSError as exc:
+            raise QueueUnreadable(exc) from None
         if now_ts - modified < grace_seconds:
             yield path
 
@@ -104,12 +124,17 @@ def _mkdir_durable(directory: Path) -> None:
         return
     _mkdir_durable(directory.parent)
     if not directory.is_dir():
-        directory.mkdir(exist_ok=True)
+        from .paths import mkdir_runtime_directory
+
+        mkdir_runtime_directory(directory, parents=False)
     _sync_directory(directory.parent)
 
 
-def _write_synced_queue_file(path: Path, text: str) -> None:
-    handle = path.open("x", encoding="utf-8")
+def _write_synced_queue_file(path: Path, text: str, *, private: bool = False) -> None:
+    if private:
+        handle = open(path, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600))
+    else:
+        handle = path.open("x", encoding="utf-8")
     try:
         with handle:
             handle.write(text)
@@ -123,7 +148,10 @@ def _write_synced_queue_file(path: Path, text: str) -> None:
 def durable_replace_queue_file(path: Path, text: str) -> None:
     """Publish synced replacement bytes before acknowledging the new directory entry."""
     temporary = path.with_name(f".{path.name}-{uuid.uuid4().hex}.tmp")
-    _write_synced_queue_file(temporary, text)
+    if path.name.endswith(".jsonl.held"):
+        _write_synced_queue_file(temporary, text, private=True)
+    else:
+        _write_synced_queue_file(temporary, text)
     try:
         temporary.replace(path)
     except BaseException:
@@ -181,7 +209,14 @@ def enqueue_jsonl(event: dict[str, Any], *, source: str, queue_dir: Path | None 
     return enqueue_jsonl_batch([event], source=source, queue_dir=queue_dir)
 
 
-def mask_queue_tags(event: dict[str, Any]) -> dict[str, Any]:
+def _with_scrubbed_providers(target: dict[str, Any] | None, providers: list[str]) -> dict[str, Any]:
+    """A copy of ``target`` that also names the providers whose credentials were replaced."""
+    merged = dict(target or {})
+    merged["secret_scrub_redactions"] = sorted({*(merged.get("secret_scrub_redactions") or []), *providers})
+    return merged
+
+
+def mask_queue_tags(event: dict[str, Any], *, scrubbed: bool = False) -> dict[str, Any]:
     """The event with the tags its file may hold: scrubbed, masked, and marked as masked.
 
     Unchanged while the number mask is off. A mask that fails raises, so raw tags are never queued.
@@ -192,14 +227,36 @@ def mask_queue_tags(event: dict[str, Any]) -> dict[str, Any]:
     tags = event.get("tags")
     if not tags or "tags" in done or not enabled():
         return event
-    from .pipeline.secret_scrub import merge_scrub_metadata, scrub_tags
+    from .pipeline.secret_scrub import scrub_tags
 
     # A credential goes first: masking digits inside one would hide it from its pattern.
-    tags, found = scrub_tags(tags, numbers=False)
+    tags, found = (tags, {}) if scrubbed else scrub_tags(tags, numbers=False)
     event = {**event, "tags": mask_tags_for_storage(tags), MASKED_FIELDS_KEY: [*done, "tags"]}
-    if found:
-        event["metadata"] = merge_scrub_metadata(event.get("metadata"), found)
+    if providers := found.get("secret_scrub_redactions"):
+        event["metadata"] = _with_scrubbed_providers(event.get("metadata"), providers)
     return event
+
+
+class StorePreparationError(RuntimeError):
+    """Preparation failed before either queue could be used."""
+
+
+class StoreIdentifierError(ValueError):
+    """An identifier cannot be redacted without changing the target."""
+
+
+def prepare_store_item(item: dict[str, Any]) -> dict[str, Any]:
+    """Clean the flat store payload before either queue format is encoded."""
+    from .pipeline.secret_scrub import scrub_nested
+
+    clean, findings = scrub_nested(item)
+    for key in ("chunk_id", "conversation_id", "supersedes", "entity_id"):
+        if clean.get(key) != item.get(key):
+            raise StoreIdentifierError(f"store identifier requires redaction ({key})")
+    if providers := findings.get("secret_scrub_redactions"):
+        clean = _with_scrubbed_providers(clean, providers)
+    clean.pop("numbers_masked", None)  # Only the writer can certify tag masking.
+    return mask_queue_tags(clean, scrubbed=True)
 
 
 def enqueue_store(
@@ -212,29 +269,51 @@ def enqueue_store(
     created_at: str | None = None,
     source: str = "mcp",
     queue_dir: Path | None = None,
+    _fallback_item: dict[str, Any] | None = None,
     **metadata: Any,
 ) -> Path:
-    supersedes = metadata.pop("supersedes", None)
-    chunk_origin = metadata.pop("chunk_origin", None)
-    conversation_id = metadata.pop("conversation_id", None)
-    chunk_id = metadata.pop("chunk_id", None) or f"manual-{uuid.uuid4().hex[:16]}"
-    created_at = created_at or datetime.now(timezone.utc).isoformat()
+    try:
+        item = prepare_store_item(
+            {
+                **metadata,
+                "content": content,
+                "memory_type": memory_type,
+                "project": project,
+                "tags": tags,
+                "importance": importance,
+                "created_at": created_at or datetime.now(timezone.utc).isoformat(),
+            }
+        )
+    except StoreIdentifierError:
+        raise
+    except Exception as exc:
+        raise StorePreparationError(str(exc)) from exc
+    # Share the cleaned values with the legacy writer if publication fails.
+    if _fallback_item is not None:
+        _fallback_item.update(item)
     event = {
         "kind": "store_memory",
-        "chunk_id": chunk_id,
-        "content": content,
-        "memory_type": memory_type,
-        "project": project,
-        "tags": tags,
-        "importance": importance,
-        "created_at": created_at,
-        "chunk_origin": chunk_origin,
-        "conversation_id": conversation_id,
-        "supersedes": supersedes,
-        "metadata": {key: value for key, value in metadata.items() if value is not None},
+        "chunk_id": item.pop("chunk_id", None) or f"manual-{uuid.uuid4().hex[:16]}",
+        **{
+            key: item.pop(key, None)
+            for key in (
+                "content",
+                "memory_type",
+                "project",
+                "tags",
+                "importance",
+                "created_at",
+                "chunk_origin",
+                "conversation_id",
+                "supersedes",
+            )
+        },
     }
+    if "numbers_masked" in item:
+        event["numbers_masked"] = item.pop("numbers_masked")
+    event["metadata"] = {key: value for key, value in item.items() if value is not None}
     return enqueue_jsonl(
-        mask_queue_tags(event),
+        event,
         source=source,
         queue_dir=queue_dir,
     )
@@ -259,6 +338,7 @@ def _watcher_chunk_event(
     provenance_class: str | None = None,
     source_class: str | None = None,
     numbers_masked: list[str] | None = None,
+    alias_project: str | None = None,
 ) -> dict[str, Any]:
     event = {
         "kind": "watcher_chunk",
@@ -275,6 +355,8 @@ def _watcher_chunk_event(
         "tags": tags,
         "chunk_origin": chunk_origin,
     }
+    if alias_project is not None:
+        event["alias_project"] = alias_project
     if source_end_offset is not None:
         event["source_end_offset"] = int(source_end_offset)
     if content_class is not None:
@@ -307,6 +389,7 @@ def enqueue_watcher_chunk(
     provenance_class: str | None = None,
     source_class: str | None = None,
     numbers_masked: list[str] | None = None,
+    alias_project: str | None = None,
     queue_dir: Path | None = None,
 ) -> Path:
     event = _watcher_chunk_event(
@@ -327,6 +410,7 @@ def enqueue_watcher_chunk(
         provenance_class=provenance_class,
         source_class=source_class,
         numbers_masked=numbers_masked,
+        alias_project=alias_project,
     )
     return enqueue_jsonl(event, source="watcher", queue_dir=queue_dir)
 

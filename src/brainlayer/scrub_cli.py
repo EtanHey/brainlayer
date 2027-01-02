@@ -296,11 +296,10 @@ def main() -> int:
             if args.strict:
                 return 78
             index = KnownValueIndex([])
-        numbers = PersonalNumberFilter(all_numbers=args.all_numbers)
+        numbers = PersonalNumberFilter(all_numbers=args.all_numbers, distinct_keys=True)
         for line in sys.stdin.buffer:
             text = line.decode("utf-8", "surrogateescape")
-            text = redact_with_known_values(text, index)
-            text = numbers.mask(text)
+            text = numbers.mask(redact_with_known_values(text, index), original=text)
             sys.stdout.buffer.write(text.encode("utf-8", "surrogateescape"))
             sys.stdout.buffer.flush()
         return 0

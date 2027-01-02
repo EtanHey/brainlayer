@@ -57,10 +57,14 @@
     "jsonl_backup",
     "session_coverage",
     "session_coverage_notes",
+    "project_name_note",
+    "fast_search_note",
     "unindexed_agents",
     "agent_census_incomplete"
   ],
   "drain_health_keys": [
+    "fallback_replay",
+    "drain_started_at",
     "updated_at",
     "drain_cycles",
     "drained_total",

@@ -5,6 +5,7 @@ entry of the same file would confirm a higher offset, and a restart would skip t
 """
 
 import json
+import os
 import sqlite3
 from contextlib import closing
 
@@ -87,7 +88,10 @@ def test_direct_mode_keeps_the_batch_after_a_failed_rollback(tmp_path, quarantin
         patch.setattr(drain, "_record_watcher_liveness", fail)
         for _ in range(5):
             indexer.flush()
-            assert (confirmed, indexer._buffer) == ([], batch)
+            # A single failed note waits on its file's own held list, a refused batch in the buffer.
+            held = [item for items in indexer.failed_sources.values() for item in items]
+            assert (confirmed, held + indexer._buffer) == ([], batch)
+            assert indexer.retained_failed_input_count() == count
     assert not quarantine.exists()
     flush.close()  # rolls the unfinished row back
     indexer.on_flush = create_flush_callback(db, arbitrated=False)
@@ -102,17 +106,22 @@ def test_the_watcher_reports_the_hold_and_goes_on_after_it(compress, tmp_path, m
     db, health = tmp_path / "store.db", tmp_path / "health.json"
     old = rollout("Previously indexed original prefix prompt")
     data = old + rollout("Fresh unique suffix after the old checkpoint").splitlines(keepends=True)[1]
-    archive = compress("resume.jsonl.zst", data)
-    source = str(archive.with_suffix(""))
     instance, _ = watcher(tmp_path, monkeypatch)
+    other = tmp_path / "other.jsonl"
+    other.write_bytes(rollout("Original message in another session that waits for the store"))
+    assert instance.poll_once() == 1
+    before = other.stat()
+    other.write_bytes(other.read_bytes().replace(b"Original", b"Modified"))
+    os.utime(other, (before.st_mtime + 1, before.st_mtime + 1))
+    archive = compress("resume.jsonl.zst", data)
+    os.utime(archive, (before.st_mtime + 2, before.st_mtime + 2))
+    source = str(archive.with_suffix(""))
     instance.health_path = health
     instance.indexer.on_flush = create_flush_callback(db, arbitrated=True)
     stat = archive.stat()
     token = dict(size=stat.st_size, mtime_ns=stat.st_mtime_ns, ino=stat.st_ino)
     instance.registry.set(source, len(old), 0, archive=token)
-    other = tmp_path / "other.jsonl"
-    other.write_bytes(rollout("A new prompt in another session that waits for the store"))
-    for polls in range(1, 6):
+    for polls in range(2, 7):
         instance.poll_once()
         report = json.loads(health.read_text())
         assert report["poll_count"] == polls and report["alerting"] is True
@@ -126,6 +135,7 @@ def test_the_watcher_reports_the_hold_and_goes_on_after_it(compress, tmp_path, m
         instance.poll_once()
     assert instance.registry.get(source)[0] == len(data)
     assert instance.registry.get(str(other))[0] == other.stat().st_size
+    assert any("Modified message" in path.read_text() for path in (tmp_path / "queue").glob("*.jsonl"))
     report = json.loads(health.read_text())
     assert report["file_ingestion_failures"] == [] and "file_ingestion_failure" not in report["alert_reasons"]
     instance.stop()
@@ -148,3 +158,25 @@ def test_a_hold_gives_back_the_failure_it_covered(tmp_path, monkeypatch):
     instance._report_checkpoint_hold()
     assert source not in instance._file_ingestion_failures
     instance.stop()
+
+
+def test_failed_archive_does_not_spend_the_next_polls_only_decode_slot(compress, tmp_path, monkeypatch):
+    instance, accepted = watcher(tmp_path, monkeypatch, cap=1, max_lines=2)
+    data = rollout(ARCHIVED)
+    blocked = compress("held.jsonl.zst", data + data.splitlines(keepends=True)[1] * 5)
+    accept = instance.indexer.on_flush
+
+    def fail_held(items):
+        if items[0]["_source_file"] == str(blocked.with_suffix("")):
+            raise ValueError("fixture failure")
+        return accept(items)
+
+    instance.indexer.on_flush = fail_held
+    try:
+        instance.poll_once()
+        assert instance.indexer.retained_failed_input_count() > 0
+        other = compress("other.jsonl.zst", rollout("Another archive has a note to read this poll."))
+        instance.poll_once()
+        assert [entry["_source_file"] for entry in accepted] == [str(other.with_suffix(""))]
+    finally:
+        instance.stop()

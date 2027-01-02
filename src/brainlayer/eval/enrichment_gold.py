@@ -14,7 +14,8 @@ from brainlayer.eval.benchmark import ReadOnlyBenchmarkStore, canonical_eval_doc
 
 DEFAULT_TARGET_SIZE = 60
 DEFAULT_OUTPUT_PATH = Path(__file__).resolve().parent / "fixtures" / "enrichment-gold.jsonl"
-LIVE_BRAINLAYER_DB = Path("~/.local/share/brainlayer/brainlayer.db").expanduser()
+_LIVE_DB_RELATIVE = Path(".local/share/brainlayer/brainlayer.db")
+LIVE_BRAINLAYER_DB = Path.home() / _LIVE_DB_RELATIVE
 
 
 @dataclass(frozen=True)
@@ -90,10 +91,10 @@ OUTPUT_COLUMNS = (
 
 def _guard_snapshot_path(snapshot_path: str | Path) -> Path:
     path = Path(snapshot_path).expanduser()
-    if path == LIVE_BRAINLAYER_DB:
-        raise ValueError(f"Refusing to sample the live BrainLayer DB: {LIVE_BRAINLAYER_DB}")
-    if path.exists() and LIVE_BRAINLAYER_DB.exists() and path.resolve() == LIVE_BRAINLAYER_DB.resolve():
-        raise ValueError(f"Refusing to sample the live BrainLayer DB: {LIVE_BRAINLAYER_DB}")
+    # A HOME change must not turn the original live database into an allowed snapshot.
+    for live in (LIVE_BRAINLAYER_DB, Path.home() / _LIVE_DB_RELATIVE):
+        if path == live or (path.exists() and live.exists() and path.resolve() == live.resolve()):
+            raise ValueError(f"Refusing to sample the live BrainLayer DB: {live}")
     return path
 
 

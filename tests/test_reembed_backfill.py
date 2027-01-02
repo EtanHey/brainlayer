@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from typer.testing import CliRunner
 
 from brainlayer._helpers import serialize_f32
@@ -189,40 +190,22 @@ def test_run_reembed_backfill_reuses_large_candidate_page_for_encode_batches(tmp
     assert fetch_sizes == [5, 5]
 
 
-def test_write_chunk_embeddings_wraps_batch_in_one_transaction():
+def test_write_chunk_embeddings_wraps_batch_in_one_transaction(tmp_path):
     from brainlayer.reembed_backfill import PendingChunk, write_chunk_embeddings
 
-    class FakeCursor:
-        def __init__(self) -> None:
-            self.statements: list[str] = []
-
-        def execute(self, sql, *_args, **_kwargs):
-            self.statements.append(" ".join(str(sql).split()).upper())
-
-    class FakeConn:
-        def __init__(self) -> None:
-            self.cursor_obj = FakeCursor()
-
-        def cursor(self):
-            return self.cursor_obj
-
-    class FakeStore:
-        def __init__(self) -> None:
-            self.conn = FakeConn()
-
-        def _upsert_chunk_vector(self, cursor, chunk_id, embedding):
-            cursor.execute("INSERT INTO chunk_vectors VALUES (?, ?)", (chunk_id, embedding))
-
-    store = FakeStore()
-    chunks = [PendingChunk(chunk_id="a", content="first"), PendingChunk(chunk_id="b", content="second")]
-
-    written = write_chunk_embeddings(store, chunks, [_embed(1.0), _embed(2.0)])
-
-    assert written == 2
-    assert store.conn.cursor_obj.statements[0] == "BEGIN IMMEDIATE"
-    assert store.conn.cursor_obj.statements[-1] == "COMMIT"
-    assert store.conn.cursor_obj.statements.count("BEGIN IMMEDIATE") == 1
-    assert store.conn.cursor_obj.statements.count("COMMIT") == 1
+    store = VectorStore(tmp_path / "transaction.db")
+    try:
+        chunks = [PendingChunk(chunk_id="a", content="first"), PendingChunk(chunk_id="b", content="second")]
+        for chunk in chunks:
+            _insert_chunk(store, chunk_id=chunk.chunk_id, content=chunk.content)
+        statements = []
+        store.conn.set_exec_trace(lambda _, sql, params: statements.append(sql.strip().upper()) or True)
+        assert write_chunk_embeddings(store, chunks, [_embed(1.0), _embed(2.0)]) == 2
+        assert statements[0] == "BEGIN IMMEDIATE"
+        assert statements[-1] == "COMMIT"
+        assert statements.count("BEGIN IMMEDIATE") == statements.count("COMMIT") == 1
+    finally:
+        store.close()
 
 
 def test_run_reembed_backfill_is_idempotent(tmp_path):
@@ -332,3 +315,274 @@ def test_heavy_ml_mutex_ignores_agent_prompt_text(monkeypatch):
     assert any("embed_backfill.py" in match for match in matches)
     assert any("whisper-server" in match for match in matches)
     assert any("mlx_lm.server" in match for match in matches)
+
+
+def test_cli_preserves_vectors_committed_during_encode(tmp_path, monkeypatch):
+    from brainlayer import reembed_backfill
+    from brainlayer.cli import app
+
+    db = tmp_path / "race.db"
+    writer = VectorStore(db)
+    try:
+        _insert_chunk(writer, chunk_id="n", content="old")
+        cursor = writer.conn.cursor()
+
+        class EditingModel(FakeBatchModel):
+            def encode(self, texts, **kwargs):
+                assert texts == ["old"]
+                with writer.conn:
+                    cursor.execute("UPDATE chunks SET content='new' WHERE id='n'")
+                    writer._upsert_chunk_vector(cursor, "n", _embed(-1.0))
+                return super().encode(texts, **kwargs)
+
+        monkeypatch.setattr(reembed_backfill, "load_embedding_model", lambda _: EditingModel())
+        result = CliRunner().invoke(app, ["reembed-backfill", "--db", str(db), "--skip-heavy-ml-check"])
+        assert result.exit_code == 0, result.exception
+        assert cursor.execute("SELECT content FROM chunks WHERE id='n'").fetchone() == ("new",)
+        assert cursor.execute("SELECT embedding FROM chunk_vectors WHERE chunk_id='n'").fetchone() == (
+            serialize_f32(_embed(-1.0)),
+        )
+        assert cursor.execute("SELECT embedding FROM chunk_vectors_binary WHERE chunk_id='n'").fetchone() == (
+            bytes(128),
+        )
+        assert "Processed: 0" in result.stdout
+        assert "Failed: 0" in result.stdout
+    finally:
+        writer.close()
+
+
+def test_backfill_skips_changed_inactive_and_filled_rows_until_next_run(tmp_path):
+    from brainlayer.reembed_backfill import run_reembed_backfill
+
+    db = tmp_path / "mixed.db"
+    writer = VectorStore(db)
+    try:
+        for name in ("a-edited", "b-archived", "c-filled", "d-control"):
+            _insert_chunk(writer, chunk_id=name, content=name)
+        cursor = writer.conn.cursor()
+
+        class RacingModel(FakeBatchModel):
+            def encode(self, texts, **kwargs):
+                if not self.calls:
+                    with writer.conn:
+                        cursor.execute("UPDATE chunks SET content='changed' WHERE id='a-edited'")
+                        cursor.execute("UPDATE chunks SET archived_at='2026-06-14' WHERE id='b-archived'")
+                        writer._upsert_chunk_vector(cursor, "c-filled", _embed(-1.0))
+                return super().encode(texts, **kwargs)
+
+        model = RacingModel()
+        result = run_reembed_backfill(db_path=db, model=model, candidate_page_size=3)
+        assert model.calls == [["a-edited", "b-archived", "c-filled"], ["d-control"]]
+        assert (result.processed, result.skipped, result.failed, result.after_count) == (1, 3, 0, 1)
+        assert cursor.execute("SELECT embedding FROM chunk_vectors WHERE chunk_id='c-filled'").fetchone() == (
+            serialize_f32(_embed(-1.0)),
+        )
+        retry = FakeBatchModel()
+        result = run_reembed_backfill(db_path=db, model=retry, include_inactive=True)
+        assert retry.calls == [["changed", "b-archived"]]
+        assert (result.processed, result.skipped, result.failed, result.after_count) == (2, 0, 0, 0)
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize(("options", "expected"), [([], ["a", "b", "c", "d"]), (["--limit", "2"], ["a", "b", "c"])])
+def test_cli_attempts_failed_write_once_and_continues(tmp_path, monkeypatch, options, expected):
+    from brainlayer import reembed_backfill
+    from brainlayer.cli import app
+
+    db = tmp_path / "failed.db"
+    store = VectorStore(db)
+    try:
+        for name in "abcd":
+            _insert_chunk(store, chunk_id=name, content=name)
+    finally:
+        store.close()
+
+    class GuardedModel(FakeBatchModel):
+        def encode(self, texts, **kwargs):
+            if len(self.calls) >= 5:
+                raise AssertionError(f"backfill did not end after {self.calls}")
+            return super().encode(texts, **kwargs)
+
+    model = GuardedModel()
+    attempts = []
+    upsert = VectorStore._upsert_chunk_vector
+
+    def write(self, cursor, chunk_id, embedding):
+        attempts.append(chunk_id)
+        if chunk_id == "b":
+            raise ValueError("cannot write b")
+        upsert(self, cursor, chunk_id, embedding)
+
+    monkeypatch.setattr(VectorStore, "_upsert_chunk_vector", write)
+    monkeypatch.setattr(reembed_backfill, "load_embedding_model", lambda _: model)
+    result = CliRunner().invoke(
+        app,
+        ["reembed-backfill", "--db", str(db), "--skip-heavy-ml-check", "--batch-size", "2", *options],
+        catch_exceptions=False,
+    )
+    assert [text for batch in model.calls for text in batch] == expected
+    assert attempts == expected
+    assert result.exit_code == 1
+    assert f"Processed: {len(expected) - 1}" in result.stdout
+    assert f"After unvectored active chunks: {5 - len(expected)}" in result.stdout
+    assert "Failed: 1" in result.stdout
+    assert "rerun" in result.stdout.lower()
+
+
+def test_failed_write_remains_pending_even_if_float_vector_was_inserted(tmp_path, monkeypatch):
+    from brainlayer.reembed_backfill import run_reembed_backfill
+
+    db = tmp_path / "partial.db"
+    store = VectorStore(db)
+    try:
+        _insert_chunk(store, chunk_id="partial", content="retry me")
+    finally:
+        store.close()
+
+    def partial_write(self, cursor, chunk_id, embedding):
+        cursor.execute("INSERT INTO chunk_vectors VALUES (?, ?)", (chunk_id, serialize_f32(embedding)))
+        raise ValueError("binary write failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(VectorStore, "_upsert_chunk_vector", partial_write)
+        result = run_reembed_backfill(db_path=db, model=FakeBatchModel())
+    assert (result.failed, result.after_count) == (1, 1)
+    retry = run_reembed_backfill(db_path=db, model=FakeBatchModel())
+    assert (retry.processed, retry.after_count) == (1, 0)
+
+
+def test_busy_begin_aborts_backfill_without_rolling_back(tmp_path):
+    import apsw
+
+    from brainlayer.reembed_backfill import PendingChunk, write_chunk_embeddings
+
+    store = VectorStore(tmp_path / "busy.db")
+    statements = []
+
+    def busy(cursor, sql, bindings):
+        statements.append(sql)
+        raise apsw.BusyError("writer busy")
+
+    try:
+        store.conn.set_exec_trace(busy)
+        with pytest.raises(apsw.BusyError, match="writer busy"):
+            write_chunk_embeddings(store, [PendingChunk("a", "first")], [_embed(1.0)])
+        assert statements == ["BEGIN IMMEDIATE"]
+    finally:
+        store.conn.set_exec_trace(None)
+        store.close()
+
+
+def test_a_full_store_keeps_its_own_error_and_no_half_batch(tmp_path):
+    import apsw
+
+    from brainlayer.reembed_backfill import PendingChunk, write_chunk_embeddings
+
+    store = VectorStore(tmp_path / "full.db")
+    try:
+        for name in "ab":
+            _insert_chunk(store, chunk_id=name, content=name)
+        pages = store.conn.execute("PRAGMA page_count").fetchone()[0]
+        store.conn.execute(f"PRAGMA max_page_count = {pages}").fetchall()
+        failed: set[str] = set()
+        # sqlite-vec words the full store its own way; a failed rollback must not replace that.
+        with pytest.raises(apsw.Error, match="Could not insert a new vector chunk"):
+            write_chunk_embeddings(
+                store, [PendingChunk("a", "a"), PendingChunk("b", "b")], [_embed(1.0), _embed(2.0)], failed_ids=failed
+            )
+        assert failed == set()
+        assert not store.conn.in_transaction
+        assert store.conn.execute("SELECT count(*) FROM chunk_vectors_rowids").fetchone()[0] == 0
+    finally:
+        store.close()
+
+
+def test_a_store_that_refuses_every_note_stops_the_run(tmp_path, monkeypatch):
+    from brainlayer import reembed_backfill
+
+    db = tmp_path / "refuses.db"
+    store = VectorStore(db)
+    try:
+        for number in range(12):
+            _insert_chunk(store, chunk_id=f"note-{number:02}")
+    finally:
+        store.close()
+
+    def refuse(self, cursor, chunk_id, embedding):
+        raise ValueError("no")
+
+    monkeypatch.setattr(VectorStore, "_upsert_chunk_vector", refuse)
+    monkeypatch.setattr(reembed_backfill, "MAX_FAILED_IN_A_ROW", 4)
+    for limit in (None, 2):
+        model = FakeBatchModel()
+        result = reembed_backfill.run_reembed_backfill(db_path=db, model=model, batch_size=2, limit=limit)
+        assert sum(len(batch) for batch in model.calls) == 4
+        assert (result.processed, result.failed, result.after_count) == (0, 4, 12)
+
+
+def test_failures_in_a_row_are_counted_across_batches_with_a_success(tmp_path, monkeypatch):
+    from brainlayer import reembed_backfill
+
+    db = tmp_path / "mixed.db"
+    store = VectorStore(db)
+    try:
+        for number in range(8):
+            _insert_chunk(store, chunk_id=f"note-{number}")
+    finally:
+        store.close()
+    upsert = VectorStore._upsert_chunk_vector
+
+    def refuse_four(self, cursor, chunk_id, embedding):
+        if chunk_id in {"note-1", "note-2", "note-3", "note-4"}:
+            raise ValueError("no")
+        upsert(self, cursor, chunk_id, embedding)
+
+    monkeypatch.setattr(VectorStore, "_upsert_chunk_vector", refuse_four)
+    monkeypatch.setattr(reembed_backfill, "MAX_FAILED_IN_A_ROW", 4)
+    model = FakeBatchModel()
+    result = reembed_backfill.run_reembed_backfill(db_path=db, model=model, batch_size=2)
+    # The batch that reaches the limit keeps its own good write; the next one is never tried.
+    assert sum(len(batch) for batch in model.calls) == 6
+    assert (result.processed, result.failed, result.after_count) == (2, 4, 6)
+
+
+@pytest.mark.parametrize("returned", [1, 3])
+def test_a_batch_with_the_wrong_number_of_vectors_writes_none(tmp_path, returned):
+    from brainlayer.reembed_backfill import PendingChunk, write_chunk_embeddings
+
+    store = VectorStore(tmp_path / "count.db")
+    try:
+        for name in "ab":
+            _insert_chunk(store, chunk_id=name, content=name)
+        failed: set[str] = set()
+        vectors = [_embed(float(number + 1)) for number in range(returned)]
+        written = write_chunk_embeddings(
+            store, [PendingChunk("a", "a"), PendingChunk("b", "b")], vectors, failed_ids=failed
+        )
+        assert (written, failed) == (0, {"a", "b"})
+    finally:
+        store.close()
+
+
+def test_a_failure_after_both_inserts_leaves_neither(tmp_path, monkeypatch):
+    from brainlayer.reembed_backfill import PendingChunk, write_chunk_embeddings
+
+    store = VectorStore(tmp_path / "both.db")
+    upsert = VectorStore._upsert_chunk_vector
+
+    def fail_late(self, cursor, chunk_id, embedding):
+        upsert(self, cursor, chunk_id, embedding)
+        if chunk_id == "a":
+            raise ValueError("late")
+
+    monkeypatch.setattr(VectorStore, "_upsert_chunk_vector", fail_late)
+    try:
+        for name in "ab":
+            _insert_chunk(store, chunk_id=name, content=name)
+        chunks = [PendingChunk("a", "a"), PendingChunk("b", "b")]
+        assert write_chunk_embeddings(store, chunks, [_embed(1.0), _embed(2.0)]) == 1
+        for table in ("chunk_vectors", "chunk_vectors_binary"):
+            assert store.conn.execute(f"SELECT chunk_id FROM {table}").fetchall() == [("b",)]
+    finally:
+        store.close()

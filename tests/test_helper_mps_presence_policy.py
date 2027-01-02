@@ -24,6 +24,11 @@ from brainlayer.brainbar_hybrid_helper import (
 from tests.test_embed_service import FakeModel
 
 
+@pytest.fixture(autouse=True)
+def _clear_rerank_switch(monkeypatch):
+    monkeypatch.delenv("BRAINLAYER_RERANK", raising=False)
+
+
 class Clock:
     def __init__(self):
         self.now = 1000.0
@@ -299,7 +304,7 @@ def test_away_release_runs_between_continuous_requests_through_the_real_serve_lo
     unloads_during_request = []
 
     class Model(FakeModel):
-        def embed_texts(self, texts, batch_size=64):
+        def embed_texts(self, texts, batch_size=64, *, between_steps=None):
             in_request.set()
             try:
                 return super().embed_texts(texts, batch_size)
@@ -380,7 +385,7 @@ def test_away_release_runs_between_continuous_requests_through_the_real_serve_lo
         assert active.unloads == 1
         assert unloads_during_request == [False], "never released while a request holds the embedder"
         status = call({"method": "status"})
-        assert status == {"ok": True, "ready": True}
+        assert status == {"ok": True, "ready": True, "rerank": {"state": "absent"}}
         assert reads == [5, 3600], "requests read only the cached presence, never the system probe"
     finally:
         helper.stop()

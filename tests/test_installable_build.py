@@ -801,14 +801,18 @@ from pathlib import Path
 import sys
 for line in sys.stdin:
     request = json.loads(line)
-    if request.get("id") == 1:
+    if request.get("id") == 1 and request.get("method") == "initialize":
         print(json.dumps({{"jsonrpc": "2.0", "id": 1, "result": {{"protocolVersion": "2025-06-18"}}}}), flush=True)
-    elif request.get("id") == 2:
+    elif "id" not in request and request.get("method") == "notifications/initialized":
+        continue
+    elif request.get("id") == 2 and request.get("method") == "tools/list":
         print(json.dumps({{"jsonrpc": "2.0", "id": 2, "result": {{"tools": [{{"name": "brain_recall"}}]}}}}), flush=True)
     elif request.get("id") == 3 and request.get("method") == "tools/call":
         assert request.get("params") == {{"name": "brain_recall", "arguments": {{"mode": "stats"}}}}
         Path({str(call_marker)!r}).write_text("seen")
         print(json.dumps({{"jsonrpc": "2.0", "id": 3, "result": {{"content": [{{"type": "text", "text": "expanded"}}]}}}}), flush=True)
+    else:
+        raise SystemExit("unexpected MCP request")
 """,
         encoding="utf-8",
     )
@@ -829,14 +833,14 @@ import select
 import sys
 
 initialize = json.loads(sys.stdin.readline())
-if initialize.get("id") != 1 or select.select([sys.stdin], [], [], 0)[0]:
+if initialize.get("id") != 1 or initialize.get("method") != "initialize" or select.select([sys.stdin], [], [], 0)[0]:
     raise SystemExit(12)
 print(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18"}}), flush=True)
 initialized = json.loads(sys.stdin.readline())
-if initialized.get("method") != "notifications/initialized":
+if "id" in initialized or initialized.get("method") != "notifications/initialized":
     raise SystemExit(13)
 tools = json.loads(sys.stdin.readline())
-if tools.get("id") != 2:
+if tools.get("id") != 2 or tools.get("method") != "tools/list":
     raise SystemExit(14)
 print(json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"tools": [{"name": "brain_recall"}]}}), flush=True)
 call = json.loads(sys.stdin.readline())
@@ -1294,41 +1298,57 @@ def test_drain_module_supports_python_m_execution() -> None:
     assert "raise SystemExit(main())" in content
 
 
-def test_launchd_installer_preflights_all_before_loading_without_google_key(tmp_path: Path) -> None:
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    launchctl_log = tmp_path / "launchctl.log"
-    fake_launchctl = fake_bin / "launchctl"
-    fake_launchctl.write_text(
-        "\n".join(_fake_launchctl_lines()),
-        encoding="utf-8",
+@pytest.mark.parametrize("key_present", [False, True])
+def test_launchd_all_replaces_flagged_hotlane_with_or_without_google_key(tmp_path: Path, monkeypatch, key_present):
+    for key in ("GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    fixture = _build_keg_with_checkout_decoys(tmp_path)
+    # The runner reads the second line well, a shell does not.
+    settings = "BRAINLAYER_SYSTEM_ENABLED=1\nBRAINLAYER_TEST_NOTE=it's\n" + (
+        "GOOGLE_API_KEY=test-key\n" if key_present else ""
     )
-    fake_launchctl.chmod(0o755)
-    env_file = tmp_path / "brainlayer.env"
-    env_file.write_text("BRAINLAYER_ENRICH_ENABLED=1\n", encoding="utf-8")
-    env_file.chmod(0o600)
-    home = tmp_path / "home"
-    home.mkdir()
+    fixture["env_file"].write_text(settings)
+    hotlane = fixture["home"] / "Library/LaunchAgents/com.brainlayer.hotlane-brainbar.plist"
+    hotlane.parent.mkdir(parents=True)
+    flag = "BRAINLAYER_REQUIRE_GOOGLE_API_KEY"
+    hotlane.write_bytes(plistlib.dumps({"Label": hotlane.stem, "EnvironmentVariables": {flag: "1"}}))
 
-    result = subprocess.run(
-        [str(REPO_ROOT / "scripts" / "launchd" / "install.sh"), "all"],
-        env={
-            **os.environ,
-            "PATH": f"{fake_bin}:{os.environ['PATH']}",
-            "HOME": str(home),
-            "BRAINLAYER_BIN": sys.executable,
-            "PYTHON_BIN": sys.executable,
-            "BRAINLAYER_ENV_FILE": str(env_file),
-            "FAKE_LAUNCHCTL_LOG": str(launchctl_log),
-        },
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
+    result = _run_keg_installer(fixture, "all", tmp_path)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert fixture["env_file"].read_text() == settings
+    commands = (tmp_path / "launchctl.log").read_text().splitlines()
+    jobs = [Path(line.split(" ", 2)[2]).stem for line in commands if line.startswith("bootstrap ")]
+    expected = (
+        "index t3-ingest t3-audit drain watch hotlane-brainbar decay wal-checkpoint repair-fts backup-daily "
+        "jsonl-backup maintenance-nightly maintenance-weekly health-check log-cap observability p0-counter "
+        "tier0-watchdog throughput-watchdog"
+    ).split()
+    assert jobs == [f"com.brainlayer.{name}" for name in expected] + ["com.etanhey.brainlayer-fleet-watchdog"]
+    rendered = plistlib.loads(hotlane.read_bytes())
+    assert flag not in rendered["EnvironmentVariables"]
+    subprocess.run(
+        [rendered["ProgramArguments"][0], "/usr/bin/true"],
+        env={**rendered["EnvironmentVariables"], "HOME": str(fixture["home"])},
+        check=True,
+        timeout=5,
     )
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_launchd_all_stops_before_loading_without_settings(tmp_path: Path, unreadable) -> None:
+    fixture = _build_keg_with_checkout_decoys(tmp_path)
+    if unreadable:
+        fixture["env_file"].chmod(0)
+    else:
+        fixture["env_file"] = tmp_path / "missing.env"
+    result = _run_keg_installer(fixture, "all", tmp_path)
 
     assert result.returncode != 0
-    assert "did not provide GOOGLE_API_KEY" in result.stdout
+    assert ("config file cannot be read" if unreadable else "config file not found") in result.stdout
+    assert unreadable or "brainlayer setup" in result.stdout
+    launchctl_log = tmp_path / "launchctl.log"
+    home = fixture["home"]
     assert launchctl_log.read_text().splitlines() == [
         f"print gui/{os.getuid()}/com.brainlayer.enrichment",
         f"print gui/{os.getuid()}/com.brainlayer.enrich",
@@ -2532,6 +2552,66 @@ def test_launchd_installer_accepts_supervisor_reload_for_healed_service(tmp_path
     assert "reloaded before the unload poll" in result.stderr
     commands = launchctl_log.read_text(encoding="utf-8").splitlines()
     assert not any(command.startswith("bootstrap ") for command in commands)
+
+
+@pytest.mark.parametrize("long_answer", ["initial", "reloaded"])
+def test_load_reads_a_long_launchctl_answer_to_its_end(tmp_path: Path, long_answer: str) -> None:
+    """awk stops at the pid; under pipefail the rest of the answer then ended the installer."""
+    launchd_dir = tmp_path / "site-packages" / "brainlayer" / "launchd"
+    _copy_packaged_launchd(launchd_dir)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    state = tmp_path / "launchctl.state"
+    state.write_text("initial\n", encoding="utf-8")
+    more = tmp_path / "more-lines"
+    more.write_text(("x" * 79 + "\n") * 2500, encoding="utf-8")
+    fake_launchctl = fake_bin / "launchctl"
+    fake_launchctl.write_text(
+        """#!/usr/bin/env bash
+state="$(cat "$FAKE_LAUNCHCTL_STATE")"
+case "$1" in
+  bootout) echo reloaded > "$FAKE_LAUNCHCTL_STATE" ;;
+  bootstrap) exit 5 ;;
+  print)
+    [ "$state" = initial ] && pid=5151 || pid=5152
+    printf '%s\\n' "state = running" "pid = $pid"
+    [ "$state" != "$LONG_ANSWER" ] || cat "$FAKE_MORE_LINES"
+    ;;
+esac
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_launchctl.chmod(0o755)
+    home = tmp_path / "home"
+    plist = home / "Library" / "LaunchAgents" / "com.brainlayer.watch.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_bytes(plistlib.dumps({"Label": "com.brainlayer.watch"}))
+    Path(f"{plist}.reload-pending").touch()
+
+    result = subprocess.run(
+        [str(launchd_dir / "install.sh"), "load", "watch"],
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "HOME": str(home),
+            "BRAINLAYER_BIN": sys.executable,
+            "PYTHON_BIN": sys.executable,
+            "BRAINLAYER_LAUNCHD_UNLOAD_ATTEMPTS": "1",
+            "BRAINLAYER_LAUNCHD_UNLOAD_INTERVAL": "0",
+            "FAKE_LAUNCHCTL_STATE": str(state),
+            "FAKE_MORE_LINES": str(more),
+            "LONG_ANSWER": long_answer,
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, (result.returncode, result.stdout + result.stderr)
+    assert "reloaded before the unload poll" in result.stderr
+    assert "Loaded: com.brainlayer.watch" in result.stdout
 
 
 def test_hotlane_installer_rejects_pid_change_after_failed_bootout(tmp_path: Path) -> None:

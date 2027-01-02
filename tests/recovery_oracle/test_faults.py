@@ -5,6 +5,7 @@ import json
 import pytest
 
 from scripts import hotlane_brainbar_daemon as hotlane
+from tests._clock import patch_clock
 
 from .faults import catch_up, cut_worker, index_batch
 
@@ -113,7 +114,7 @@ def test_catch_up_slow_final_iteration(monkeypatch, converges):
         state.checked = True
 
     world = SimpleNamespace(drain=drain, hotlane=lambda: None, assert_roundtrip=roundtrip)
-    monkeypatch.setattr(faults.time, "monotonic", lambda: clock.now)
+    patch_clock(monkeypatch, faults, monotonic=lambda: clock.now)
     monkeypatch.setattr(faults, "backlog", lambda _: (state.pending, state.pending))
     if converges:
         metrics = catch_up(world, timeout=5)

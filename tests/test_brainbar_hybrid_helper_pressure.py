@@ -1,11 +1,13 @@
 """Keep-warm and targeted recovery regressions for the 22 Nov swap incident."""
 
 import threading
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 
 from brainlayer.brainbar_hybrid_helper import HybridSearchHelper
+from tests._clock import patch_clock
 
 
 @pytest.fixture(autouse=True)
@@ -124,7 +126,7 @@ def test_two_overruns_back_off_across_respawns_and_success_resets(tmp_path, monk
     import brainlayer.brainbar_hybrid_helper as module
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    monkeypatch.setattr(module.time, "monotonic", lambda: 1000.0)
+    patch_clock(monkeypatch, module, monotonic=lambda: 1000.0)
 
     class ExpiredTimer:
         daemon = True
@@ -161,7 +163,7 @@ def test_two_overruns_back_off_across_respawns_and_success_resets(tmp_path, monk
     replacement._handle_request = lambda _: {"ok": True}
     assert replacement._dispatch_with_deadline({"method": "status"}) == {"ok": True}
     # A successful tick after cooldown clears the persisted streak.
-    monkeypatch.setattr(module.time, "monotonic", lambda: 1301.0)
+    patch_clock(monkeypatch, module, monotonic=lambda: 1301.0)
     monkeypatch.setattr(ExpiredTimer, "start", lambda _: None)
     replacement._keep_warm_tick = lambda: None
     replacement._keep_warm_if_due()
@@ -169,11 +171,10 @@ def test_two_overruns_back_off_across_respawns_and_success_resets(tmp_path, monk
 
 
 def test_vector_sample_reads_real_vec0_embedding_by_primary_key(tmp_path):
-    import sqlite3
-
+    import apsw
     import sqlite_vec
 
-    with sqlite3.connect(":memory:") as conn:
+    with closing(apsw.Connection(":memory:")) as conn:  # the helper's own library: see test_source_class_migration
         conn.enable_load_extension(True)
         sqlite_vec.load(conn)
         conn.execute(

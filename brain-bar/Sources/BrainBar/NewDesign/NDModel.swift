@@ -317,11 +317,16 @@ extension NDModel {
         return false
     }
 
+    /// What being signed out explains. Files in no backup are not among it: `transcripts` then has its own row.
+    static func driveSignedOutConcerns(_ c: BrainBarMenuCapture) -> Set<String> {
+        Set(["drive_auth", "backup_offsite"] + (BrainBarMenuPresenter.Say.gaps(c).isEmpty ? ["transcripts"] : []))
+    }
+
     /// The rows a Needs-you row concerns, by the registry id of its title.
     static func concerns(title: String, thing: Thing?, _ c: BrainBarMenuCapture) -> Set<String> {
         let id = BrainBarMenuPresenter.entry(for: title, c)?.0.id ?? ""
         switch id {
-        case "S13", "S13.missing": return ["drive_auth", "backup_offsite", "transcripts"]
+        case "S13", "S13.missing": return driveSignedOutConcerns(c)
         case "S19": return ["integrity"]
         case "F07": return ["embedding"]
         case "S07": return ["backup_local"]
@@ -333,7 +338,7 @@ extension NDModel {
         case "B3", "B4": return ["search"]
         case "C1.local", "C4.local": return ["backup_local"]
         case "C1.drive", "C4.drive": return ["backup_offsite"]
-        case "C1.conversations", "C4.conversations": return ["transcripts"]
+        case "C1.conversations", "C1.none", "C2.missing", "C2.unconfirmed", "C4.conversations": return ["transcripts"]
         case "C7", "C8": return ["disk"]
         case "D2": return ["monitor"]
         case "S06":

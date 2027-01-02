@@ -13,6 +13,7 @@ from rich.table import Table
 
 from .paths import get_db_path
 from .runtime_store import ReadonlyStore
+from .sqlite_uri import readonly_uri
 
 console = Console()
 
@@ -42,7 +43,7 @@ def _has_readonly_schema(db_path: Path) -> bool:
 
     required_tables = {"chunks", "schema_migrations", "chunk_vectors", "chunks_fts"}
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(readonly_uri(db_path), uri=True)
         try:
             rows = conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").fetchall()
             existing_tables = {row[0] for row in rows}
@@ -184,23 +185,13 @@ def stats_command() -> None:
 
 
 def migrate_command(sqlite_path: Path) -> None:
-    """Migrate from ChromaDB to an explicit offline sqlite-vec copy."""
+    """Migrate from ChromaDB to an unused offline database path."""
     try:
-        from .migrate import migrate_from_chromadb
-        from .runtime_store import resolve_offline_database_path
+        from .migrate import migrate_from_chromadb, report_partial_database, unused_migration_target
 
         rprint("[bold blue]זיכרון[/] - Migration Tool\n")
 
-        sqlite_path = resolve_offline_database_path(sqlite_path)
-
-        if sqlite_path.exists():
-            response = typer.confirm("sqlite-vec database already exists. Overwrite?")
-            if not response:
-                rprint("Migration cancelled")
-                return
-            sqlite_path.unlink()
-            for suffix in ("-shm", "-wal"):
-                sqlite_path.with_name(sqlite_path.name + suffix).unlink(missing_ok=True)
+        sqlite_path = unused_migration_target(sqlite_path)
 
         with console.status("[bold green]Migrating data..."):
             success = migrate_from_chromadb(sqlite_path)
@@ -210,8 +201,11 @@ def migrate_command(sqlite_path: Path) -> None:
             rprint("You can now use direct SQLite search.")
         else:
             rprint("[bold red]✗[/] Migration failed or skipped")
+            report_partial_database(sqlite_path)
             raise typer.Exit(1)
 
+    except typer.Exit:
+        raise
     except Exception as e:
         rprint(f"[bold red]Error:[/] {e}")
         raise typer.Exit(1)

@@ -216,6 +216,12 @@ struct NDBackupsPage: View {
         return words
     }
 
+    /// A lane whose log could not be read: the legend gains its own row for it.
+    static func hasUnreadRecord(_ history: NDBackupHistory) -> Bool {
+        guard case let .read(lanes) = history else { return true }
+        return [lanes.local, lanes.drive, lanes.conversations, lanes.integrity].contains { $0 == nil }
+    }
+
     /// "a copy older than this line is late": one line through every lane, at the amber threshold.
     private var limitLine: some View {
         GeometryReader { geo in
@@ -493,9 +499,14 @@ struct NDJobsPage: View {
     static let nameColumn: CGFloat = 220
     static let valueColumn: CGFloat = 84
     static let nextColumn: CGFloat = 102
+
+    static func headerItem(_ items: [NDR1.Item]) -> NDR1.Item? {
+        items.first { item in ["nightly", "weekly"].contains { item.id == $0 || item.concerns.contains($0) } }
+    }
+
     var body: some View {
         let r1 = store.r1
-        let fault = r1.items.first { item in ["nightly", "weekly"].contains { item.id == $0 || item.concerns.contains($0) } }
+        let fault = Self.headerItem(r1.items)
         let lanes = lanes(store.model)
         let heads = [(Say.lastRun, Self.valueColumn), (Say.nextRunHead, Self.nextColumn)]
         VStack(alignment: .leading, spacing: 0) {

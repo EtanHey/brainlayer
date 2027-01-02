@@ -24,8 +24,6 @@ from .embeddings import embedding_input, get_embedding_model
 from .runtime_store import OfflineMigrator, ReadonlyStore, resolve_offline_database_path
 from .vector_repair import embed_each, matches_model
 
-logger = logging.getLogger(__name__)
-
 # Paths
 CHROMADB_PATH = Path.home() / ".local" / "share" / "brainlayer" / "chromadb.backup"
 
@@ -173,34 +171,46 @@ def migrate_from_chromadb(sqlite_path: Path) -> bool:
         return True
 
     except Exception as e:
-        logger.error(f"Migration failed: {e}")
-        print(f"Migration failed: {e}")
+        print(f"Migration failed: {e}", file=sys.stderr)
         return False
+
+
+def unused_migration_target(path: Path) -> Path:
+    """Require a fresh offline destination before either CLI starts importing."""
+    target = resolve_offline_database_path(path)
+    for candidate in (
+        path.expanduser(),
+        target,
+        target.with_name(target.name + "-shm"),
+        target.with_name(target.name + "-wal"),
+        target.with_name(target.name + "-journal"),
+    ):
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
+            continue
+        raise FileExistsError(f"{candidate} already exists. Choose an unused offline database path.")
+    return target
+
+
+def report_partial_database(path: Path) -> None:
+    if path.exists():
+        print(f"A partial database may remain at {path}. Choose another unused offline database path.")
 
 
 def main():
     """Main migration entry point."""
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("sqlite_path", type=Path, help="Explicit offline sqlite-vec copy target")
+    parser.add_argument("sqlite_path", type=Path, help="Unused offline sqlite-vec database path")
     args = parser.parse_args()
-    sqlite_path = resolve_offline_database_path(args.sqlite_path)
+    try:
+        sqlite_path = unused_migration_target(args.sqlite_path)
+    except (FileExistsError, PermissionError) as error:
+        parser.exit(1, f"{error}\n")
 
     print("זיכרון - Migration Tool")
     print("=" * 50)
-
-    if sqlite_path.exists():
-        response = input(f"sqlite-vec database already exists at {sqlite_path}. Overwrite? (y/N): ")
-        if response.lower() != "y":
-            print("Migration cancelled")
-            return
-
-        # Remove existing database and WAL/SHM files
-        sqlite_path.unlink()
-        for suffix in ["-shm", "-wal"]:
-            p = sqlite_path.parent / (sqlite_path.name + suffix)
-            if p.exists():
-                p.unlink()
 
     success = migrate_from_chromadb(sqlite_path)
 
@@ -210,6 +220,7 @@ def main():
         print("  brainlayer search 'your query'")
     else:
         print("\nMigration failed or skipped")
+        report_partial_database(sqlite_path)
         sys.exit(1)
 
 

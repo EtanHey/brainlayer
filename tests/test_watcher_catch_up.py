@@ -205,7 +205,7 @@ def test_a_failing_write_path_takes_no_catch_up_rounds_and_never_reads_as_catchi
         clock[0] += 30
         health = json.loads((tmp_path / "watcher-health.json").read_text())
         assert watcher._catch_up_rounds == 0
-        assert watcher.indexer.retained_failed_input_count() <= 4 * 100  # one slice a poll, as on main
+        assert watcher.indexer.retained_failed_input_count() == 100  # no read-ahead past the failed slice
         # bytes_behind is CONFIRMED progress: nothing was confirmed, so the whole file is behind
         assert health["catch_up"]["bytes_behind"] == big.stat().st_size
         states.append(health["catch_up"]["state"])
@@ -248,7 +248,8 @@ def test_an_archive_whose_decoder_reads_ahead_with_nothing_confirmed_is_a_stall(
         watch_roots=[WatchRoot("codex", tmp_path / "sessions")],
         registry_path=tmp_path / "offsets.json",
         on_flush=always_fails,
-        batch_size=10,
+        # Let the decoder advance for a second poll before the first failed flush.
+        batch_size=15,
         flush_interval_ms=360000,
         max_lines_per_file=10,
         health_path=tmp_path / "watcher-health.json",
@@ -287,13 +288,455 @@ def test_a_lag_that_falls_only_because_the_file_shrank_is_not_catching_up():
     assert states[-1] == "stalled"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="PRE-EXISTING on main 4923d5a8 (same size - decoded offset subtraction): an archive whose "
-    "decoded offset passes its compressed size reports lag 0 while nothing is confirmed. Follow-up "
-    "(Fri 20 Nov): archive lag must be measured in confirmed decoded bytes vs decoded size, or flagged "
-    "unmeasurable. CodeRabbit residual on #1827.",
-)
+@pytest.fixture(autouse=True)
+def synthetic_account(isolate_brainlayer_runtime_paths, monkeypatch, tmp_path):
+    from brainlayer import chunk_origin_wipe
+
+    home = tmp_path / "account"
+    monkeypatch.setattr(chunk_origin_wipe, "account_home", lambda: home)
+    monkeypatch.setattr(chunk_origin_wipe, "live_canonical_db_path", lambda: home / "canonical.db")
+
+
+@pytest.mark.parametrize("count,size", [(1, 8 * 1024 * 1024), (1500, 4096)], ids=["mid-record", "boundary"])
+def test_stopped_archive_alarms_and_recovers(tmp_path, monkeypatch, compress, count, size):
+    import base64
+    import random
+
+    from brainlayer import codex_zst
+    from tests.test_codex_zst_watcher import watcher
+
+    def record(seed):
+        text = base64.b64encode(random.Random(seed).randbytes(size * 3 // 4)).decode()
+        return rollout(text).splitlines(keepends=True)[1]
+
+    archive = compress("stopped.jsonl.zst", rollout() + b"".join(record(i) for i in range(count)))
+    logical = str(archive.with_suffix(""))
+    physical_size = archive.stat().st_size
+    assert physical_size > 1024 * 1024
+    w, _ = watcher(tmp_path, monkeypatch, max_lines=1000)
+    w.health_path = tmp_path / "health.json"
+    now = 0
+    w.coverage_watchdog = CoverageWatchdog(now_fn=lambda: now)
+    try:
+        w.poll_once()
+        now = 30
+        w.poll_once()
+        tailer = w._tailers[logical]
+        assert tailer.offset == w.registry.get(logical)[0]
+        assert tailer.offset + len(tailer._buffer) == 2 * 1024 * 1024
+        assert len(tailer._buffer) > 1024 * 1024 if count == 1 else len(tailer._buffer) < 4096
+        assert w._offset_lags([logical]) == w._offset_lags([logical]) == {logical: 0}
+        with monkeypatch.context() as pause:
+            pause.setattr(codex_zst, "queue_has_capacity", lambda: False)
+            for now in range(60, 361, 30):
+                w.poll_once()
+                health = json.loads(w.health_path.read_text())
+                if now == 60:
+                    assert "offset_lag" not in health["alert_reasons"]
+            assert "offset_lag" in health["alert_reasons"], (
+                health["catch_up"]["state"],
+                health["catch_up"]["bytes_behind"],
+            )
+            assert health["catch_up"]["bytes_behind"] == physical_size
+        now = 390
+        w.poll_once()
+        health = json.loads(w.health_path.read_text())
+        assert tailer.offset + len(tailer._buffer) == 3 * 1024 * 1024
+        assert "offset_lag" not in health["alert_reasons"]
+        assert health["catch_up"]["bytes_behind"] == 0
+    finally:
+        w.stop()
+
+
+@pytest.mark.parametrize("neighbor", ["archive", "plain"])
+def test_large_archive_with_neighbor_keeps_moving(tmp_path, monkeypatch, compress, neighbor):
+    from tests.test_codex_zst_watcher import watcher
+
+    archive = compress("large.jsonl.zst", rollout("x" * (12 * 1024 * 1024)))
+    if neighbor == "archive":
+        compress("other.jsonl.zst", rollout("y" * (3 * 1024 * 1024)))
+    else:
+        (tmp_path / "plain.jsonl").write_bytes(rollout())
+    w, entries = watcher(tmp_path, monkeypatch)
+    w.health_path = tmp_path / "health.json"
+    now = 0
+    w.coverage_watchdog = CoverageWatchdog(now_fn=lambda: now)
+    try:
+        for now in range(0, 480, 30):
+            w.poll_once()
+            health = json.loads(w.health_path.read_text())
+            assert "offset_lag" not in health["alert_reasons"]
+            assert health["catch_up"]["bytes_behind"] == 0
+            if now == 330:
+                assert health["catch_up"]["files_behind"] >= 1
+        assert w._archive_complete(str(archive.with_suffix("")))
+        assert len(entries) == 2 and health["catch_up"]["files_behind"] == 0
+    finally:
+        w.stop()
+
+
+@pytest.mark.parametrize("reason", ["full", "unreadable"])
+def test_archive_refused_before_first_read_alarms_and_recovers(tmp_path, monkeypatch, compress, reason):
+    import base64
+    import random
+    from types import SimpleNamespace
+
+    from brainlayer import codex_zst
+    from tests.test_codex_zst_watcher import watcher
+
+    text = base64.b64encode(random.Random(17).randbytes(1200 * 1024)).decode()
+    archive = compress("waiting.jsonl.zst", rollout(text))
+    logical = str(archive.with_suffix(""))
+    size = archive.stat().st_size
+    assert size > 1024 * 1024
+    w, _ = watcher(tmp_path, monkeypatch)
+    w.health_path = tmp_path / "health.json"
+    now = 0
+    w.coverage_watchdog = CoverageWatchdog(now_fn=lambda: now)
+    try:
+        with monkeypatch.context() as pause:
+            if reason == "full":
+                pause.setattr(codex_zst, "queue_has_capacity", lambda: False)
+            else:
+
+                def denied(path):
+                    assert path == tmp_path / "queue"
+                    raise PermissionError("synthetic queue is unreadable")
+
+                pause.setattr(codex_zst, "os", SimpleNamespace(**(vars(codex_zst.os) | {"scandir": denied})))
+
+            for now in range(0, 331, 30):
+                w.poll_once()
+                health = json.loads(w.health_path.read_text())
+                assert logical not in w._tailers
+                if now < 300:
+                    assert "offset_lag" not in health["alert_reasons"]
+            assert "offset_lag" in health["alert_reasons"]
+            assert health["max_offset_lag_bytes"] == health["catch_up"]["bytes_behind"] == size
+        now = 360
+        w.poll_once()
+        health = json.loads(w.health_path.read_text())
+        assert w._tailers[logical].decoder.position > 0
+        assert "offset_lag" not in health["alert_reasons"]
+        assert health["catch_up"]["bytes_behind"] == 0
+    finally:
+        w.stop()
+
+
+@pytest.mark.parametrize("cap,budget", [(1, 8192), (2, 4096)], ids=["files", "bytes"])
+def test_unopened_archive_waiting_for_budget_does_not_alarm(tmp_path, monkeypatch, compress, cap, budget):
+    from tests.test_codex_zst_watcher import watcher
+
+    compress("active.jsonl.zst", rollout("a" * (32 * 4096)))
+    w, _ = watcher(tmp_path, monkeypatch, cap=cap, budget=budget)
+    w.health_path = tmp_path / "health.json"
+    now = 0
+    w.coverage_watchdog = CoverageWatchdog(now_fn=lambda: now, lag_threshold_bytes=1)
+    try:
+        monkeypatch.setattr(w, "max_read_bytes_per_file", 4096)
+        w.poll_once()
+        waiting = compress("waiting.jsonl.zst", rollout())
+        logical = str(waiting.with_suffix(""))
+        for now in range(30, 391, 30):
+            w.poll_once()
+            assert logical not in w._tailers
+            assert w._offset_lags([logical]) == {logical: 0}
+            assert "offset_lag" not in json.loads(w.health_path.read_text())["alert_reasons"]
+    finally:
+        w.stop()
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["free-after-refusal", "yes-then-no"])
+def test_shared_queue_capacity_prevents_archive_lag(tmp_path, monkeypatch, compress, mixed):
+    import base64
+    import random
+
+    from tests.test_codex_zst_watcher import watcher
+
+    compress("active.jsonl.zst", rollout("a" * (64 * 4096)))
+    w, _ = watcher(tmp_path, monkeypatch, cap=2 if mixed else 1, budget=8192 if mixed else 4096)
+    monkeypatch.setattr(w, "max_read_bytes_per_file", 4096)
+    w.health_path = tmp_path / "health.json"
+    now = 0
+    w.coverage_watchdog = CoverageWatchdog(now_fn=lambda: now)
+    answers = []
+
+    def capacity():
+        # The active decoder goes first. Never admit the waiting archive.
+        available = not answers and now < 480 and (mixed or now != 30)
+        answers.append(available)
+        return available
+
+    def poll(expected):
+        answers.clear()
+        w.poll_once()
+        assert answers == expected
+        return "offset_lag" in json.loads(w.health_path.read_text())["alert_reasons"]
+
+    monkeypatch.setattr("brainlayer.codex_zst.queue_has_capacity", capacity)
+    try:
+        assert not poll([True])
+        text = base64.b64encode(random.Random(17).randbytes(1200 * 1024)).decode()
+        waiting = compress("waiting.jsonl.zst", rollout(text))
+        logical = str(waiting.with_suffix(""))
+        assert waiting.stat().st_size > 1024 * 1024
+        alerts = []
+        for now in range(30, 451, 30):
+            expected = [True, False] if mixed else ([False, False] if now == 30 else [True])
+            if poll(expected):
+                alerts.append(now)
+            assert logical not in w._tailers
+        assert alerts == []
+        assert w._offset_lags([logical]) == {logical: 0}
+
+        # Capacity in a previous poll must not suppress a fresh sustained refusal.
+        for now in range(480, 811, 30):
+            if poll([False, False]):
+                alerts.append(now)
+        assert alerts == [780, 810]
+        assert w._offset_lags([logical]) == {logical: waiting.stat().st_size}
+    finally:
+        w.stop()
+
+
+@pytest.mark.parametrize("change", ["same", "replaced", "absent"])
+def test_no_queue_checks_keep_refusal_only_for_same_archive(tmp_path, monkeypatch, compress, change):
+    from tests.test_codex_zst_watcher import watcher
+
+    compress("active.jsonl.zst", rollout("a" * (16 * 4096)))
+    w, _ = watcher(tmp_path, monkeypatch, budget=4096)
+    try:
+        w.poll_once()
+        archive = compress("waiting.jsonl.zst", rollout())
+        logical = str(archive.with_suffix(""))
+        with monkeypatch.context() as pause:
+            pause.setattr("brainlayer.codex_zst.queue_has_capacity", lambda: False)
+            w.poll_once()
+        assert w._offset_lags([logical]) == {logical: archive.stat().st_size}
+        # With no budget nobody observes the shared queue, so only identity can clear the finding.
+        monkeypatch.setattr(w, "_zst_limits", (0, 0))
+        monkeypatch.setattr("brainlayer.codex_zst.queue_has_capacity", lambda: pytest.fail("unexpected queue check"))
+        if change != "same":
+            saved = archive.rename(tmp_path / "waiting.saved")
+            if change == "absent":
+                w.poll_once()
+                saved.rename(archive)
+            else:
+                compress("waiting.jsonl.zst", rollout("replacement"))
+        w.poll_once()
+        assert logical not in w._tailers
+        assert w._offset_lags([logical]) == {logical: archive.stat().st_size if change == "same" else 0}
+    finally:
+        w.stop()
+
+
+def test_archive_waiting_for_its_turn_is_not_stopped(tmp_path, monkeypatch, compress):
+    """Two active archives share one budget: the one behind stands still until the first is done."""
+    from tests.test_codex_zst_watcher import watcher
+
+    for name in ("a", "b"):
+        compress(f"{name}.jsonl.zst", rollout(name * (16 * 4096)))
+    w, _ = watcher(tmp_path, monkeypatch, budget=4096)
+    first, second = (str(tmp_path / f"{name}.jsonl") for name in ("a", "b"))
+    try:
+        # A short read of the first leaves room to start the second, as the line limit does.
+        with monkeypatch.context() as short:
+            short.setattr(w, "max_read_bytes_per_file", 2048)
+            w.poll_once()
+        assert {first, second} <= set(w._tailers)
+        before = {path: w._tailers[path].decoder.position for path in (first, second)}
+        assert min(before.values()) > 0
+        for _ in range(4):
+            w.poll_once()
+            assert w._offset_lags([first, second]) == {first: 0, second: 0}
+        after = {path: w._tailers[path].decoder.position for path in (first, second)}
+        assert sorted(after[path] > before[path] for path in before) == [False, True]
+        # Nothing takes the budget now: the next stop is a real one for both.
+        with monkeypatch.context() as pause:
+            pause.setattr("brainlayer.codex_zst.queue_has_capacity", lambda: False)
+            for _ in range(2):
+                w.poll_once()
+            assert min(w._offset_lags([first, second]).values()) > 0
+    finally:
+        w.stop()
+
+
+def test_archive_progress_ignores_failed_poll_and_resets_after_one_gap(tmp_path, monkeypatch, compress):
+    from brainlayer import codex_zst
+    from tests.test_codex_zst_watcher import watcher
+
+    archive = compress("gap.jsonl.zst", rollout("z" * 4096))
+    logical = str(archive.with_suffix(""))
+    w, _ = watcher(tmp_path, monkeypatch, budget=512)
+    w.health_path = tmp_path / "health.json"
+    try:
+        w.poll_once()
+
+        def interrupt(files):
+            raise RuntimeError("interrupted poll")
+
+        with monkeypatch.context() as failed:
+            failed.setattr(w, "_poll_order", interrupt)
+            with pytest.raises(RuntimeError, match="interrupted poll"):
+                w.poll_once()
+        assert w.poll_count == 1 and w._offset_lags([logical]) == {logical: 0}
+        with monkeypatch.context() as pause:
+            pause.setattr(codex_zst, "queue_has_capacity", lambda: False)
+            w.poll_once()
+            assert w._offset_lags([logical]) == {logical: archive.stat().st_size}
+            assert "offset_lag" not in json.loads(w.health_path.read_text())["alert_reasons"]
+        w.poll_once()
+        assert w._offset_lags([logical]) == {logical: 0}
+        with monkeypatch.context() as pause:
+            pause.setattr(codex_zst, "queue_has_capacity", lambda: False)
+            w.poll_once()
+            assert w._offset_lags([logical]) == {logical: archive.stat().st_size}
+            replacement = compress("replacement.jsonl.zst", rollout("new" * 2048))
+            replacement.replace(archive)
+            w.poll_once()
+            assert w._offset_lags([logical]) == {logical: 0}
+            # A fresh baseline must not hide continued refusal of the replacement.
+            w.poll_once()
+            assert w._offset_lags([logical]) == {logical: archive.stat().st_size}
+        w.poll_once()
+        assert w._offset_lags([logical]) == {logical: 0}
+    finally:
+        w.stop()
+
+
+def test_archive_prefix_verification_moves_before_logical_offset(tmp_path, monkeypatch, compress):
+    from tests.test_codex_zst_watcher import watcher
+
+    prefix = rollout("z" * 4096)
+    archive = compress("resume.jsonl.zst", prefix + rollout().splitlines(keepends=True)[1])
+    logical = str(archive.with_suffix(""))
+    w, _ = watcher(tmp_path, monkeypatch, budget=len(prefix))
+    try:
+        w.poll_once()
+        assert w.registry.get(logical)[0] == len(prefix)
+        w.registry.flush()
+    finally:
+        w.stop()
+    peer, _ = watcher(tmp_path, monkeypatch, budget=512)
+    try:
+        for position in (512, 1024):
+            peer.poll_once()
+            tailer = peer._tailers[logical]
+            assert tailer.offset == len(prefix) and tailer.decoder.position == position
+            assert peer._offset_lags([logical]) == {logical: 0}
+    finally:
+        peer.stop()
+
+
+def test_large_archive_record_does_not_stall_while_decoding(tmp_path, monkeypatch, compress):
+    from tests.test_codex_zst_watcher import watcher
+
+    data = rollout("x" * (12 * 1024 * 1024))
+    logical = str(compress("large.jsonl.zst", data).with_suffix(""))
+    w, entries = watcher(tmp_path, monkeypatch)
+    w.health_path = tmp_path / "health.json"
+    now = 0
+    w.coverage_watchdog = CoverageWatchdog(now_fn=lambda: now)
+    try:
+        for now in range(0, 360, 30):
+            w.poll_once()
+            health = json.loads(w.health_path.read_text())
+            catch_up = health["catch_up"]
+            assert not entries and not w._tailers[logical].decoded_eof
+            assert catch_up["files_behind"] == 1 and catch_up["bytes_behind_is_lower_bound"]
+            assert "offset_lag" not in health["alert_reasons"], (now, catch_up["state"], health["alert_reasons"])
+            assert catch_up["state"] != "stalled"
+        now = 360
+        w.poll_once()
+        health = json.loads(w.health_path.read_text())
+        assert len(entries) == 1 and w._archive_complete(logical)
+        assert w.registry.get(logical)[0] == len(data)
+        assert health["catch_up"]["files_behind"] == health["catch_up"]["bytes_behind"] == 0
+        assert "bytes_behind_is_lower_bound" not in health["catch_up"]
+        assert "offset_lag" not in health["alert_reasons"]
+    finally:
+        w.stop()
+
+
+def test_archive_lag_at_decode_boundary_and_after_drain(tmp_path, monkeypatch, compress):
+    from tests.test_codex_zst_watcher import watcher
+
+    prefix = rollout("invented prefix " * 120)
+    suffix = rollout("invented suffix " * 30).splitlines(keepends=True)[1]
+    archive = compress("bounded.jsonl.zst", prefix + suffix)
+    logical = str(archive.with_suffix(""))
+    w, entries = watcher(tmp_path, monkeypatch, budget=len(prefix))
+    w.health_path = tmp_path / "health.json"
+    try:
+        w.poll_once()
+        tailer = w._tailers[logical]
+        assert tailer.bytes_read == tailer.offset == w.registry.get(logical)[0] == len(prefix)
+        assert tailer.offset > archive.stat().st_size and not tailer.decoded_eof
+        health = json.loads(w.health_path.read_text())["catch_up"]
+        assert health["files_behind"] == 1
+        assert health["bytes_behind"] == 0 and health["bytes_behind_is_lower_bound"]
+        w.poll_once()
+        assert tailer.decoded_eof and not tailer._buffer and len(entries) == 2
+        assert w.registry.get(logical)[0] == len(prefix + suffix)
+        assert json.loads(w.health_path.read_text())["catch_up"]["files_behind"] == 0
+    finally:
+        w.stop()
+
+
+def test_archive_lag_keeps_buffered_archive_visible_and_forgets_replaced_eof(tmp_path, monkeypatch, compress):
+    from tests.test_codex_zst_watcher import watcher
+
+    prefix = rollout("synthetic record " * 80)
+    suffix = rollout("another record " * 30).splitlines(keepends=True)[1]
+    archive = compress("buffer.jsonl.zst", prefix + suffix)
+    logical = str(archive.with_suffix(""))
+    w, entries = watcher(tmp_path, monkeypatch, max_lines=2)
+    w.health_path = tmp_path / "health.json"
+    try:
+        w.poll_once()
+        assert w._tailers[logical]._buffer == suffix
+        assert w.registry.get(logical)[0] == len(prefix)
+        catch_up = json.loads(w.health_path.read_text())["catch_up"]
+        assert catch_up["bytes_behind"] == 0
+        assert catch_up["files_behind"] == 1 and catch_up["bytes_behind_is_lower_bound"]
+        w.poll_once()
+        assert len(entries) == 2 and not w._tailers[logical]._buffer
+        assert not w._tailers[logical].decoded_eof and w._offset_lags([logical]) == {logical: 0}
+        w.poll_once()
+        assert w._archive_complete(logical)
+        assert w._offset_lags([logical]) == {}
+        compress("buffer.jsonl.zst", prefix + suffix + suffix)
+        w._zst_limits = (0, 0)
+        w.poll_once()
+        assert not w._archive_complete(logical)
+        assert w._offset_lags([logical]) == {logical: 0}
+    finally:
+        w.stop()
+
+
+def test_archive_lag_excludes_cold_and_preserves_plain_checkpoint(tmp_path, monkeypatch, compress):
+    from tests.test_codex_zst_watcher import watcher
+
+    cold = str(compress("cold.jsonl.zst", rollout()).with_suffix(""))
+    plain = tmp_path / "plain.jsonl"
+    plain.write_bytes(rollout())
+    w, entries = watcher(tmp_path, monkeypatch)
+    w.health_path = tmp_path / "health.json"
+    w.registry.set(cold, 20, 123)
+    try:
+        w.poll_once()
+        health = json.loads(w.health_path.read_text())
+        assert len(entries) == 1 and cold not in w._tailers and health["held_archives"] == 1
+        assert health["catch_up"]["files_behind"] == 0
+        with plain.open("ab") as stream:
+            stream.write(b"partial")
+        w.poll_once()
+        assert w._offset_lags([cold, str(plain)]) == {str(plain): 7}
+        assert "bytes_behind_is_lower_bound" not in json.loads(w.health_path.read_text())["catch_up"]
+    finally:
+        w.stop()
+
+
 def test_an_archive_decoded_past_its_compressed_size_with_nothing_confirmed_still_lags(tmp_path, monkeypatch, compress):
     monkeypatch.setenv("BRAINLAYER_CODEX_ZST_ADMISSION", "bounded")
     monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(tmp_path / "queue"))
@@ -649,3 +1092,40 @@ def test_a_red_check_steps_down_to_amber_during_a_genuine_catch_up_and_back_to_r
     checks = _verdicts(_config(tmp_path), [S] * 6 + [C] * 3 + [S])
     assert [c.state for c in checks] == ["amber"] * 5 + ["red"] + ["amber"] * 3 + ["red"]
     assert "about 12 min left" in checks[6].note
+
+
+def test_a_held_source_does_not_stop_a_neighbours_catch_up_rounds(tmp_path):
+    sessions = _sessions(tmp_path)
+    held, big = sessions / "held.jsonl", sessions / "big.jsonl"
+    _write_lines(held, "held", 0, 100)
+    flushed = []
+    watcher = _watcher(tmp_path, sessions, flushed, catch_up_budget_s=30)
+    confirm = watcher.indexer.on_flush
+    attempts = []
+
+    def fail_one(items):
+        if any(item["_source_file"] == str(held) for item in items):
+            attempts.append(len(items))
+            raise RuntimeError("fixture failure")
+        return confirm(items)
+
+    watcher.indexer.on_flush = fail_one
+    watcher.poll_once()
+    attempts.clear()
+    _write_lines(big, "big", 0, 12000)
+    assert watcher.poll_once() == 12000
+    assert watcher._catch_up_rounds > 0
+    assert watcher.registry.get(str(big))[0] == big.stat().st_size
+    assert _texts(flushed, "big") == [str(i) for i in range(12000)]
+    assert watcher.registry.get(str(held))[0] == 0
+    assert attempts == [100, 1]
+    attempts.clear()
+
+    def recover(items):
+        attempts.append(len(items))
+        return confirm(items)
+
+    watcher.indexer.on_flush = recover
+    watcher.poll_once()
+    assert attempts == [100]
+    assert watcher.registry.get(str(held))[0] == held.stat().st_size

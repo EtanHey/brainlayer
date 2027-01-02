@@ -8,6 +8,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from time import monotonic
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
@@ -15,10 +16,8 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from brainlayer.fallback_replay import (
-    OUTCOME_ERROR,
     ReplayResult,
     inventory_fallbacks,
-    legacy_entry_from_path,
     load_scope_map,
     queue_entry,
     queue_legacy_entry,
@@ -81,6 +80,7 @@ def main() -> int:
     inventory = inventory_fallbacks(args.gits_root, scope_map=scope_map)
     pending = inventory.pending
     result: dict[str, object] = {
+        **inventory.held_summary(),
         "structured_count": len(inventory.structured),
         "pending_count": len(pending),
         "legacy_count": len(inventory.legacy),
@@ -95,7 +95,8 @@ def main() -> int:
             result["error"] = "--legacy requires queued replay"
             _emit(result, as_json=args.json, receipt_path=args.receipt)
             return 2
-        legacy_entries, legacy_replayed = _parse_legacy_entries(inventory.legacy if args.legacy else [], scope_map)
+        legacy_entries = inventory.legacy_entries if args.legacy else []
+        legacy_replayed = inventory.legacy_errors.copy() if args.legacy else []
         replay_count = len(pending) + (len(legacy_entries) if args.legacy else 0)
         if replay_count > args.limit:
             result["error"] = f"replay_count {replay_count} exceeds --limit {args.limit}"
@@ -182,27 +183,6 @@ def _names_real_gits_tree(target: Path, real_gits_root: Path) -> bool:
         return True
 
 
-def _parse_legacy_entries(paths: list, scope_map: dict) -> tuple[list, list[ReplayResult]]:
-    """Parse legacy fallback files, turning each unparseable one into its own ERROR receipt row
-    rather than losing the whole batch to one bad file."""
-    entries: list = []
-    failures: list[ReplayResult] = []
-    for path in paths:
-        try:
-            entries.append(legacy_entry_from_path(path, scope_map=scope_map))
-        except Exception as exc:
-            failures.append(
-                ReplayResult(
-                    path=path,
-                    attempted=True,
-                    chunk_id=None,
-                    error=f"legacy parse failed: {exc}",
-                    outcome=OUTCOME_ERROR,
-                )
-            )
-    return entries, failures
-
-
 def _replay_via_queue(
     args: argparse.Namespace, pending: list, legacy_entries: list
 ) -> tuple[list[ReplayResult], list[ReplayResult]]:
@@ -214,14 +194,15 @@ def _replay_via_queue(
             kwargs["queue_dir"] = queue_dir
         return enqueue_store(**kwargs)
 
-    replayed = [
-        queue_entry(entry, enqueue_func=enqueue_for_target, replayed_by="brainlayer-replay-fallbacks")
-        for entry in pending
-    ]
-    legacy_replayed = [
-        queue_legacy_entry(entry, enqueue_func=enqueue_for_target, replayed_by="brainlayer-replay-fallbacks")
-        for entry in legacy_entries
-    ]
+    deadline = monotonic() + 20
+
+    def queue(entry, enqueue):
+        if monotonic() >= deadline:
+            return ReplayResult(entry.path, False, None, error="queueing exceeded 20 s", outcome="held")
+        return enqueue(entry, enqueue_func=enqueue_for_target, replayed_by="brainlayer-replay-fallbacks")
+
+    replayed = [queue(entry, queue_entry) for entry in pending]
+    legacy_replayed = [queue(entry, queue_legacy_entry) for entry in legacy_entries]
     return replayed, legacy_replayed
 
 
@@ -330,6 +311,11 @@ def _emit(result: dict[str, object], *, as_json: bool, receipt_path: Path | None
     print(f"structured fallback files: {result['structured_count']}")
     print(f"pending structured files: {result['pending_count']}")
     print(f"legacy fallback files: {result['legacy_count']}")
+    if result.get("held_count"):
+        print(f"held fallback files: {result['held_count']}")
+        for path, reason in result["held"].items():
+            print(f"HELD {path!r} ({reason})")
+        print(result["held_action"])
     for path in result["pending"]:
         print(f"PENDING {path}")
     for item in result["replayed"]:

@@ -20,13 +20,17 @@
       "statements": 7,
       "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
     },
+    "brain-bar/Sources/BrainBar/BrainDatabase.swift brainbar_deferred_receipts": {
+      "statements": 1,
+      "decision": "no text: receipt, queue and chunk ids only"
+    },
     "brain-bar/Sources/BrainBar/BrainDatabase.swift brainbar_subscriptions": {
       "statements": 1,
       "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
     },
     "brain-bar/Sources/BrainBar/BrainDatabase.swift chunks": {
-      "statements": 19,
-      "decision": "masked: store, storeAsync, queue replay, digest and updateChunk; insertChunk has no caller"
+      "statements": 20,
+      "decision": "masked: store, storeAsync, queue replay, digest, updateChunk and archive reasons; insertChunk has no caller"
     },
     "brain-bar/Sources/BrainBar/BrainDatabase.swift injection_events": {
       "statements": 1,
@@ -68,6 +72,10 @@
       "statements": 1,
       "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
     },
+    "scripts/benchmark_search_statistics.py chunks": {
+      "statements": 1,
+      "decision": "other database: generated notes in a temporary SQLite database"
+    },
     "scripts/build_observability_fixture.py chunks": {
       "statements": 6,
       "decision": "other database: a synthetic fixture file"
@@ -92,12 +100,8 @@
       "statements": 1,
       "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
     },
-    "scripts/kg_cleanup.py kg_entity_chunks": {
-      "statements": 1,
-      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
-    },
     "scripts/kg_cleanup.py kg_relations": {
-      "statements": 5,
+      "statements": 3,
       "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
     },
     "scripts/kg_dedup.py kg_entities": {
@@ -151,6 +155,10 @@
     "scripts/reclassify_t3_thinking.py {JOURNAL}": {
       "statements": 2,
       "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "scripts/relabel_project_names.py chunks": {
+      "statements": 1,
+      "decision": "no text: only the repository label changes"
     },
     "scripts/retag_t3_app_provenance.py chunks": {
       "statements": 2,
@@ -284,6 +292,10 @@
       "statements": 4,
       "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
     },
+    "src/brainlayer/dedupe_merge.py dedupe_merge_runs": {
+      "statements": 3,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
     "src/brainlayer/dedupe_merge.py {ALIAS_PREIMAGE_TABLE}": {
       "statements": 1,
       "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
@@ -324,6 +336,10 @@
       "statements": 1,
       "decision": "other database: experiment copies, never the live store"
     },
+    "src/brainlayer/fts_parts.py t": {
+      "statements": 1,
+      "decision": "other database: invented words in a small index in memory"
+    },
     "src/brainlayer/git_learning.py git_memories": {
       "statements": 2,
       "decision": "masked"
@@ -357,8 +373,8 @@
       "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
     },
     "src/brainlayer/kg_cleanup.py kg_entity_chunks": {
-      "statements": 2,
-      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+      "statements": 1,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
     },
     "src/brainlayer/kg_cleanup.py kg_relations": {
       "statements": 2,
@@ -392,6 +408,10 @@
       "statements": 1,
       "decision": "no text: vectors only"
     },
+    "src/brainlayer/pending_store.py brainbar_deferred_receipts": {
+      "statements": 1,
+      "decision": "no text: receipt, queue and chunk ids only"
+    },
     "src/brainlayer/pipeline/agent_enrichment.py kg_entities": {
       "statements": 2,
       "decision": "masked: description, metadata, properties, fact and context; entity names and aliases are identities"
@@ -415,6 +435,10 @@
     "src/brainlayer/pipeline/correction_mining.py kg_entity_aliases": {
       "statements": 1,
       "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "src/brainlayer/pipeline/entity_resolution.py entity_facts": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
     },
     "src/brainlayer/pipeline/entity_resolution.py kg_entity_aliases": {
       "statements": 1,
@@ -457,7 +481,7 @@
       "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
     },
     "src/brainlayer/provenance_integration.py provenance_resolve_queue": {
-      "statements": 3,
+      "statements": 2,
       "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
     },
     "src/brainlayer/schema_ddl_ledger.py migration_events": {
@@ -499,6 +523,10 @@
     "src/brainlayer/session_repo.py topic_chains": {
       "statements": 1,
       "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "src/brainlayer/session_stores.py main": {
+      "statements": 1,
+      "decision": "other database: the new file that gets what the rules name of T3's or Cursor's store, on its way into the backup"
     },
     "src/brainlayer/session_stores.py {quoted": {
       "statements": 2,

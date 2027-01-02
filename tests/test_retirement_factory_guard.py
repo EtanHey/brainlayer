@@ -1,5 +1,6 @@
 """Caught cloud construction after a retirement response must still fail pytest."""
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -7,6 +8,46 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+SURFACES = {
+    "cli": "tests/test_cli_enrich.py::test_retired_enrich_is_hidden_and_does_not_resolve_database",
+    "mcp": "tests/test_retirement_factory_guard.py::test_brain_enrich_handler_cold_bootstrap",
+    "palette": "tests/test_mcp_palette.py::test_retired_enrich_is_neither_advertised_nor_dispatched[core]",
+    "marked": "tests/test_retirement_factory_guard.py::test_retirement_marker_target",
+}
+GUARD_MESSAGE = "Cloud construction/send attempted in retirement test"
+
+
+def _check_reports(reports):
+    expected = {
+        (node, phase): "failed" if phase == "teardown" else "passed"
+        for node in SURFACES.values()
+        for phase in ("setup", "call", "teardown")
+    }
+    assert len(reports) == len(expected), reports
+    for node, phase, outcome, message in reports:
+        assert expected.pop((node, phase), None) == outcome, (node, phase, outcome, message)
+        if phase == "teardown":
+            assert message.startswith(f"AssertionError: {GUARD_MESSAGE}:"), (node, message)
+
+
+def test_retirement_attempt_requires_four_independent_reports():
+    nodes = list(SURFACES.values())
+    passed = [(node, phase, "passed", "") for node in nodes for phase in ("setup", "call")]
+    failures = [(node, "teardown", "failed", f"AssertionError: {GUARD_MESSAGE}: ['httpx.Client']") for node in nodes]
+    _check_reports(passed + failures)
+    for index, node in enumerate(nodes):
+        others = failures[:index] + failures[index + 1 :]
+        for replacement in (
+            [],
+            [(node, "teardown", "passed", "")],
+            [(node, "call", "failed", failures[index][3])],
+            [(node, "teardown", "failed", "")],
+            [others[0]],
+            [(node, "teardown", "failed", "ImportError: unrelated")],
+        ):
+            # Three siblings still give exit 1 and the expected message.
+            with pytest.raises(AssertionError):
+                _check_reports(passed + others + replacement)
 
 
 @pytest.mark.asyncio
@@ -39,7 +80,13 @@ def test_retirement_guard_works_without_collection_import_side_effects(target):
     assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
-@pytest.mark.parametrize("surface", ["cli", "mcp", "palette", "marked"])
+@pytest.mark.retired_enrichment
+@pytest.mark.asyncio
+async def test_retirement_marker_target():
+    """Exercise the same handler without matching the legacy name rule."""
+    await test_brain_enrich_handler_cold_bootstrap()
+
+
 @pytest.mark.parametrize(
     "attempt",
     [
@@ -57,17 +104,8 @@ def test_retirement_guard_works_without_collection_import_side_effects(target):
         "requests.adapters.HTTPAdapter().send(requests.Request('GET', 'http://127.0.0.1:9/').prepare())",
     ],
 )
-def test_caught_cloud_attempt_fails_retirement_test(surface, attempt):
+def test_caught_cloud_attempt_fails_retirement_test(attempt):
     """Run the real R1 tests with the reviewer's swallowed-exception mutation."""
-    target = (
-        "tests/test_retirement_factory_guard.py::test_brain_enrich_handler_cold_bootstrap"
-        if surface in {"marked", "unmarked"}
-        else "tests/test_cli_enrich.py::test_retired_enrich_is_hidden_and_does_not_resolve_database"
-        if surface == "cli"
-        else "tests/test_mcp_palette.py::test_retired_enrich_is_neither_advertised_nor_dispatched[core]"
-        if surface == "palette"
-        else "tests/test_retirement_factory_guard.py::test_brain_enrich_handler_cold_bootstrap"
-    )
     from importlib import import_module
 
     def optional_module(name):
@@ -92,7 +130,13 @@ def test_caught_cloud_attempt_fails_retirement_test(surface, attempt):
         if module is None or not hasattr(module, symbol):
             pytest.skip(f"Retired optional mutation target absent: {module_name}.{symbol}")
 
+    _run_attempt(attempt)
+
+
+def _run_attempt(attempt, *, unmarked=False):
+    nodes = [SURFACES["mcp"]] if unmarked else list(SURFACES.values())
     probe = f"""
+import json
 import pytest
 import importlib
 import httpx
@@ -103,12 +147,16 @@ import urllib3
 from concurrent.futures import ThreadPoolExecutor
 
 class Mutation:
+    def pytest_runtest_logreport(self, report):
+        crash = getattr(report.longrepr, 'reprcrash', None)
+        print('RETIREMENT_REPORT ' + json.dumps([
+            report.nodeid, report.when, report.outcome, crash.message if crash else ''
+        ]))
+
     def pytest_collection_finish(self, session):
-        if {surface!r} in ('marked', 'unmarked'):
+        if {unmarked!r}:
             for item in session.items:
                 item.name = 'test_retirement_marker_target'
-                if {surface!r} == 'marked':
-                    item.add_marker('retired_enrichment')
         # Conftest isolates config before these imports. Capture SDK aliases
         # before the guard is armed, and make an absent guard network-safe.
         global Client, AsyncClient, controller, enrichment, precreated_httpx, precreated_requests, send_precreated_async
@@ -155,10 +203,10 @@ class Mutation:
 
     def pytest_runtest_call(self, item):
         monkeypatch = item.funcargs['monkeypatch']
-        if {surface!r} == 'cli':
+        if item.nodeid == {SURFACES["cli"]!r}:
             from brainlayer import cli as owner
             symbol = 'rprint'
-        elif {surface!r} == 'palette':
+        elif item.nodeid == {SURFACES["palette"]!r}:
             import brainlayer.mcp as owner
             symbol = '_error_result'
         else:
@@ -174,22 +222,29 @@ class Mutation:
             return response
         monkeypatch.setattr(owner, symbol, after_response)
 
-raise SystemExit(pytest.main([{target!r}, '-q', '-s'], plugins=[Mutation()]))
+raise SystemExit(pytest.main([*{nodes!r}, '-q', '-s'], plugins=[Mutation()]))
 """
     completed = subprocess.run(
         [sys.executable, "-c", probe], cwd=REPO_ROOT, capture_output=True, text=True, timeout=60, check=False
     )
     output = completed.stdout + completed.stderr
-    assert completed.returncode == (0 if surface == "unmarked" else 1), output
-    expected = "UNMARKED_OK" if surface == "unmarked" else "Cloud construction/send attempted in retirement test"
-    assert expected in output, output
+    assert completed.returncode == (0 if unmarked else 1), output
+    if unmarked:
+        assert "UNMARKED_OK" in output, output
+        return
+    reports = [
+        json.loads(line.split("RETIREMENT_REPORT ", 1)[1])
+        for line in completed.stdout.splitlines()
+        if "RETIREMENT_REPORT " in line
+    ]
+    _check_reports(reports)
 
 
 def test_unmarked_retirement_target_keeps_offline_transport():
-    test_caught_cloud_attempt_fails_retirement_test(
-        "unmarked",
+    _run_attempt(
         "assert precreated_httpx.send(httpx.Request('POST', 'http://retirement.invalid')).status_code == 200;"
         " print('UNMARKED_OK')",
+        unmarked=True,
     )
 
 

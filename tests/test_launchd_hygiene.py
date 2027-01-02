@@ -447,6 +447,7 @@ def test_launchd_run_record_updates_even_when_env_gate_exits_78(tmp_path):
     )
 
     assert result.returncode == 78
+    assert "brainlayer setup" in result.stderr
     assert abs(int(record.read_text(encoding="utf-8").strip()) - time.time()) < 5
 
 
@@ -591,7 +592,7 @@ def test_launchd_installer_accepts_google_key_without_retired_enrichment_config(
     assert install_source.count('case "${1:-all}" in') == 1
     functions_only = install_source.split('case "${1:-all}" in', 1)[0]
     harness = launchd_dir / "verify-config.sh"
-    harness.write_text(functions_only + "\nverify_gemini_env_file\n", encoding="utf-8")
+    harness.write_text(functions_only + "\nverify_config_file\n", encoding="utf-8")
     harness.chmod(0o755)
     syntax = subprocess.run(["/bin/bash", "-n", str(harness)], capture_output=True, text=True)
     assert syntax.returncode == 0, syntax.stderr

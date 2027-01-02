@@ -18,6 +18,7 @@ from .vector_store import (
     _CONNECTION_HOOK_STATE,
     VectorStore,
     _configure_writer_pragmas,
+    _open_cleanup_step,
     _write_busy_timeout_ms,
 )
 from .writer_telemetry import start_writer_span
@@ -266,6 +267,10 @@ class SchemaFingerprintMismatch(RuntimeError):
         self.actual_fingerprint = actual_fingerprint
 
 
+class RepairableSchemaMismatch(SchemaFingerprintMismatch):
+    """Only triggers or the pointer table need the full writer's setup."""
+
+
 class RuntimeStoreModeError(ValueError):
     """Raised for an invalid runtime-store rollback selector."""
 
@@ -364,8 +369,22 @@ def _validate_runtime_schema(cursor: apsw.Cursor) -> tuple[str, dict[str, str], 
             details.append(f"chunks column definition mismatches: {', '.join(column_definition_mismatches)}")
         if sql_definition_mismatches:
             details.append(f"definition mismatches: {', '.join(sql_definition_mismatches)}")
+        message = "runtime schema fingerprint mismatch; " + "; ".join(details)
+        if (
+            not missing_columns
+            and not column_definition_mismatches
+            and not any(name in actual_objects for name in missing_objects)
+            and all(
+                _REQUIRED_SCHEMA_OBJECTS.get(name) == "trigger" or name == "chunk_fts_rowids"
+                for name in missing_objects + sql_definition_mismatches
+            )
+        ):
+            raise RepairableSchemaMismatch(
+                message + "; run brainlayer doctor on this database to repair it",
+                actual_fingerprint=actual_fingerprint,
+            )
         raise SchemaFingerprintMismatch(
-            "runtime schema fingerprint mismatch; " + "; ".join(details),
+            message,
             actual_fingerprint=actual_fingerprint,
         )
     return EXPECTED_RUNTIME_SCHEMA_FINGERPRINT, actual_objects, chunk_columns
@@ -404,12 +423,9 @@ class ReadonlyStore(VectorStore):
                 actual_fingerprint=actual,
             )
         super().__init__(path, readonly=True)
-        try:
+        with self._guard_open():
             fingerprint, _objects, _columns = _validate_runtime_schema(self.conn.cursor())
             self.schema_fingerprint = fingerprint
-        except BaseException:
-            self.close()
-            raise
 
 
 def check_fts_counts(db_path: Path) -> dict[str, object]:
@@ -460,12 +476,9 @@ class WriterRuntimeStore(VectorStore):
                 actual_fingerprint=actual,
             )
 
-        self._acquire_writer_pidfile()
-        try:
+        with self._guard_open():
+            self._acquire_writer_pidfile()
             self._init_runtime_db(on_connection=on_connection)
-        except Exception:
-            self._release_writer_pidfile()
-            raise
 
     def _init_runtime_db(self, *, on_connection: Callable[[apsw.Connection], None] | None = None) -> None:
         with _without_connection_maintenance_hooks():
@@ -483,13 +496,9 @@ class WriterRuntimeStore(VectorStore):
                     type(exc).__name__,
                     exc,
                 )
-        try:
-            self.conn.setbusytimeout(_write_busy_timeout_ms())
-            _load_vector_extension(self.conn)
-            _configure_writer_pragmas(self.conn)
-        except BaseException:
-            self.conn.close()
-            raise
+        self.conn.setbusytimeout(_write_busy_timeout_ms())
+        _load_vector_extension(self.conn)
+        _configure_writer_pragmas(self.conn)
 
         span = start_writer_span(
             self.conn,
@@ -522,14 +531,14 @@ class WriterRuntimeStore(VectorStore):
             self._local = threading.local()
             span.finish("completed")
         except BaseException as exc:
-            actual = getattr(exc, "actual_fingerprint", None)
-            if actual:
-                span.add_metadata(
-                    schema_fingerprint=actual,
-                    schema_contract_version=RUNTIME_SCHEMA_CONTRACT_VERSION,
-                )
-            span.finish("error", error=f"{type(exc).__name__}: {exc}")
-            self.conn.close()
+            with _open_cleanup_step():
+                actual = getattr(exc, "actual_fingerprint", None)
+                if actual:
+                    span.add_metadata(
+                        schema_fingerprint=actual,
+                        schema_contract_version=RUNTIME_SCHEMA_CONTRACT_VERSION,
+                    )
+                span.finish("error", error=f"{type(exc).__name__}: {exc}")
             raise
 
 
@@ -603,13 +612,14 @@ def open_writer_store(
     if mode == "legacy":
         store = VectorStore(Path(db_path))
         if on_connection is not None:
-            try:
-                on_connection(store.conn)
-            except Exception as exc:
-                logger.error(
-                    "on_connection hook failed; this open is NOT interruptible: %s: %s",
-                    type(exc).__name__,
-                    exc,
-                )
+            with store._guard_open():
+                try:
+                    on_connection(store.conn)
+                except Exception as exc:
+                    logger.error(
+                        "on_connection hook failed; this open is NOT interruptible: %s: %s",
+                        type(exc).__name__,
+                        exc,
+                    )
         return store
     raise RuntimeStoreModeError("BRAINLAYER_RUNTIME_STORE must be 'runtime' (default) or 'legacy' for rollback")

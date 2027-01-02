@@ -24,7 +24,8 @@ if [[ ! "$NUM_RESULTS" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
-for cmd in date grep python3 socat timeout; do
+adapter="$(dirname "$0")/../../brain-bar/Scripts/brainbar_stdio_adapter.py"
+for cmd in date python3 timeout; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "FAIL: required command not found: $cmd"
     exit 2
@@ -41,7 +42,7 @@ init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":
 inited='{"jsonrpc":"2.0","method":"notifications/initialized"}'
 listtools='{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
 json_query="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$QUERY")"
-callsearch='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"brain_search","arguments":{"query":'"$json_query"',"num_results":'"$NUM_RESULTS"'}}}'
+callsearch='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"brain_search","arguments":{"query":'"$json_query"',"num_results":'"$NUM_RESULTS"'},"_meta":{"brainlayer/unrecorded":true}}}'
 
 echo "== first-turn BrainLayer smoke =="
 echo "socket: $SOCK   deadline: ${DEADLINE_SECS}s   query: $QUERY"
@@ -49,7 +50,7 @@ echo "socket: $SOCK   deadline: ${DEADLINE_SECS}s   query: $QUERY"
 start=$(date +%s)
 set +e
 out="$(printf '%s\n%s\n%s\n%s\n' "$init" "$inited" "$listtools" "$callsearch" \
-  | timeout "$DEADLINE_SECS" socat - "UNIX-CONNECT:$SOCK" 2>/dev/null)"
+  | timeout "$DEADLINE_SECS" python3 "$adapter" --socket "$SOCK")"
 rc=$?
 set -e
 end=$(date +%s)
@@ -79,8 +80,41 @@ if [[ "$rc" -eq 124 ]]; then
   exit 2
 fi
 
-# CHECK 1: brain_search present on the first tools/list response (id:2).
-if grep -q '"brain_search"' <<<"$out"; then
+# Replies can arrive out of order. Neither a tool description nor retrieved
+# text is evidence of success or failure for a different request.
+check="$(python3 -c '
+import json, sys
+
+replies = {}
+for line in sys.stdin:
+    try:
+        reply = json.loads(line)
+    except ValueError:
+        sys.exit("FAIL: invalid JSON from MCP socket")
+    if not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0":
+        sys.exit("FAIL: invalid JSON-RPC message")
+    key = reply.get("id")
+    if type(key) is not int or key not in (1, 2, 3):
+        continue
+    if key in replies:
+        sys.exit(f"FAIL: duplicate reply for id {key}")
+    result = reply.get("result")
+    replies[key] = (
+        result if isinstance(result, dict) and "error" not in reply and result.get("isError", False) is False else None
+    )
+
+tools = (replies.get(2) or {}).get("tools")
+if replies.get(1) is None:
+    sys.exit("FAIL: initialize did not return a successful result")
+if not isinstance(tools, list) or not any(isinstance(t, dict) and t.get("name") == "brain_search" for t in tools):
+    print("list_failed")
+elif replies.get(3) is None:
+    print("search_failed")
+else:
+    print("ok")
+' <<<"$out")"
+
+if [[ "$check" != list_failed ]]; then
   echo "PASS check1: brain_search exposed on first-turn tools/list (${elapsed}s)"
 else
   echo "FAIL check1: brain_search NOT in first tools/list (rc=$rc, ${elapsed}s)"
@@ -89,10 +123,7 @@ else
   exit 1
 fi
 
-# CHECK 2: the brain_search tools/call (id:3) returned a result, not a timeout/error.
-if grep -q '"id":3' <<<"$out" \
-  && ! grep -q '"isError":true' <<<"$out" \
-  && ! grep -qi 'timeout\|DB may be locked\|Error:' <<<"$out"; then
+if [[ "$check" == ok && "$rc" -eq 0 ]]; then
   echo "PASS check2: brain_search('$QUERY') returned without timeout (${elapsed}s total)"
 else
   echo "FAIL check2: brain_search call timed out or errored"

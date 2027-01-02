@@ -80,7 +80,7 @@ class RecallResult:
 
     def format(self) -> str:
         """Format as markdown for MCP response."""
-        if not self.file_history and not self.related_chunks:
+        if not self.file_history and not self.related_chunks and not self.session_summaries:
             return f"No recall data found for '{self.target}'."
 
         parts = [f"## Recall: {self.target}\n"]
@@ -172,6 +172,15 @@ def categorize_by_intent(items: list[dict[str, Any]]) -> ThinkResult:
     return result
 
 
+def _found(results: dict[str, Any]) -> list[tuple[str | None, str, dict[str, Any]]]:
+    """(id, text, metadata) of each note a search found."""
+    documents, metadatas = results["documents"][0], results["metadatas"][0]
+    ids = (results.get("ids") or [[]])[0]
+    if len(ids) != len(documents):  # An id may never cost the answer a note.
+        ids = [None] * len(documents)
+    return list(zip(ids, documents, metadatas))
+
+
 def think(
     context: str,
     store: VectorStore,
@@ -182,6 +191,7 @@ def think(
     agent_id: str | None = None,
     consumer_scope: Any | None = None,
     warm_rrf: bool = False,
+    flat_scan: bool = False,
 ) -> ThinkResult:
     """Given current task context, retrieve relevant past knowledge.
 
@@ -214,6 +224,7 @@ def think(
         agent_id=agent_id,
         consumer_scope=consumer_scope,
         warm_rrf=warm_rrf,
+        flat_scan=flat_scan,
     )
 
     if not results["documents"][0]:
@@ -221,9 +232,10 @@ def think(
 
     # Build items with metadata
     items = []
-    for doc, meta in zip(results["documents"][0], results["metadatas"][0]):
+    for chunk_id, doc, meta in _found(results):
         items.append(
             {
+                "chunk_id": chunk_id,
                 "content": doc,
                 "summary": meta.get("summary"),
                 "intent": meta.get("intent", ""),
@@ -240,6 +252,26 @@ def think(
     return result
 
 
+def file_session_contexts(
+    store: VectorStore, session_ids: list[str], *, tolerate_errors: bool
+) -> tuple[list[dict[str, Any]], bool]:
+    """Read the first five distinct sessions in history order and flag incomplete reads."""
+    summaries = []
+    incomplete = False
+    for sid in list(dict.fromkeys(session_ids))[:5]:
+        try:
+            ctx = store.get_session_context(sid)
+        except Exception:
+            if not tolerate_errors:
+                raise
+            logger.warning("Could not read file session context", exc_info=True)
+            incomplete = True
+            continue
+        if ctx:
+            summaries.append(ctx)
+    return summaries, incomplete
+
+
 def recall(
     store: VectorStore,
     embed_fn: Any | None = None,
@@ -251,6 +283,9 @@ def recall(
     agent_id: str | None = None,
     consumer_scope: Any | None = None,
     warm_rrf: bool = False,
+    flat_scan: bool = False,
+    file_notes_only: bool = False,
+    session_ids: list[str] | None = None,
 ) -> RecallResult:
     """Proactive smart retrieval based on file or topic.
 
@@ -268,18 +303,20 @@ def recall(
     target = file_path or topic or ""
     result = RecallResult(target=target)
 
-    if file_path:
+    if file_path and not file_notes_only:
         # Get file interaction timeline
         timeline = store.get_file_timeline(file_path, project=project, limit=max_results * 2)
         result.file_history = timeline
 
         # Get sessions that touched this file
         session_ids = list({t.get("session_id") for t in timeline if t.get("session_id")})
-        for sid in session_ids[:5]:
-            ctx = store.get_session_context(sid)
-            if ctx:
-                result.session_summaries.append(ctx)
 
+    # Combined answers already have a scoped timeline. A failed context lookup
+    # must not prevent the independent search for related notes.
+    if file_path and session_ids:
+        result.session_summaries, _ = file_session_contexts(store, session_ids, tolerate_errors=file_notes_only)
+
+    if file_path:
         # Search for related knowledge about this file
         if embed_fn:
             # Use filename as search query
@@ -294,10 +331,12 @@ def recall(
                 agent_id=agent_id,
                 consumer_scope=consumer_scope,
                 warm_rrf=warm_rrf,
+                flat_scan=flat_scan,
             )
-            for doc, meta in zip(search_results["documents"][0], search_results["metadatas"][0]):
+            for chunk_id, doc, meta in _found(search_results):
                 result.related_chunks.append(
                     {
+                        "chunk_id": chunk_id,
                         "content": doc,
                         "summary": meta.get("summary"),
                         "intent": meta.get("intent", ""),
@@ -319,10 +358,12 @@ def recall(
             agent_id=agent_id,
             consumer_scope=consumer_scope,
             warm_rrf=warm_rrf,
+            flat_scan=flat_scan,
         )
-        for doc, meta in zip(search_results["documents"][0], search_results["metadatas"][0]):
+        for chunk_id, doc, meta in _found(search_results):
             result.related_chunks.append(
                 {
+                    "chunk_id": chunk_id,
                     "content": doc,
                     "summary": meta.get("summary"),
                     "intent": meta.get("intent", ""),

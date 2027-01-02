@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -123,25 +124,34 @@ def es_source_fixture(tmp_path, request):
     return tmp_path, path
 
 
+_checked_syntax: set[tuple[str, bytes]] = set()
+
+
 def scan_es_fixture(root, path, code):
     path.write_text(code)
     syntax = root / "syntax.mjs"
     syntax.write_text(code + "\n")
-    checked = subprocess.run(
-        ["node", "--check", str(syntax)],
-        capture_output=True,
-        text=True,
-        env={key: value for key, value in os.environ.items() if key not in {"NODE_OPTIONS", "NODE_PATH"}},
-    )
+    node = shutil.which("node")
+    assert node is not None
+    key = (node, syntax.read_bytes())
+    exit_code, stderr = 0, ""
+    if key not in _checked_syntax:
+        checked = subprocess.run(
+            [node, "--check", str(syntax)],
+            capture_output=True,
+            text=True,
+            env={key: value for key, value in os.environ.items() if key not in {"NODE_OPTIONS", "NODE_PATH"}},
+        )
+        exit_code, stderr = checked.returncode, checked.stderr
+        if exit_code == 0:
+            _checked_syntax.add(key)
     if receipt := os.environ.get("BRAINLAYER_ES_SYNTAX_RECEIPT"):
         with Path(receipt).open("a") as stream:
             stream.write(
-                json.dumps(
-                    {"code": code, "sha256": hashlib.sha256(code.encode()).hexdigest(), "exit": checked.returncode}
-                )
+                json.dumps({"code": code, "sha256": hashlib.sha256(code.encode()).hexdigest(), "exit": exit_code})
                 + "\n"
             )
-    assert checked.returncode == 0, checked.stderr
+    assert exit_code == 0, stderr
     report = source_scan(root)
     assert not report["errors"], report["errors"]
     return report

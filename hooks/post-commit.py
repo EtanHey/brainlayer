@@ -58,10 +58,12 @@ def main():
     # Store via brainlayer Python API (faster than subprocess, works in venv)
     try:
         from brainlayer.embeddings import get_embedding_model
+        from brainlayer.ingest_guard import reject_recursive_mcp_output
         from brainlayer.paths import DEFAULT_DB_PATH
         from brainlayer.store import store_memory
         from brainlayer.vector_store import VectorStore
 
+        reject_recursive_mcp_output(content)
         store = VectorStore(DEFAULT_DB_PATH)
         model = get_embedding_model()
         store_memory(

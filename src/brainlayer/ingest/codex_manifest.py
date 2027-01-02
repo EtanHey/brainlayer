@@ -7,13 +7,20 @@ import stat
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
+from ..chunk_write import canonical_content_hash
 from ..dedupe import (
+    TurnSession,
     _active_clause,
+    _exact_candidate,
     _existing_alias,
     _scope_clause,
     _visibility_clause,
+    can_match_near,
     find_duplicate,
+    moved_kept_turn,
     normalized_exact_hash,
+    resolve_watcher_id,
+    turn_eligibility,
 )
 from ..ingest_denylist import is_denylisted
 from ..source_visibility import is_hidden_source_class
@@ -122,10 +129,18 @@ def _committed(db_path):
             db.close()
 
 
-def _resolved_candidate(db, row):
+def _resolved_id(db, row):
+    if db is None:
+        return row["chunk_id"]
+    return resolve_watcher_id(db, row["chunk_id"], str(row["content"]).strip(), readonly=True)
+
+
+def _resolved_candidate(db, row, *, resolved_id=None):
     """Resolve read-only in the writer's duplicate-before-reactivation order."""
     if db is None:
         return None
+    content = str(row["content"]).strip()
+    row = dict(row, chunk_id=resolved_id if resolved_id is not None else _resolved_id(db, row))
     visibility = _visibility_clause(db, is_hidden_source_class(row.get("source_class")))
     own = db.execute(
         f"SELECT id, source_file, source, archived_at, ({visibility}) FROM chunks "
@@ -156,6 +171,9 @@ def _resolved_candidate(db, row):
         ).fetchone()
         if alias:
             return (*alias, "writer_alias")
+    conversation = row.get("conversation_id")
+    native = (row.get("metadata") or {}).get("codex_native_session_id")
+    session = TurnSession(conversation, native) if conversation else None
     if reactivate:
         # The writer checks duplicates BEFORE reactivating its own archived row.
         hit, _ = find_duplicate(
@@ -165,6 +183,7 @@ def _resolved_candidate(db, row):
             created_at=row.get("created_at"),
             project=row.get("project"),
             content_type=row.get("content_type"),
+            turn_session=session,
             hidden=is_hidden_source_class(row.get("source_class")),
             exclude_sources=("t3",),
         )
@@ -174,13 +193,52 @@ def _resolved_candidate(db, row):
             else None
         )
         return (*match, "writer_" + hit.mechanism) if match else None
-    scope, params = _scope_clause(row.get("project"), row.get("content_type") or "assistant_text")
-    exact = db.execute(
-        f"SELECT id, source_file FROM chunks WHERE dedupe_hash = ? AND {_active_clause(db)} "
-        f"AND {scope} AND {visibility} AND (source IS NULL OR source != 't3') ORDER BY created_at ASC, id ASC LIMIT 1",
-        (normalized_exact_hash(str(row["content"]).strip()), *params),
-    ).fetchone()
-    return (*exact, "exact_hash") if exact else None
+    scope, params = _scope_clause(row.get("project"), row.get("content_type") or "assistant_text", turn_session=session)
+    exact = _exact_candidate(
+        db,
+        content,
+        normalized_exact_hash(content),
+        row["chunk_id"],
+        f"{scope} AND {visibility} AND (source IS NULL OR source != 't3')",
+        params,
+        indexed=bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='idx_chunks_dedupe_hash'").fetchone()),
+    )
+    if exact is None:
+        if session and row.get("source_file"):
+            values = dict(row, content=content, content_type=row.get("content_type") or "assistant_text")
+            eligibility = turn_eligibility(db, values)
+            kept = moved_kept_turn(db, values, session, eligibility)
+            if kept:
+                return (*kept, "kept_turn")
+            if not can_match_near(content):
+                return None
+            # Only the displaced near match changes ordinary recovery. A global
+            # exact turn in another session still needs its own row.
+            hit, _ = find_duplicate(
+                db,
+                chunk_id=row["chunk_id"],
+                content=content,
+                created_at=row.get("created_at"),
+                project=row.get("project"),
+                content_type=values["content_type"],
+                hidden=is_hidden_source_class(row.get("source_class")),
+                exclude_sources=("t3",),
+            )
+            if hit and hit.near_query:
+                local = hit.near_query.best(db, content, session)
+                if local and local.canonical_chunk_id != hit.canonical_chunk_id:
+                    # A legacy exact row without dedupe keys still takes precedence.
+                    from ..drain import _turn_duplicate
+
+                    values["content_hash"] = canonical_content_hash(content)
+                    prior, _ = _turn_duplicate(db, values, hit, session, eligibility, has_own_row=False)
+                    if prior:
+                        return None
+                    return db.execute(
+                        "SELECT id, source_file, 'writer_simhash' FROM chunks WHERE id=?", (local.canonical_chunk_id,)
+                    ).fetchone()
+        return None
+    return db.execute("SELECT id, source_file, 'exact_hash' FROM chunks WHERE id=?", (exact,)).fetchone()
 
 
 def _plan_window(plan, entries, preview, receipt, committed, dry_run):
@@ -198,9 +256,10 @@ def _plan_window(plan, entries, preview, receipt, committed, dry_run):
     if dry_run:
         return
     for row in preview:
-        match = _resolved_candidate(committed, row)
+        resolved_id = _resolved_id(committed, row)
+        match = _resolved_candidate(committed, row, resolved_id=resolved_id)
         if match:
-            if match[0] != row["chunk_id"] or match[1] != row["source_file"]:
+            if match[0] != resolved_id or match[1] != row["source_file"]:
                 receipt["duplicate_content"] += 1
                 receipt["all_duplicate_matches"].append(
                     dict(

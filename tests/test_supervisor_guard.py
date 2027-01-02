@@ -13,6 +13,7 @@ import pytest
 
 from brainlayer import supervisor_guard as guard
 from brainlayer.supervisor_guard import Custody, group_exists, peer_uid, start_time
+from tests._clock import patch_clock
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError, ProcessLookupError, PermissionError])
@@ -299,7 +300,7 @@ def test_timeout_records_parent_birth_mode_and_groups_before_signal(tmp_path, mo
             raise OSError("private sink unavailable")
         path.write_text(json.dumps(dict(schema_version=1, **row)) + "\n")
 
-    monkeypatch.setattr(guard.time, "monotonic", lambda: clock[0])
+    patch_clock(monkeypatch, guard, monotonic=lambda: clock[0])
     monkeypatch.setattr(guard.os, "getppid", lambda: 1234)
     monkeypatch.setattr(guard.os, "getpid", lambda: 5678)
     monkeypatch.setattr(guard.os, "write", lambda *_: 1)
@@ -465,7 +466,7 @@ def _scripted_guard(monkeypatch, script, timeout):
     """Run run_guard in-process on a fake clock; script items are (silence_s, bytes_or_None)."""
     clock, kills, reaps, selects = [0.0], [], [], []
     pending = list(script)
-    monkeypatch.setattr(guard.time, "monotonic", lambda: clock[0])
+    patch_clock(monkeypatch, guard, monotonic=lambda: clock[0])
     monkeypatch.setattr(guard.os, "getppid", lambda: 1234)
     monkeypatch.setattr(guard.os, "write", lambda *_: 1)
     monkeypatch.setattr(guard.os, "close", lambda *_: None)

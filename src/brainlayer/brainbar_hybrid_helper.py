@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -16,21 +17,35 @@ import math
 import os
 import random
 import re
+import select
 import signal
 import socket
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
-from . import search_profile
+from . import date_range, rerank, search_profile
+from .question_record import QuestionRecord, failed_lookup, lookups_of_one_answer
 
 # A profile id is only ever the shape search_profile.new_query_id() (and BrainBar's
 # SearchProfileLogger.newQueryID()) generates; anything else is client-chosen text.
 _PROFILE_QUERY_ID_RE = re.compile(r"q-[0-9A-Fa-f]{12}")
 _ACCEPT_TIMEOUT_SECONDS = 0.25
+# Work per idle gap on the list of vector pages: 2,100 blocks of 4 MB take minutes, once per
+# process, and a search that arrives meanwhile waits for one block at most.
+_LEARNING_SECONDS = 0.01
 _CONNECTION_TIMEOUT_SECONDS = 5.0
+_LISTEN_BACKLOG = 16
+# Searches answered between the steps of one passage batch may hold it for this long in total;
+# then it runs to its end. It is checked before each one is let in, so one search at most passes it.
+# Without a small limit, nonstop searching slows new notes about eightfold (1 s searches: 35 a
+# minute at 60 s, 112 at 5 s, 271 when a batch never paused). The limit is per batch and a queued
+# batch waits for those before it, while its client gives up after embed_service.IO_TIMEOUT_S
+# (200 s) and would load a second copy of the model.
+_MAX_BATCH_HELD_SECONDS = 5.0
 
 LOGGER = logging.getLogger(__name__)
 
@@ -64,37 +79,73 @@ def _request_deadline_default() -> float:
     return value if value > 0 else _DEFAULT_REQUEST_DEADLINE_SECONDS
 
 
-_LOG_SAFE_ARG_KEYS = frozenset(
-    {"project", "source", "tag", "num_results", "max_results", "detail", "content_class", "importance_min"}
-)
+class _RequestDeadline:
+    """Wall-clock limit on one request's own work; paused while other requests are answered in it.
 
-
-def _describe_request_for_log(request: Any) -> dict[str, Any]:
-    """Bounded, non-sensitive descriptor of a request, for the deadline log.
-
-    The helper inherits BrainBar's stderr, which launchd redirects to brainbar.err.log, so
-    logging the raw request would write a second plaintext copy of potentially personal or
-    secret-bearing memory to disk (PR #735 review, codex P2). Keep the shape and a stable
-    fingerprint -- enough to diagnose and to correlate repeat wedges -- never the text.
+    The timer fires on a separate thread because the request thread is exactly the one that is
+    stuck; it cannot time itself out.
     """
-    if not isinstance(request, dict):
-        return {"method": "<malformed>", "query_chars": 0, "query_sha256": ""}
 
-    arguments = request.get("arguments")
-    arguments = arguments if isinstance(arguments, dict) else {}
-    query = arguments.get("query")
-    query = query if isinstance(query, str) else ""
+    def __init__(self, seconds: float, on_expired: Callable[[float], None]):
+        self._left = seconds
+        self._spent = 0.0
+        self._on_expired = on_expired
+        self.resume()
 
-    described: dict[str, Any] = {
-        "method": str(request.get("method") or "<none>"),
-        "query_chars": len(query),
-        "query_sha256": hashlib.sha256(query.encode("utf-8")).hexdigest()[:16],
-        "arg_keys": sorted(str(key) for key in arguments),
-    }
-    # Structural filters are safe and are often the thing that makes a query pathological.
-    for key in sorted(_LOG_SAFE_ARG_KEYS & set(arguments)):
-        described[key] = arguments[key]
-    return described
+    def _expired(self) -> None:
+        self._on_expired(self._spent + time.monotonic() - self._started)
+
+    def resume(self) -> None:
+        self._started = time.monotonic()
+        self._timer = threading.Timer(self._left, self._expired)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def pause(self) -> None:
+        self._timer.cancel()
+        ran = time.monotonic() - self._started
+        self._spent += ran
+        self._left = max(0.0, self._left - ran)
+
+
+class _BatchClientGone(Exception):
+    """The client of the passage batch being encoded closed its connection."""
+
+
+class _RunningBatch:
+    def __init__(self, conn: socket.socket, deadline: _RequestDeadline):
+        self.conn = conn
+        self.deadline = deadline
+        self.held_seconds = 0.0
+
+
+def _is_batch(request: Any) -> bool:
+    return isinstance(request, dict) and request.get("method") == "embed_passages"
+
+
+def _client_gone(conn: socket.socket) -> bool:
+    """True once the peer closed; False while it lives, also when it has only finished sending.
+
+    macOS reports a hang-up for both, but forgets the peer's name only when it closed. Linux keeps
+    the name and reports a hang-up only when it closed.
+    """
+    if sys.platform != "darwin":
+        poller = select.poll()
+        poller.register(conn, 0)
+        return any(event & select.POLLHUP for _, event in poller.poll(0))
+    try:
+        conn.getpeername()
+    except OSError:
+        return True
+    return False
+
+
+def _describe_request_for_log(request: Any) -> dict[str, str]:
+    """Only name methods served by _handle_request. Even a fingerprint can identify a question."""
+    method = request.get("method") if isinstance(request, dict) else None
+    if method in ("status", "embed_passages", "embed_query", "brain_search"):
+        return {"method": method}
+    return {"method": "unknown"}
 
 
 def _recycle_on_wedge(info: dict[str, Any]) -> None:
@@ -289,7 +340,8 @@ class TieredEmbedder:
     stored (measured against MPS-made ones on real chunks before this shipped). Without a policy,
     or while it says yes, passage batches run on the active (MPS) model. The health canary encodes on whichever tier is resident and neither promotes nor
     resets the idle clock. All state changes happen under one lock: search_handler encodes on an
-    executor thread while the accept loop promotes and demotes.
+    executor thread while the accept loop promotes and demotes. A passage batch gives the lock up
+    while it pauses, so a search answered in the pause can encode its question.
     """
 
     def __init__(
@@ -319,6 +371,26 @@ class TieredEmbedder:
         self._last_active_use = clock()
         self.serving_canary = False
         self.presence = presence
+        self.reranker = rerank.Resident(clock, _PROMOTE_RETRY_BACKOFF_S)
+        self._rerank_pending = False
+
+    def _rerank_device(self):
+        if (
+            self.reranker.mps is not None
+            and self.active is not self.idle
+            and self.active.loaded
+            and getattr(self.active, "resolved_device", "mps") == "mps"
+            and self._mps_allowed()
+        ):
+            return "mps"
+        return "cpu"
+
+    def search_scorer(self):
+        return self.score if self.reranker.available(self._rerank_device()) else None
+
+    def score(self, question: str, texts: list[str]) -> list[float]:
+        with self._lock:
+            return self.reranker.score(self._rerank_device(), question, texts)
 
     def _mps_allowed(self) -> bool:
         return self.active is self.idle or self.presence is None or self.presence.mps_allowed()
@@ -331,6 +403,8 @@ class TieredEmbedder:
         if self.presence is not None:
             self.presence.refresh()
         self.idle.embed_query("brainbar hybrid helper warmup")
+        with self._lock:
+            self.reranker.warm("cpu")
 
     def embed_query(self, query: str) -> list[float]:
         with self._lock:
@@ -341,6 +415,7 @@ class TieredEmbedder:
             vector = model.embed_query(query)
             if allowed and not canary:
                 if use_active:
+                    self._rerank_pending = self.reranker.mps is None
                     self._last_active_use = self._clock()
                 elif self.active is not self.idle:
                     self._promote_pending = True
@@ -348,12 +423,22 @@ class TieredEmbedder:
             search_profile.observation("device", device if device in ("cpu", "mps") else None)
             return vector
 
-    def embed_texts(self, texts: list[str], batch_size: int = 64) -> list[list[float]]:
+    def embed_texts(
+        self, texts: list[str], batch_size: int = 64, *, between_steps: Callable[[], None] | None = None
+    ) -> list[list[float]]:
+        def unlocked() -> None:
+            self._lock.release()
+            try:
+                between_steps()
+            finally:
+                self._lock.acquire()
+
+        pausing = {} if between_steps is None else {"between_steps": unlocked}
         with self._lock:
             self._promote_pending = False
             if not self._mps_allowed():
-                return self.idle.embed_texts(texts, batch_size)
-            vectors = self.active.embed_texts(texts, batch_size)
+                return self.idle.embed_texts(texts, batch_size, **pausing)
+            vectors = self.active.embed_texts(texts, batch_size, **pausing)
             self._last_active_use = self._clock()
             return vectors
 
@@ -375,6 +460,10 @@ class TieredEmbedder:
         next query.
         """
         with self._lock:
+            if self._rerank_pending:
+                self._rerank_pending = False
+                if self.active.loaded and self._mps_allowed():
+                    self._warm_active_reranker()
             if not self._promote_pending:
                 return False
             self._promote_pending = False
@@ -394,10 +483,15 @@ class TieredEmbedder:
                 )
                 return False
             self._last_active_use = self._clock()
+            self._warm_active_reranker()
             LOGGER.info(
                 "hybrid helper promoted embedder to its active tier in %.0f ms", (time.monotonic() - started) * 1000
             )
             return True
+
+    def _warm_active_reranker(self):
+        if self.active is not self.idle and getattr(self.active, "resolved_device", "mps") == "mps":
+            self.reranker.warm("mps")
 
     def release_if_away(self) -> bool:
         """Drop a loaded MPS copy once nobody is at the keyboard, using the cached presence reading.
@@ -409,6 +503,7 @@ class TieredEmbedder:
         with self._lock:
             if self.active is self.idle or not self.active.loaded or self._mps_allowed():
                 return False
+            self.reranker.mps = None
             self.active.unload()
             LOGGER.info("hybrid helper released active embedder weights: nobody is at the keyboard")
             return True
@@ -422,6 +517,7 @@ class TieredEmbedder:
             idle_for = self._clock() - self._last_active_use
             if idle_for < self.idle_unload_s:
                 return False
+            self.reranker.mps = None
             self.active.unload()
             LOGGER.info("hybrid helper released active embedder weights after %.0f s idle", idle_for)
             return True
@@ -450,6 +546,7 @@ class HybridSearchHelper:
     ):
         self.socket_path = socket_path
         self.db_path = db_path
+        self._question_record = QuestionRecord(db_path)
         self.idle_unload_seconds = _positive_env_seconds(
             "BRAINLAYER_HYBRID_IDLE_UNLOAD_S", _DEFAULT_IDLE_UNLOAD_SECONDS
         )
@@ -461,8 +558,12 @@ class HybridSearchHelper:
         )
         self._on_deadline_expired = on_deadline_expired
         self._stopped = False
+        self._server: socket.socket | None = None
+        self._running_batch: _RunningBatch | None = None
+        self._queued_batches: deque[tuple[socket.socket, dict[str, Any]]] = deque()
         self._warm_called = False
         self._ready = False
+        self._weights_checked = False
         self.keep_warm_interval_seconds = _positive_env_seconds("BRAINLAYER_HYBRID_KEEP_WARM_S", 60.0)
         self.keep_warm_deadline_seconds = _positive_env_seconds("BRAINLAYER_HYBRID_KEEP_WARM_DEADLINE_S", 10.0)
         self.last_keep_warm_cost: dict[str, float] | None = None
@@ -483,6 +584,7 @@ class HybridSearchHelper:
         except (OSError, ValueError, TypeError, KeyError):
             pass
         self._next_keep_warm = self._keep_warm_at()
+        self._next_learning = math.inf  # not before warm()
 
     @staticmethod
     def _default_embedder_factory(idle_s: float, **models: Any) -> TieredEmbedder:
@@ -582,18 +684,13 @@ class HybridSearchHelper:
             }
             self._next_keep_warm = self._keep_warm_at()
 
-    def _dispatch_with_deadline(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Run one request under a hard wall-clock deadline.
+    def _dispatch_with_deadline(self, request: dict[str, Any], conn: socket.socket | None = None) -> dict[str, Any]:
+        """Run one request under a hard wall-clock deadline."""
 
-        The timer fires on a separate thread because the request thread is exactly the
-        one that is stuck; it cannot time itself out.
-        """
-        started = time.monotonic()
-
-        def _expired() -> None:
+        def _expired(elapsed: float) -> None:
             self._on_deadline_expired(
                 {
-                    "elapsed_seconds": time.monotonic() - started,
+                    "elapsed_seconds": elapsed,
                     "deadline_seconds": self.request_deadline_seconds,
                     # Descriptor only -- the raw request must not reach stderr, which
                     # launchd redirects to brainbar.err.log (PR #735 review, codex P2).
@@ -601,18 +698,22 @@ class HybridSearchHelper:
                 }
             )
 
-        timer = threading.Timer(self.request_deadline_seconds, _expired)
-        timer.daemon = True
-        timer.start()
+        deadline = _RequestDeadline(self.request_deadline_seconds, _expired)
+        pausable = conn is not None and self._server is not None and _is_batch(request)
+        if pausable:
+            self._running_batch = _RunningBatch(conn, deadline)
         try:
             return self._handle_request(request)
         finally:
-            timer.cancel()
+            deadline.pause()
+            if pausable:
+                self._running_batch = None
 
     def warm(self) -> None:
         self._warm_called = True
         os.environ["BRAINLAYER_DB"] = os.fspath(self.db_path)
         import brainlayer.mcp._shared as shared
+        import brainlayer.mcp.search_handler  # noqa: F401  # or the first search would pay for it
         from brainlayer.embeddings import serve_embeddings_locally
 
         # This process IS the per-Mac embed service: never route its own encodes to itself.
@@ -631,9 +732,17 @@ class HybridSearchHelper:
         self._embedder.warm()
         self._ready = True
         self._next_keep_warm = self._keep_warm_at()
+        self._next_learning = 0.0
 
     def _idle_tick(self) -> None:
         """Accept-loop gap work, never concurrent with a request on this thread."""
+        if self._ready:
+            from brainlayer.mcp import _shared
+
+            readers = getattr(_shared._search_vector_store, "_fts_readers", None)
+            if readers is not None:
+                readers.sample_idle()
+                readers.close(idle_seconds=self.idle_unload_seconds)
         if self._embedder is not None:
             try:
                 self._embedder.promote_if_pending()
@@ -641,6 +750,30 @@ class HybridSearchHelper:
             except Exception as exc:
                 LOGGER.warning("hybrid helper embedder tier change failed: %s", type(exc).__name__)
         self._keep_warm_if_due()
+        self._learn_vector_pages()
+
+    def _learn_vector_pages(self) -> None:
+        """Note where a few more exact vectors lie, so later searches need not walk to them."""
+        if self._next_learning == math.inf:
+            return
+        from brainlayer import vector_pages
+
+        if time.monotonic() < self._next_learning and not vector_pages.learning_requested():
+            return
+        if self._server is not None and select.select([self._server], [], [], 0)[0]:
+            return  # somebody came during the work before this
+        from brainlayer.mcp._shared import _get_search_vector_store
+
+        vector_pages.acknowledge_request()
+        try:
+            _, more = vector_pages.learn_idle(_get_search_vector_store()._read_cursor(), _LEARNING_SECONDS)
+        except Exception as exc:
+            more = False
+            LOGGER.warning("hybrid helper could not note vector pages: %s", type(exc).__name__)
+        if more:
+            self._next_learning = 0.0
+        else:  # all known, or what is left was written to a moment ago
+            self._next_learning = time.monotonic() + self.keep_warm_interval_seconds
 
     def _between_requests(self) -> None:
         """After a completed connection, on the serial accept loop: release MPS if the user left."""
@@ -692,11 +825,22 @@ class HybridSearchHelper:
             self.warm()
             server.bind(os.fspath(self.socket_path))
             os.chmod(self.socket_path, 0o600)
-            server.listen(16)
+            server.listen(_LISTEN_BACKLOG)
             server.settimeout(_ACCEPT_TIMEOUT_SECONDS)
+            self._server = server
             self._publish_embed_pointer()
 
+            # Keep the hourly recorder clock running even before the first search after a restart.
+            with contextlib.suppress(RuntimeError):
+                self._question_record.start()
+
             while not self._stopped:
+                if self._queued_batches:
+                    conn, batch = self._queued_batches.popleft()
+                    with conn:
+                        self._answer(conn, batch)
+                    self._between_requests()
+                    continue
                 try:
                     conn, _ = server.accept()
                 except TimeoutError:
@@ -714,6 +858,9 @@ class HybridSearchHelper:
                         pass
                 self._between_requests()
         finally:
+            self._server = None
+            while self._queued_batches:
+                self._queued_batches.popleft()[0].close()
             self._retract_embed_pointer()
             server.close()
             try:
@@ -724,21 +871,85 @@ class HybridSearchHelper:
     def stop(self, *_: object) -> None:
         self._stopped = True
 
-    def _handle_connection(self, conn: socket.socket) -> None:
+    def _between_steps(self) -> None:
+        """Between two steps of the running passage batch: answer whoever is waiting, then go on.
+
+        Runs on the serial accept loop's thread, inside the batch, so a search still never overlaps
+        another request and the store's connections stay on one thread. They are let in one at a
+        time, up to _LISTEN_BACKLOG a pause and _MAX_BATCH_HELD_SECONDS a batch, so the batch always
+        advances; the others stay in the socket's own queue. Another batch keeps its turn after
+        this one. After stop() nobody new is let in and the batch finishes as before.
+        """
+        batch, server = self._running_batch, self._server
+        if batch is None or server is None:
+            return
+        if _client_gone(batch.conn):
+            raise _BatchClientGone
+        for _ in range(_LISTEN_BACKLOG):
+            if self._stopped or batch.held_seconds >= _MAX_BATCH_HELD_SECONDS:
+                return
+            conn = self._accept_waiting(server)
+            if conn is None:
+                return
+            batch.deadline.pause()
+            started = time.monotonic()
+            try:
+                request = self._receive(conn, read_by=started + _CONNECTION_TIMEOUT_SECONDS)
+                conn.settimeout(_CONNECTION_TIMEOUT_SECONDS)
+                if _is_batch(request):
+                    self._queued_batches.append((conn, request))
+                    continue
+                with conn:
+                    self._answer(conn, request)
+            finally:
+                batch.held_seconds += time.monotonic() - started
+                batch.deadline.resume()
+
+    @staticmethod
+    def _accept_waiting(server: socket.socket) -> socket.socket | None:
+        server.settimeout(0)
         try:
-            raw = self._read_line(conn)
-            request = json.loads(raw.decode("utf-8"))
-            response = self._dispatch_with_deadline(request)
+            return server.accept()[0]
+        except OSError:  # BlockingIOError: nobody is waiting
+            return None
+        finally:
+            server.settimeout(_ACCEPT_TIMEOUT_SECONDS)
+
+    def _handle_connection(self, conn: socket.socket) -> None:
+        self._answer(conn, self._receive(conn))
+
+    def _receive(self, conn: socket.socket, read_by: float | None = None) -> Any:
+        """The decoded request, or the exception that reading it raised (``_answer`` reports it)."""
+        try:
+            line = self._read_line(conn) if read_by is None else self._read_line(conn, read_by)
+            return json.loads(line.decode("utf-8"))
+        except Exception as exc:
+            return exc
+
+    def _answer(self, conn: socket.socket, request: Any) -> None:
+        arrived = time.time()
+        try:
+            if isinstance(request, Exception):
+                raise request
+            with lookups_of_one_answer() as lookups:
+                response = self._dispatch_with_deadline(request, conn)
         except Exception as exc:
             # The class name only: BrainBar logs this field, and an exception message
             # can carry the query or file contents (PR #993 review, B3).
             response = {"ok": False, "error": type(exc).__name__}
+            lookups = [failed_lookup(exc)]
 
         payload = json.dumps(_json_safe(response), separators=(",", ":")).encode("utf-8") + b"\n"
         try:
             conn.sendall(payload)
         except OSError:
-            return
+            pass  # Nobody is left to answer; the question was still asked.
+        self._question_record.offer(request, response, arrived, lookups)
+        if not self._weights_checked and isinstance(request, dict) and request.get("method") != "status":
+            from brainlayer.bge_folder import check_weights
+
+            self._weights_checked = True  # after the first answer, so that the start does not pay for it
+            threading.Thread(target=check_weights, name="brainlayer-check-weights", daemon=True).start()
 
     @staticmethod
     def _accepted_profile_query_id(raw: object) -> str | None:
@@ -747,10 +958,16 @@ class HybridSearchHelper:
         return None
 
     @staticmethod
-    def _read_line(conn: socket.socket) -> bytes:
+    def _read_line(conn: socket.socket, read_by: float | None = None) -> bytes:
+        """One request line. ``read_by`` limits the whole read; the socket's timeout only each part."""
         chunks: list[bytes] = []
         total = 0
         while True:
+            if read_by is not None:
+                left = read_by - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError
+                conn.settimeout(left)
             chunk = conn.recv(65536)
             if not chunk:
                 break
@@ -771,7 +988,12 @@ class HybridSearchHelper:
 
     def _handle_request(self, request: dict[str, Any]) -> dict[str, Any]:
         if request.get("method") == "status":
-            return {"ok": True, "ready": self._ready}
+            resident = getattr(self._embedder, "reranker", None)
+            return {
+                "ok": True,
+                "ready": self._ready,
+                "rerank": resident.status() if resident else rerank.availability(),
+            }
         if request.get("method") in ("embed_passages", "embed_query"):
             return self._handle_embed(request)
         if request.get("method") != "brain_search":
@@ -784,12 +1006,27 @@ class HybridSearchHelper:
         with search_profile.collect() as stages:
             text, structured, is_error = asyncio.run(self._search(arguments))
         stages["t"] = search_profile.dur_ms(start)
+        # This request-local collector is always active, even without wire timing.
+        # File and current-context routes merge text and discard inner metadata.
         metadata: dict[str, Any] = {"ms": stages}
+        if stages.pop("primaryFtsIncomplete", None) and not is_error:
+            metadata["fts_incomplete"] = True
+            # Some clients show only structuredContent when present. Keep text-only routes text-only.
+            if structured is not None:
+                structured = {**structured, "fts_incomplete": True}
         if structured is not None:
             metadata["structuredContent"] = structured
         response: dict[str, Any] = {"ok": True, "text": text, "metadata": metadata}
+        tag, *dates = (arguments.get(name) for name in ("tag", "date_from", "date_to"))
+        source = arguments.get("source") or "all"
+        importance = arguments.get("importance_min")
         if is_error:
             response["isError"] = True
+        elif tag or dates != [None, None] or source != "all" or importance is not None:
+            # Keep the three original positions for clients asking only for tag and dates.
+            metadata["limits"] = [tag or None, *date_range.resolve(*dates)]
+            if source != "all" or importance is not None:
+                metadata["limits"].extend([None if source == "all" else source, importance])
         return response
 
     def _handle_embed(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -810,7 +1047,8 @@ class HybridSearchHelper:
         batch_size = request.get("batch_size", 16)
         if type(batch_size) is not int or not 1 <= batch_size <= MAX_SERVICE_TEXTS:
             raise ValueError("batch_size out of range")
-        return {"ok": True, **encode_vectors(self._embedder.embed_texts(texts, batch_size))}
+        pausing = {} if self._running_batch is None else {"between_steps": self._between_steps}
+        return {"ok": True, **encode_vectors(self._embedder.embed_texts(texts, batch_size, **pausing))}
 
     @staticmethod
     def _is_health_canary(arguments: dict[str, Any]) -> bool:
@@ -834,7 +1072,8 @@ class HybridSearchHelper:
                 self._embedder.serving_canary = False
 
     async def _search_inner(self, arguments: dict[str, Any]) -> tuple[str, dict[str, Any] | None, bool]:
-        from brainlayer.mcp.search_handler import _brain_search
+        from brainlayer.mcp._shared import plain_results
+        from brainlayer.mcp.search_handler import _brain_search, helper_scorer
 
         query_id = self._accepted_profile_query_id(arguments.get("_profile_query_id"))
         if search_profile.enabled() and query_id is None:
@@ -856,6 +1095,9 @@ class HybridSearchHelper:
             "allow_helper_route": False,
             "brainbar_helper_fast_profile": True,
         }
+        for end in ("date_from", "date_to"):
+            if arguments.get(end) is not None:  # An empty text is a wrong date, not a missing one.
+                search_kwargs[end] = arguments[end]
         if arguments.get("consumer"):
             search_kwargs["consumer"] = arguments.get("consumer")
         if arguments.get("include_operational"):
@@ -866,7 +1108,13 @@ class HybridSearchHelper:
             search_kwargs["profile_query_id"] = query_id
             search_kwargs["profile_scope"] = "search.helper"
 
-        result = await _brain_search(**search_kwargs)
+        scorer = self._embedder.search_scorer() if isinstance(self._embedder, TieredEmbedder) else None
+        token = helper_scorer.set(scorer)
+        try:
+            with plain_results():
+                result = await _brain_search(**search_kwargs)
+        finally:
+            helper_scorer.reset(token)
 
         if isinstance(result, tuple):
             content, structured = result

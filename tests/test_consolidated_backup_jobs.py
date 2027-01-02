@@ -126,7 +126,7 @@ def test_cap_refuses_to_erase_only_oversized_backup_receipt(tmp_path):
     backup = tmp_path / "backup.log"
     original = json.dumps({"backup_log_provenance": "real", "detail": "x" * 400}) + "\n"
     backup.write_text(original)
-    with pytest.raises(ValueError, match="complete backup record"):
+    with pytest.raises(RuntimeError, match="complete backup record"):
         log_cap.cap_job_logs(tmp_path, backup_logs=(backup,), max_bytes=200, keep_bytes=100)
     assert backup.read_text() == original
 
@@ -170,7 +170,7 @@ def test_cap_refuses_partial_final_receipt_without_discarding_complete_ones(tmp_
     backup = tmp_path / "backup.log"
     original = (json.dumps({"record": 1, "detail": "x" * 60}) + "\n") * 4 + '{"record": 2'
     backup.write_text(original)
-    with pytest.raises(ValueError, match="incomplete backup record"):
+    with pytest.raises(RuntimeError, match="incomplete backup record"):
         log_cap.cap_job_logs(tmp_path, backup_logs=(backup,), max_bytes=120, keep_bytes=60)
     assert backup.read_text() == original
 
@@ -183,7 +183,7 @@ def test_cap_refuses_while_receipt_writer_holds_log_lock(tmp_path):
     backup.write_text(original)
     with backup.open("a") as writer:
         fcntl.flock(writer, fcntl.LOCK_EX)
-        with pytest.raises(ValueError, match="busy backup log"):
+        with pytest.raises(RuntimeError, match="busy backup log"):
             log_cap.cap_job_logs(tmp_path, backup_logs=(backup,), max_bytes=200, keep_bytes=100)
     assert backup.read_text() == original
 
@@ -195,7 +195,7 @@ def test_cap_preserves_last_real_receipt_or_refuses(tmp_path, max_bytes):
     original = real + (json.dumps({"backup_log_provenance": "pytest"}) + "\n") * 8
     backup.write_text(original)
     if max_bytes == 200:
-        with pytest.raises(ValueError, match="real-provenance receipt"):
+        with pytest.raises(RuntimeError, match="real-provenance receipt"):
             log_cap.cap_job_logs(tmp_path, backup_logs=(backup,), max_bytes=max_bytes, keep_bytes=100)
         assert backup.read_text() == original
     else:

@@ -24,10 +24,26 @@ from brainlayer.pipeline.sanitize import (
 )
 
 
+@pytest.fixture(scope="module")
+def make_sanitizer():
+    # Keep the unavailable sentinel too, so missing optional dependencies are tried once.
+    loader = Sanitizer(SanitizeConfig())
+    loader._get_nlp()
+    pipeline = loader._nlp
+
+    def make(config):
+        sanitizer = Sanitizer(config)
+        if config.use_spacy_ner:
+            sanitizer._nlp = pipeline
+        return sanitizer
+
+    return make
+
+
 @pytest.fixture
-def default_sanitizer():
+def default_sanitizer(make_sanitizer):
     """Sanitizer with test config for PII sanitization."""
-    return Sanitizer(
+    return make_sanitizer(
         SanitizeConfig(
             owner_names=("Jane Developer", "jane", "JaneDev", "janedev"),
             owner_emails=("jane@example.com",),
@@ -37,9 +53,9 @@ def default_sanitizer():
 
 
 @pytest.fixture
-def full_sanitizer():
+def full_sanitizer(make_sanitizer):
     """Sanitizer with known names and all features."""
-    return Sanitizer(
+    return make_sanitizer(
         SanitizeConfig(
             owner_names=("Jane Developer", "jane", "JaneDev", "janedev"),
             owner_emails=("jane@example.com",),
@@ -47,6 +63,22 @@ def full_sanitizer():
             known_names=frozenset({"David Cohen", "Sarah Miller", "דוד כהן", "שרה לוי"}),
         )
     )
+
+
+def test_sanitizer_fixture_isolation(default_sanitizer, full_sanitizer, make_sanitizer):
+    full_sanitizer.sanitize("David Cohen arrived")
+    assert "david cohen" in full_sanitizer._name_to_pseudo
+    fresh = make_sanitizer(full_sanitizer.config)
+    assert fresh._name_to_pseudo == {}
+    assert fresh._pseudo_lock is not full_sanitizer._pseudo_lock
+    assert fresh._nlp is full_sanitizer._nlp
+    assert default_sanitizer._name_to_pseudo == {}
+    assert default_sanitizer._pseudo_lock is not full_sanitizer._pseudo_lock
+    assert default_sanitizer._known_names_re is None
+    assert full_sanitizer._known_names_re is not None
+    assert default_sanitizer._get_nlp() is full_sanitizer._get_nlp()
+    disabled = make_sanitizer(SanitizeConfig(use_spacy_ner=False))
+    assert disabled._get_nlp() is None
 
 
 class TestRegexSanitization:
@@ -294,11 +326,10 @@ class TestSanitizeResult:
     """Test SanitizeResult metadata."""
 
     def test_pii_detected_flag(self, default_sanitizer):
-        result = default_sanitizer.sanitize("No PII here, just code.")
-        # May or may not detect PII depending on spaCy
-        # But definitely no PII for very short technical text
         clean = default_sanitizer.sanitize("x = 42")
-        assert not clean.pii_detected or len(clean.replacements) > 0
+        assert clean.sanitized == "x = 42"
+        assert clean.replacements == []
+        assert clean.pii_detected is False
 
     def test_pii_flag_true_when_found(self, default_sanitizer):
         result = default_sanitizer.sanitize("Jane Developer was here")

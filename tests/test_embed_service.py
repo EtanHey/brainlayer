@@ -68,7 +68,7 @@ class FakeModel:
         self.calls.append(("query", query))
         return _vector("q:" + query)
 
-    def embed_texts(self, texts: list[str], batch_size: int = 64) -> list[list[float]]:
+    def embed_texts(self, texts: list[str], batch_size: int = 64, *, between_steps=None) -> list[list[float]]:
         self._load_model()
         self.calls.append(("texts", list(texts)))
         return [_vector(text) for text in texts]

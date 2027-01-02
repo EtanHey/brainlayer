@@ -75,3 +75,17 @@ def test_stopped_or_protected_replacement_preserves_nightly_episode(tmp_path, mo
     )
     assert "maintenance-light" in job_alerts.active_alerts(alerts)
     assert "maintenance-light" in state["deferrals"]
+
+
+def test_a_further_deferral_refreshes_the_active_alert_without_a_second_notice(tmp_path, monkeypatch):
+    alerts, notices = tmp_path / "alerts.json", []
+    monkeypatch.setattr(
+        calendar,
+        "report",
+        lambda key, reason, **kw: job_alerts.report(key, reason, path=alerts, notify=notices.append, **kw),
+    )
+    job_alerts.report("backup-daily", "Deferred 3 nights", path=alerts, notify=notices.append)
+    state = {"deferrals": {"backup-daily": {"date": "2026-11-09", "count": 3}}}
+    calendar.finish(tmp_path, state, calendar.Step("backup-daily", ("/unused",), 60), 75, NOW.date(), 3)
+    assert job_alerts.active_alerts(alerts) == {"backup-daily": "Deferred 4 nights"}
+    assert notices == ["Deferred 3 nights"]

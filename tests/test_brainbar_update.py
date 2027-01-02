@@ -137,6 +137,15 @@ if [ "$1" = info ]; then
   elif [ "$FAIL_STEP" = mismatch ]; then echo '{"casks":[{"version":"1.9.9"}]}'
   else echo '{"casks":[{"version":"2.0.0"}]}' ; fi
 elif [ "$1" = update ]; then
+  if [ "$FAIL_STEP" = update-locked ]; then
+    echo 'Error: Another `brew update` process is already running.' >&2
+    echo 'Please wait for it to finish or terminate it to continue.' >&2
+    exit 1
+  fi
+  if [ "$FAIL_STEP" = update-error ]; then
+    echo 'Error: Cannot create a lock for `brew update` in locks.' >&2
+    exit 1
+  fi
   if [ "$FAIL_STEP" = late-busy ]; then touch "$TEST_PREFIX/busy"; fi
   exit 0
 elif [ "$1" = --prefix ]; then
@@ -171,7 +180,7 @@ fi
     )
     command(
         commands / "pgrep",
-        'if [ "$FAIL_STEP" = busy ] || [ -f "$TEST_PREFIX/busy" ]; then echo "123 backup_daily"; fi; exit 0\n',
+        'if [ "$FAIL_STEP" = busy ] || [ -f "$TEST_PREFIX/busy" ]; then echo "123 backup_daily"; for ((i = 0; i < ${MORE_LINES:-0}; i++)); do printf "124 backup_daily %079d\\n" 0; done; fi; exit 0\n',
     )
     command(
         commands / "plist",
@@ -263,12 +272,22 @@ case "$1" in
       kill -KILL "$PPID"
       exit 1
     fi
+    if [ "$2" = "${TEST_UNKNOWN_PATH:-}" ]; then
+      printf 'failed to unregister %s: -10814\n' "$2" >&2
+      exit 1
+    fi
     if [ "$2" = "${TEST_FAIL_UNREGISTER_PATH:-}" ]; then
       printf 'failed unregister %s\n' "$2" >> "$TEST_LOG"
       exit 1
     fi
     printf 'unregister %s %s\n' "$(sed -n '2p' "$BRAINBAR_UPDATE_ROOT/update-state")" "$2" >> "$TEST_LOG"
     if [ ! -e "$2" ]; then printf 'unregister absent %s\n' "$2" >> "$TEST_LOG"; fi
+    ;;
+  -dump)
+    printf 'dumped\n' >> "$TEST_LOG"
+    printf 'bundle id: 1\npath: %s (0x123)\nidentifier: com.brainlayer.brainbar\n' "${TEST_DUMP:-$BRAINBAR_UPDATE_APP}"
+    # A dump that breaks off after a good line must not count as "not registered".
+    [ "${TEST_DUMP:-}" != failed ] || exit 1
     ;;
   -f)
     [ "$2" = "$BRAINBAR_UPDATE_APP" ] && [ "$(cat "$2/identity")" = old ] || exit 1
@@ -570,6 +589,44 @@ def test_prunes_and_unregisters_legacy_backup(install, on_disk):
     assert not previous.exists()
 
 
+@pytest.mark.parametrize("dump", ["absent", "registered", "failed"])
+def test_retention_backlog(install, dump):
+    _, _, root, _ = install("busy")
+    backups = root / "Backups.noindex"
+    previous = backups / "BrainBar.backup-old copy.app"
+    record = root / "last-backup"
+    record.write_text(str(previous))
+    queue = root / "last-backup.new"
+    latest = backups / "BrainBar.backup-1.0.0-test-operation.zip"
+    outside = root / "BrainBar.backup-outside.zip"
+    entries = [backups / f"BrainBar.backup-old {i}.zip" for i in range(13)]
+    for path in [outside, *entries[2:]]:
+        path.write_text("sentinel")
+    # A replayed operation can already be named in the queue.
+    pending = [*entries[:6], latest, outside, *entries[6:]]
+    queue.write_text("".join(f"{path}\n" for path in pending))
+
+    result, _, _, _ = install(
+        TEST_UNKNOWN_PATH=str(previous), TEST_DUMP=str(previous) if dump == "registered" else dump
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert latest.is_file()
+    assert outside.read_text() == "sentinel"
+    if dump == "absent":
+        assert "Could not finish retention" not in result.stderr
+        assert "Could not unregister" not in result.stderr
+        assert "-10814" not in result.stderr
+        assert not queue.exists()
+        assert record.read_text().strip() == str(latest)
+        assert list(backups.glob("BrainBar.backup-*.zip")) == [latest]
+    else:
+        assert "Could not finish retention" in result.stderr
+        assert record.read_text().strip() == str(previous)
+        assert queue.read_text().splitlines() == [str(path) for path in [*pending, latest]]
+        assert all(path.is_file() for path in entries[2:])
+
+
 def test_interrupted_unregister_preserves_both_backup_records(install):
     _, _, root, _ = install("busy")
     backup_dir = root / "Backups.noindex"
@@ -587,10 +644,10 @@ def test_interrupted_unregister_preserves_both_backup_records(install):
     assert pending.is_file()
     assert (root / "last-backup.new").read_text().strip() == str(pending)
 
-    result, log, _, _ = install(operation="retry", TEST_INTERRUPT_UNREGISTER_PATH="")
+    result, _, _, _ = install(operation="retry", TEST_INTERRUPT_UNREGISTER_PATH="", TEST_UNKNOWN_PATH=str(previous))
 
     assert result.returncode == 0, result.stderr
-    assert f"unregister absent {previous}\n" in log
+    assert "Could not finish retention" not in result.stderr
     assert not pending.exists()
     assert record.read_text().strip() == str(backup_dir / "BrainBar.backup-2.0.0-retry.zip")
     assert not (root / "last-backup.new").exists()
@@ -681,8 +738,32 @@ def test_prunes_and_unregisters_previous_staged_backup(install):
     assert not previous.exists()
 
 
-def test_busy_never_mutates(install):
-    result, log, root, _ = install("busy")
+def test_brew_update_lock_waits_then_retries(install, tmp_path):
+    result, log, root, app = install("update-locked")
+    assert result.returncode == 0, result.stderr
+    assert (root / "update-state").read_text().splitlines()[:2] == ["test-operation", "waiting"]
+    assert not (root / "update.lock").exists()
+    assert log.splitlines() == ["brew update"]
+    assert (app / "identity").read_text() == "old"
+    for label in ("brainbar", "brainbar-daemon"):
+        assert (tmp_path / f"loaded-com.brainlayer.{label}").exists()
+    result, _, _, _ = install()
+    assert result.returncode == 0, result.stderr
+    assert (root / "update-state").read_text().splitlines()[:2] == ["test-operation", "success"]
+    assert (app / "identity").read_text().strip() == "new"
+
+
+def test_brew_update_lock_creation_error_fails(install):
+    result, log, root, _ = install("update-error")
+    assert result.returncode == 1 and "Cannot create a lock" in result.stderr
+    assert (root / "update-state").read_text().splitlines()[1] == "failed"
+    assert log.splitlines() == ["brew update"]
+
+
+# The fake prints the lines itself: Linux starts no program with 240 KB in one environment value.
+@pytest.mark.parametrize("more", ["0", "2500"])
+def test_busy_never_mutates(install, more):
+    result, log, root, _ = install("busy", MORE_LINES=more)
     assert result.returncode == 0
     assert "upgrade" not in log
     assert "waiting" in (root / "update-state").read_text()
@@ -855,6 +936,18 @@ def test_dead_owner_with_settled_state_can_retry(install):
     result, _, _, app = install()
     assert result.returncode == 0, result.stderr
     assert (app / "identity").read_text().strip() == "new"
+
+
+def test_restore_does_not_wait_for_a_launchservices_dump(install):
+    _, _, root, _ = install("busy")
+    staged = root / "Backups.noindex/.BrainBar.backup-1.0.0-test-operation.pending/bundle"
+
+    result, log, _, app = install("cask", TEST_UNKNOWN_PATH=str(staged))
+
+    assert result.returncode != 0
+    assert (app / "identity").read_text() == "old"
+    # BrainBar is stopped here, so nothing may ask for the whole registration list first.
+    assert "dumped" not in log[: log.index(f"register restored {app}\n")]
 
 
 def test_prune_failure_does_not_prevent_restore(install):

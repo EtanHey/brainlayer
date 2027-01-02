@@ -89,7 +89,7 @@ final class BrainBarNewDesignR111Tests: XCTestCase {
                 title: Say.localLate.text, line: "The newest is from Nov 17 at 05:20.", action: .copyReport, agent: true, needs: true),
             Row(id: "C2", c: with([:], Check(name: "backup_offsite", state: .red, ageS: 20 * 3600, note: "")),
                 title: Say.driveLate.text, line: "The newest is 20 hours old.", action: .copyReport, agent: true, needs: true),
-            Row(id: "C3", c: with([:], Check(name: "transcripts", state: .red, ageS: 20 * 3600, note: "")),
+            Row(id: "C3", c: with([:], Check(name: "transcripts", state: .red, ageS: 20 * 3600, thresholdS: 18 * 3600, note: "")),
                 title: Say.conversationsLate.text, line: "The newest is 20 hours old.", action: .copyReport, agent: true, needs: true),
             Row(id: "C4", c: with([:], Check(name: "backup_local", state: .amber, ageS: 22 * 3600, note: "")),
                 title: Say.localRunningLate.text, line: "The newest is 22 hours old.", action: nil, agent: false, needs: false),
