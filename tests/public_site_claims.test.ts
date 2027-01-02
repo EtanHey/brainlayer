@@ -32,3 +32,28 @@ test("example search answers have the shape the formatter writes", () => {
 test("the page does not offer parts of BrainBar that were removed", () => {
   expect(site).not.toMatch(/quick capture|capture flow|keyboard-first capture|graph viewer|zero configuration/i);
 });
+
+// The demo runs on a default connection, so every call must be one that connection allows, with what it has.
+const demo = read("site/components/pipeline-demo.tsx");
+const demoCalls = [...demo.matchAll(/\bcall\(\s*"(\w+)"([\s\S]*?)\);/g)].map((match) => ({ tool: match[1], args: match[2] }));
+
+test("the demo opens the full tool list before it calls a tool outside the default one", () => {
+  const core = [...read("brain-bar/Sources/BrainBar/MCPRouter.swift")
+    .match(/let coreToolNames: Set<String> = \[([\s\S]*?)\]/)![1].matchAll(/"(\w+)"/g)].map((match) => match[1]);
+  expect(core).toContain("brain_search");
+  const calls = demoCalls.map((call) => call.tool);
+  expect(calls).toContain("brain_store");
+  const expanded = calls.indexOf("expand_palette");
+  const tooEarly = calls.filter((tool, i) =>
+    tool !== "expand_palette" && !core.includes(tool) && (expanded < 0 || i < expanded));
+  expect(tooEarly).toEqual([]);
+});
+
+test("the demo's store call sends the tags and project that later answers print", () => {
+  const store = demoCalls.find((call) => call.tool === "brain_store")!;
+  for (const field of ["content", "tags", "project"]) expect(store.args).toContain(`key("${field}")`);
+});
+
+test("the demo never uses a session ID, because no answer on the page gives one", () => {
+  expect(demo).not.toMatch(/session_id|sess-/);
+});
