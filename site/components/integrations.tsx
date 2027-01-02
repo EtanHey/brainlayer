@@ -73,7 +73,7 @@ export function Integrations() {
               <div className="mb-2.5 font-mono text-[13px] font-medium text-accent">
                 {step.num}
               </div>
-              <p className="mb-2.5 text-sm font-light text-text-secondary md:min-h-[60px]">
+              <p className="mb-2.5 text-sm font-light text-text-secondary md:min-h-[40px]">
                 {step.text}
               </p>
               <div className="flex flex-col gap-2">
