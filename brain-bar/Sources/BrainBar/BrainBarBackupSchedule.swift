@@ -268,9 +268,9 @@ enum BackupLogReader {
 }
 
 enum BackupLocalFiles {
-    /// The newest local DB snapshot (`YYYY-MM-DD.db`, `.db.zst`, or legacy `.db.gz`) in `names`.
+    /// The newest local DB snapshot, including locked zstd archives.
     static func latestSnapshot(in names: [String]) -> String? {
-        latest(names, matching: #"^\d{4}-\d{2}-\d{2}\.db(\.gz|\.zst)?$"#)
+        latest(names, matching: #"^\d{4}-\d{2}-\d{2}\.db(\.gz|\.zst(\.age)?)?$"#)
     }
 
     /// The newest local transcript archive (`claude-jsonl-YYYY-MM-DD.tar.gz`) in `names`.
@@ -281,7 +281,7 @@ enum BackupLocalFiles {
     /// The compressed database copies the backup keeps on this Mac (`.db.zst`, legacy `.db.gz`), by the same rule as
     /// `backup_daily._parse_snapshot_date`: a name that starts with its ISO date and ends with a compressed suffix.
     static func compressedSnapshots(in names: [String]) -> [String] {
-        names.filter { $0.range(of: #"^\d{4}-\d{2}-\d{2}.*\.db\.(zst|gz)$"#, options: .regularExpression) != nil }
+        names.filter { $0.range(of: #"^\d{4}-\d{2}-\d{2}.*\.db\.(zst(\.age)?|gz)$"#, options: .regularExpression) != nil }
     }
 
     /// The names carry ISO dates, so the lexically greatest is the newest.

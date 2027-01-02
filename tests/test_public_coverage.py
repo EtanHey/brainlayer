@@ -242,11 +242,12 @@ def test_a_date_ahead_is_accepted_for_five_minutes(clean, ahead, proven):
 
 @pytest.mark.parametrize("hours", [2, 120])
 def test_a_store_nobody_decided_about_keeps_its_note_at_any_age(clean, hours):
-    pending = {item.name: item.reason for item in session_coverage.PENDING if item.name == "t3 database"}
+    name = "t3 database of the first version"
+    pending = {item.name: item.reason for item in session_coverage.PENDING if item.name == name}
     at = (NOW - timedelta(hours=hours)).isoformat()
     files = badge({**clean, "uncovered": {"codex": 4}, "measured_at": at, "decision_pending": pending})
     (note,) = [n for n in files["verdict"]["verdict"]["notes"] if n["code"] == "session_coverage"]
-    assert note["message"] == f"not covered, decision pending: t3 database ({pending['t3 database']})"
+    assert note["message"] == f"not covered, decision pending: {name} ({pending[name]})"
     assert "session_coverage" in [alert["code"] for alert in files["verdict"]["alerts"]["active"]]
 
 

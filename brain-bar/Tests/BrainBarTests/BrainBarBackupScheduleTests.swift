@@ -143,6 +143,13 @@ final class BrainBarBackupScheduleTests: XCTestCase {
         XCTAssertNil(BackupLocalFiles.latestSnapshot(in: [".backup.lock"]))
     }
 
+    func testLockedSnapshotCountsOnlyWhenComplete() {
+        let name = "2026-10-21.db.zst.age"
+        let names = ["2026-10-20.db.gz", name, "2026-10-22.db.zst.age.tmp", "2026-10-23.db.gz.age"]
+        XCTAssertEqual(BackupLocalFiles.latestSnapshot(in: names), name)
+        XCTAssertEqual(BackupLocalFiles.compressedSnapshots(in: names), ["2026-10-20.db.gz", name])
+    }
+
     func testLatestLocalSnapshotAcceptsZstdBesideLegacyGzip() {
         XCTAssertEqual(
             BackupLocalFiles.latestSnapshot(in: [

@@ -9,6 +9,13 @@ import pytest
 from brainlayer.vector_store import VectorStore
 
 
+def test_literal_person_prefix(store):
+    from brainlayer.pipeline.correction_mining import _resolve_person_name
+
+    store.upsert_entity("person-one", "person", "JoXn Smith")
+    assert _resolve_person_name(store, "Jo_n") == ("Jo_n", None)
+
+
 @pytest.fixture
 def store(tmp_path):
     db_path = tmp_path / "test.db"

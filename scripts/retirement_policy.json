@@ -120,6 +120,16 @@
         "path": "brain-bar/Sources/BrainBar/HybridSearchHelperClient.swift"
       }
     },
+    "03d49cb2e193688f417a543813295bdab0210e065d1635cf8182d6ed7688c3fd": {
+      "non_cloud_purpose": "Load the standard-library FFI for the transcript backup's local file clone on macOS (libc clonefile). No library path, network or model sender.",
+      "site": {
+        "call_sha256": "669c8db7bfb9b4e64a7aa5f9239cbd229a5c460f228936e83d225f5ab2176b82",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/session_stores.py",
+        "target": "import ctypes"
+      }
+    },
     "041e3b7ae74566732035e7acf8ffc81febd89724aabf4d2417b62110aecbdbcd": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/maintenance.py <module>._git_toplevel",
       "site": {
@@ -748,16 +758,6 @@
         "target": "sqlite3.connect"
       }
     },
-    "1a171a66bdadb9823369e3bc1d2d4d6117a805435cba18b2d39ed548db97e82a": {
-      "non_cloud_purpose": "Runs /bin/cp -c to clone a local store file into the staging folder; no network.",
-      "site": {
-        "call_sha256": "56f0e5131b3fb2433ef18ad33da8063456c50f9c6d826ba5b6bc3f223a8401fa",
-        "kind": "child_process",
-        "owner": "<module>._copy_file",
-        "path": "src/brainlayer/session_stores.py",
-        "target": "subprocess.run"
-      }
-    },
     "1a1be2d88c61f4d6dc49ff176827bfb96e3824b8044766e6cedd1fe5f0e126ba": {
       "non_cloud_purpose": "Read-only local git rev-parse of an annotated tag or git diff of PR base/head paths for exact-SHA release custody and crash-sweep selection; fixed command vectors with a 60-second timeout, no shell, network or model sender.",
       "site": {
@@ -806,6 +806,16 @@
         "owner": "<module>._detected_default_read_pool_size",
         "path": "src/brainlayer/mcp/_shared.py",
         "target": "subprocess.run"
+      }
+    },
+    "1b247cbba67a2a803221b825517229939a7dca710969e4b9c52625e556d1fb74": {
+      "non_cloud_purpose": "Local age and zstd subprocesses stream compressed database backups and verify restored bytes. No model endpoint.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/backup_lock.py",
+        "target": "import subprocess"
       }
     },
     "1b57650e6a3f5cc373432f49165bdefad749f09f015e5ac68d115bed53d7f635": {
@@ -1772,6 +1782,16 @@
         "target": "subprocess.run"
       }
     },
+    "3417a632ade037095d0e0e2ea6ab5927c0b7aed6e03680d5d1a3111f9de84a04": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/brainlayer-prompt-search.py <module>.main",
+      "site": {
+        "call_sha256": "503a04340729648136b17e3ed5baf1c575fecd40259883c0a084525838ce7ac1",
+        "kind": "generic_send",
+        "owner": "<module>.main",
+        "path": "hooks/brainlayer-prompt-search.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "3422b3fef4419bbb6b9b2791a0052e0f5962039faa61ab3b8e855f3c8d65d556": {
       "non_cloud_purpose": "Local Git merge-base resolves the immutable dependency baseline; no shell, network, or model send.",
       "site": {
@@ -1829,16 +1849,6 @@
         "kind": "import_binding",
         "owner": "<module>",
         "path": "src/brainlayer/zstd_stream.py",
-        "target": "import subprocess"
-      }
-    },
-    "350ee84af108a114561ce291a093b0015db355d41ba21d0dfaf575f793d2ecd0": {
-      "non_cloud_purpose": "Imported only for the local /bin/cp clone of a store file; no network.",
-      "site": {
-        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
-        "kind": "import_binding",
-        "owner": "<module>",
-        "path": "src/brainlayer/session_stores.py",
         "target": "import subprocess"
       }
     },
@@ -2100,6 +2110,16 @@
         "owner": "<module>.upload_file_to_drive_raw",
         "path": "src/brainlayer/backup_daily.py",
         "target": "requests.Session().close"
+      }
+    },
+    "3c931e467ada6177a0cb92a61d57eb598a4cb6ec2b8ad3414a36901ed235d46e": {
+      "non_cloud_purpose": "Local age-keygen or age validation of backup key configuration before a snapshot. No model endpoint.",
+      "site": {
+        "call_sha256": "b4b03695ca592e26a540020a9d91543dc3a1df9bd716c40d9d6942187dd79d1f",
+        "kind": "child_process",
+        "owner": "<module>.load",
+        "path": "src/brainlayer/backup_lock.py",
+        "target": "subprocess.run"
       }
     },
     "3cdf2e247726a9d74edc7c7cb715986282b5a132838060e77f1db120ae6c7685": {
@@ -2582,6 +2602,16 @@
         "target": "subprocess.run"
       }
     },
+    "4aee771395684bd0b636743913f032eb52a071b02a8ccedf06e70282fac2c8e2": {
+      "non_cloud_purpose": "Local URL encoding for in-memory comparisons during private store cleanup. No requests, network access or model sender.",
+      "site": {
+        "call_sha256": "8a4dee9217d10fdea97989d26e899ef0efccb6f93a531e91f6d9f46830dc419b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/store_rules.py",
+        "target": "from urllib.parse import quote, quote_plus"
+      }
+    },
     "4b9b97737314e11702ffe1c4cc3153977f02db0788ce25a808a4e40c8810f446": {
       "non_cloud_purpose": "Bind stdlib importlib.machinery.PathFinder for read-only installed module spec resolution without package execution; no dynamic model loader, network transport or model sender.",
       "site": {
@@ -2590,6 +2620,16 @@
         "owner": "<module>",
         "path": "scripts/ci/crash_sweep_gate.py",
         "target": "from importlib.machinery import PathFinder"
+      }
+    },
+    "4ba765d94098b4d2aad478a15aa74461b36fd7198e546652064685ce3b2455a9": {
+      "non_cloud_purpose": "Local age and zstd subprocesses stream compressed database backups and verify restored bytes. No model endpoint.",
+      "site": {
+        "call_sha256": "7b62b41a51f8d6b8ae29a9ff02cbad57bc2c098367f020703a2289e21a008e9d",
+        "kind": "child_process",
+        "owner": "<module>._pipe",
+        "path": "src/brainlayer/backup_lock.py",
+        "target": "subprocess.Popen"
       }
     },
     "4bbc6645db14d4ddf526abe06b406e309f1974cd51e8a91bf88cc05cef0c49e2": {
@@ -3082,16 +3122,6 @@
         "target": "socket.socket()"
       }
     },
-    "5bbb0cda3cd45afe2ee0c349bd0a3b36d68eb1a26bfeb45c43d8ea124916c439": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/brainlayer-prompt-search.py <module>.run_fts_search",
-      "site": {
-        "call_sha256": "8b40476a34e79505bbc35e6f1fc6e29aaa3cf8e2659a44028b6d0f090cab35c0",
-        "kind": "generic_send",
-        "owner": "<module>.run_fts_search",
-        "path": "hooks/brainlayer-prompt-search.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "5c09fef07bad640244445a52702b8d9c01a47c2276f2917d356ec769cf5f0ded": {
       "non_cloud_purpose": "import of subprocess for the relay's ssh reader. Health relay reads the M1's local BrainLayer health JSON files over the existing 'ssh m1' alias (BatchMode, strict host keys, bounded output); no model, network API or cloud call.",
       "site": {
@@ -3160,16 +3190,6 @@
         "owner": "<module>.recover_hold",
         "path": "src/brainlayer/maintenance_control.py",
         "target": "subprocess.run"
-      }
-    },
-    "5e39eba7ef504b91db45d7c0f0b4a8d4908f01d95537d469024ed6cc61f6fac8": {
-      "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
-      "site": {
-        "call_sha256": "d7c8f92185c7d7a3310c38077dbc7809651d8bb5b60722dad01ef0ccdf26de8f",
-        "kind": "generic_send",
-        "owner": "<module>._count_chunks",
-        "path": "src/brainlayer/backup_daily.py",
-        "target": "sqlite3.connect"
       }
     },
     "5efbc0753a92f2f18e4025347c2c15928aa84bf1954f547141ff6d1787dc3de6": {
@@ -4966,6 +4986,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "9120fdb0c5dc04be93616c42f93ad0172cee65d843f8042461378ce5511607cd": {
+      "non_cloud_purpose": "Local age-keygen or age validation of backup key configuration before a snapshot. No model endpoint.",
+      "site": {
+        "call_sha256": "c86c9c6364b056b6f142bfa695206b46c2b5caf73305e9204f37707b00de3c32",
+        "kind": "child_process",
+        "owner": "<module>.load",
+        "path": "src/brainlayer/backup_lock.py",
+        "target": "subprocess.run"
+      }
+    },
     "914d9965f99d76c3b11d36041f8b2a2db2585ed21ba1f53a9342c6922c562a4a": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/setup.py <module>.install_launchd subprocess.TimeoutExpired.",
       "site": {
@@ -4984,6 +5014,16 @@
         "owner": "<module>._read_sources",
         "path": "scripts/health_relay/health_relay.py",
         "target": "import ctypes"
+      }
+    },
+    "920a866c5836e95856a1ec76a45e30bf49635baeb3e0ceb251315558f85f3bbc": {
+      "non_cloud_purpose": "Local read-only (mode=ro, query_only) SQLite open of the BrainLayer database for the notes on the session start card, bounded by the hook's deadline; no network or model sender. Site: hooks/brainlayer-session-start.py <module>.main sqlite3.connect.",
+      "site": {
+        "call_sha256": "be4998b4527346607e95ff2d83a5b1d633a354e4951d8a4bccd73739e7965323",
+        "kind": "generic_send",
+        "owner": "<module>.main",
+        "path": "hooks/brainlayer-session-start.py",
+        "target": "sqlite3.connect"
       }
     },
     "921b44e83b13b4a6fe239cd6ff8972dd921013e699fdd71e43e54d9abaa1ce9a": {
@@ -5898,16 +5938,6 @@
         "target": "subprocess.run"
       }
     },
-    "ac557067f4e8715e509353b96809933858a0b22c8d3a19b76048a4c12e46af40": {
-      "non_cloud_purpose": "Local read-only (mode=ro, query_only) SQLite open of the BrainLayer database for the notes on the session start card, bounded by the hook's deadline; no network or model sender. Site: hooks/brainlayer-session-start.py <module>.main sqlite3.connect.",
-      "site": {
-        "call_sha256": "011dbe52478ffd4d0e1d45caa8582db36efd187fcec512ea54044164abe1e8e4",
-        "kind": "generic_send",
-        "owner": "<module>.main",
-        "path": "hooks/brainlayer-session-start.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "ad6522adc4bc39857a4d36d679d90aa650e061e10c9246d5289d36ffce90ccd9": {
       "non_cloud_purpose": "Private retirement build/probe/validation harness; positive controls are blocked before sending",
       "site": {
@@ -6658,16 +6688,6 @@
         "target": "ctypes.CDLL"
       }
     },
-    "bcd5b1258d871efc6bb5be61f65ccaa77b5a624bf8da242cfb262803c88b6814": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/brainlayer-prompt-search.py <module>.main",
-      "site": {
-        "call_sha256": "8b40476a34e79505bbc35e6f1fc6e29aaa3cf8e2659a44028b6d0f090cab35c0",
-        "kind": "generic_send",
-        "owner": "<module>.main",
-        "path": "hooks/brainlayer-prompt-search.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "bd03d1c620d4323bb9784dcf5b20149f63ea8ff0569b7ef710feb3ce33700e87": {
       "non_cloud_purpose": "Read only local kernel boot identity: Darwin libc sysctlbyname kern.boottime (timeval buffer), or Linux boot_id file. No subprocess/network/model sender.",
       "site": {
@@ -7158,6 +7178,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "cb3813c9445fa0b01a7e92b92633c5691650c827df73fa6f9dddab41f7f1f76b": {
+      "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
+      "site": {
+        "call_sha256": "df8214da70550067f0b44cf86fa706bc5383d84abe283afd9ec58e64c1960cc3",
+        "kind": "generic_send",
+        "owner": "<module>._count_chunks",
+        "path": "src/brainlayer/backup_daily.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "cbaa405aa0e16df0fd564a2bebaa2740eddf8b90e5c0be3f54ba4c9b60c59303": {
       "non_cloud_purpose": "Private retirement guard/probe: capture original callables or blocked controls, local package metadata, and synthetic SQLite only; no candidate send admitted. Site: scripts/retirement_guard.py <module>.arm.FixtureProcess subprocess.Popen.",
       "site": {
@@ -7186,6 +7216,16 @@
         "owner": "<module>._cpu_ticks",
         "path": "src/brainlayer/fts_readers.py",
         "target": "ctypes.byref"
+      }
+    },
+    "cc736f629f3d2d3885f8e48e6867431daf5c4684cda51b5e375fa1812d13bbc7": {
+      "non_cloud_purpose": "Local URL encoding for in-memory comparisons during private store cleanup. No requests, network access or model sender.",
+      "site": {
+        "call_sha256": "f9447b030c5d9638d8c8a2cee49055934985bd69e297f34dec35064e9cfe1a2f",
+        "kind": "transport_call",
+        "owner": "<module>._forms",
+        "path": "src/brainlayer/store_rules.py",
+        "target": "urllib.parse.quote"
       }
     },
     "cd2edf1841c3b27ea0e46d7199891c2c30a584450d8d6213369b95bee884455c": {
@@ -7236,16 +7276,6 @@
         "owner": "<module>._post.attempt",
         "path": "scripts/health_relay/health_relay.py",
         "target": "urllib.error.HTTPError"
-      }
-    },
-    "ce128182c578e41cd630d63cac6ded17755ff6af4a5f473871fe39b9ebf73080": {
-      "non_cloud_purpose": "Drive backup resumable session creation and network timeout classification under a bounded recovery budget; no model API. Content type now names zstd for .zst archives.",
-      "site": {
-        "call_sha256": "3ff761fc4a093f9523c70368be48d83e75c421d9ef2c496051fad7a911e597b6",
-        "kind": "generic_send",
-        "owner": "<module>.upload_file_to_drive_raw",
-        "path": "src/brainlayer/backup_daily.py",
-        "target": "requests.post"
       }
     },
     "cf2412ae297c17775143acee0b8828f2284f8680b545dd61da273e5d4bf3a62b": {
@@ -7446,6 +7476,16 @@
         "owner": "<module>._read_sources",
         "path": "scripts/health_relay/health_relay.py",
         "target": "ctypes.byref"
+      }
+    },
+    "d6cdba97813933dd2d67fc8b7cb65de8cfe5d4cd295d72a78e5fc24c31ebd11d": {
+      "non_cloud_purpose": "Drive resumable upload session for database and transcript backups with a binary MIME type for locked files. No model endpoint.",
+      "site": {
+        "call_sha256": "d7331098cda110b46a94e7c69f31caa8bd5886e043238638981704687363ea0a",
+        "kind": "generic_send",
+        "owner": "<module>.upload_file_to_drive_raw",
+        "path": "src/brainlayer/backup_daily.py",
+        "target": "requests.post"
       }
     },
     "d6ec4c00a9d215c79c42f4e061cbf680e7a2ee7b0505b4cc72d2aec689e35886": {
@@ -7826,6 +7866,16 @@
         "target": "subprocess.run"
       }
     },
+    "e3f9e387fe35d4d9c73896b07ba5548aa68bf9405216247353ef142d2913c2e8": {
+      "non_cloud_purpose": "Resolve clonefile(2) in the current process's libc to clone a local app store into the backup's private work folder. Only two local file paths and a zero flag are passed; no network or model sender.",
+      "site": {
+        "call_sha256": "63f3d591faf9b5f97538f62585e650eb7fe92590679fb74300b785100e68893d",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>._clone",
+        "path": "src/brainlayer/session_stores.py",
+        "target": "ctypes.CDLL"
+      }
+    },
     "e408258b6be34298ce703eefdebf67358b2ed103e20cc2fc75a726d235053440": {
       "non_cloud_purpose": "Stdlib-only best-effort Darwin current-process thread scheduling observation: resolve symbols from the current process with ctypes.CDLL(None), read QoS, thread ID and curpri via libSystem APIs, and build ctypes structs and pointers; no library path, model, cloud or network sender.",
       "site": {
@@ -7974,6 +8024,16 @@
         "owner": "<module>.MaintenanceHold._resume_components",
         "path": "src/brainlayer/maintenance_control.py",
         "target": "self.client.request"
+      }
+    },
+    "e8fbd4eb583419176daf12596dd7789c5e64eca1ee4c9ce8d79b14b250d9414d": {
+      "non_cloud_purpose": "Read the local SQLite created_at index in read-only mode for daily project counts.",
+      "site": {
+        "call_sha256": "cf9bcfc79d56ea5f87f7246c40a9d0e953d1952309d3070b415ae787b64fe419",
+        "kind": "generic_send",
+        "owner": "<module>.project_note",
+        "path": "src/brainlayer/health_check.py",
+        "target": "sqlite3.connect"
       }
     },
     "e927a0456e517fa5c92181e8f0b145e8251042c20ab0088e79c88b035bde3b5b": {
@@ -8354,6 +8414,16 @@
         "target": "from urllib.parse import quote"
       }
     },
+    "f1b19528b1cd7ea35a393b4db7aa4e72937893ba9a97739927c79e94867965d5": {
+      "non_cloud_purpose": "Local URL encoding for in-memory comparisons during private store cleanup. No requests, network access or model sender.",
+      "site": {
+        "call_sha256": "8b60e266647cc6273d91dfc0e9d4d7415563ca1dd925f8e82d6e6315ae2b1e79",
+        "kind": "transport_call",
+        "owner": "<module>._forms",
+        "path": "src/brainlayer/store_rules.py",
+        "target": "urllib.parse.quote"
+      }
+    },
     "f1bb5d6e260b6c981688b44602f6c20ecec379ce5ac1fce17651a13f3c5ef79e": {
       "non_cloud_purpose": "Run the local Git provenance queries and pytest command and handle process failures during receipt coordination.",
       "site": {
@@ -8664,6 +8734,16 @@
         "target": "subprocess.TimeoutExpired"
       }
     },
+    "fae773f5e23a51ae5592463cbe0643471af5bd23cc475c346dea0e04afeeb92a": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/brainlayer-prompt-search.py <module>.run_fts_search",
+      "site": {
+        "call_sha256": "503a04340729648136b17e3ed5baf1c575fecd40259883c0a084525838ce7ac1",
+        "kind": "generic_send",
+        "owner": "<module>.run_fts_search",
+        "path": "hooks/brainlayer-prompt-search.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "faf17c35b63145a2a5a138e3a51c26013f613444544153f3445f86e488ad4624": {
       "non_cloud_purpose": "Existing Google Drive resumable backup upload session or transport error metadata; not a model API. Site: src/brainlayer/backup_daily.py <module>._drive_put_with_deadline.perform requests.Session().put.",
       "site": {
@@ -8792,6 +8872,16 @@
         "owner": "<module>.run_bridge",
         "path": "src/brainlayer/mcp_stdio_bridge.py",
         "target": "socket.socket"
+      }
+    },
+    "ff01e40c2ac1f0b65623e5e63072d5417b204430deec1466b19f844d1e2537da": {
+      "non_cloud_purpose": "Local URL encoding for in-memory comparisons during private store cleanup. No requests, network access or model sender.",
+      "site": {
+        "call_sha256": "a03b612966f9957ea0e2dabc5666d9e1ebbcaa67de9d87f4e7872af7d88bc66e",
+        "kind": "transport_call",
+        "owner": "<module>._forms",
+        "path": "src/brainlayer/store_rules.py",
+        "target": "urllib.parse.quote_plus"
       }
     },
     "ff3854eb46455c3b00338247cee676d542a6dc04ac7f20f06cfa6a76f8028499": {

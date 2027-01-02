@@ -1,9 +1,10 @@
-"""Text-only repository attribution. A worktree may already be gone at ingest."""
+"""Resolve worktrees by path, consulting local folders only for unknown encoded roots."""
 
 import json
 import re
 from functools import lru_cache
 from pathlib import Path
+from time import monotonic
 
 FLEET_REPOS = frozenset(
     {
@@ -80,6 +81,15 @@ def _scopes(home: Path, mtime: int | None) -> dict:
     return scopes
 
 
+def is_t3_scratch(cwd: str) -> bool:
+    path = Path(cwd)
+    if ".." in path.parts:
+        return False
+    if path.parts[:2] in (("/", "Users"), ("/", "home")) and path.parts[3:5] == (".t3", "scratch"):
+        return True
+    return path.is_relative_to(Path.home() / ".t3/scratch") or path.is_relative_to("~/.t3/scratch")
+
+
 def repository_project(cwd: str) -> str | None:
     """Project at the equivalent main-checkout path, or leave the caller's fallback intact."""
     try:
@@ -104,6 +114,8 @@ def _repository_project(cwd: str, home: Path, mtime: int | None) -> str | None:
         path = home.joinpath(*path.parts[3:])
     if path.is_relative_to(home):
         parts = path.relative_to(home).parts
+        if parts[:2] == (".t3", "scratch"):
+            return "t3-scratch"
         if len(parts) >= 2 and parts[0] == "Gits":
             repo, *tail = parts[1:]
             if len(tail) >= 2 and tail[0] == ".worktrees":
@@ -131,16 +143,33 @@ def session_folder(folder: str, cwd: object) -> str | None:
     return next((path for path in (cwd, *map(str, Path(cwd).parents)) if encode_folder(path) == folder), None)
 
 
+def folder_epoch() -> int:
+    return int(monotonic() // 3600)
+
+
+@lru_cache(maxsize=8)
+def _local_folders(root: Path, epoch: int) -> dict[str, str | None]:
+    names = {}
+    try:
+        for path in root.iterdir():
+            if path.is_dir():
+                key = encode_folder(path.name)
+                names[key] = None if key in names else path.name
+    except OSError:
+        return {}  # A partial listing cannot establish uniqueness.
+    return names
+
+
 def encoded_project(folder: str) -> str | None:
     try:
-        return _encoded_project(folder, *_config_key())
+        return _encoded_project(folder, *_config_key(), folder_epoch())
     except Exception:
         # Optional scope configuration must never prevent publishing a turn.
         return None
 
 
 @lru_cache(maxsize=4096)
-def _encoded_project(folder: str, home: Path, mtime: int | None) -> str | None:
+def _encoded_project(folder: str, home: Path, mtime: int | None, epoch: int) -> str | None:
     """Only decode known names at repository boundaries, never a slug fragment."""
     root = home / "Gits"
     names = set(FLEET_REPOS)
@@ -154,10 +183,12 @@ def _encoded_project(folder: str, home: Path, mtime: int | None) -> str | None:
             names.add(path.relative_to(root).parts[0])
     relative = folder.removeprefix(encode_folder(str(home)) + "-")
     if relative == folder:
-        match = re.match(r"^-?(?:Users|home)-.+?-(Gits-|-t3-worktrees-)(.*)$", folder)
+        match = re.match(r"^-?(?:Users|home)-.+?-(Gits-|-t3-worktrees-|-t3-scratch-)(.*)$", folder)
         if not match:
             return None
         relative = match[1] + match[2]
+    if relative.startswith("-t3-scratch-") or relative == "-t3-scratch":
+        return "t3-scratch"
     unlisted = None
     if relative.startswith("-t3-worktrees-Gits-"):
         match = re.fullmatch(r"-t3-worktrees-Gits-(?:.+?-[0-9a-f]{16}|t3-[0-9a-f]{8})-(.+)", relative)
@@ -192,6 +223,8 @@ def _encoded_project(folder: str, home: Path, mtime: int | None) -> str | None:
         winners = [name for name in matches if len(name) == longest]
         if len(winners) == 1:
             return _repository_project(str(root / winners[0]), home, mtime)
+    elif relative.startswith("Gits-") and not marker:
+        return _local_folders(root, epoch).get(base)
     return None
 
 

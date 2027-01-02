@@ -354,14 +354,20 @@ def test_a_codex_thread_store_waits_for_a_decision_also_when_it_cannot_be_read(h
     assert path.as_posix() not in memory.read_text()
 
 
-def test_attachments_are_reported_with_the_pending_t3_decision(home, tmp_path):
-    put(home, ".t3/userdata/attachments/thread/a.jsonl")
-    memory = tmp_path / "memory.json"
-    assert red(measured(home, pending=[], memory_path=memory)) == ["not in the backup: .t3 1"]
-
-    document = measured(home, memory_path=memory)
-    assert red(document) == []
-    assert list(document["decision_pending"]) == ["t3 attachments"]
+@pytest.mark.parametrize(
+    "relative, name",
+    [
+        (".t3/userdata/attachments/thread/a.jsonl", "t3 attachments"),
+        (".t3/userdata/statev2.sqlite", "t3 database"),
+        (f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursor app database"),
+    ],
+)
+def test_chat_sources_are_reported_as_covered_sources(home, relative, name):
+    put(home, relative)
+    document = measured(home)
+    assert name not in document["decision_pending"]
+    assert document["tools"][name]["on_disk"] == 1
+    assert document["tools"][name]["in_backup"] == 0
 
 
 @pytest.mark.parametrize(
@@ -494,10 +500,7 @@ def test_a_finished_session_in_no_archive_turns_the_row_red(home):
         (".t3/dev/app.sqlite", "t3 development database"),
         (f"{APP_SUPPORT}/Cursor/User/globalStorage/conversation-search.db", "cursor conversation search"),
         (f"{APP_SUPPORT}/Cursor/molten/sessions/a.json", "cursor cloud chats"),
-        pytest.param(".t3/userdata/statev2.sqlite", "t3 database", id="t3-same-as-in-1.6.36"),
-        pytest.param(
-            f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursor app database", id="cursor-same-as-in-1.6.36"
-        ),
+        (".t3/userdata/state.sqlite", "t3 database of the first version"),
         pytest.param(".codex/thread_history_1.sqlite", "codex thread history", id="codex-new-after-1.6.36"),
     ],
 )
@@ -589,8 +592,7 @@ def test_the_health_sweep_reads_the_file_and_names_the_tool(home, tmp_path):
     from tests.test_stability_health_check import _make_db, _ok_canary
 
     put(home, ".newagent/sessions/a.jsonl")
-    store(home, ".t3/userdata/statev2.sqlite", "messages", "sessions")
-    store(home, f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursorDiskKV")
+    store(home, ".t3/userdata/state.sqlite", "messages", "sessions")
     path = tmp_path / "session-coverage.json"
     session_coverage.write(path, measured(home))
 
@@ -616,7 +618,7 @@ def test_the_health_sweep_reads_the_file_and_names_the_tool(home, tmp_path):
     assert context["transcripts"].endswith("not in the backup: another tool 1")
     assert ".newagent" not in context["transcripts"], "the folder's name stays on this Mac"
     (note,) = [note for note in shown if note.code == "session_coverage"]
-    assert "t3 database" in note.message and "cursor app database" in note.message
+    assert "decision pending: t3 database of the first version (" in note.message
 
 
 def test_a_gap_makes_a_fresh_transcript_backup_red_and_a_closed_gap_green_again():

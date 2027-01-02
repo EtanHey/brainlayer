@@ -120,6 +120,17 @@ def _create_source_db(path: Path, *, chunk_count: int = 1) -> None:
     conn.close()
 
 
+def test_count_chunks_reserved_path(tmp_path):
+    from brainlayer.backup_daily import _count_chunks
+
+    path = tmp_path / "notes#?%20.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("CREATE TABLE chunks(id); INSERT INTO chunks VALUES(1);")
+    conn.close()
+    assert _count_chunks(path) == 1
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_local_backup_cap_is_decoupled_from_drive_retention(monkeypatch):
     from brainlayer import backup_daily
 

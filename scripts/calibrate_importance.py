@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from brainlayer.calibrate import calibrate_importance
 from brainlayer.paths import get_db_path
+from brainlayer.preview import preview_errors
 from brainlayer.vector_store import VectorStore
 
 
@@ -36,12 +37,13 @@ def main():
     db_path = args.db or get_db_path()
     print(f"DB: {db_path}")
 
-    store = VectorStore(db_path)
-    try:
-        result = calibrate_importance(store, dry_run=args.dry_run)
-        _print_report(result, args.dry_run)
-    finally:
-        store.close()
+    with preview_errors(db_path, args.dry_run):
+        store = VectorStore(Path(db_path), readonly=args.dry_run)
+        try:
+            result = calibrate_importance(store, dry_run=args.dry_run)
+            _print_report(result, args.dry_run)
+        finally:
+            store.close()
 
 
 def _print_report(result: dict, dry_run: bool):

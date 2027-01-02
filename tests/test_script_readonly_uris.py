@@ -1,5 +1,6 @@
 """Exercise each script's real SQLite open, stopping before subsequent work."""
 
+import runpy
 import sqlite3
 import sys
 from contextlib import closing
@@ -7,6 +8,51 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+
+
+@pytest.mark.parametrize(
+    "script,flags",
+    [
+        ("dedup_entities", ["--dry-run"]),
+        ("backfill-created-at", ["--dry-run"]),
+        ("calibrate_importance", ["--dry-run"]),
+        ("kg_cleanup", []),
+        ("kg_cleanup", ["--stats"]),
+        ("kg_cleanup", ["--stats", "--apply"]),
+        ("promote_tag_entities", ["--dry-run"]),
+    ],
+)
+@pytest.mark.parametrize("state", ["missing", "old", "current"])
+def test_maintenance_preview(tmp_path, monkeypatch, capsys, script, flags, state):
+    from brainlayer import paths
+    from brainlayer.vector_store import VectorStore
+
+    db = tmp_path / "preview.db"
+    monkeypatch.setattr(paths, "DEFAULT_DB_PATH", db)
+    monkeypatch.setenv("BRAINLAYER_DB", str(db))
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", [script, *flags])
+    path = Path(__file__).resolve().parents[1] / "scripts" / f"{script}.py"
+    if state == "current":
+        VectorStore(db).close()
+    elif state == "old":
+        with closing(sqlite3.connect(db)) as conn:
+            tables = ("chunks", "chunk_tags", "kg_entities", "kg_relations", "kg_entity_chunks", "kg_entity_aliases")
+            for table in tables:
+                conn.execute(f"CREATE TABLE {table}(id TEXT)")
+    before = db.read_bytes() if db.exists() else None
+    try:
+        runpy.run_path(str(path), run_name="__main__")
+        code = 0
+    except SystemExit as exc:
+        code = exc.code
+    assert (db.read_bytes() if db.exists() else None) == before
+    if state == "current":
+        assert code == 0
+    else:
+        assert code
+        message = capsys.readouterr().err + str(code)
+        assert ("not found" if state == "missing" else "no such column") in message.lower()
 
 
 class ReadVerified(Exception):

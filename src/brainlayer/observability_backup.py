@@ -117,7 +117,7 @@ def _retention_status() -> str:
 
 
 RETAINED_STALL_CAPACITY_CODE = "retained_stalled_backup_capacity"
-_SAFE_SNAPSHOT_NAME = re.compile(r"\d{4}-\d{2}-\d{2}\.db\.(?:zst|gz)")
+_SAFE_SNAPSHOT_NAME = re.compile(r"\d{4}-\d{2}-\d{2}\.db\.(?:zst(?:\.age)?|gz)")
 
 
 def _retained_stall_diagnostic(record: Mapping[str, Any]) -> str:

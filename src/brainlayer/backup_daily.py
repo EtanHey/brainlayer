@@ -43,9 +43,10 @@ from xml.parsers.expat import ExpatError
 
 import requests
 
-from . import backup_budget, backup_clone, backup_sleep, backup_vacuum, disk_space, drive_credentials
+from . import backup_budget, backup_clone, backup_lock, backup_sleep, backup_vacuum, disk_space, drive_credentials
 from .paths import get_db_path, mkdir_runtime_directory, resolve_db_path
 from .socket_hygiene import refuse_production_brainbar_socket, require_same_user
+from .sqlite_uri import readonly_uri
 
 _sleep = time.sleep
 _reclaim_clock = time.monotonic
@@ -142,7 +143,9 @@ BACKUP_COMPRESSOR_ENV = "BRAINLAYER_BACKUP_COMPRESSOR"
 BACKUP_ZSTD_PATH_ENV = "BRAINLAYER_BACKUP_ZSTD_PATH"
 ZSTD_SNAPSHOT_SUFFIX = ".db.zst"
 GZIP_SNAPSHOT_SUFFIX = ".db.gz"
-DB_SNAPSHOT_SUFFIXES = (ZSTD_SNAPSHOT_SUFFIX, GZIP_SNAPSHOT_SUFFIX)
+# The verdict replay extracts these constants without importing the backup process.
+DB_SNAPSHOT_SUFFIXES = (ZSTD_SNAPSHOT_SUFFIX, GZIP_SNAPSHOT_SUFFIX, ".db.zst.age")
+PLAIN_SUFFIXES = DB_SNAPSHOT_SUFFIXES[:2]
 ZSTD_LEVEL = 3
 # launchd hands jobs PATH=/usr/bin:/bin, which has no zstd; name the Homebrew prefixes.
 ZSTD_CANDIDATE_PATHS = ("/opt/homebrew/bin/zstd", "/usr/local/bin/zstd")
@@ -199,6 +202,7 @@ class SQLiteBackupArtifact:
     snapshot_wall_seconds: float | None = None
     snapshot_slept_seconds: float = 0
     snapshot_sleep_intervals: list[dict] | None = None
+    raw_size: int | None = None
 
     @property
     def archive_path(self) -> Path:
@@ -397,7 +401,7 @@ def _append_json_log(path: Path, payload: dict[str, Any]) -> None:
     path = Path(path).expanduser()
     mkdir_runtime_directory(path.parent)
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a", encoding="utf-8") as handle:
-        if payload.get("resumable_upload"):
+        if payload.get("resumable_upload") or (payload.get("trial_copy") or {}).get("url"):
             os.fchmod(handle.fileno(), 0o600)  # The session URL is a private upload capability.
         fcntl.flock(handle, fcntl.LOCK_EX)
         with path.open("rb") as reader:
@@ -821,7 +825,7 @@ def _optional_sqlite_pragma_check(db_path: Path, pragma_name: str) -> str:
 
 
 def _count_chunks(db_path: Path) -> int:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(readonly_uri(db_path), uri=True)
     try:
         row = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()
     finally:
@@ -1357,10 +1361,14 @@ def _estimated_gzip_bytes(output_dir: Path, db_size: int) -> int:
         for path in output_dir.iterdir()
         if path.is_file() and not path.is_symlink() and _parse_snapshot_date(path.name) is not None
     ]
-    if not dated:
-        return db_size
-    newest = max(dated, key=lambda item: item[0])[1]
-    return max(1, newest.stat().st_size)
+    newest = max(dated, key=lambda item: item[0])[1] if dated else None
+    estimate = max(1, newest.stat().st_size) if newest else db_size
+    if os.environ.get(backup_lock.MODE) in {"trial", "on"} and not (
+        newest and newest.name.endswith(backup_lock.SUFFIX)
+    ):
+        # Allow for the age header and authentication tags when the last sample was plain.
+        estimate += 256 * 1024 + 16 * math.ceil(estimate / 65536)
+    return estimate
 
 
 def _backup_phase_peaks(
@@ -1449,7 +1457,7 @@ def _stream_sha256(source: Any, *, capacity_check=None) -> bytes:
 
 def _raw_archive_name(output_dir: Path, raw: Path) -> str:
     """The compressed sibling that may replace `raw`: .db.zst first, then legacy .db.gz."""
-    for suffix in (".zst", ".gz"):
+    for suffix in (".zst", ".gz", ".zst.age"):
         if os.path.lexists(output_dir / f"{raw.name}{suffix}"):
             return f"{raw.name}{suffix}"
     raise FileNotFoundError(f"No compressed snapshot beside raw snapshot: {raw.name}")
@@ -1465,14 +1473,19 @@ def _remove_raw_with_verified_archive(
     if raw.parent != output_dir or _parse_uncompressed_snapshot_date(raw.name) is None:
         raise ValueError("Raw snapshot is outside the backup directory or has an invalid name")
     archive_name = archive_name or _raw_archive_name(output_dir, raw)
-    if archive_name not in {f"{raw.name}.zst", f"{raw.name}.gz"}:
+    if archive_name not in {f"{raw.name}.zst", f"{raw.name}.gz", f"{raw.name}.zst.age"}:
         raise ValueError(f"Archive {archive_name!r} is not the compressed sibling of {raw.name}")
+    if archive_name.endswith(backup_lock.SUFFIX):
+        lock = backup_lock.current()
+        if lock is None:
+            raise ValueError("Retaining raw snapshot without a configured backup identity")
+        return _remove_raw_with_verified_zstd(output_dir, raw, lock=lock)
     if archive_name.endswith(".zst"):
         return _remove_raw_with_verified_zstd(output_dir, raw, own_run=own_run)
     return _remove_raw_with_verified_gzip(output_dir, raw, own_run=own_run)
 
 
-def _remove_raw_with_verified_zstd(output_dir: Path, raw: Path, *, own_run: bool = False) -> None:
+def _remove_raw_with_verified_zstd(output_dir: Path, raw: Path, *, own_run: bool = False, lock=None) -> None:
     """zstd twin of the gzip proof: frame checksum, exact size, SQLite header, and SHA-256 if not ours."""
     directory = os.open(output_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -1485,7 +1498,7 @@ def _remove_raw_with_verified_zstd(output_dir: Path, raw: Path, *, own_run: bool
         def identity(name: str) -> tuple[int, ...]:
             return file_identity(os.stat(name, dir_fd=directory, follow_symlinks=False))
 
-        archive_name = f"{raw.name}.zst"
+        archive_name = f"{raw.name}.zst.age" if lock else f"{raw.name}.zst"
         raw_identity, archive_identity = identity(raw.name), identity(archive_name)
 
         def require_unchanged() -> None:
@@ -1502,7 +1515,11 @@ def _remove_raw_with_verified_zstd(output_dir: Path, raw: Path, *, own_run: bool
         with os.fdopen(os.open(archive_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory), "rb") as compressed:
             if file_identity(os.fstat(compressed.fileno())) != archive_identity:
                 raise ValueError(f"Snapshot changed before binding check: {raw.name}")
-            header, size, restored_hash = _zstd_stream_digest(compressed, want_sha256=raw_hash is not None)
+            if lock:
+                with backup_lock.unlocked(compressed, lock.identity) as stream:
+                    header, size, restored_hash = _zstd_stream_digest(stream, want_sha256=True)
+            else:
+                header, size, restored_hash = _zstd_stream_digest(compressed, want_sha256=raw_hash is not None)
             if size != raw_identity[2]:
                 raise ValueError(f"Raw/zstd snapshot binding failed (size): {raw.name}")
             if header != b"SQLite format 3\x00":
@@ -1816,7 +1833,10 @@ def _zstd_stream_digest(compressed: Any, *, want_sha256: bool, capacity_check=No
 
 def _archive_test(path: Path) -> None:
     """Integrity-test a compressed snapshot of either format."""
-    if path.name.endswith(ZSTD_SNAPSHOT_SUFFIX):
+    if path.name.endswith(backup_lock.SUFFIX):
+        with path.open("rb") as source, backup_lock.unlocked(source, backup_lock.configured_identity()) as stream:
+            _zstd_stream_digest(stream, want_sha256=False)
+    elif path.name.endswith(ZSTD_SNAPSHOT_SUFFIX):
         _zstd_test(path)
     else:
         _gunzip_test(path)
@@ -1824,7 +1844,11 @@ def _archive_test(path: Path) -> None:
 
 def _decompress_archive_to(archive: Path, destination: Path) -> None:
     """Restore a compressed snapshot of either format to `destination`."""
-    if archive.name.endswith(ZSTD_SNAPSHOT_SUFFIX):
+    if archive.name.endswith(backup_lock.SUFFIX):
+        backup_lock.restore(
+            archive, destination, _require_zstd(), lambda size: _require_raw_floor(destination.parent, forthcoming=size)
+        )
+    elif archive.name.endswith(ZSTD_SNAPSHOT_SUFFIX):
         _run_zstd(_require_zstd(), ["-d", "-q", "-c", str(archive)], output=destination, floor_dir=destination.parent)
     else:
         _decompress_gzip_to(archive, destination)
@@ -1853,6 +1877,14 @@ def _probe_raw_reclamation(output_dir: Path) -> tuple[bool, str | None]:
         return True, None
     except OSError as exc:
         return False, f"{type(exc).__name__}: {exc}"
+
+
+def _prove_locked(source, identity, raw_size, raw_sha256, *, capacity_check=None) -> str:
+    with backup_lock.unlocked(source, identity) as stream:
+        header, size, digest = _zstd_stream_digest(stream, want_sha256=True, capacity_check=capacity_check)
+    if header != b"SQLite format 3\x00" or size != raw_size or digest.hex() != raw_sha256:
+        raise ValueError("Locked backup differs from integrity-checked snapshot (header, size or SHA-256)")
+    return digest.hex()
 
 
 def _archive_stream_sha256(source: Any, *, zstd: bool, capacity_check=None) -> str:
@@ -2104,6 +2136,7 @@ def _compress_reclaiming_raw(
     return raw_hash
 
 
+@backup_lock.run()
 def create_sqlite_backup_artifact(
     db_path: Path,
     output_dir: Path,
@@ -2149,10 +2182,14 @@ def create_sqlite_backup_artifact(
         raise ValueError("Backup requires a dated snapshot in a non-symlink backup directory")
     _cleanup_consumed_raw_remnants(output_dir)
     stale_clones_deleted = _sweep_stale_clones(output_dir)
-    compressor, zstd_binary, compressor_fallback = _selected_compressor()
+    lock = backup_lock.current()
+    compressor, zstd_binary, compressor_fallback = ("zstd", _require_zstd(), None) if lock else _selected_compressor()
     clone_mode = _vacuum_fallback_reason is None and backup_clone.supported(db_path, output_dir)
     clone_budget = backup_clone.budget(db_path) if clone_mode else {}
     reclaim_raw, reclaim_fallback = (False, "APFS clone") if clone_mode else _probe_raw_reclamation(output_dir)
+    if lock:
+        # age authenticates the entire stream. No raw extent may be punched before EOF.
+        reclaim_raw, reclaim_fallback = False, "age stream"
     clone_fallback = _vacuum_fallback_reason
     snapshot_method = "apfs_clone" if clone_mode else "vacuum"
     clone_guard = None
@@ -2280,6 +2317,8 @@ def create_sqlite_backup_artifact(
             )
 
     final_archive = output_dir / f"{date_stamp}{ZSTD_SNAPSHOT_SUFFIX if compressor == 'zstd' else GZIP_SNAPSHOT_SUFFIX}"
+    if lock:
+        final_archive = output_dir / f"{date_stamp}{backup_lock.SUFFIX}"
     if os.path.lexists(final_archive):
         raise BackupTargetConflictError(f"Retaining existing archive without reuse proof: {final_archive}")
     final_raw = output_dir / f"{date_stamp}.db"
@@ -2352,7 +2391,8 @@ def create_sqlite_backup_artifact(
                     clone_mode = False
                     snapshot_method = "vacuum"
                     clone_guard = None
-                    reclaim_raw, reclaim_fallback = _probe_raw_reclamation(output_dir)
+                    if not lock:
+                        reclaim_raw, reclaim_fallback = _probe_raw_reclamation(output_dir)
                     phase_peaks = _backup_phase_peaks(
                         db_size, estimated_gzip, full=full_verify, reclaim_raw=reclaim_raw
                     )
@@ -2385,7 +2425,7 @@ def create_sqlite_backup_artifact(
             sentinel_chunks = _validate_backup_target(raw_snapshot)
             pragma = (
                 "integrity_check"
-                if reclaim_raw or clone_mode or full_verify or integrity_full is True
+                if lock or reclaim_raw or clone_mode or full_verify or integrity_full is True
                 else "quick_check"
             )
             integrity_started = time.monotonic()
@@ -2412,6 +2452,7 @@ def create_sqlite_backup_artifact(
             raw_sha256 = None
             reclaim_basis = None
             chunk_timings = None
+            raw_size = raw_snapshot.stat().st_size if lock else None
             if not clone_mode and not reclaim_raw and pragma == "integrity_check":
                 with raw_snapshot.open("rb") as source:
                     raw_sha256 = _stream_sha256(source).hex()
@@ -2430,6 +2471,7 @@ def create_sqlite_backup_artifact(
                 clone_guard(force=True)
                 with raw_snapshot.open("rb") as source:
                     raw_sha256 = _stream_sha256(source, capacity_check=clone_guard).hex()
+            if clone_mode and not lock:
                 if zstd_binary is not None:
                     _compress_zstd(zstd_binary, raw_snapshot, temp_archive, output_dir, capacity_check=clone_guard)
                 else:
@@ -2439,6 +2481,19 @@ def create_sqlite_backup_artifact(
                     ):
                         _copy_with_raw_floor(source, destination, output_dir, capacity_check=clone_guard)
                 clone_guard(force=True)
+            if lock:
+
+                def check_space(size):
+                    _require_raw_floor(output_dir, forthcoming=size)
+                    if clone_guard:
+                        clone_guard()
+
+                backup_lock.encrypt(raw_snapshot, temp_archive, lock, zstd_binary, check_space)
+                with temp_archive.open("rb") as encrypted:
+                    _prove_locked(encrypted, lock.identity, raw_size, raw_sha256, capacity_check=clone_guard)
+                if clone_guard:
+                    clone_guard(force=True)
+            elif clone_mode:
                 with temp_archive.open("rb") as compressed:
                     if (
                         _archive_stream_sha256(compressed, zstd=zstd_binary is not None, capacity_check=clone_guard)
@@ -2467,12 +2522,12 @@ def create_sqlite_backup_artifact(
                 with raw_snapshot.open("rb") as src, gzip.open(temp_archive, "wb", compresslevel=6) as dst:
                     _copy_with_raw_floor(src, dst, output_dir)
             compress_duration = time.monotonic() - compress_started
-            if clone_mode:
+            if clone_mode or lock:
                 os.link(temp_archive, final_archive)  # Create-exclusive: retain a peer's archive.
                 temp_archive.unlink()
             else:
                 shutil.move(str(temp_archive), final_archive)
-            if reclaim_raw or clone_mode:
+            if reclaim_raw or clone_mode or lock:
                 directory = os.open(output_dir, os.O_RDONLY | os.O_DIRECTORY)
                 try:
                     os.fsync(directory)
@@ -2480,7 +2535,7 @@ def create_sqlite_backup_artifact(
                     os.close(directory)
             print(f"Backup compressed: compressor={compressor} seconds={compress_duration:.1f}", flush=True)
 
-            if clone_mode:
+            if clone_mode or (lock and owned_raw is not None):
                 with final_archive.open("rb") as archive_file:
                     if sys.platform == "darwin":
                         fcntl.fcntl(archive_file.fileno(), fcntl.F_FULLFSYNC)
@@ -2541,6 +2596,7 @@ def create_sqlite_backup_artifact(
         compressor_fallback=compressor_fallback,
         compress_duration_seconds=compress_duration,
         raw_sha256=raw_sha256,
+        raw_size=raw_size,
         snapshot_method=snapshot_method,
         clone_fallback=clone_fallback,
         peak_allocated_bytes=clone_guard.peak_bytes if clone_guard is not None else None,
@@ -3004,10 +3060,12 @@ def upload_file_to_drive_raw(
     telemetry_callback: Callable[[dict[str, Any]], None] | None = None,
     run_deadline: float | None = None,
     sleep_observer: backup_sleep.SleepTracker | None = None,
+    trial_stream: backup_lock.TrialStream | None = None,
+    proven_identity: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """Upload unchanged bytes; probe ambiguous writes before retransmitting them."""
     file_path = Path(file_path)
-    total = file_path.stat().st_size
+    total = trial_stream.size if trial_stream else file_path.stat().st_size
     upload_url = resume_session_url
 
     deadline_floor = _configured_positive_number(
@@ -3093,7 +3151,11 @@ def upload_file_to_drive_raw(
                         "Authorization": f"Bearer {credentials.token}",
                         "Content-Type": "application/json; charset=UTF-8",
                         "X-Upload-Content-Type": (
-                            "application/zstd" if file_path.name.endswith(".zst") else "application/gzip"
+                            "application/octet-stream"
+                            if file_path.name.endswith(backup_lock.SUFFIX)
+                            else "application/zstd"
+                            if file_path.name.endswith(".zst")
+                            else "application/gzip"
                         ),
                         "X-Upload-Content-Length": str(total),
                     },
@@ -3117,16 +3179,22 @@ def upload_file_to_drive_raw(
                 backoff()
         stalled_attempts, slept, stall_started = 0, 0.0, None
         report_progress()
-        with file_path.open("rb") as handle:
+        with ExitStack() as stack:
+            handle = None if trial_stream else stack.enter_context(file_path.open("rb"))
             while sent < total or probe:
                 is_probe = probe
                 if is_probe:
                     chunk = b""
                     content_range = f"bytes */{total}"
                 else:
-                    handle.seek(sent)
                     expected = min(chunk_size, total - sent)
-                    chunk = handle.read(expected)
+                    if trial_stream:
+                        chunk = trial_stream.read_at(sent, expected)
+                    else:
+                        handle.seek(sent)
+                        chunk = handle.read(expected)
+                        if proven_identity and _file_proof_identity(os.fstat(handle.fileno())) != proven_identity:
+                            raise RuntimeError("Locked backup changed after proof")
                     if len(chunk) != expected:
                         raise RuntimeError("Backup file changed during upload")
                     content_range = f"bytes {sent}-{sent + len(chunk) - 1}/{total}"
@@ -3240,7 +3308,7 @@ def _download_drive_to_stream(service: Any, *, file_id: str, sink: Any) -> None:
         _, done = _retry_transient_drive_call(downloader.next_chunk, what="Drive snapshot download")
 
 
-def _drive_stream_hashes(service: Any, *, file_id: str, zstd: bool) -> tuple[str, str]:
+def _drive_stream_hashes(service: Any, *, file_id: str, zstd: bool, locked_proof=None) -> tuple[str, str]:
     """A bounded pipe carries the download directly into decompression, never a disk file."""
     read_fd, write_fd = os.pipe()
     md5 = hashlib.md5()
@@ -3267,7 +3335,9 @@ def _drive_stream_hashes(service: Any, *, file_id: str, zstd: bool) -> tuple[str
     thread.start()
     try:
         with os.fdopen(read_fd, "rb") as reader:
-            raw_hash = _archive_stream_sha256(reader, zstd=zstd)
+            raw_hash = (
+                _prove_locked(reader, *locked_proof) if locked_proof else _archive_stream_sha256(reader, zstd=zstd)
+            )
     finally:
         # Closing the reader also unblocks a writer if the decoder rejects the stream early.
         thread.join()
@@ -3416,16 +3486,24 @@ def verify_sqlite_backup_artifact(
             # Byte equality transfers both integrity_check and COUNT(*) from the raw DB.
             if artifact.local_integrity != "ok" or artifact.local_integrity_pragma != "integrity_check":
                 raise ValueError("Streaming verification requires the raw integrity_check proof")
-            zstd = artifact.gzip_path.name.endswith(ZSTD_SNAPSHOT_SUFFIX)
+            locked = artifact.gzip_path.name.endswith(backup_lock.SUFFIX)
+            zstd = locked or artifact.gzip_path.name.endswith(ZSTD_SNAPSHOT_SUFFIX)
             result["compression"] = "zstd" if zstd else "gzip"
+            proof = None
+            if locked:
+                lock = backup_lock.current()
+                identity = lock.identity if lock else backup_lock.configured_identity()
+                proof = (identity, artifact.raw_size, artifact.raw_sha256)
             with artifact.gzip_path.open("rb") as source:
-                raw_hash = _archive_stream_sha256(source, zstd=zstd)
+                raw_hash = _prove_locked(source, *proof) if proof else _archive_stream_sha256(source, zstd=zstd)
             if raw_hash != artifact.raw_sha256:
                 raise ValueError("Local archive SHA-256 differs from integrity-checked raw snapshot")
             if full:
                 if service is None or not file_id:
                     raise ValueError("full verification requires Drive service and file_id")
-                drive_hash, drive_md5 = _drive_stream_hashes(service, file_id=file_id, zstd=zstd)
+                drive_hash, drive_md5 = _drive_stream_hashes(
+                    service, file_id=file_id, zstd=zstd, **({"locked_proof": proof} if proof else {})
+                )
                 result.update(drive_md5=drive_md5, drive_md5_match=drive_md5 == local_md5)
                 if drive_md5 != local_md5 or drive_hash != artifact.raw_sha256:
                     raise ValueError("Drive download md5 or raw SHA-256 mismatch")
@@ -3490,10 +3568,12 @@ def verify_drive_upload(
     expected_name: str,
     expected_size: int,
     expected_machine_id: str,
-) -> None:
-    """Verify that Drive can see the uploaded file with the expected name and byte size."""
+    expected_md5: str | None = None,
+) -> bool | None:
+    """Check Drive metadata. Only an observed checksum mismatch authorizes replacement."""
+    fields = "id,name,size,trashed,appProperties" + (",md5Checksum" if expected_md5 else "")
     metadata = _execute_drive_read(
-        service.files().get(fileId=file_id, fields="id,name,size,trashed,appProperties", supportsAllDrives=True),
+        service.files().get(fileId=file_id, fields=fields, supportsAllDrives=True),
         what="Drive upload verification",
     )
     if metadata.get("trashed"):
@@ -3510,6 +3590,74 @@ def verify_drive_upload(
     actual_machine_id = properties.get(DRIVE_MACHINE_PROPERTY) if isinstance(properties, dict) else None
     if actual_machine_id != expected_machine_id:
         raise RuntimeError(f"Uploaded Drive backup machine mismatch: {actual_machine_id!r} != {expected_machine_id!r}")
+    if not expected_md5:
+        return None
+    actual_md5 = metadata.get("md5Checksum")
+    if not isinstance(actual_md5, str) or not actual_md5:
+        raise RuntimeError("Drive backup verification missing MD5 checksum")
+    return actual_md5 == expected_md5
+
+
+def _upload_trial_copy(snapshot, lock, folder_id, result, log_path, run_deadline):
+    """The only plaintext exception. Keep this session separate from the locked upload."""
+    from contextlib import closing
+
+    name = snapshot.with_suffix("")
+    with closing(backup_lock.TrialStream(snapshot, lock.identity)) as stream:
+        details = {"name": name.name, "size": stream.size, "md5": stream.md5, "folder_id": folder_id}
+        saved = result.get("trial_copy", {})
+        if not all(saved.get(k) == v for k, v in details.items()):
+            saved = {}
+        if saved.get("drive_replacement"):
+            details["drive_replacement"] = True
+        if saved.get("drive_md5_match") is False:
+            if saved.get("drive_replacement"):
+                return False
+            details["drive_replacement"] = True
+            saved = {}
+
+        def checkpoint(url, confirmed):
+            result["trial_copy"] = dict(details, url=url, bytes_confirmed=confirmed)
+            _append_json_log(log_path, result)
+
+        uploaded = saved.get("drive_file")
+        if not uploaded:
+            assert_drive_folder_owned_by_machine(
+                build_drive_service(), folder_id=folder_id, machine_id=result["machine_id"]
+            )
+            url = saved.get("url")
+            result["trial_copy"] = saved or details.copy()
+            options = dict(
+                machine_id=result["machine_id"],
+                trial_stream=stream,
+                progress_callback=checkpoint,
+                run_deadline=run_deadline,
+            )
+            try:
+                uploaded = upload_file_to_drive_raw(
+                    name,
+                    folder_id,
+                    get_drive_credentials(),
+                    resume_session_url=url if _safe_upload_url(url) else None,
+                    **options,
+                )
+            except DriveSessionExpiredError:
+                uploaded = upload_file_to_drive_raw(name, folder_id, get_drive_credentials(), **options)
+            result["trial_copy"] = dict(details, drive_file=uploaded)
+            _append_json_log(log_path, result)
+        matches = verify_drive_upload(
+            build_drive_service(),
+            file_id=uploaded["id"],
+            expected_name=name.name,
+            expected_size=stream.size,
+            expected_machine_id=result["machine_id"],
+            expected_md5=stream.md5,
+        )
+        trial = result["trial_copy"]
+        trial.update(drive_md5_match=matches, verified=matches)
+        if matches:
+            trial.pop("drive_replacement", None)
+        return matches
 
 
 def prune_drive_backups(
@@ -3696,6 +3844,21 @@ def _check_snapshot_floor(result: dict[str, Any], previous: int | None, snapshot
     raise RuntimeError(f"{message}. For an intentional removal set {variable}={day}:{previous}:{count}")
 
 
+def _matches_lock(receipt: Mapping[str, Any], lock: backup_lock.Lock | None) -> bool:
+    name = str(receipt.get("snapshot", ""))
+    if lock is None:
+        return not name.endswith(backup_lock.SUFFIX) and receipt.get("locked") is not True
+    return (
+        name.endswith(backup_lock.SUFFIX)
+        and receipt.get("locked") is True
+        and receipt.get("recipient_ids") == lock.ids
+        and receipt.get("local_integrity") == "ok"
+        and receipt.get("local_integrity_pragma") == "integrity_check"
+        and receipt.get("raw_sha256") is not None
+        and receipt.get("raw_size") is not None
+    )
+
+
 def _recent_verified_backup_for_reuse(
     log_path: Path,
     db_path: Path,
@@ -3706,8 +3869,9 @@ def _recent_verified_backup_for_reuse(
     snapshot_names: tuple[str, ...] | None = None,
 ) -> dict[str, Any] | None:
     try:
+        lock = backup_lock.current()
         receipts = _read_backup_receipts(log_path, strict=True)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return None
     now = now.astimezone(dt.UTC)
     # An older pass cannot restore proof revoked by a later receipt for these bytes. A receipt
@@ -3730,6 +3894,7 @@ def _recent_verified_backup_for_reuse(
             receipt.get("db") == str(db_path)
             and (context is None or _same_backup_destination(receipt, context))
             and (snapshot_names is None or receipt.get("snapshot") in snapshot_names)
+            and _matches_lock(receipt, lock)
             and receipt.get("uploaded") is True
             and receipt.get("verified") is True
             and "error_type" not in receipt
@@ -3807,7 +3972,12 @@ def verify_dated_local_archive(
 
 
 def _recent_local_verified_backup(
-    log_path: Path, db_path: Path, *, now: dt.datetime, max_age_hours: float
+    log_path: Path,
+    db_path: Path,
+    *,
+    now: dt.datetime,
+    max_age_hours: float,
+    eligible: Callable[[Mapping[str, Any]], bool] | None = None,
 ) -> dict[str, Any] | None:
     try:
         receipts = _read_backup_receipts(log_path, strict=True)
@@ -3819,6 +3989,7 @@ def _recent_local_verified_backup(
         if (
             receipt.get("db") == str(db_path)
             and "snapshot_created_at" in receipt
+            and (eligible is None or eligible(receipt))
             and created is not None
             and local_backup_date(created) == local_backup_date(now)
             and dt.timedelta(0) <= now - created <= dt.timedelta(hours=max_age_hours)
@@ -4325,6 +4496,7 @@ def _local_upload_receipt(
     staging_dir: Path,
     *,
     snapshot_name: str | tuple[str, ...] | None = None,
+    lock: backup_lock.Lock | None = None,
 ) -> dict[str, Any] | None:
     """Resume only the selected destination's exact artifact, including completed sessions."""
     snapshot_names = (snapshot_name,) if isinstance(snapshot_name, str) else snapshot_name
@@ -4339,7 +4511,7 @@ def _local_upload_receipt(
     for receipt in sorted(
         latest.values(), key=lambda r: _snapshot_created_time(r) or dt.datetime.min.replace(tzinfo=dt.UTC), reverse=True
     ):
-        if not _same_backup_destination(receipt, context):
+        if not _same_backup_destination(receipt, context) or not _matches_lock(receipt, lock):
             continue
         path = Path(receipt["snapshot"])
         if path.parent.resolve() != staging_dir.resolve() or (
@@ -4407,7 +4579,7 @@ def _serialized_backup_run(func: Callable[..., dict[str, Any]]) -> Callable[...,
         bound = inspect.signature(func).bind_partial(*args, **kwargs)
         staging_dir = Path(bound.arguments.get("staging_dir", DEFAULT_STAGING_DIR)).expanduser()
         mkdir_runtime_directory(staging_dir)
-        with (staging_dir / ".backup.lock").open("a+b") as lock:
+        with (staging_dir / ".backup.lock").open("a+b") as lock, backup_lock.run():
             try:
                 admission_deadline = time.monotonic() + BACKUP_LOCK_ADMISSION_TIMEOUT_SECONDS
                 # Keep custody through every slow probe and unlink. Allow one probe budget per candidate.
@@ -4450,7 +4622,11 @@ def _serialized_backup_run(func: Callable[..., dict[str, Any]]) -> Callable[...,
                 # Weekly maintenance's first receipt check precedes this lock. A daily
                 # backup can finish in that gap, so recheck before copying the DB.
                 reuse_age = os.environ.get(BACKUP_REUSE_VERIFIED_MAX_AGE_HOURS_ENV)
-                if reuse_age is not None and bound.arguments.get("phase", "all") == "all":
+                if (
+                    reuse_age is not None
+                    and bound.arguments.get("phase", "all") == "all"
+                    and os.environ.get(backup_lock.MODE, "off") == "off"
+                ):
                     hours = float(reuse_age)
                     if not math.isfinite(hours) or hours < 0:
                         raise ValueError(f"{BACKUP_REUSE_VERIFIED_MAX_AGE_HOURS_ENV} must be finite and nonnegative")
@@ -4829,6 +5005,11 @@ def run_backup(
 
     try:
         run_sleep_tracker = backup_sleep.SleepTracker()
+        lock = backup_lock.current()
+        suffixes = (backup_lock.SUFFIX,) if lock else PLAIN_SUFFIXES
+        if lock:
+            _require_zstd()
+            result.update(locked=True, recipient_ids=lock.ids)
         resolved_machine_id = _validate_machine_id(machine_id) if machine_id is not None else resolve_machine_id()
         resolved_folder_parts = (
             list(folder_parts) if folder_parts is not None else default_drive_folder_parts(resolved_machine_id)
@@ -4850,9 +5031,7 @@ def run_backup(
             now=attempted,
             max_age_hours=25 if phase == "snapshot" else local_backup_max_age_hours(),
             context=result,
-            snapshot_names=tuple(
-                str(Path(staging_dir) / f"{resolved_date_stamp}{suffix}") for suffix in DB_SNAPSHOT_SUFFIXES
-            ),
+            snapshot_names=tuple(str(Path(staging_dir) / f"{resolved_date_stamp}{suffix}") for suffix in suffixes),
         )
         if remote is not None and phase == "all":
             return reuse(remote)
@@ -4906,6 +5085,7 @@ def run_backup(
                 result,
                 Path(staging_dir),
                 snapshot_name=os.environ.get("BRAINLAYER_BACKUP_UPLOAD_SNAPSHOT"),
+                lock=lock,
             )
             if phase == "upload"
             else _recent_local_verified_backup(
@@ -4913,13 +5093,15 @@ def run_backup(
                 resolved_db_path,
                 now=dt.datetime.now().astimezone(),
                 max_age_hours=local_backup_max_age_hours(),
+                eligible=lambda receipt: _matches_lock(receipt, lock),
             )
             if phase == "snapshot"
             else _local_upload_receipt(
                 resolved_log_path,
                 result,
                 Path(staging_dir),
-                snapshot_name=tuple(f"{resolved_date_stamp}{suffix}" for suffix in DB_SNAPSHOT_SUFFIXES),
+                snapshot_name=tuple(f"{resolved_date_stamp}{suffix}" for suffix in suffixes),
+                lock=lock,
             )
         )
         if phase == "snapshot" and local is not None and local.get("uploaded") is not True:
@@ -4954,6 +5136,8 @@ def run_backup(
         stalled = _stalled_uploads(resolved_log_path, result, Path(staging_dir)) if upload else []
         candidate = None
         for r in stalled:
+            if not _matches_lock(r, lock):
+                continue
             if not (
                 _safe_upload_url(r["resumable_upload"].get("url"))
                 and _resume_fresh_enough(r, dt.datetime.fromisoformat(result["attempted_at"]))
@@ -5000,13 +5184,14 @@ def run_backup(
                     snapshot_sleep_intervals=resume.get("snapshot_sleep_intervals", []),
                     integrity_duration_seconds=resume.get("integrity_duration_seconds"),
                     raw_sha256=resume.get("raw_sha256"),
+                    raw_size=resume.get("raw_size"),
                     snapshot_method=resume.get("snapshot_method", "vacuum"),
                     clone_fallback=resume.get("clone_fallback"),
                     peak_allocated_bytes=resume.get("peak_allocated_bytes"),
                     reclaim_basis=resume.get("reclaim_basis"),
                     chunk_stage_seconds=resume.get("chunk_stage_seconds"),
                 )
-            for suffix in DB_SNAPSHOT_SUFFIXES:
+            for suffix in suffixes:
                 target = Path(staging_dir) / f"{resolved_date_stamp}{suffix}"
                 if _retained_target_collision(resolved_log_path, target):
                     raise RetainedStalledBackupConflictError(target.name)
@@ -5092,7 +5277,7 @@ def run_backup(
                     "reclaim_basis": getattr(artifact, "reclaim_basis", None),
                     "chunk_stage_seconds": getattr(artifact, "chunk_stage_seconds", None),
                     "compressor": getattr(artifact, "compressor", None)
-                    or ("zstd" if snapshot.name.endswith(ZSTD_SNAPSHOT_SUFFIX) else "gzip"),
+                    or ("zstd" if snapshot.name.endswith((ZSTD_SNAPSHOT_SUFFIX, backup_lock.SUFFIX)) else "gzip"),
                     "compress_duration_seconds": getattr(artifact, "compress_duration_seconds", None),
                     **(
                         {"compressor_fallback": artifact.compressor_fallback}
@@ -5103,6 +5288,16 @@ def run_backup(
                     "bytes": snapshot_size,
                 }
             )
+            if lock:
+                result["raw_size"] = artifact.raw_size
+                proven_identity = _file_proof_identity(snapshot.lstat())
+                if not _matches_lock(result, lock):
+                    raise ValueError("Missing locked backup proof")
+                if resume is not None or upload:
+                    with snapshot.open("rb") as source:
+                        _prove_locked(source, lock.identity, artifact.raw_size, artifact.raw_sha256)
+                if resume is not None and resume.get("trial_copy") and lock.trial:
+                    result["trial_copy"] = resume["trial_copy"]
             historical_sleep_intervals = (
                 (resume.get("sleep_intervals") or result["snapshot_sleep_intervals"]) if resume is not None else []
             )
@@ -5235,6 +5430,7 @@ def run_backup(
                     telemetry_callback=record_upload_telemetry,
                     run_deadline=run_deadline,
                     sleep_observer=upload_sleep_tracker,
+                    **({"proven_identity": proven_identity} if lock else {}),
                     **({"resume_session_url": saved_session["url"]} if saved_session else {}),
                 )
             except DriveSessionExpiredError:
@@ -5254,6 +5450,7 @@ def run_backup(
                         telemetry_callback=record_upload_telemetry,
                         run_deadline=run_deadline,
                         sleep_observer=upload_sleep_tracker,
+                        **({"proven_identity": proven_identity} if lock else {}),
                     )
                     break
                 if resume is None:
@@ -5279,31 +5476,49 @@ def run_backup(
             # when verification reset on it). Every post-upload call gets a fresh connection. The
             # rebuild may refresh the token over the network, so it gets the same bounded retry.
             service = _retry_transient_drive_call(build_drive_service, what="Drive service rebuild after upload")
-            verify_drive_upload(
+            matches = verify_drive_upload(
                 service,
                 file_id=file_id,
                 expected_name=snapshot.name,
                 expected_size=snapshot_size,
                 expected_machine_id=resolved_machine_id,
+                **({"expected_md5": _md5_file(snapshot)} if lock else {}),
             )
-            result.update(
-                verify_sqlite_backup_artifact(
-                    artifact,
-                    full=result.get("full_verification_required") is True
-                    or _should_run_full_verify(resolved_date_stamp),
-                    service=service,
-                    file_id=file_id,
+            failed = result
+            if not lock or matches:
+                result.update(
+                    verify_sqlite_backup_artifact(
+                        artifact,
+                        full=result.get("full_verification_required") is True
+                        or _should_run_full_verify(resolved_date_stamp),
+                        service=service,
+                        file_id=file_id,
+                    )
                 )
-            )
+            if lock:
+                # An absent PUT checksum cannot contradict the fresh metadata read.
+                if uploaded.get("md5Checksum") and result.get("local_md5"):
+                    matches = matches and _archive_drive_md5_matches(result)
+                result["drive_md5_match"] = matches and result.get("drive_md5_match") is not False
+                if not result["drive_md5_match"]:
+                    result.update(verified=False, verification_error="Locked Drive backup MD5 mismatch")
+            if lock and result["verified"] and lock.trial and dt.date.fromisoformat(snapshot.name[:10]).weekday() == 6:
+                result["verified"] = False
+                if _upload_trial_copy(snapshot, lock, folder_id, result, resolved_log_path, run_deadline):
+                    result["verified"] = True
+                else:
+                    failed = result["trial_copy"]
+                    result["verification_error"] = "Sunday Drive backup MD5 mismatch"
             if result["verified"]:
                 result.pop("full_verification_required", None)
                 result.pop("drive_replacement", None)
-            elif result.get("drive_replacement") is True and result.get("drive_md5_match") is False:
+            elif failed.get("drive_replacement") is True and failed.get("drive_md5_match") is False:
                 from . import job_alerts
 
+                failed_name = snapshot.name if failed is result else failed["name"]
                 job_alerts.report(
                     "backup-upload-abandoned",
-                    f"Drive replacement also failed verification: {snapshot.name}. Local snapshot retained.",
+                    f"Drive replacement also failed verification: {failed_name}. Local snapshot retained.",
                     path=job_alerts.alert_path(db_path=Path(resolved_db_path)),
                 )
             if not result["verified"] and not result.get("verification_error"):
@@ -5373,24 +5588,28 @@ def run_backup(
         exc.receipt_logged = True
         raise
     except Exception as exc:
-        result.update(
+        failure = result
+        if isinstance(exc, DriveUploadStalledError) and result["uploaded"] and result.get("trial_copy"):
+            failure = result["trial_copy"]
+            result["verification_error"] = "Sunday trial upload stalled"
+        failure.update(
             {"error_type": getattr(exc, "error_type", type(exc).__name__), "error": _redact_upload_secrets(str(exc))}
         )
-        if "private copies:" not in result["error"] and (copies := backup_vacuum.inventory(Path(staging_dir))):
-            result["error"] += f"; private copies: {copies}"
+        if "private copies:" not in failure["error"] and (copies := backup_vacuum.inventory(Path(staging_dir))):
+            failure["error"] += f"; private copies: {copies}"
         error_code = getattr(exc, "error_code", None)
         if isinstance(exc, RawReclaimUnconfirmedError):
             result["raw_reclaim"] = exc.measurements
         if isinstance(exc, RetainedStalledBackupCapacityError):
             result["retained_stalled_backups"] = exc.names
         if isinstance(error_code, str):
-            result["error_code"] = error_code
+            failure["error_code"] = error_code
         if isinstance(exc, DriveUploadStalledError):
             if exc.checkpoint_observed:
-                if result.get("bytes_confirmed") != exc.bytes_confirmed:
-                    result["bytes_confirmed_at"] = dt.datetime.now(dt.UTC).isoformat()
-                result["bytes_confirmed"] = exc.bytes_confirmed
-            result.update(
+                if failure.get("bytes_confirmed") != exc.bytes_confirmed:
+                    failure["bytes_confirmed_at"] = dt.datetime.now(dt.UTC).isoformat()
+                failure["bytes_confirmed"] = exc.bytes_confirmed
+            failure.update(
                 {
                     "error_type": exc.error_code,
                     "error_code": exc.error_code,
@@ -5443,6 +5662,7 @@ def run_backup(
     return result
 
 
+@backup_lock.run()
 def _run_backup_process(timeout_seconds: int) -> int:
     global _backup_interrupt
     _backup_interrupt = None

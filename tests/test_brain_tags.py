@@ -50,6 +50,13 @@ def _insert_chunk_with_tags(store, chunk_id, content, tags, project=None, source
 # ── Tag List Action ───────────────────────────────────────────────────────────
 
 
+def test_literal_tag_prefix(store):
+    from brainlayer.mcp.tags_handler import _search_tags
+
+    _insert_chunk_with_tags(store, "id", "content", ["my_tag", "myxtag"])
+    assert _search_tags(store.conn.cursor(), "MY_", 5)["tags"] == [{"tag": "my_tag", "count": 1}]
+
+
 class TestBrainTagsList:
     """brain_tags(action='list') returns tags ordered by chunk count."""
 
